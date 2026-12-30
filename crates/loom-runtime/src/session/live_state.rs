@@ -119,6 +119,12 @@ impl LiveSessionState {
         )
     }
 
+    #[cfg_attr(not(feature = "app-server"), allow(dead_code))]
+    pub(crate) fn set_permission_mode(&self, permission_mode: &PermissionMode) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.permission_mode = permission_mode.clone();
+    }
+
     #[cfg(feature = "extensions")]
     pub(crate) fn scope_fields(&self) -> (ResolvedModel, PermissionMode) {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

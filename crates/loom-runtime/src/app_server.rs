@@ -217,6 +217,7 @@ impl RuntimeSessionBackend {
     }
 
     fn sync_applied_model_switch(&mut self) {
+        self.session.permission_mode = self.session.live_permission_mode();
         let applied = self
             .applied_model_switch
             .lock()
@@ -417,6 +418,7 @@ impl SessionBackend for RuntimeSessionBackend {
         Some(Arc::new(
             crate::app_server_approval::SessionPermissionModeSwitchHandle {
                 live: self.session.live_permissions.clone(),
+                live_state: self.session.live_state.clone(),
                 store: self.session.store(),
                 session_id_shared: self.session.session_id_shared(),
                 custom_modes: self.session.custom_permission_modes.clone(),

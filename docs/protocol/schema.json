@@ -1142,6 +1142,9 @@
         "side_effect": {
           "$ref": "#/definitions/SideEffectState"
         },
+        "source": {
+          "type": "string"
+        },
         "visibility": {
           "$ref": "#/definitions/ErrorVisibility"
         }

@@ -422,7 +422,7 @@ frontends.
 - Tool execution goes through one fail-closed permission point:
   `before_tool_call` → `PermissionPolicy` → `PermissionBroker`. `Ask` without a
   broker (or a broker returning `Ask`/failing) is denied. The coding agent's
-  `permission_mode` config defaults to `bypass` when omitted; configured values
+  `permission_mode` config defaults to `default` when omitted; configured values
   must be builtin modes.
 - Permission evaluation is annotation-driven: `PermissionRequest` carries the
   tool's `ToolAnnotations`. Command rules, dangerous-command checks, and the

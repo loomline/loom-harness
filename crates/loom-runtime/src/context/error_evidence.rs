@@ -164,7 +164,7 @@ impl ErrorEvidenceStore {
     /// Record a durable [`FailureRecord`] (for example from
     /// `InvocationEnded.error`).
     pub fn record_failure(&self, record: &FailureRecord) {
-        self.record_failure_with_source(record, None);
+        self.record_failure_with_source(record, record.source.as_deref());
     }
 
     /// Record a durable [`FailureRecord`] with an optional origin-specific
@@ -258,7 +258,8 @@ impl ErrorEvidenceStore {
         if let Some(record) = latest_failure {
             let remaining = cfg.retain_turns.saturating_sub(trailing_ok_turns);
             if remaining > 0 {
-                let evidence = evidence_from_failure_record(record, None, remaining);
+                let evidence =
+                    evidence_from_failure_record(record, record.source.as_deref(), remaining);
                 self.push_evidence(evidence, cfg.max_items.max(1));
             }
         }

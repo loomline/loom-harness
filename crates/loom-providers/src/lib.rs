@@ -63,6 +63,7 @@ pub use openai::chat::{
 pub use openai::responses::{
     OpenAiResponsesAdapter, OpenAiResponsesProvider, build_openai_responses_request,
     build_openai_responses_request_with_capabilities, build_openai_responses_request_with_options,
+    build_openai_responses_request_with_options_and_developer,
 };
 pub use retry_after::{
     MAX_HEADER_RETRY_DELAY, RateLimitHeaders, RetryHeaders, parse_go_duration, parse_http_date,

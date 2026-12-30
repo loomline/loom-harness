@@ -389,10 +389,11 @@ impl RuntimeCommandHandler for ShellCommandHandler {
         let overlay = ctx.session().permission_overlay();
         let broker = ctx.session().permission_broker();
         let cancel = ctx.cancel_token().clone();
+        let rules = ctx.session().permission_rules();
         authorize_shell_command(
             ShellPermissionInputs {
                 mode: ctx.permission_mode(),
-                rules: ctx.session().permission_rules(),
+                rules: &rules,
                 plan_active: self.state.plan_ref().is_active(),
                 workspace: ctx.workspace(),
                 protected_paths: &protected_paths,

@@ -609,6 +609,10 @@ pub(crate) fn sanitize_failure_record(record: &FailureRecord) -> Option<FailureR
             .hint
             .as_deref()
             .map(|v| redact_and_truncate(v, MAX_FAILURE_HINT_CHARS)),
+        source: record
+            .source
+            .as_deref()
+            .map(|v| redact_and_truncate(v, MAX_FAILURE_CODE_CHARS)),
     })
 }
 

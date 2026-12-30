@@ -73,6 +73,14 @@ pub(crate) fn resolve_mode_descriptor<'a>(
         .find(|desc| desc.matches_input(needle))
 }
 
+/// True when a descriptor id is inside the server's advertised accepted-mode
+/// ceiling. An empty `permission_modes` list falls back to descriptors alone
+/// for older servers that only advertise descriptors.
+pub(crate) fn descriptor_allowed(capabilities: &ServerCapabilities, id: &str) -> bool {
+    capabilities.permission_modes.is_empty()
+        || capabilities.permission_modes.iter().any(|mode| mode == id)
+}
+
 /// Resolve a mode argument against descriptors first (canonical id + aliases),
 /// then case-insensitively against raw `capabilities.permission_modes`.
 pub(crate) fn resolve_mode_id(capabilities: &ServerCapabilities, input: &str) -> Option<String> {
@@ -80,7 +88,9 @@ pub(crate) fn resolve_mode_id(capabilities: &ServerCapabilities, input: &str) ->
     if needle.is_empty() {
         return None;
     }
-    if let Some(desc) = resolve_mode_descriptor(capabilities, needle) {
+    if let Some(desc) = resolve_mode_descriptor(capabilities, needle)
+        && descriptor_allowed(capabilities, &desc.id)
+    {
         return Some(desc.id.clone());
     }
     capabilities
@@ -109,20 +119,22 @@ pub(crate) fn next_cycle_mode(
     capabilities: &ServerCapabilities,
     current: Option<&str>,
 ) -> Option<String> {
-    let eligible: Vec<String> = if !capabilities.permission_mode_descriptors.is_empty() {
-        capabilities
-            .permission_mode_descriptors
-            .iter()
-            .filter(|desc| {
-                desc.cycle_eligible
-                    && desc.disabled_reason.is_none()
-                    && desc.risk != Some(PermissionModeRisk::High)
-            })
-            .map(|desc| desc.id.clone())
-            .collect()
-    } else {
-        capabilities.permission_modes.clone()
-    };
+    // Without descriptors the client cannot know `cycle_eligible` or risk, so
+    // cycling fails closed instead of silently entering high-risk modes.
+    if capabilities.permission_mode_descriptors.is_empty() {
+        return None;
+    }
+    let eligible: Vec<String> = capabilities
+        .permission_mode_descriptors
+        .iter()
+        .filter(|desc| {
+            desc.cycle_eligible
+                && desc.disabled_reason.is_none()
+                && desc.risk != Some(PermissionModeRisk::High)
+                && descriptor_allowed(capabilities, &desc.id)
+        })
+        .map(|desc| desc.id.clone())
+        .collect();
     if eligible.len() <= 1 {
         return None;
     }
@@ -144,7 +156,7 @@ pub(crate) fn mode_completion_items(
     let mut substring_items = Vec::new();
     if !capabilities.permission_mode_descriptors.is_empty() {
         for desc in &capabilities.permission_mode_descriptors {
-            if desc.disabled_reason.is_some() {
+            if desc.disabled_reason.is_some() || !descriptor_allowed(capabilities, &desc.id) {
                 continue;
             }
             let label = desc.label.clone().unwrap_or_else(|| desc.id.clone());
@@ -224,6 +236,7 @@ pub(crate) fn quick_switch_target<'a>(
         d.cycle_eligible
             && d.disabled_reason.is_none()
             && d.risk == Some(PermissionModeRisk::Medium)
+            && descriptor_allowed(capabilities, &d.id)
     })
 }
 

@@ -654,9 +654,13 @@ impl loom_runtime::PermissionOverlay for ChildWorktreePermissionOverlay {
             }
             crate::permission::ChildWorktreeAccess::Allowed { .. } => {
                 let protected = crate::permission::coding_protected_paths(Some(&self.config_dir));
+                let (mode, rules) = match self.state.live_permission_source() {
+                    Some(source) => (source.mode(), source.rules()),
+                    None => (self.state.permission_mode(), self.state.permission_rules()),
+                };
                 crate::permission::evaluate_protected_without_loom(
-                    &self.state.permission_mode(),
-                    &self.state.permission_rules(),
+                    &mode,
+                    &rules,
                     Some(ws),
                     &protected,
                     request,

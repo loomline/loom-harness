@@ -521,3 +521,72 @@ fn rebuild_syncs_live_permission_mode_and_concurrent_switch_failure_preserves_co
         "guarded"
     );
 }
+
+#[test]
+fn persistent_grants_reload_across_sessions_and_config_reload_preserves_session_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryGrantStore::new());
+    let grant_store: Arc<dyn loom_runtime::GrantStore> = store.clone();
+    let mut first = test_session(
+        dir.path(),
+        RuntimeConfig::default(),
+        RuntimeHooks::new().with_grant_store(grant_store.clone()),
+    );
+    let allow_rule = PermissionRule::new("run_cmd", PermissionDecision::allow())
+        .with_command("cargo test *")
+        .with_source(RuleSource::Grant);
+    first
+        .record_persistent_grants(std::slice::from_ref(&allow_rule))
+        .unwrap();
+    drop(first);
+
+    let mut reloaded = test_session(
+        dir.path(),
+        RuntimeConfig::default(),
+        RuntimeHooks::new().with_grant_store(grant_store),
+    );
+    let live = reloaded.live_permission_policy();
+    let req = shell_req(PermissionMode::DEFAULT, "cargo test -p a", None);
+    assert_eq!(
+        live.evaluate(&req),
+        PermissionDecision::Allow,
+        "persisted grant must reload on a new session"
+    );
+    assert!(reloaded.permission_rules().contains(&allow_rule));
+
+    // Session-selected mode survives a config reload that does not change
+    // `permission_mode`, and persisted grants stay merged into live rules.
+    reloaded
+        .set_permission_mode(PermissionMode::new(PermissionMode::ACCEPT_EDITS))
+        .unwrap();
+    let stable_config = RuntimeConfig {
+        model: Some("gpt-4.1".to_string()),
+        provider: Some("openai".to_string()),
+        ..RuntimeConfig::default()
+    };
+    reloaded
+        .apply_runtime_config(stable_config.clone())
+        .unwrap();
+    assert_eq!(
+        reloaded.live_permission_mode().as_str(),
+        PermissionMode::ACCEPT_EDITS
+    );
+    assert!(reloaded.permission_rules().contains(&allow_rule));
+    assert_eq!(live.evaluate(&req), PermissionDecision::Allow);
+
+    // An explicit config mode change still applies and is persisted on the branch.
+    let mut next_config = stable_config;
+    next_config.permission_mode = Some(PermissionMode::DONT_ASK.to_string());
+    reloaded.apply_runtime_config(next_config).unwrap();
+    assert_eq!(
+        reloaded.live_permission_mode().as_str(),
+        PermissionMode::DONT_ASK
+    );
+    let loaded = reloaded.load_session().unwrap();
+    assert_eq!(
+        loom_session::latest_permission_mode(&loaded)
+            .unwrap()
+            .as_deref(),
+        Some(PermissionMode::DONT_ASK)
+    );
+}

@@ -95,6 +95,7 @@ fn session_info_round_trips_last_error_failure_record() {
         attempts: 1,
         message: "content refused".into(),
         hint: None,
+        source: None,
     };
     let mut info = loom_protocol::SessionInfo::default();
     info.last_error = Some(record.clone());

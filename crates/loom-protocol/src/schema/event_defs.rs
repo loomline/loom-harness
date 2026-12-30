@@ -223,6 +223,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("attempts", non_negative_integer()),
                 ("message", string()),
                 ("hint", string()),
+                ("source", string()),
             ],
         ),
     );

@@ -148,8 +148,14 @@ fn history_search_filters_cycles_accepts_and_restores_draft_on_escape() {
 
     let theme = Theme::dark();
     let scene = compose(&mut state, Rect::new(0, 0, 80, 24), &theme);
+    let footer_y = scene.footer.as_ref().unwrap().area.y;
     let footer = scene_text(&scene.footer.unwrap().lines);
     assert!(footer.contains("1/2"), "footer was: {footer}");
+    assert_eq!(
+        scene.cursor.map(|cursor| cursor.y),
+        Some(footer_y),
+        "Ctrl+R history search cursor must sit on the footer row"
+    );
 
     // Ctrl+R / Up cycles older, Down cycles newer.
     state.handle_term(ctrl('r'));

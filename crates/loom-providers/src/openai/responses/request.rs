@@ -40,12 +40,31 @@ pub fn build_openai_responses_request_with_options(
     cache_retention: CacheRetention,
     supports_prompt_cache_retention: bool,
 ) -> Result<Value, LoomError> {
+    build_openai_responses_request_with_options_and_developer(
+        request,
+        capabilities,
+        cache_retention,
+        supports_prompt_cache_retention,
+        true,
+    )
+}
+
+/// Like [`build_openai_responses_request_with_options`] with an explicit
+/// `supports_developer_role` switch for third-party Responses gateways.
+pub fn build_openai_responses_request_with_options_and_developer(
+    request: &ModelRequest,
+    capabilities: Option<&ModelCapabilities>,
+    cache_retention: CacheRetention,
+    supports_prompt_cache_retention: bool,
+    supports_developer_role: bool,
+) -> Result<Value, LoomError> {
     build_openai_responses_request_for_provider(
         request,
         capabilities,
         DEFAULT_PROVIDER_NAME,
         cache_retention,
         supports_prompt_cache_retention,
+        supports_developer_role,
     )
 }
 
@@ -55,6 +74,7 @@ pub(crate) fn build_openai_responses_request_for_provider(
     provider_name: &str,
     cache_retention: CacheRetention,
     supports_prompt_cache_retention: bool,
+    supports_developer_role: bool,
 ) -> Result<Value, LoomError> {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
@@ -114,6 +134,7 @@ pub(crate) fn build_openai_responses_request_for_provider(
         &request.ephemeral_tail,
         provider_name,
         &request.model,
+        supports_developer_role,
         &mut input,
     )?;
     body.insert("input".into(), Value::Array(input));
@@ -183,6 +204,7 @@ fn append_responses_ephemeral_tail(
     ephemeral_tail: &[Message],
     provider_name: &str,
     model: &str,
+    supports_developer_role: bool,
     input: &mut Vec<Value>,
 ) -> Result<(), LoomError> {
     for message in ephemeral_tail {
@@ -191,7 +213,7 @@ fn append_responses_ephemeral_tail(
                 .content
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Media { .. }));
-            let role = if !has_media && is_trusted_ephemeral(message) {
+            let role = if supports_developer_role && !has_media && is_trusted_ephemeral(message) {
                 "developer"
             } else {
                 "user"

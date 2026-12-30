@@ -585,6 +585,8 @@ impl RuntimeRequestProjector {
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         ledger.reset(EpochSwitchReason::ExplicitReset);
         ledger.epoch_anchor = AnchorState::SeedFromSession;
+        ledger.last_stable_estimated_tokens = 0;
+        ledger.last_stable_prefix_len = 0;
     }
 
     pub(crate) fn finalize_and_notify(&self, report: &ContextReport) {

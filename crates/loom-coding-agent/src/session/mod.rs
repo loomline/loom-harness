@@ -292,7 +292,7 @@ impl CodingSession {
         self.sync_config();
     }
 
-    pub fn permission_rules(&self) -> &[PermissionRule] {
+    pub fn permission_rules(&self) -> Vec<PermissionRule> {
         self.host.session().permission_rules()
     }
 

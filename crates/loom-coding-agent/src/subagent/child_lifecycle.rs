@@ -218,6 +218,7 @@ impl ChildModelHandles {
                 tools: self.toolkit.active_definitions(),
                 system: self.system_prompt.clone(),
                 prompt_cache_key,
+                provenance_formatter: Some(Arc::new(loom_runtime::DefaultProvenanceFormatter)),
             };
             let new_summarizer: Arc<dyn Summarizer> = match &self.services {
                 Some(services) => services.summarizer_with_cache_prefix(
@@ -299,11 +300,15 @@ impl SubagentHost {
         }
     }
 
+    /// Forward one live child event to a single-owner turn sink when present.
+    /// Returns `true` when a direct turn driver consumed the event so callers
+    /// skip the parent-subscription child-event forwarding path (avoiding
+    /// duplicate delivery to connections subscribed to both parent and child).
     pub(crate) fn emit_child_turn_event(
         &self,
         child_session_id: &str,
         event: &loom_core::AgentEvent,
-    ) {
+    ) -> bool {
         match event {
             loom_core::AgentEvent::ToolExecutionStart { tool_name, .. } => {
                 self.record_child_activity(child_session_id, Some(format!("running {tool_name}")));
@@ -322,6 +327,9 @@ impl SubagentHost {
             .cloned();
         if let Some(tx) = tx {
             let _ = tx.send(event.clone());
+            true
+        } else {
+            false
         }
     }
 

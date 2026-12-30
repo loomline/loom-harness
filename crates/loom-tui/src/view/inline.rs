@@ -492,7 +492,11 @@ pub(crate) fn compose_inline_live(
     if let Some(rect) = layout.footer {
         let width = rect.width as usize;
         let line = footer_line_with_composer(state, width, composer_visible, theme);
-        if state.search.is_active()
+        if state.history_search.is_active()
+            && let Some(col) = super::footer::history_search_footer_cursor(state, width)
+        {
+            footer_cursor = Some(Position::new(rect.x + col as u16, rect.y));
+        } else if state.search.is_active()
             && let Some(col) = super::search::search_footer_cursor(state, width)
         {
             footer_cursor = Some(Position::new(rect.x + col as u16, rect.y));
@@ -581,7 +585,7 @@ pub(crate) fn compose_inline_live(
     }
     let cursor = if modal_open {
         modal_cursor
-    } else if state.search.is_active() {
+    } else if state.history_search.is_active() || state.search.is_active() {
         footer_cursor
     } else if state.agent_strip.focused {
         None

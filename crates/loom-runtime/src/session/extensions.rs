@@ -295,12 +295,13 @@ impl RuntimeSession {
             .map(|provider| provider())
             .unwrap_or_default();
         let trigger = self.last_trigger();
+        let permission_mode = self.live_permission_mode();
         let mut scope = session_scope(
             &self.session_id,
             &self.workspace,
             self.services.config_dir(),
             &self.resolved,
-            &self.permission_mode,
+            &permission_mode,
             &trigger,
             metadata,
         );
@@ -1058,11 +1059,12 @@ impl RuntimeSession {
 
     /// Refresh runtime projections after a session rebuild.
     pub(crate) fn sync_after_rebuild(&self) {
+        let permission_mode = self.live_permission_mode();
         self.live_state.update(
             &self.config,
             &self.catalog,
             &self.resolved,
-            &self.permission_mode,
+            &permission_mode,
             &self.hooks,
         );
         self.sync_extension_runtime_context();

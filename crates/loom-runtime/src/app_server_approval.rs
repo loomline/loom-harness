@@ -21,6 +21,7 @@ use crate::session::build_policy::{LivePermissionHandle, is_allowed_permission_m
 /// approval holds the backend lock.
 pub(crate) struct SessionPermissionModeSwitchHandle {
     pub(crate) live: LivePermissionHandle,
+    pub(crate) live_state: crate::session::extensions::LiveSessionState,
     pub(crate) store: Arc<dyn SessionStore>,
     pub(crate) session_id_shared: Arc<std::sync::Mutex<String>>,
     pub(crate) custom_modes: Vec<String>,
@@ -40,11 +41,10 @@ impl PermissionModeSwitchHandle for SessionPermissionModeSwitchHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        self.live.set_mode_atomic(
-            PermissionMode::new(trimmed),
-            self.store.as_ref(),
-            &session_id,
-        )?;
+        let mode = PermissionMode::new(trimmed);
+        self.live
+            .set_mode_atomic(mode.clone(), self.store.as_ref(), &session_id)?;
+        self.live_state.set_permission_mode(&mode);
         Ok(trimmed.to_string())
     }
 }
@@ -258,6 +258,9 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
                 .with_retryable(false)
             })?,
         };
+        if let Some(live) = &self.live {
+            live.add_persistent_rules(&rules)?;
+        }
         Ok(Arc::new(PermissionRuleApproval {
             rules,
             workspace_root: self.workspace_root.clone(),

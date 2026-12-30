@@ -116,7 +116,7 @@ impl RuntimeSession {
         &mut self,
         rules: impl IntoIterator<Item = PermissionRule>,
     ) -> Result<usize, LoomError> {
-        let mut candidate = self.permission_rules.clone();
+        let mut candidate = self.permission_rules();
         let mut added = 0usize;
         for rule in rules {
             let rule = normalize_permission_rule(rule)?;
@@ -129,11 +129,10 @@ impl RuntimeSession {
         if added == 0 {
             return Ok(0);
         }
-        let previous = std::mem::replace(&mut self.permission_rules, candidate.clone());
+        let previous = self.live_permissions.snapshot_state().rules;
         self.live_permissions.set_rules(candidate);
         if let Err(error) = self.rebuild_agent() {
-            self.live_permissions.set_rules(previous.clone());
-            self.permission_rules = previous;
+            self.live_permissions.set_rules(previous);
             self.refresh_extension_scope();
             return Err(error);
         }

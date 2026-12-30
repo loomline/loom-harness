@@ -117,6 +117,7 @@ struct CodingHostInner {
     composite_host: Mutex<Option<Arc<CompositeExtensionHost>>>,
     permission_mode: Mutex<PermissionMode>,
     permission_rules: Mutex<Vec<PermissionRule>>,
+    live_permissions: Mutex<Option<loom_runtime::LivePermissionSource>>,
     media_capabilities: Mutex<ModelCapabilities>,
     middlewares: Mutex<Vec<Weak<dyn Middleware>>>,
     hooks: Mutex<HookRegistry>,
@@ -167,6 +168,7 @@ impl CodingHostState {
                 composite_host: Mutex::new(None),
                 permission_mode: Mutex::new(init.permission_mode),
                 permission_rules: Mutex::new(init.permission_rules),
+                live_permissions: Mutex::new(None),
                 media_capabilities: Mutex::new(init.media_capabilities),
                 middlewares: Mutex::new(Vec::new()),
                 hooks: Mutex::new(HookRegistry::new()),
@@ -458,6 +460,17 @@ impl CodingHostState {
             .clone()
     }
 
+    /// Live parent-session permission source bound after session construction;
+    /// overlays read mode/rules directly so lock-free mode switches are never
+    /// evaluated against a stale mirror.
+    pub(crate) fn live_permission_source(&self) -> Option<loom_runtime::LivePermissionSource> {
+        self.inner
+            .live_permissions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     pub(crate) fn disabled_builtins(&self) -> BuiltinDisableSet {
         self.config().disabled_builtins()
     }
@@ -709,14 +722,19 @@ impl CodingHostState {
             .unwrap_or_else(|error| error.into_inner()) = session.resolved_model().clone();
         *self
             .inner
+            .live_permissions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(session.live_permission_source());
+        *self
+            .inner
             .permission_mode
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = session.permission_mode().clone();
+            .unwrap_or_else(|error| error.into_inner()) = session.live_permission_mode();
         *self
             .inner
             .permission_rules
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = session.permission_rules().to_vec();
+            .unwrap_or_else(|error| error.into_inner()) = session.permission_rules();
         *self
             .inner
             .media_capabilities
@@ -807,7 +825,7 @@ impl CodingHostState {
             session_id: session.session_id().to_string(),
             permission_snapshot: CodingPermissionSnapshot::new(
                 session.live_permission_mode(),
-                session.permission_rules().to_vec(),
+                session.permission_rules(),
                 self.plan(),
             )
             .with_workspace_root(self.inner.workspace.clone())
@@ -988,14 +1006,19 @@ impl CodingHostState {
             .unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(view.provider));
         *self
             .inner
+            .live_permissions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(view.live_permissions.clone());
+        *self
+            .inner
             .permission_mode
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = view.permission_mode.clone();
+            .unwrap_or_else(|error| error.into_inner()) = view.live_permissions.mode();
         *self
             .inner
             .permission_rules
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = view.permission_rules.to_vec();
+            .unwrap_or_else(|error| error.into_inner()) = view.live_permissions.rules();
         *self
             .inner
             .media_capabilities

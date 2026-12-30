@@ -113,7 +113,7 @@ pub(crate) fn describe_coding_permission_mode(mode: &PermissionMode) -> String {
 pub(crate) fn project_grant_store(workspace: &Path, config_dir: &Path) -> Arc<dyn GrantStore> {
     if !workspace.as_os_str().is_empty() {
         let root = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-        let layout = crate::config::workspace_layout(&root);
+        let layout = crate::config::workspace_layout_with_config_dir(&root, config_dir);
         let path = layout.state_dir().join("grants.json");
         return Arc::new(FileGrantStore::new(path));
     }

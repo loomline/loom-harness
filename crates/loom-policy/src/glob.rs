@@ -201,12 +201,13 @@ fn push_closure(
     }
 }
 
-/// Escape glob metacharacters (`\`, `*`, `?`) so the result matches only the
-/// literal input text in either glob mode.
+/// Escape glob metacharacters (`\`, `*`, `?`) and compact alternation
+/// brackets (`[`, `]`) so the result matches only the literal input text in
+/// either glob mode and survives `expand_command_alts`.
 pub fn escape_glob(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for ch in text.chars() {
-        if matches!(ch, '\\' | '*' | '?') {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
             escaped.push('\\');
         }
         escaped.push(ch);

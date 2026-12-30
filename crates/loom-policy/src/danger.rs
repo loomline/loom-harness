@@ -121,7 +121,48 @@ fn analyze_command(command: &str, depth: usize) -> Option<String> {
     if is_recursive_chmod_777_root(&segments) {
         return Some("recursive permission change on root".to_string());
     }
+    if segments
+        .iter()
+        .any(|segment| is_destructive_git_segment(segment))
+    {
+        return Some("destructive git operation".to_string());
+    }
     None
+}
+
+fn is_destructive_git_segment(segment: &[&str]) -> bool {
+    let Some(git_index) = segment.iter().position(|token| basename(token) == "git") else {
+        return false;
+    };
+    let mut index = git_index + 1;
+    while index < segment.len() && segment[index].starts_with('-') {
+        let flag = segment[index];
+        index += 1;
+        if matches!(
+            flag,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            index += 1;
+        }
+    }
+    let Some(subcommand) = segment.get(index).copied() else {
+        return false;
+    };
+    let args = &segment[index + 1..];
+    match subcommand {
+        "push" => args.iter().any(|arg| {
+            matches!(
+                *arg,
+                "-f" | "--force" | "--force-with-lease" | "--force-if-includes"
+            ) || arg.starts_with("--force-with-lease=")
+        }),
+        "reset" => args.contains(&"--hard"),
+        "clean" => args.iter().any(|arg| {
+            *arg == "--force"
+                || (!arg.starts_with("--") && arg.starts_with('-') && arg.contains('f'))
+        }),
+        _ => false,
+    }
 }
 
 fn extract_command<'a>(arguments: &'a Value, shell_command_arg: Option<&str>) -> Option<&'a str> {

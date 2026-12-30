@@ -634,17 +634,11 @@ fn start_host_session(session: RuntimeSession, state: CodingHostState) -> Coding
     } else {
         None
     };
-    let recorder = Arc::new(
-        CodingApprovalRecorder::with_shared_path(
-            state.user_config_path_shared(),
-            state.pending_approval_rules(),
-        )
-        .with_workspace_root(session.workspace().to_path_buf())
-        .with_protected_paths(crate::permission::coding_protected_paths(
-            session.services().config_dir(),
-        )),
-    );
-    let backend = RuntimeSessionBackend::new(session).with_approval_recorder(recorder);
+    // Keep the runtime's default live-policy approval recorder: it derives
+    // scoped approval suggestions, updates the shared SessionGrantCache/live
+    // rules immediately, and persists `Persistent` grants through the
+    // project-scoped GrantStore wired in build_runtime_hooks.
+    let backend = RuntimeSessionBackend::new(session);
     CodingHostSession {
         backend,
         state,

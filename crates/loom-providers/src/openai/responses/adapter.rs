@@ -43,7 +43,8 @@ impl WireAdapter for OpenAiResponsesAdapter {
         let mut provider = OpenAiResponsesProvider::from_core(core);
         if let Some(compat) = compat {
             provider = provider
-                .with_supports_prompt_cache_retention(compat.supports_prompt_cache_retention);
+                .with_supports_prompt_cache_retention(compat.supports_prompt_cache_retention)
+                .with_supports_developer_role(compat.supports_developer_role);
         }
         if let Some(retention) = retention {
             provider = provider.with_cache_retention(retention);

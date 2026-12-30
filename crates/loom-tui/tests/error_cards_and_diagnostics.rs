@@ -134,6 +134,7 @@ fn snapshot_last_error_renders_as_structured_error_card() {
         attempts: 1,
         message: "context limit exceeded".to_string(),
         hint: None,
+        source: None,
     });
     let mut state = AppState::from_snapshot(&snap);
     let rendered = render_text(&mut state, 100, 12);

@@ -80,11 +80,28 @@ Only summarize information explicitly present above. Do not infer or recreate la
 /// Live session prefix metadata forwarded into compaction summarization so the
 /// request hits the warm prompt cache (`tools -> system -> messages`) without
 /// writing a throwaway cache entry.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SummarizerCachePrefix {
     pub tools: Vec<ToolDefinition>,
     pub system: Option<String>,
     pub prompt_cache_key: Option<String>,
+    /// Host-configured S2 provenance formatter so untrusted messages are
+    /// wrapped byte-identically to the live provider request.
+    pub provenance_formatter: Option<Arc<dyn crate::context::ProvenanceFormatter>>,
+}
+
+impl std::fmt::Debug for SummarizerCachePrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SummarizerCachePrefix")
+            .field("tools_len", &self.tools.len())
+            .field("system", &self.system)
+            .field("prompt_cache_key", &self.prompt_cache_key)
+            .field(
+                "has_provenance_formatter",
+                &self.provenance_formatter.is_some(),
+            )
+            .finish()
+    }
 }
 
 pub struct ProviderSummarizer {
@@ -97,6 +114,7 @@ pub struct ProviderSummarizer {
     tools: Vec<ToolDefinition>,
     system_prefix: Option<String>,
     prompt_cache_key: Option<String>,
+    provenance_formatter: Option<Arc<dyn crate::context::ProvenanceFormatter>>,
     skip_cache_write: bool,
 }
 
@@ -219,6 +237,7 @@ impl ProviderSummarizer {
             tools: Vec::new(),
             system_prefix: None,
             prompt_cache_key: None,
+            provenance_formatter: None,
             skip_cache_write: true,
         }
     }
@@ -249,6 +268,7 @@ impl ProviderSummarizer {
         self.tools = prefix.tools;
         self.system_prefix = prefix.system;
         self.prompt_cache_key = prefix.prompt_cache_key;
+        self.provenance_formatter = prefix.provenance_formatter;
         self
     }
 
@@ -378,8 +398,16 @@ impl ProviderSummarizer {
             .as_deref()
             .filter(|prefix| !prefix.trim().is_empty());
         let warm_prefix_configured = system_prefix.is_some() || !self.tools.is_empty();
+        let formatted_messages = self.provenance_formatter.as_ref().map(|formatter| {
+            let mut formatted = messages.to_vec();
+            for message in &mut formatted {
+                formatter.format_s2_message(message);
+            }
+            formatted
+        });
+        let warm_messages = formatted_messages.as_deref().unwrap_or(messages);
         let (req_system, req_messages) = if warm_prefix_configured
-            && let Some(mut prefix_messages) = project_warm_prefix_messages(messages)
+            && let Some(mut prefix_messages) = project_warm_prefix_messages(warm_messages)
         {
             let (req_sys, instruction_msg) = match system_prefix {
                 Some(prefix) => (
@@ -397,7 +425,7 @@ impl ProviderSummarizer {
             prefix_messages.push(Message::user(instruction_msg));
             (req_sys, prefix_messages)
         } else {
-            let user_prompt = render_transcript(messages);
+            let user_prompt = render_transcript(warm_messages);
             match system_prefix {
                 Some(prefix) => (
                     prefix.to_string(),

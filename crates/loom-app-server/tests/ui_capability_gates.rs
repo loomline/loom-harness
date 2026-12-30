@@ -550,3 +550,45 @@ async fn event_envelopes_carry_the_snapshot_log_epoch() {
         .await;
     assert_ne!(reloaded["snapshot"]["log_epoch"].as_u64().unwrap(), epoch);
 }
+
+#[tokio::test]
+async fn permission_mode_ceiling_rejects_descriptor_mode_omitted_from_permission_modes() {
+    use loom_protocol::params::{PermissionModeDescriptor, PermissionModeRisk};
+
+    let env = TestEnv::new(vec![]);
+    let caps = BackendCapabilities::default()
+        .with_permission_modes(["default", "accept-edits", "guarded", "dont-ask"])
+        .with_permission_mode_descriptors(vec![
+            PermissionModeDescriptor {
+                id: "default".to_string(),
+                label: Some("Default".to_string()),
+                risk: Some(PermissionModeRisk::Low),
+                ..Default::default()
+            },
+            PermissionModeDescriptor {
+                id: "bypass".to_string(),
+                label: Some("Bypass".to_string()),
+                risk: Some(PermissionModeRisk::High),
+                aliases: vec!["turbo".to_string()],
+                cycle_eligible: false,
+                ..Default::default()
+            },
+        ]);
+    let config = env.server_config().with_capabilities(caps);
+    let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
+    let initialized = client.initialize().await;
+    let advertised = initialized["capabilities"]["permission_modes"]
+        .as_array()
+        .expect("permission_modes");
+    assert!(!advertised.iter().any(|mode| mode == "bypass"));
+    let session_id = create_session(&mut client).await;
+    for mode in ["bypass", "turbo"] {
+        let rejected = client
+            .call_err(
+                "session/set_permission_mode",
+                json!({"session_id": session_id, "mode": mode}),
+            )
+            .await;
+        assert_eq!(rejected["code"], -32602, "{mode}: {rejected}");
+    }
+}

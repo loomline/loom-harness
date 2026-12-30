@@ -170,6 +170,7 @@ impl RuntimeSession {
         &mut self,
         mut new_config: crate::config::RuntimeConfig,
     ) -> Result<(), LoomError> {
+        self.permission_mode = self.live_permission_mode();
         crate::catalog::validate_providers_with_factory(
             &new_config,
             self.services.provider_factory().as_ref(),
@@ -233,9 +234,20 @@ impl RuntimeSession {
             .as_deref()
             .unwrap_or(PermissionMode::DEFAULT)
             .trim();
-        let new_permission_mode = new_config
+        let config_mode = new_config
             .resolved_permission_mode_with_custom(default_mode, &self.custom_permission_modes)?;
-        let new_permission_rules = new_config.permission_rules()?;
+        let new_permission_mode = if new_config.permission_mode == self.config.permission_mode {
+            // Preserve a session-selected `/mode` when the reloaded config did
+            // not explicitly change the configured mode.
+            self.live_permission_mode()
+        } else {
+            config_mode
+        };
+        let mut new_permission_rules = new_config.permission_rules()?;
+        super::build_policy::merge_persisted_grant_rules(
+            &mut new_permission_rules,
+            self.hook_config.grant_store.as_deref(),
+        )?;
         let new_provider = match &self.provider_override {
             Some(provider) => Arc::clone(provider),
             None => select_provider(
@@ -280,10 +292,9 @@ impl RuntimeSession {
         let previous_provider = std::mem::replace(&mut self.provider, new_provider);
         let previous_permission_mode =
             std::mem::replace(&mut self.permission_mode, new_permission_mode.clone());
-        let previous_permission_rules =
-            std::mem::replace(&mut self.permission_rules, new_permission_rules.clone());
+        let previous_permission_rules = self.live_permissions.snapshot_state().rules;
         self.live_permissions
-            .set_mode_and_rules(new_permission_mode, new_permission_rules);
+            .set_mode_and_rules(new_permission_mode.clone(), new_permission_rules);
         if let Err(error) = self.rebuild_agent() {
             #[cfg(feature = "mcp")]
             if let Some(prev_trusted) = mcp_trust_rollback
@@ -300,7 +311,6 @@ impl RuntimeSession {
                 previous_permission_rules.clone(),
             );
             self.permission_mode = previous_permission_mode;
-            self.permission_rules = previous_permission_rules;
             #[cfg(feature = "mcp")]
             if mcp_trust_rollback.is_some() {
                 self.sync_capability_health();
@@ -332,7 +342,37 @@ impl RuntimeSession {
                 previous_permission_rules.clone(),
             );
             self.permission_mode = previous_permission_mode;
-            self.permission_rules = previous_permission_rules;
+            let _ = self.rebuild_agent();
+            #[cfg(feature = "mcp")]
+            if mcp_trust_rollback.is_some() {
+                self.sync_capability_health();
+            }
+            self.refresh_extension_scope();
+            return Err(error);
+        }
+        if new_permission_mode != previous_permission_mode
+            && let Err(error) = self.store.append(
+                &self.session_id,
+                EntryKind::PermissionMode {
+                    mode: new_permission_mode.as_str().to_string(),
+                },
+            )
+        {
+            #[cfg(feature = "mcp")]
+            if let Some(prev_trusted) = mcp_trust_rollback
+                && let Some(mcp) = self.mcp.as_mut()
+            {
+                let _ = mcp.set_project_trusted(prev_trusted);
+            }
+            self.config = previous_config;
+            self.catalog = previous_catalog;
+            self.resolved = previous_resolved;
+            self.provider = previous_provider;
+            self.live_permissions.set_mode_and_rules(
+                previous_permission_mode.clone(),
+                previous_permission_rules.clone(),
+            );
+            self.permission_mode = previous_permission_mode;
             let _ = self.rebuild_agent();
             #[cfg(feature = "mcp")]
             if mcp_trust_rollback.is_some() {
@@ -435,6 +475,7 @@ impl RuntimeSession {
             tools: self.toolkit.active_definitions(),
             system: Some(system),
             prompt_cache_key,
+            provenance_formatter: self.provenance_formatter(),
         }
     }
 

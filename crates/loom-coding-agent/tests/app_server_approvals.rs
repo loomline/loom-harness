@@ -117,18 +117,13 @@ async fn wait_for_interaction(
         .expect("interaction_pending")
 }
 
-fn assert_only_write_rule(path: &Path) {
-    let config = Config::load_file(path)
-        .unwrap()
-        .expect("persisted user config");
-    assert_eq!(
-        config.permissions.rules.len(),
-        1,
-        "{:?}",
-        config.permissions.rules
-    );
-    let rule = &config.permissions.rules[0];
-    assert_eq!(rule.action, "allow");
+fn assert_only_write_rule(workspace: &Path, config_dir: &Path) {
+    let layout = loom_coding_agent::config::workspace_layout_with_config_dir(workspace, config_dir);
+    let path = layout.state_dir().join("grants.json");
+    let store = loom_runtime::FileGrantStore::new(&path);
+    let rules = loom_runtime::GrantStore::load_rules(&store).unwrap();
+    assert_eq!(rules.len(), 1, "{rules:?}");
+    let rule = &rules[0];
     assert_eq!(rule.tool, "write");
     assert_eq!(rule.path.as_deref(), Some("note.txt"));
 }
@@ -137,10 +132,11 @@ fn assert_only_write_rule(path: &Path) {
 async fn approved_always_persists_rule_auto_allows_next_write_and_reports_state() {
     let (_dir, ws) = workspace();
     let home = tempdir().unwrap();
-    let config_path = home.path().join(".config/loom/config.toml");
+    let config_dir = home.path().join(".config/loom");
+    let config_path = config_dir.join("config.toml");
     let mut env = EnvGuard::new();
     env.set("HOME", home.path());
-    env.set("LOOM_CONFIG_DIR", home.path().join(".config/loom"));
+    env.set("LOOM_CONFIG_DIR", &config_dir);
 
     let provider: Arc<dyn loom_core::ModelProvider> =
         Arc::new(loom_testing::ScriptedProvider::new(vec![
@@ -230,7 +226,11 @@ async fn approved_always_persists_rule_auto_allows_next_write_and_reports_state(
         std::fs::read_to_string(ws.join("note.txt")).unwrap(),
         "first\n"
     );
-    assert_only_write_rule(&config_path);
+    assert_only_write_rule(&ws, &config_dir);
+    assert!(
+        !config_path.exists(),
+        "scoped approvals must persist to the project grant store, not user config"
+    );
     wait_idle(&mut client, &session_id).await;
 
     client
@@ -263,7 +263,7 @@ async fn approved_always_persists_rule_auto_allows_next_write_and_reports_state(
         std::fs::read_to_string(ws.join("note.txt")).unwrap(),
         "second\n"
     );
-    assert_only_write_rule(&config_path);
+    assert_only_write_rule(&ws, &config_dir);
 
     let loaded = wait_idle(&mut client, &session_id).await;
     let info: SessionInfo = serde_json::from_value(loaded["info"].clone()).expect("snapshot info");

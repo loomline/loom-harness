@@ -786,13 +786,19 @@ impl RuntimeSession {
         turn_guard.finish(interrupted);
         if let Err(err) = &loop_result {
             let failure_error = last_error.as_ref().unwrap_or(err);
-            let failure_record = if super::turn_reconcile::is_tool_gate_abort(failure_error)
+            let mut failure_record = if super::turn_reconcile::is_tool_gate_abort(failure_error)
                 && let Some(record) = abort_record.take()
             {
                 record
             } else {
                 super::turn_reconcile::failure_record_for_error(failure_error, end_reason.as_ref())
             };
+            let source_name = error_source_name(
+                failure_error,
+                failure_record.origin,
+                &self.resolved.provider,
+            );
+            failure_record.source = source_name.map(str::to_string);
             super::turn_reconcile::reconcile_failed_turn(
                 store.as_ref(),
                 raw_store.as_ref(),
@@ -807,13 +813,8 @@ impl RuntimeSession {
                 end_reason.as_ref(),
                 &failure_record,
             );
-            let source_name = error_source_name(
-                failure_error,
-                failure_record.origin,
-                &self.resolved.provider,
-            );
             self.error_evidence
-                .record_failure_with_source(&failure_record, source_name);
+                .record_failure_with_source(&failure_record, failure_record.source.as_deref());
             // Best-effort persistence so activations completed before a
             // failure are not lost without masking the original turn error.
             let _ = self.sync_toolkit_activation();
@@ -936,7 +937,7 @@ impl RuntimeSession {
                 .or_else(|| (final_reason == AgentEndReason::Cancelled).then(LoomError::cancel));
             match err_opt {
                 Some(e) => {
-                    let record = if super::turn_reconcile::is_tool_gate_abort(&e)
+                    let mut record = if super::turn_reconcile::is_tool_gate_abort(&e)
                         && let Some(record) = abort_record
                     {
                         record
@@ -945,6 +946,7 @@ impl RuntimeSession {
                     };
                     let source = error_source_name(&e, record.origin, &self.resolved.provider)
                         .map(str::to_string);
+                    record.source = source.clone();
                     (Some(record), source)
                 }
                 None => (None, None),

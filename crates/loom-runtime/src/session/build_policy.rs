@@ -85,6 +85,25 @@ impl LivePermissionPolicyState {
 /// Deterministic SHA-256 fingerprint over mode, rules, workspace root,
 /// protected paths, and read-only shell classifier configuration. Any change
 /// invalidates stale session grants bound to the previous fingerprint.
+/// Merge persisted host grant rules from `store` onto `rules`, preserving rule
+/// order and deduplicating exact matches. Store load failures propagate
+/// fail-closed so a malformed or unreadable grant file never silently drops
+/// persisted Deny/Allow decisions.
+pub(crate) fn merge_persisted_grant_rules(
+    rules: &mut Vec<PermissionRule>,
+    store: Option<&dyn GrantStore>,
+) -> Result<(), LoomError> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    for rule in store.load_rules()? {
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn compute_policy_fingerprint(
     mode: &PermissionMode,
     rules: &[PermissionRule],
@@ -513,10 +532,7 @@ impl RuntimeSession {
         &mut self,
         rules: &[PermissionRule],
     ) -> Result<Vec<PermissionRule>, LoomError> {
-        let merged = self.live_permissions.add_persistent_rules(rules)?;
-        let synced = self.live_permissions.snapshot_state().rules;
-        self.permission_rules = synced;
-        Ok(merged)
+        self.live_permissions.add_persistent_rules(rules)
     }
 
     /// Switch the active permission mode atomically on the live policy handle

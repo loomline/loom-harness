@@ -308,6 +308,7 @@ impl RuntimeSession {
                     tools: definitions.to_vec(),
                     system: Some(system_prompt.render()),
                     prompt_cache_key,
+                    provenance_formatter: self.provenance_formatter(),
                 };
                 let summarizer = self.services.summarizer_with_cache_prefix(
                     Arc::clone(provider),
@@ -827,6 +828,7 @@ impl RuntimeSession {
             builder = builder.max_turns(max_turns);
         }
         let agent = builder.build();
+        let live_rules = self.live_permissions.snapshot_state().rules;
 
         let candidate_view = RebuildView {
             workspace: &self.workspace,
@@ -836,7 +838,7 @@ impl RuntimeSession {
             provider: effective_provider,
             store: &self.store,
             permission_mode: &self.permission_mode,
-            permission_rules: &self.permission_rules,
+            permission_rules: &live_rules,
             live_permissions: self.live_permissions.source(),
             resources: effective_resources.as_ref(),
             resource_snapshot: &candidate_handle,
@@ -971,6 +973,7 @@ impl RuntimeSession {
             .composite_host
             .as_ref()
             .map(|host| host.contributions());
+        let committed_rules = self.permission_rules();
         let committed_view = RebuildView {
             workspace: &self.workspace,
             config: &self.config,
@@ -979,7 +982,7 @@ impl RuntimeSession {
             provider: &self.provider,
             store: &self.store,
             permission_mode: &self.permission_mode,
-            permission_rules: &self.permission_rules,
+            permission_rules: &committed_rules,
             live_permissions: self.live_permissions.source(),
             resources: &self.resources,
             resource_snapshot: &self.resource_snapshot,

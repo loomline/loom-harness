@@ -418,21 +418,13 @@ async fn permission_default_bypass_rules_and_approvals_apply_through_runtime() {
     )
     .with_annotations(ToolAnnotations::default().with_file_edit_hint(true));
     assert!(remembered.matches(&approval_request));
-    // Repeating the approval before the queue is drained must not duplicate the
-    // persisted or queued rule.
-    recorder.remember_tool_approval(&interaction).unwrap();
-    assert_eq!(
-        host.state().pending_approval_rules().lock().unwrap().len(),
-        1
-    );
-    let written = std::fs::read_to_string(host.state().user_config_path()).unwrap();
-    assert_eq!(written.matches("src/a.rs").count(), 1, "{written}");
-    assert_eq!(host.apply_pending_approval_rules().unwrap(), 1);
-    assert_eq!(host.apply_pending_approval_rules().unwrap(), 0);
     let expected_rule = PermissionRule::new("write", PermissionDecision::allow())
         .with_path("src/a.rs")
         .with_source(loom_policy::RuleSource::Grant);
     assert!(host.session().permission_rules().contains(&expected_rule));
+    // Repeating the approval must not duplicate the persisted or live rule.
+    recorder.remember_tool_approval(&interaction).unwrap();
+    assert_eq!(host.apply_pending_approval_rules().unwrap(), 0);
     let count = host
         .session()
         .permission_rules()
@@ -440,6 +432,20 @@ async fn permission_default_bypass_rules_and_approvals_apply_through_runtime() {
         .filter(|rule| **rule == expected_rule)
         .count();
     assert_eq!(count, 1);
+    let written = std::fs::read_to_string(host.state().user_config_path()).unwrap();
+    assert!(!written.contains("src/a.rs"), "{written}");
+    let layout = config::workspace_layout_with_config_dir(&fixture.workspace, &fixture.config_dir);
+    let grants = layout.state_dir().join("grants.json");
+    let grant_store = loom_runtime::FileGrantStore::new(&grants);
+    let persisted = loom_runtime::GrantStore::load_rules(&grant_store).unwrap();
+    assert_eq!(
+        persisted
+            .iter()
+            .filter(|rule| **rule == expected_rule)
+            .count(),
+        1,
+        "{persisted:?}"
+    );
 }
 
 #[test]
@@ -745,5 +751,69 @@ async fn host_wrapper_commands_and_pending_approval_application_before_turn() {
             .lock()
             .unwrap()
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn lock_free_mode_switch_updates_worktree_overlay_and_live_metadata() {
+    use loom_app_server::SessionBackend;
+    use loom_core::PermissionPolicy;
+    use loom_runtime::RuntimeSessionBackend;
+    use loom_subagent::{ChildPhase, ChildState};
+
+    let fixture = Fixture::new();
+    let config = test_config();
+    let resolved = fixture.resolved(&config);
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let host = CodingHostSession::new_with_provider_and_resolved_and_options(
+        &fixture.workspace,
+        config,
+        resolved,
+        provider,
+        fixture.options(),
+    )
+    .unwrap();
+    let state = host.state().clone();
+    let session_id = host.session().session_id().to_string();
+    assert!(state.subagent().runtime().ensure_tracked_child(
+        "child-1",
+        &session_id,
+        None,
+        1,
+        None,
+        ChildState::Idle,
+        ChildPhase::Finished,
+    ));
+    let (session, _state) = host.into_parts();
+    let backend = RuntimeSessionBackend::new(session);
+    let handle = backend
+        .permission_mode_switch_handle()
+        .expect("runtime backend exposes lock-free mode handle");
+    handle.set_permission_mode("dont-ask").unwrap();
+
+    let worktree = config::workspace_layout(&fixture.workspace)
+        .state_dir()
+        .join("worktrees")
+        .join("child-1")
+        .join("note.txt");
+    let request = PermissionRequest::new(
+        "call-worktree",
+        "write",
+        json!({"path": worktree.display().to_string()}),
+        PermissionMode::new("default"),
+        false,
+    )
+    .with_annotations(ToolAnnotations::default().with_file_edit_hint(true));
+    let policy = backend.session().live_permission_policy();
+    assert!(
+        matches!(
+            PermissionPolicy::evaluate(policy.as_ref(), &request),
+            PermissionDecision::Deny { .. }
+        ),
+        "lock-free switch to dont-ask must deny worktree writes instead of using stale mode"
+    );
+    assert_eq!(
+        backend.session().live_permission_mode().as_str(),
+        PermissionMode::DONT_ASK
     );
 }

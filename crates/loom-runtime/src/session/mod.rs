@@ -159,7 +159,6 @@ pub struct RuntimeSession {
     pub(crate) middlewares: Vec<Arc<dyn Middleware>>,
     pub(crate) compaction_middlewares: Arc<Mutex<Vec<std::sync::Weak<dyn Middleware>>>>,
     pub(crate) permission_mode: PermissionMode,
-    pub(crate) permission_rules: Vec<PermissionRule>,
     pub(crate) live_permissions: build_policy::LivePermissionHandle,
     pub(crate) permission_broker: Option<Arc<dyn PermissionBroker>>,
     #[cfg(feature = "extensions")]
@@ -614,7 +613,6 @@ impl RuntimeSession {
             middlewares: Vec::new(),
             compaction_middlewares: Arc::new(Mutex::new(Vec::new())),
             permission_mode,
-            permission_rules,
             live_permissions,
             permission_broker,
             #[cfg(feature = "extensions")]
@@ -820,8 +818,9 @@ impl RuntimeSession {
         &self.permission_mode
     }
 
-    pub fn permission_rules(&self) -> &[PermissionRule] {
-        &self.permission_rules
+    /// Snapshot of the live rule list (config + grants + session updates).
+    pub fn permission_rules(&self) -> Vec<PermissionRule> {
+        self.live_permissions.snapshot_state().rules
     }
 
     pub fn permission_broker(&self) -> Option<Arc<dyn PermissionBroker>> {
@@ -1115,7 +1114,8 @@ pub(crate) fn prepare_construction(
     }
     let permission_mode =
         config.resolved_permission_mode_with_custom(default_mode, &custom_modes)?;
-    let permission_rules = config.permission_rules()?;
+    let mut permission_rules = config.permission_rules()?;
+    build_policy::merge_persisted_grant_rules(&mut permission_rules, hooks.grant_store.as_deref())?;
     let _ = config.validated_context_budget(&resolved.info)?;
     Ok((
         config.clone(),

@@ -368,6 +368,7 @@ pub(crate) fn child_runtime_middlewares(
         tools: context.toolkit.active_definitions(),
         system: system_prompt.clone(),
         prompt_cache_key,
+        provenance_formatter: Some(Arc::new(loom_runtime::DefaultProvenanceFormatter)),
     };
     let summarizer: Arc<dyn Summarizer> = match &context.services {
         Some(services) => services.summarizer_with_cache_prefix(

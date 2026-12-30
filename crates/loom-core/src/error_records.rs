@@ -195,6 +195,11 @@ pub struct FailureRecord {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// Bounded origin identifier (for example `tool:read`, `ext:acme`,
+    /// `provider:openai`) preserved so rehydrated error evidence keeps its
+    /// attribution across resume/switch boundaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl FailureRecord {
@@ -251,6 +256,7 @@ impl FailureRecord {
             attempts: error.attempts.unwrap_or(1),
             message: redact_and_truncate(&error.message, MAX_FAILURE_MESSAGE_CHARS),
             hint,
+            source: None,
         }
     }
 

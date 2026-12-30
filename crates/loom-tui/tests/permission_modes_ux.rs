@@ -308,3 +308,52 @@ fn stale_permission_mode_set_from_previous_session_is_ignored() {
         "stale session error must not emit error notice: {rendered}"
     );
 }
+
+#[test]
+fn mode_ceiling_filters_alias_completions_and_cycle_when_permission_modes_omits_descriptor() {
+    let mut state = five_mode_state();
+    state
+        .capabilities
+        .permission_modes
+        .retain(|mode| mode != "bypass");
+
+    // Direct alias for an omitted descriptor mode is rejected without effects or modals.
+    type_text(&mut state, "/mode turbo");
+    let effects = press(&mut state, key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert!(state.modals.is_empty());
+    let rendered = render_text(&mut state, 100, 24);
+    assert!(rendered.contains("unknown permission mode"), "{rendered}");
+
+    // Completions never advertise the omitted high-risk mode.
+    type_text(&mut state, "/mode bla");
+    let items = state.command_completion.items().to_vec();
+    assert!(
+        items.iter().all(|item| item.insert_text != "bypass"),
+        "{items:?}"
+    );
+    press(&mut state, key(KeyCode::Esc));
+
+    // Shift+Tab from `guarded` wraps back to `default`, skipping omitted `bypass`.
+    state.info.permission_mode = Some("guarded".into());
+    let effects = press(
+        &mut state,
+        KeyStroke::new(KeyCode::BackTab, KeyModifiers::NONE),
+    );
+    assert_eq!(effects, vec![Effect::SetPermissionMode("default".into())]);
+}
+
+#[test]
+fn shift_tab_cycle_fails_closed_without_mode_descriptors() {
+    let mut state = five_mode_state();
+    state.capabilities.permission_mode_descriptors.clear();
+    state.info.permission_mode = Some("default".into());
+    let effects = press(
+        &mut state,
+        KeyStroke::new(KeyCode::BackTab, KeyModifiers::NONE),
+    );
+    assert!(
+        effects.is_empty(),
+        "descriptor-less servers must not cycle raw modes blindly: {effects:?}"
+    );
+}

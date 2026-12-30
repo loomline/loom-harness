@@ -257,3 +257,45 @@ async fn live_provider_failure_attributes_error_evidence_to_active_provider_name
         "expected provider:openai attribution, got: {items:?}"
     );
 }
+
+#[test]
+fn reload_from_session_preserves_failure_record_source_attribution() {
+    use loom_session::{EntryKind, SessionStore};
+    use loom_testing::MemorySessionStore;
+
+    let store = Arc::new(MemorySessionStore::new());
+    let session_id = store.create().unwrap().id;
+    let mut record = FailureRecord::from_error(
+        &LoomError::new(ErrorKind::ToolError, "read failed"),
+        FailureOrigin::Tool,
+        ErrorDisposition::AbortTurn,
+        SideEffectState::None,
+        ErrorVisibility::Both,
+    );
+    record.source = Some("read".to_string());
+    store
+        .append(
+            &session_id,
+            EntryKind::InvocationEnded {
+                execution: loom_core::ExecutionRef {
+                    session_id: session_id.clone(),
+                    ..Default::default()
+                },
+                status: loom_session::InvocationEndStatus::Error,
+                error: Some(record),
+            },
+        )
+        .unwrap();
+    let session = store.load(&session_id).unwrap();
+    let evidence_store = ErrorEvidenceStore::new(ErrorEvidenceConfig::default().with_max_items(4));
+    evidence_store.reload_from_session(&session);
+    let items = RuntimeErrorEvidenceHook::from_store(evidence_store).collect(&[]);
+    let sources: Vec<String> = items
+        .iter()
+        .map(|item| item.provenance.source.clone())
+        .collect();
+    assert!(
+        sources.contains(&"tool:read".to_string()),
+        "rehydrated evidence must retain `tool:read`, got {sources:?}"
+    );
+}

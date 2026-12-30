@@ -76,6 +76,13 @@ pub struct ProjectionLedger {
     pub(crate) last_microcompact_batch_count: Option<usize>,
     pub(crate) microcompact_cooldown_active: bool,
     pub(crate) last_model: Option<String>,
+    /// Last committed S0+S1+S2 token estimate, preserved across
+    /// `reset`/`bump_epoch` so durable/branch/reset epoch reports can quantify
+    /// before/after savings instead of reporting zero.
+    pub(crate) last_stable_estimated_tokens: usize,
+    /// Last committed stable-prefix byte length, preserved across `reset` so
+    /// invalidation estimates survive prefix-buffer clearing.
+    pub(crate) last_stable_prefix_len: usize,
 }
 
 impl Default for ProjectionLedger {
@@ -108,6 +115,8 @@ impl ProjectionLedger {
             last_microcompact_batch_count: None,
             microcompact_cooldown_active: false,
             last_model: None,
+            last_stable_estimated_tokens: 0,
+            last_stable_prefix_len: 0,
         }
     }
 

@@ -691,6 +691,7 @@ async fn summarizer_warm_cache_prefix_preserves_tools_system_key_and_skips_cache
             tools: tools.clone(),
             system: Some(live_system.clone()),
             prompt_cache_key: Some(cache_key.clone()),
+            provenance_formatter: None,
         });
 
     let messages = vec![
@@ -764,6 +765,7 @@ async fn summarizer_warm_prefix_anchors_anthropic_cache_breakpoint_before_instru
         tools: tools.clone(),
         system: Some(live_system.clone()),
         prompt_cache_key: Some("session-abc".to_string()),
+        provenance_formatter: None,
     });
 
     let messages = vec![
@@ -848,6 +850,7 @@ async fn summarizer_warm_prefix_anchors_anthropic_cache_breakpoint_before_instru
         tools,
         system: Some(live_system),
         prompt_cache_key: None,
+        provenance_formatter: None,
     });
     let unclosed = vec![
         Message::user("hi"),
@@ -1018,6 +1021,7 @@ async fn warm_prefix_falls_back_to_flattened_transcript_on_malformed_tool_sequen
             tools: tools.clone(),
             system: Some(live_system.clone()),
             prompt_cache_key: None,
+            provenance_formatter: None,
         });
         assert_eq!(
             summarizer.summarize(&messages).await.unwrap(),

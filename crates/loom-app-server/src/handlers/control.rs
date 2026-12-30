@@ -465,6 +465,14 @@ pub(super) async fn session_set_permission_mode(
         .capabilities
         .resolve_permission_mode(&params.mode)
     {
+        if !state.config.capabilities.permission_modes.is_empty()
+            && !state.config.capabilities.allows_permission_mode(&desc.id)
+        {
+            return Err(RpcError::invalid_params(format!(
+                "unknown permission mode: {}",
+                params.mode
+            )));
+        }
         if let Some(disabled) = &desc.disabled_reason {
             return Err(RpcError::invalid_params(format!(
                 "permission mode `{}` is disabled: {disabled}",

@@ -843,3 +843,35 @@ fn anthropic_enforces_four_breakpoint_cap_including_top_level_cache_control() {
             .is_some()
     );
 }
+
+#[test]
+fn openai_responses_developer_role_gate_falls_back_to_user_when_disabled() {
+    use loom_core::ContextTrust;
+    let mut message = Message::user("trusted reminder");
+    message.provenance = Some(loom_core::MessageProvenance {
+        source: "runtime:context".to_string(),
+        trust: ContextTrust::Trusted,
+        kind: "reminder".to_string(),
+    });
+    let mut req = request_with_system(Some("sys"), vec![Message::user("hi")], Vec::new());
+    req.ephemeral_tail = vec![message];
+
+    let developer = loom_providers::build_openai_responses_request_with_options_and_developer(
+        &req,
+        None,
+        CacheRetention::Short,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(developer["input"][1]["role"], "developer");
+    let user = loom_providers::build_openai_responses_request_with_options_and_developer(
+        &req,
+        None,
+        CacheRetention::Short,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(user["input"][1]["role"], "user");
+}

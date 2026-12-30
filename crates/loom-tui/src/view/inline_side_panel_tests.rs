@@ -340,3 +340,51 @@ fn inline_live_docked_modal_sits_above_footer_and_agent_strip() {
         rows[footer_y]
     );
 }
+
+#[test]
+fn inline_live_places_history_search_cursor_on_footer_above_agent_strip() {
+    use loom_app_client::{UiDescriptor, UiSlot};
+
+    let theme = Theme::dark();
+    let mut state = state_with_panel();
+    state.side_panel = None;
+    state.subsessions = vec![subsession_desc("child-1", "worker-alpha")];
+    state.set_ui_descriptors(
+        &[UiDescriptor {
+            extension: "ext".to_string(),
+            id: "below".to_string(),
+            slot: UiSlot::BelowEditor,
+            text: "BELOW_WIDGET".to_string(),
+            title: None,
+            detail: None,
+            level: None,
+            progress: None,
+            custom_type: None,
+            ephemeral: false,
+            ttl_ms: None,
+            lines: vec!["BELOW_LINE".to_string()],
+        }],
+        &[],
+    );
+    state.composer.push_history("first alpha build");
+    state.composer.push_history("second beta build");
+    let _ = state.open_history_search();
+    assert!(state.history_search.is_active());
+
+    let live = compose_inline_live(&mut state, 0, false, 80, 20, &theme);
+    let rows: Vec<String> = (0..live.height)
+        .map(|y| {
+            (0..80)
+                .map(|x| live.buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    let footer_y = rows
+        .iter()
+        .position(|r| r.contains("reverse-i-search:"))
+        .expect("history search footer row");
+    assert!(rows[footer_y + 1].contains("● main"), "{rows:#?}");
+    let cursor = live.cursor.expect("history search cursor");
+    assert_eq!(cursor.y, footer_y as u16);
+    assert_eq!(cursor.x, "reverse-i-search: ".len() as u16);
+}

@@ -575,6 +575,8 @@ pub(crate) fn commit_staged_into_ledger(
     let prev_prefix_bytes = ledger.last_stable_prefix_bytes.clone();
     let prev_messages_bytes = ledger.last_messages_prefix_bytes.clone();
     let prev_omitted_media_count = ledger.last_omitted_media_count;
+    let prev_stable_estimated_tokens = ledger.last_stable_estimated_tokens;
+    let prev_stable_prefix_len = ledger.last_stable_prefix_len;
     let prev_initialized = ledger.initialized;
     let prev_system_digest = ledger.system_digest.clone();
     let prev_exposed_tool_defs = ledger.exposed_tool_defs.clone();
@@ -679,6 +681,7 @@ pub(crate) fn commit_staged_into_ledger(
         next_ledger.epoch_anchor = AnchorState::Cleared;
     }
 
+    let current_prefix_len = current_prefix_bytes.len();
     next_ledger.last_stable_prefix_bytes = current_prefix_bytes;
     next_ledger.last_messages_prefix_bytes = current_messages_bytes;
     next_ledger.last_committed_message_count = messages.len();
@@ -698,6 +701,10 @@ pub(crate) fn commit_staged_into_ledger(
         .saturating_add(s1_estimated_tokens)
         .saturating_add(s2_estimated_tokens)
         .saturating_add(s3_estimated_tokens);
+    ledger.last_stable_estimated_tokens = s0_estimated_tokens
+        .saturating_add(s1_estimated_tokens)
+        .saturating_add(s2_estimated_tokens);
+    ledger.last_stable_prefix_len = current_prefix_len;
 
     let epoch_switch = epoch_switch_reason
         .filter(|reason| *reason != EpochSwitchReason::Initial)
@@ -705,7 +712,9 @@ pub(crate) fn commit_staged_into_ledger(
             let tokens_after_est = s0_estimated_tokens
                 .saturating_add(s1_estimated_tokens)
                 .saturating_add(s2_estimated_tokens);
-            let tokens_before_est = tokens_before_mc_est.max(tokens_after_est);
+            let tokens_before_est = tokens_before_mc_est
+                .max(prev_stable_estimated_tokens)
+                .max(tokens_after_est);
             let saved_tokens_est = tokens_before_est.saturating_sub(tokens_after_est);
             let omitted_media_delta =
                 staged.omitted_media_count as i64 - prev_omitted_media_count as i64;
@@ -724,6 +733,18 @@ pub(crate) fn commit_staged_into_ledger(
                 && !prev_messages_bytes.is_empty()
             {
                 prev_messages_bytes.len().saturating_sub(msg_lcp_bytes) / 4
+            } else if matches!(
+                reason,
+                EpochSwitchReason::DurableCompaction
+                    | EpochSwitchReason::BranchSwitch
+                    | EpochSwitchReason::ExplicitReset
+            ) {
+                let baseline = if prev_prefix_bytes.is_empty() {
+                    prev_stable_prefix_len
+                } else {
+                    prev_prefix_bytes.len().saturating_sub(lcp_bytes)
+                };
+                baseline / 4
             } else {
                 0
             };

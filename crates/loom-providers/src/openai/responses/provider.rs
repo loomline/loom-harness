@@ -20,6 +20,7 @@ pub struct OpenAiResponsesProvider {
     core: ProviderCore,
     cache_retention: CacheRetention,
     supports_prompt_cache_retention: Option<bool>,
+    supports_developer_role: Option<bool>,
 }
 
 impl OpenAiResponsesProvider {
@@ -40,6 +41,7 @@ impl OpenAiResponsesProvider {
             core,
             cache_retention: CacheRetention::Short,
             supports_prompt_cache_retention: None,
+            supports_developer_role: None,
         }
     }
 
@@ -131,6 +133,22 @@ impl OpenAiResponsesProvider {
         })
     }
 
+    /// Override whether trusted text-only S3 context projects as
+    /// `role: "developer"`; when unset, inferred lazily from `base_url`.
+    pub fn with_supports_developer_role(mut self, supported: bool) -> Self {
+        self.supports_developer_role = Some(supported);
+        self
+    }
+
+    pub fn supports_developer_role(&self) -> bool {
+        self.supports_developer_role.unwrap_or_else(|| {
+            self.core
+                .base_url()
+                .to_ascii_lowercase()
+                .contains("api.openai.com")
+        })
+    }
+
     pub fn stream_idle_timeout(&self) -> Option<Duration> {
         self.core.stream_idle_timeout()
     }
@@ -185,6 +203,7 @@ impl ModelProvider for OpenAiResponsesProvider {
         let body_provider = provider_name.clone();
         let cache_retention = self.cache_retention;
         let supports_prompt_cache_retention = self.supports_prompt_cache_retention();
+        let supports_developer_role = self.supports_developer_role();
         stream_sse(
             config,
             request,
@@ -195,6 +214,7 @@ impl ModelProvider for OpenAiResponsesProvider {
                     &body_provider,
                     cache_retention,
                     supports_prompt_cache_retention,
+                    supports_developer_role,
                 )
             },
             move |req| ResponsesState::new(provider_name, req.model.clone()),

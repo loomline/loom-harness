@@ -297,9 +297,17 @@ async fn backend_approval_recorder_drains_before_turns_and_wake_turns() {
         .with_source(loom_policy::RuleSource::Grant);
     assert!(
         backend.session().permission_rules().contains(&rule),
-        "turn must apply queued approval rules first"
+        "approval rules must apply through the live policy immediately"
     );
-    assert!(config_path.exists());
+    let layout =
+        crate::config::workspace_layout_with_config_dir(&workspace, &dir.path().join("config"));
+    let grant_path = layout.state_dir().join("grants.json");
+    let grant_store = loom_runtime::FileGrantStore::new(&grant_path);
+    let persisted = loom_runtime::GrantStore::load_rules(&grant_store).unwrap();
+    assert!(
+        persisted.contains(&rule),
+        "persistent approval must be stored in the project grant store: {persisted:?}"
+    );
 
     let interaction2 = PendingInteraction::tool_approval(
         "int-2",
@@ -323,8 +331,10 @@ async fn backend_approval_recorder_drains_before_turns_and_wake_turns() {
         .with_source(loom_policy::RuleSource::Grant);
     assert!(
         backend.session().permission_rules().contains(&edit_rule),
-        "wake turn must apply queued approval rules first"
+        "approval rules must apply through the live policy immediately"
     );
+    let persisted = loom_runtime::GrantStore::load_rules(&grant_store).unwrap();
+    assert!(persisted.contains(&edit_rule), "{persisted:?}");
     assert!(matches!(
         interaction.kind,
         InteractionKind::ToolApproval { .. }

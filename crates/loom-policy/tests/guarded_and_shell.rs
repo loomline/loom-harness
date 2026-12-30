@@ -720,3 +720,90 @@ fn readonly_shell_and_wrapper_stripping_reject_late_flags_prefixes_and_time_outp
         PermissionDecision::Allow
     );
 }
+
+#[test]
+fn readonly_shell_rejects_git_external_filter_flags_and_escaped_brackets_match_literally() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let policy = ReadOnlyShellPolicy::default();
+    for unsafe_cmd in [
+        "git cat-file --filters HEAD:Cargo.toml",
+        "git cat-file --textconv HEAD:Cargo.toml",
+        "git cat-file --filters=HEAD:Cargo.toml",
+        "git show --textconv HEAD",
+        "git diff --textconv HEAD",
+        "git log --textconv -n 1",
+    ] {
+        assert!(
+            !policy.is_read_only(unsafe_cmd, Some(&ws)),
+            "external filter/textconv flag must not be read-only: {unsafe_cmd}"
+        );
+    }
+    assert!(policy.is_read_only("git cat-file -p HEAD:Cargo.toml", Some(&ws)));
+
+    // Bracketed command text stays literal when escaped for generated rules.
+    let literal = "chmod [a]";
+    let deny = PermissionRule::new("run", PermissionDecision::deny("bracket deny"))
+        .with_command(loom_policy::escape_glob(literal));
+    let allow = PermissionRule::new("run", PermissionDecision::allow())
+        .with_command(loom_policy::escape_glob(literal));
+    let deny_engine =
+        PolicyEngine::with_rules(PermissionMode::new(PermissionMode::DEFAULT), vec![deny]);
+    assert!(matches!(
+        deny_engine.evaluate(&shell_req(PermissionMode::DEFAULT, "run", literal, None)),
+        PermissionDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        deny_engine.evaluate(&shell_req(PermissionMode::DEFAULT, "run", "chmod a", None)),
+        PermissionDecision::Ask { .. }
+    ));
+    let allow_engine =
+        PolicyEngine::with_rules(PermissionMode::new(PermissionMode::DEFAULT), vec![allow]);
+    assert_eq!(
+        allow_engine.evaluate(&shell_req(PermissionMode::DEFAULT, "run", literal, None)),
+        PermissionDecision::Allow
+    );
+    assert!(matches!(
+        allow_engine.evaluate(&shell_req(PermissionMode::DEFAULT, "run", "chmod a", None)),
+        PermissionDecision::Ask { .. }
+    ));
+}
+
+#[test]
+fn guarded_dangerous_heuristic_flags_destructive_git_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let engine =
+        PolicyEngine::new(PermissionMode::new(PermissionMode::GUARDED)).with_workspace_root(&ws);
+    for command in [
+        "git push --force origin main",
+        "git push -f origin main",
+        "git push --force-with-lease origin main",
+        "git reset --hard HEAD~1",
+        "git clean -fdx",
+        "git -C sub push --force",
+    ] {
+        let decision = engine.evaluate(&shell_req(
+            PermissionMode::GUARDED,
+            "run_cmd",
+            command,
+            None,
+        ));
+        assert_eq!(
+            decision.approval_mode(),
+            Some(ApprovalMode::UserOnce),
+            "expected UserOnce for destructive git command `{command}`: {decision:?}"
+        );
+    }
+    assert_eq!(
+        engine.evaluate(&shell_req(
+            PermissionMode::GUARDED,
+            "run_cmd",
+            "git push origin main",
+            None
+        )),
+        PermissionDecision::Allow
+    );
+}

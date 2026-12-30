@@ -721,6 +721,7 @@ mod tests {
             attempts: 1,
             message: format!("invalid key {secret}"),
             hint: Some(format!("rotate {secret}")),
+            source: None,
         };
         store
             .append(

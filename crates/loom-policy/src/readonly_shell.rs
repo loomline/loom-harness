@@ -887,11 +887,17 @@ fn is_safe_git(args: &[&str], workspace_root: Option<&Path>, allow_version: bool
     match sub {
         "version" => allow_version && rest.is_empty(),
         "status" | "rev-parse" | "ls-files" | "ls-tree" | "describe" | "blame" | "shortlog"
-        | "cat-file" | "name-rev" | "merge-base" | "rev-list" | "show-ref" | "check-ignore" => true,
+        | "name-rev" | "merge-base" | "rev-list" | "show-ref" | "check-ignore" => true,
+        "cat-file" => !rest.iter().any(|a| {
+            matches!(*a, "--filters" | "--textconv")
+                || a.starts_with("--filters=")
+                || a.starts_with("--textconv=")
+        }),
         "diff" | "log" | "show" | "diff-tree" | "diff-index" | "diff-files" => {
             !rest.iter().any(|a| {
-                matches!(*a, "--ext-diff" | "--output" | "-O")
+                matches!(*a, "--ext-diff" | "--output" | "-O" | "--textconv")
                     || a.starts_with("--output=")
+                    || a.starts_with("--textconv=")
                     || a.starts_with("-O")
             })
         }

@@ -297,3 +297,130 @@ fn secondary_host_configures_anthropic_1h_ttl_and_openai_compat_without_coding_a
         "extended-cache-ttl-2025-04-11"
     );
 }
+
+#[tokio::test]
+async fn secondary_host_proves_summarizer_warm_prefix_formatter_and_responses_developer_role() {
+    use loom_core::{ContextTrust, MessageProvenance, StopReason, ToolChoice, ToolDefinition};
+    use loom_runtime::{DefaultProvenanceFormatter, ProviderSummarizer, SummarizerCachePrefix};
+    use loom_session::Summarizer;
+    use loom_testing::ScriptedProvider;
+
+    let mut reply = Message::assistant_text("secondary summary");
+    reply.stop_reason = Some(StopReason::EndTurn);
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        reply,
+    )]]));
+    let tools = vec![ToolDefinition {
+        name: "search".into(),
+        description: "search".into(),
+        parameters: serde_json::json!({"type": "object"}),
+    }];
+    let summarizer = ProviderSummarizer::new(provider.clone(), "sec-model", Default::default())
+        .with_cache_prefix(SummarizerCachePrefix {
+            tools: tools.clone(),
+            system: Some("live system".into()),
+            prompt_cache_key: Some("secondary:key".into()),
+            provenance_formatter: Some(Arc::new(DefaultProvenanceFormatter)),
+        });
+    let untrusted = Message {
+        provenance: Some(MessageProvenance {
+            source: "ext:web".into(),
+            trust: ContextTrust::Untrusted,
+            kind: "retrieved".into(),
+        }),
+        ..Message::user("UNTRUSTED_SECONDARY")
+    };
+    let summary = summarizer
+        .summarize(&[Message::user("question"), untrusted])
+        .await
+        .unwrap();
+    assert_eq!(summary, "secondary summary");
+    let request = &provider.requests()[0];
+    assert_eq!(request.tools, tools);
+    assert_eq!(request.system.as_deref(), Some("live system"));
+    assert_eq!(request.prompt_cache_key.as_deref(), Some("secondary:key"));
+    assert!(request.skip_cache_write);
+    assert_eq!(request.params.tool_choice, Some(ToolChoice::None));
+    let wrapped = join_request_text(&request.messages[1]);
+    assert!(
+        wrapped.contains("[context-item source=\"ext:web\""),
+        "{wrapped}"
+    );
+    assert!(wrapped.contains("UNTRUSTED_SECONDARY"), "{wrapped}");
+
+    // Disabling the formatter seam leaves S2 content unframed.
+    let plain_provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message({
+        let mut reply = Message::assistant_text("plain summary");
+        reply.stop_reason = Some(StopReason::EndTurn);
+        reply
+    })]]));
+    let plain = ProviderSummarizer::new(plain_provider.clone(), "sec-model", Default::default())
+        .with_cache_prefix(SummarizerCachePrefix {
+            tools: Vec::new(),
+            system: Some("live system".into()),
+            prompt_cache_key: None,
+            provenance_formatter: None,
+        });
+    plain
+        .summarize(&[
+            Message::user("question"),
+            Message {
+                provenance: Some(MessageProvenance {
+                    source: "ext:web".into(),
+                    trust: ContextTrust::Untrusted,
+                    kind: "retrieved".into(),
+                }),
+                ..Message::user("UNFRAMED_SECONDARY")
+            },
+        ])
+        .await
+        .unwrap();
+    let plain_text = join_request_text(&plain_provider.requests()[0].messages[1]);
+    assert!(plain_text.contains("UNFRAMED_SECONDARY"), "{plain_text}");
+    assert!(!plain_text.contains("[context-item"), "{plain_text}");
+
+    // Responses developer-role projection is configurable without coding-agent.
+    let mut trusted = Message::user("trusted policy");
+    trusted.provenance = Some(MessageProvenance {
+        source: "host:policy".into(),
+        trust: ContextTrust::Trusted,
+        kind: "policy".into(),
+    });
+    let req = ModelRequest {
+        model: "gw-model".into(),
+        system: Some("sys".into()),
+        messages: vec![Message::user("hi")],
+        ephemeral_tail: vec![trusted],
+        ..Default::default()
+    };
+    let developer = loom_providers::build_openai_responses_request_with_options_and_developer(
+        &req,
+        None,
+        CacheRetention::Short,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(developer["input"][1]["role"], "developer");
+    let user = loom_providers::build_openai_responses_request_with_options_and_developer(
+        &req,
+        None,
+        CacheRetention::Short,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(user["input"][1]["role"], "user");
+}
+
+fn join_request_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            loom_core::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

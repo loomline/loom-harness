@@ -411,3 +411,76 @@ async fn unsummarized_switch_leaf_keeps_projector_and_session_cache_telemetry_al
     assert_eq!(sess_usage.prev_prompt_tokens, proj_tel.prev_prompt_tokens);
     assert_eq!(sess_usage.missed_cache_tokens, proj_tel.missed_cache_tokens);
 }
+
+#[tokio::test]
+async fn durable_compaction_epoch_event_reports_saved_and_invalidated_estimates() {
+    let projector = Arc::new(RuntimeRequestProjector::standalone(5));
+    let middleware = projector.commit_middleware();
+    let params = ModelParams::default();
+    let run_call = |messages: Vec<Message>, compaction_attempt: usize| {
+        let projector = Arc::clone(&projector);
+        let middleware = Arc::clone(&middleware);
+        let params = params.clone();
+        async move {
+            let system = SystemPrompt {
+                sections: vec![PromptSection::new("base", "Base", "stable prompt")],
+            };
+            let projected = projector
+                .project(&ProjectionInput {
+                    messages: &messages,
+                    system_prompt: &system,
+                    tools: &[],
+                    tool_specs: &[],
+                    params: &params,
+                    compaction_attempt,
+                })
+                .unwrap();
+            let req = ModelRequest {
+                model: "model-a".to_string(),
+                system: Some(system.render()),
+                messages: projected,
+                params,
+                ..Default::default()
+            };
+            let next: ModelCallNext = Arc::new(move |_| {
+                Box::pin(async move {
+                    Box::pin(futures::stream::iter(vec![ModelEvent::Message(
+                        Message::assistant_text("ok"),
+                    )])) as loom_core::ModelStream
+                })
+            });
+            let mut stream = middleware.model_call(req, next).await;
+            while stream.next().await.is_some() {}
+        }
+    };
+    let long = vec![
+        Message::user("u".repeat(20_000)),
+        Message::assistant_text("a".repeat(20_000)),
+    ];
+    run_call(long, 0).await;
+    let compacted = vec![Message::user("summary")];
+    run_call(compacted, 1).await;
+    let events = projector.drain_context_events();
+    let switch = events
+        .iter()
+        .find_map(|event| match event {
+            SessionEvent::ContextEpochSwitched {
+                reason,
+                tokens_before_est,
+                tokens_after_est,
+                saved_tokens_est,
+                invalidated_prefix_tokens_est,
+                ..
+            } if reason == "durable_compaction" => Some((
+                *tokens_before_est,
+                *tokens_after_est,
+                *saved_tokens_est,
+                *invalidated_prefix_tokens_est,
+            )),
+            _ => None,
+        })
+        .expect("durable compaction epoch event");
+    assert!(switch.0 > switch.1, "{switch:?}");
+    assert!(switch.2 > 0, "{switch:?}");
+    assert!(switch.3 > 0, "{switch:?}");
+}
