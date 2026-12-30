@@ -310,23 +310,69 @@ end)
     );
 }
 
+struct LuaDirSource;
+
+#[async_trait::async_trait]
+impl loom_runtime::RuntimeExtensionSource for LuaDirSource {
+    async fn discover(
+        &self,
+        ctx: &loom_runtime::ExtensionSourceContext,
+    ) -> Result<loom_runtime::ExtensionSourceOutput, LoomError> {
+        let host_caps: Vec<String> = ctx
+            .host_capabilities
+            .tokens()
+            .iter()
+            .map(str::to_string)
+            .collect();
+        let result = loom_script::discover_lua_specs_with_satisfied_deps(
+            &ctx.layout,
+            ctx.workspace_trusted,
+            None,
+            &ctx.package_dirs,
+            &host_caps,
+            &ctx.extension_configs,
+            &ctx.satisfied_dependencies,
+        );
+        Ok(loom_runtime::ExtensionSourceOutput::new(result.specs)
+            .with_load_errors(result.load_errors))
+    }
+}
+
 #[tokio::test]
 async fn builtin_compaction_wraps_extension_model_middleware() {
     let (_dir, workspace) = make_workspace();
-    write_script(
-        &workspace,
-        "counter.lua",
+    let ext_dir = workspace.join(".loom").join("extensions").join("counter");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "counter"
+name = "counter"
+version = "0.1.0"
+api_version = 1
+runtime = "lua"
+entry = "main.lua"
+requires = ["middleware:register", "model:request"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("main.lua"),
         r#"
 count = 0
 loom.register_middleware{
   name = "counter",
   model_call = function(ev)
     count = count + 1
-    return { system = "mw-count:" .. count }
+    return {
+      action = "proceed",
+      request = { system = "mw-count:" .. count },
+    }
   end,
 }
 "#,
-    );
+    )
+    .unwrap();
     let mut config = test_config();
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
@@ -340,8 +386,22 @@ loom.register_middleware{
         assistant_text("overflow summary"),
         assistant_text("recovered answer"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let host_spec = loom_runtime::ExtensionHostSpec::new()
+        .with_capability(loom_ext::abi::MODEL_REQUEST)
+        .with_default_runtime("lua")
+        .with_adapter_factory(|ctx| {
+            Arc::new(
+                loom_script::LuaRuntimeAdapter::new().with_model_catalog(ctx.model_catalog.clone()),
+            )
+        })
+        .with_source(Arc::new(LuaDirSource));
+    let mut session = CodingSession::new_with_options(
+        &workspace,
+        config,
+        provider.clone(),
+        loom_coding_agent::session::SessionOptions::default().with_extension_host_spec(host_spec),
+    )
+    .unwrap();
     let store = session.store();
     let id = session.session_id().to_string();
     seed(

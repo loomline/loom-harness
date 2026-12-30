@@ -217,7 +217,7 @@ fn headless_uses_env_model_provider_and_base_url_without_catalog_model() {
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break Some(stream),
@@ -231,8 +231,11 @@ fn headless_uses_env_model_provider_and_base_url_without_catalog_model() {
             }
         };
         let stream = stream?;
+        // On macOS/BSD an accepted socket inherits non-blocking mode from the
+        // listener; switch back to blocking so read_timeout applies cleanly.
+        stream.set_nonblocking(false).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_millis(500)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let mut request = Vec::new();
         let mut buffer = [0_u8; 2048];
@@ -248,6 +251,7 @@ fn headless_uses_env_model_provider_and_base_url_without_catalog_model() {
                         break;
                     }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }

@@ -111,8 +111,8 @@ async fn handshake_streaming_prompt_persistence_and_replay() {
     assert_eq!(user_end.0, user_start.0);
     assert_eq!(user_end.1.content, vec![ContentBlock::text("hi there")]);
 
-    assert_eq!(events[2].event, SessionEvent::AgentStart);
-    match &events[3].event {
+    assert_eq!(events[0].event, SessionEvent::AgentStart);
+    match &events[1].event {
         SessionEvent::TurnStart {
             turn_id: tid,
             index,
@@ -123,6 +123,30 @@ async fn handshake_streaming_prompt_persistence_and_replay() {
         }
         other => panic!("expected turn_start, got {other:?}"),
     }
+    assert!(
+        matches!(
+            &events[2].event,
+            SessionEvent::MessageStart {
+                message_id,
+                role: loom_core::Role::User,
+                turn_id: tid,
+            } if message_id == &user_start.0 && tid == &turn_id
+        ),
+        "expected post-commit user message_start at events[2], got {:?}",
+        events[2].event
+    );
+    assert!(
+        matches!(
+            &events[3].event,
+            SessionEvent::MessageEnd {
+                message_id,
+                message,
+                ..
+            } if message_id == &user_end.0 && message.role == loom_core::Role::User
+        ),
+        "expected post-commit user message_end at events[3], got {:?}",
+        events[3].event
+    );
     let (assistant_id, assistant_start_turn) = events
         .iter()
         .find_map(|params| match &params.event {

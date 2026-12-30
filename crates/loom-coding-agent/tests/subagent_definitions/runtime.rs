@@ -268,13 +268,56 @@ async fn child_inherits_parent_skill_tool_and_excludes_framework_tools() {
 }
 
 #[cfg(feature = "scripting")]
+struct LuaDirSource;
+
+#[cfg(feature = "scripting")]
+#[async_trait::async_trait]
+impl loom_runtime::RuntimeExtensionSource for LuaDirSource {
+    async fn discover(
+        &self,
+        ctx: &loom_runtime::ExtensionSourceContext,
+    ) -> Result<loom_runtime::ExtensionSourceOutput, LoomError> {
+        let host_caps: Vec<String> = ctx
+            .host_capabilities
+            .tokens()
+            .iter()
+            .map(str::to_string)
+            .collect();
+        let result = loom_script::discover_lua_specs_with_satisfied_deps(
+            &ctx.layout,
+            ctx.workspace_trusted,
+            None,
+            &ctx.package_dirs,
+            &host_caps,
+            &ctx.extension_configs,
+            &ctx.satisfied_dependencies,
+        );
+        Ok(loom_runtime::ExtensionSourceOutput::new(result.specs)
+            .with_load_errors(result.load_errors))
+    }
+}
+
+#[cfg(feature = "scripting")]
 #[tokio::test]
 async fn child_inherits_parent_lua_extension_tool_hook_and_middleware() {
     let (_dir, workspace) = make_workspace();
-    let ext_dir = workspace.join(".loom/extensions");
+    let ext_dir = workspace.join(".loom/extensions/extra");
     std::fs::create_dir_all(&ext_dir).unwrap();
     std::fs::write(
-        ext_dir.join("extra.lua"),
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "extra"
+name = "extra"
+version = "0.1.0"
+api_version = 1
+runtime = "lua"
+entry = "main.lua"
+requires = ["tool:register", "hook:register", "tool:intercept", "middleware:register", "model:request"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_dir.join("main.lua"),
         r#"
 loom.register_tool{
   name = "extra_tool",
@@ -290,7 +333,10 @@ end)
 loom.register_middleware{
   name = "prefix_system",
   model_call = function(ev)
-    return { system = "mw:" .. (ev.system or "") }
+    return {
+      action = "proceed",
+      request = { system = "mw:" .. (ev.system or "") },
+    }
   end,
 }
 "#,
@@ -312,8 +358,22 @@ loom.register_middleware{
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let host_spec = loom_runtime::ExtensionHostSpec::new()
+        .with_capability(loom_ext::abi::MODEL_REQUEST)
+        .with_default_runtime("lua")
+        .with_adapter_factory(|ctx| {
+            Arc::new(
+                loom_script::LuaRuntimeAdapter::new().with_model_catalog(ctx.model_catalog.clone()),
+            )
+        })
+        .with_source(Arc::new(LuaDirSource));
+    let mut session = CodingSession::new_with_options(
+        &workspace,
+        config,
+        provider.clone(),
+        loom_coding_agent::session::SessionOptions::default().with_extension_host_spec(host_spec),
+    )
+    .unwrap();
     assert!(
         session
             .tools()

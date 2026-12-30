@@ -397,13 +397,13 @@ async fn middleware_points_enforce_data_plane_capabilities_in_lua() {
             "mw_no_context_compaction",
             "middleware:register",
             "loom.register_middleware{ compaction = function(msgs, next) return next(msgs) end }\n",
-            "context:read",
+            "host-only",
         ),
         (
             "mw_no_context_prompt",
             "middleware:register",
             "loom.register_middleware{ system_prompt = function(p, next) return next(p) end }\n",
-            "context:read",
+            "host-only",
         ),
     ];
     for (dir_name, cap, source, _) in cases {
