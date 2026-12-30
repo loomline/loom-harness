@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use loom_artifacts::BlobStore;
-use loom_core::middleware::ModelCallNext;
+use loom_core::middleware::{MiddlewareContext, MiddlewarePoint, Next};
 use loom_core::{LoomError, Middleware, ModelEvent, ModelRequest, ModelStream};
 use loom_providers::{ModelCapabilities, validate_request_capabilities};
 pub use loom_runtime::media::{resolve_messages, resolve_messages_with_limit};
@@ -63,22 +63,35 @@ impl Middleware for MediaMiddleware {
         "media"
     }
 
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         let capabilities = self
             .capabilities
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let cap_check: ModelCallNext = Arc::new(move |req| {
-            let capabilities = capabilities.clone();
-            let next = Arc::clone(&next);
-            Box::pin(async move {
-                if let Err(error) = validate_request_capabilities(&req, &capabilities) {
-                    return Self::error_stream(error);
-                }
-                next(req).await
-            })
-        });
-        self.inner.model_call(request, cap_check).await
+        let cap_check = Next::new(
+            MiddlewarePoint::ModelCall,
+            "media",
+            next.limit(),
+            move |req| {
+                let capabilities = capabilities.clone();
+                let next = next.clone();
+                Box::pin(async move {
+                    if let Err(error) = validate_request_capabilities(&req, &capabilities) {
+                        return Self::error_stream(error);
+                    }
+                    match next.call(req).await {
+                        Ok(stream) => stream,
+                        Err(error) => Self::error_stream(error),
+                    }
+                })
+            },
+        );
+        self.inner.model_call(ctx, request, cap_check).await
     }
 }

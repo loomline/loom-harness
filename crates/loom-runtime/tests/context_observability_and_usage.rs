@@ -3,8 +3,9 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use loom_core::{
-    Message, ModelCallNext, ModelEvent, ModelParams, ModelRequest, ProjectionInput, PromptSection,
-    RequestProjector, SystemPrompt, Usage,
+    ExecutionControl, ExecutionRef, Message, MiddlewareContext, MiddlewarePoint, ModelEvent,
+    ModelParams, ModelRequest, Next, ProjectionInput, PromptSection, RequestProjector,
+    SystemPrompt, Usage,
 };
 use loom_ext::abi::{AbiExecutionScope, JobService};
 use loom_ext_host::{ExtensionRuntimeSettings, JobStatus, ScopedJobService};
@@ -252,14 +253,17 @@ async fn epoch_switch_event_and_cache_miss_diagnostic_emit_with_attribution() {
                 };
                 let mut msg = Message::assistant_text("ok");
                 msg.usage = Some(usage);
-                let next: ModelCallNext = Arc::new(move |_| {
+                let next = Next::new(MiddlewarePoint::ModelCall, "test", 1, move |_| {
                     let msg = msg.clone();
                     Box::pin(async move {
                         Box::pin(futures::stream::iter(vec![ModelEvent::Message(msg)]))
                             as loom_core::ModelStream
                     })
                 });
-                let mut stream = middleware.model_call(req, next).await;
+                let exec = ExecutionRef::new("t", "a", "i");
+                let ctrl = ExecutionControl::default();
+                let ctx = MiddlewareContext::new(&exec, &ctrl, None, MiddlewarePoint::ModelCall, 1);
+                let mut stream = middleware.model_call(&ctx, req, next).await;
                 while stream.next().await.is_some() {}
             }
         };
@@ -450,14 +454,17 @@ async fn durable_compaction_epoch_event_reports_saved_and_invalidated_estimates(
                 params,
                 ..Default::default()
             };
-            let next: ModelCallNext = Arc::new(move |_| {
+            let next = Next::new(MiddlewarePoint::ModelCall, "test", 1, move |_| {
                 Box::pin(async move {
                     Box::pin(futures::stream::iter(vec![ModelEvent::Message(
                         Message::assistant_text("ok"),
                     )])) as loom_core::ModelStream
                 })
             });
-            let mut stream = middleware.model_call(req, next).await;
+            let exec = ExecutionRef::new("t", "a", "i");
+            let ctrl = ExecutionControl::default();
+            let ctx = MiddlewareContext::new(&exec, &ctrl, None, MiddlewarePoint::ModelCall, 1);
+            let mut stream = middleware.model_call(&ctx, req, next).await;
             while stream.next().await.is_some() {}
         }
     };

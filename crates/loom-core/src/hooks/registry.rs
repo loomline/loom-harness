@@ -22,6 +22,7 @@ use super::decisions::{
     PromptSections, ProviderHeaderContext, RequestContext, ToolCallPayload, ToolGate,
     ToolResultAction, TurnEndAction, Verdict,
 };
+use super::matcher::HookMatcher;
 
 #[async_trait]
 pub trait Hook: Send + Sync {
@@ -223,7 +224,8 @@ impl HookDispatchTarget {
 }
 
 /// Registration metadata controlling ordering, one-shot execution, timeout,
-/// point filtering, dispatch target, and bulk scope revocation.
+/// point filtering, host-evaluated matcher, dispatch target, and bulk scope
+/// revocation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookRegistration {
     pub name: String,
@@ -235,6 +237,8 @@ pub struct HookRegistration {
     pub point: Option<HookPoint>,
     #[serde(default, skip_serializing_if = "HookDispatchTarget::is_default")]
     pub target: HookDispatchTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<HookMatcher>,
 }
 
 impl HookRegistration {
@@ -252,6 +256,7 @@ impl HookRegistration {
             scope: None,
             point: None,
             target: HookDispatchTarget::Any,
+            matcher: None,
         }
     }
 
@@ -308,6 +313,15 @@ impl HookRegistration {
 
     pub fn with_target(mut self, target: HookDispatchTarget) -> Self {
         self.target = target;
+        self
+    }
+
+    pub fn with_matcher(mut self, matcher: HookMatcher) -> Self {
+        self.matcher = if matcher.is_empty() {
+            None
+        } else {
+            Some(matcher)
+        };
         self
     }
 }
@@ -721,6 +735,23 @@ impl HookRegistry {
         entry.try_consume_once()
     }
 
+    pub(super) fn should_dispatch_tool(
+        &self,
+        entry: &RegisteredHook,
+        point: HookPoint,
+        payload: &ToolCallPayload,
+    ) -> bool {
+        if !self.should_dispatch_ignoring_once(entry, point) {
+            return false;
+        }
+        if let Some(matcher) = &entry.registration.matcher
+            && !matcher.matches_payload(payload)
+        {
+            return false;
+        }
+        entry.try_consume_once()
+    }
+
     pub(super) fn should_dispatch_ignoring_once(
         &self,
         entry: &RegisteredHook,
@@ -755,6 +786,11 @@ impl HookRegistry {
         let point = event.point();
         if let Some(expected) = entry.registration.point
             && expected != point
+        {
+            return false;
+        }
+        if let Some(matcher) = &entry.registration.matcher
+            && !matcher.matches_event(event)
         {
             return false;
         }

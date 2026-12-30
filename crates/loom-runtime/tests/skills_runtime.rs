@@ -934,19 +934,24 @@ async fn compaction_end_event_clears_skill_load_cache_with_custom_identity_proje
     use std::sync::atomic::AtomicBool;
 
     use loom_core::{
-        CompactionOutcome, CompactionTrigger, IdentityRequestProjector, Middleware, ModelCallNext,
-        ModelRequest, ModelStream,
+        CompactionOutcome, CompactionTrigger, IdentityRequestProjector, Middleware,
+        MiddlewareContext, ModelRequest, ModelStream, Next,
     };
 
     struct EmitCompactionEndOnce(AtomicBool);
 
     #[async_trait]
     impl Middleware for EmitCompactionEndOnce {
-        async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        async fn model_call(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            request: ModelRequest,
+            next: Next<ModelRequest, ModelStream>,
+        ) -> ModelStream {
             use futures::StreamExt;
 
             let emit = !self.0.swap(true, Ordering::SeqCst);
-            let inner = next(request).await;
+            let inner = next.call(request).await.unwrap();
             if !emit {
                 return inner;
             }

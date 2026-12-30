@@ -10,7 +10,7 @@ use loom_core::error::ErrorKind;
 use loom_core::hooks::ToolCallContext;
 use loom_core::hooks::{Hook, HookRegistry, ToolCallPayload, ToolGate, ToolResultAction};
 use loom_core::message::ToolResult;
-use loom_core::middleware::{Middleware, ToolCallNext};
+use loom_core::middleware::{Middleware, MiddlewareContext, Next};
 use loom_core::permission::{PermissionDecision, PermissionPolicy, PermissionRequest};
 use loom_core::tool::{Tool, ToolAnnotations, ToolContext, ToolExposure, ToolOrigin};
 use loom_core::toolkit::Toolkit;
@@ -140,9 +140,14 @@ struct MarkerMiddleware {
 
 #[async_trait]
 impl Middleware for MarkerMiddleware {
-    async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
+    async fn tool_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        call: ToolCallContext,
+        next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
         *self.runs.lock().unwrap() += 1;
-        next(call).await
+        next.call(call).await.unwrap()
     }
 }
 

@@ -147,14 +147,15 @@ struct InjectMiddleware {
 impl Middleware for InjectMiddleware {
     async fn system_prompt(
         &self,
+        _ctx: &loom_core::MiddlewareContext<'_>,
         mut prompt: SystemPrompt,
-        next: loom_core::SystemPromptNext,
+        next: loom_core::Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
     ) -> Result<SystemPrompt, LoomError> {
         self.log.lock().unwrap().push("system_prompt".to_string());
         prompt
             .sections
             .push(PromptSection::new("injected", "Injected", "marker"));
-        next(prompt).await
+        next.call(prompt).await?
     }
 }
 

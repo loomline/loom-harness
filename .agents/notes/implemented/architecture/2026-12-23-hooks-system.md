@@ -1,6 +1,6 @@
 # Agent Note: Unified Hooks Architecture
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -58,16 +58,16 @@ stop-hook infinite loops, and timeouts that abandon awaits without cancelling
 work.
 
 This proposal complements
-[System Optimization Roadmap](2026-12-23-system-optimization-roadmap.md)
+[System Optimization Roadmap](../../proposed/architecture/2026-12-23-system-optimization-roadmap.md)
 (authoritative conflict resolutions `C2`, `C6`, `C7` and 0.1.0 clean trait refactor),
-[2026-12-21-microkernel-extension-architecture-redesign.md](../../implemented/architecture/2026-12-21-microkernel-extension-architecture-redesign.md)
+[2026-12-21-microkernel-extension-architecture-redesign.md](2026-12-21-microkernel-extension-architecture-redesign.md)
 (extension host boundary and capabilities, unchanged), and
-[2026-12-23-context-engineering-system.md](../../implemented/architecture/2026-12-23-context-engineering-system.md)
+[2026-12-23-context-engineering-system.md](2026-12-23-context-engineering-system.md)
 (request projection and persistence model, which this design's payload rules
 reference). No existing note owns dispatch semantics, so there is no full
 supersession.
 
-## Proposal
+## Decision
 
 Define a unified hooks architecture with five dispatch semantics shared by
 every hook point, a typed decision protocol identical across Rust/Lua/RPC, a
@@ -254,7 +254,7 @@ two.
 
 Because `0.1.0` is unreleased, the plan performs a clean breaking trait refactor — dropping legacy dual paths such as `before_tool_call` vs `before_tool_call_typed` rather than carrying permanent compatibility shims. Semantics and tests land together so the codebase converges on one typed `Hook` contract.
 
-## Acceptance criteria
+## Consequences
 
 - Every hook point carries a declared dispatch semantic, failure policy, and
   default budget in one catalog table (`docs/hooks.md` and
@@ -278,6 +278,30 @@ Because `0.1.0` is unreleased, the plan performs a clean breaking trait refactor
 - `loom-secondary-host` tests enable, replace, and disable each new hook
   family without `loom-coding-agent`; `python tools/check_changes.py` and
   `python tools/verify_agent_notes.py` pass.
+
+## Implemented Notes
+
+- **`ReadonlyContext` propagation:** every `Hook` method and `HookRegistry::*_with_ctx`
+  dispatch path receives `&ReadonlyContext` carrying the active invocation
+  identity and cancellation token.
+- **Host-evaluated `HookMatcher`:** `HookMatcher` (`crates/loom-core/src/hooks/matcher.rs`)
+  filters `ToolBefore`, `ToolAfter`, `ToolStart`, `ToolEnd`, and `ToolProgress`
+  inside `HookRegistry` before invoking handlers or consuming `once`, preventing
+  unmatched Lua/RPC wake-ups. Exposed through `HookContribution::with_matcher`,
+  Lua `loom.on(..., { matcher = ... })`, and RPC `RpcHookDescriptor::Object.matcher`.
+- **Data-plane capability enforcement:** `validate_contribution_capabilities`
+  enforces `context:read`, `prompt:modify`, `model:request`, and `tool:intercept`
+  against declared hook points and middleware points, plus adapter
+  `RuntimeSupportMatrix` hook and middleware support checks.
+
+## Deferred
+
+- **`custom.emit` production emitter:** `HookEvent::Custom` and `HookPoint::CustomEmit`
+  are cataloged and dispatchable, while a built-in production emitter wiring in
+  the loop/host remains deferred until a concrete host workflow requires it.
+- **Project extension `definition_hash` trust review:** re-triggering trust
+  review on content/registration hash changes for project-layer extensions
+  beyond `trust_project` remains deferred to the trust-hardening follow-up.
 
 ## Risks
 

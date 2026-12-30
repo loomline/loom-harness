@@ -17,7 +17,7 @@ use loom_core::hooks::{
     ToolResultAction,
 };
 use loom_core::message::{ContentBlock, Message, Role, ToolResult};
-use loom_core::middleware::{Middleware, ToolCallNext};
+use loom_core::middleware::{Middleware, MiddlewareContext, Next};
 use loom_core::tool::{Tool, ToolContext};
 use loom_testing::ScriptedProvider;
 
@@ -548,8 +548,13 @@ fn tool_middleware_error_after_execute_rejects_final_answer() {
 
     #[async_trait]
     impl Middleware for PostErrorMiddleware {
-        async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
-            let result = next(call).await;
+        async fn tool_call(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            call: ToolCallContext,
+            next: Next<ToolCallContext, ToolResult>,
+        ) -> ToolResult {
+            let result = next.call(call).await.unwrap();
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 return ToolResult::error("middleware post-execution failure");
             }

@@ -12,13 +12,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentInput, CancellationToken, CompactionNext, ContextItem, ContextTransform, ExecutionMode,
-    Hook, HookEvent, InputClaimed, LoomError, Message, Middleware, MiddlewarePoint, ModelCallNext,
-    ModelProvider, ModelRequest, ModelSelectionAction, ModelSelectionContext, ModelStream,
+    AgentInput, CancellationToken, ContextItem, ContextTransform, ExecutionMode, Hook, HookEvent,
+    InputClaimed, LoomError, Message, Middleware, MiddlewareContext, MiddlewarePoint,
+    ModelProvider, ModelRequest, ModelSelectionAction, ModelSelectionContext, ModelStream, Next,
     PromptSection, ProviderHeaderContext, RequestContext, ResultCompactability, StreamMode,
-    SystemPrompt, SystemPromptNext, Tool, ToolAnnotations, ToolCallContext, ToolCallNext,
-    ToolCallPayload, ToolContext, ToolExposure, ToolGate, ToolLoadout, ToolResult,
-    ToolResultAction, ToolScope, ToolSpec, TurnEndAction, Verdict,
+    SystemPrompt, Tool, ToolAnnotations, ToolCallContext, ToolCallPayload, ToolContext,
+    ToolExposure, ToolGate, ToolLoadout, ToolResult, ToolResultAction, ToolScope, ToolSpec,
+    TurnEndAction, Verdict,
 };
 use loom_ext::abi::{
     AbiCommand, AbiCompactionHandler, AbiCompactionRequest, AbiCompactionResult,
@@ -616,12 +616,20 @@ impl Middleware for LeaseScopedMiddleware {
         self.inner.max_next_calls(point)
     }
 
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         let generation = self.generation;
         let leases = Arc::clone(&self.leases);
-        let mut inner_stream =
-            with_scoped_native_leases(generation, &leases, self.inner.model_call(request, next))
-                .await;
+        let mut inner_stream = with_scoped_native_leases(
+            generation,
+            &leases,
+            self.inner.model_call(ctx, request, next),
+        )
+        .await;
         Box::pin(futures::stream::poll_fn(move |cx| {
             SCOPED_NATIVE_LEASES.sync_scope((generation, Arc::clone(&leases)), || {
                 inner_stream.as_mut().poll_next(cx)
@@ -629,37 +637,44 @@ impl Middleware for LeaseScopedMiddleware {
         }))
     }
 
-    async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
+    async fn tool_call(
+        &self,
+        ctx: &MiddlewareContext<'_>,
+        call: ToolCallContext,
+        next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.tool_call(call, next),
+            self.inner.tool_call(ctx, call, next),
         )
         .await
     }
 
     async fn compaction(
         &self,
+        ctx: &MiddlewareContext<'_>,
         messages: Vec<Message>,
-        next: CompactionNext,
+        next: Next<Vec<Message>, Result<String, LoomError>>,
     ) -> Result<String, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.compaction(messages, next),
+            self.inner.compaction(ctx, messages, next),
         )
         .await
     }
 
     async fn system_prompt(
         &self,
+        ctx: &MiddlewareContext<'_>,
         prompt: SystemPrompt,
-        next: SystemPromptNext,
+        next: Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
     ) -> Result<SystemPrompt, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.system_prompt(prompt, next),
+            self.inner.system_prompt(ctx, prompt, next),
         )
         .await
     }

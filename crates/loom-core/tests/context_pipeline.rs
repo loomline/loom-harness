@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ContextTransform, Hook,
-    HookEvent, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelParams,
-    ModelRequest, ModelStream, PromptSection, Role, SystemPrompt, SystemPromptNext, Tool,
-    ToolContext, ToolResult, Verdict,
+    HookEvent, LoomError, Message, Middleware, MiddlewareContext, ModelEvent, ModelParams,
+    ModelRequest, ModelStream, Next, PromptSection, Role, SystemPrompt, Tool, ToolContext,
+    ToolResult, Verdict,
 };
 use loom_testing::ScriptedProvider;
 
@@ -212,18 +212,24 @@ struct PromptMiddleware {
 impl Middleware for PromptMiddleware {
     async fn system_prompt(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         mut prompt: SystemPrompt,
-        next: SystemPromptNext,
+        next: Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
     ) -> Result<SystemPrompt, LoomError> {
         self.log
             .lock()
             .unwrap()
             .push("middleware_system_prompt".into());
         prompt.push(PromptSection::new("mw", "MW", "mw body"));
-        next(prompt).await
+        next.call(prompt).await?
     }
 
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         self.log
             .lock()
             .unwrap()
@@ -236,7 +242,7 @@ impl Middleware for PromptMiddleware {
             request.tools.len(),
             request.params.max_tokens.unwrap_or(0),
         ));
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 

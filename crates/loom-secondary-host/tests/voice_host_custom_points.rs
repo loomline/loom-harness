@@ -211,6 +211,7 @@ impl NativeExtension for LeaseAwareNativeExtension {
                     scope: None,
                     point: None,
                     target: HookDispatchTarget::Any,
+                    matcher: None,
                 },
                 Arc::new(ClosureHandler(move |_payload, scope, cancel| {
                     let once_hits = Arc::clone(&once_hits);
@@ -249,6 +250,7 @@ impl NativeExtension for LeaseAwareNativeExtension {
                     scope: None,
                     point: None,
                     target: HookDispatchTarget::Any,
+                    matcher: None,
                 },
                 Arc::new(ClosureHandler(move |payload: Value, _scope, _cancel| {
                     let order = Arc::clone(&order);
@@ -777,6 +779,7 @@ async fn voice_host_does_not_burn_once_handler_on_timeout_or_error_and_cancels_c
                 scope: None,
                 point: None,
                 target: HookDispatchTarget::Any,
+                matcher: None,
             },
             Arc::new(ClosureHandler(move |_, _, cancel: CancellationToken| {
                 let n = attempt_cb.fetch_add(1, Ordering::SeqCst);

@@ -20,9 +20,9 @@ use loom_artifacts::BlobStore;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, ArtifactRef, CancellationToken, ContentBlock,
     ContextTrust, ErrorKind, Hook, HookPoint, HookRegistration, HookRegistry, LoomError, MediaKind,
-    MediaSource, Message, MessageProvenance, Middleware, ModelCallNext, ModelEvent, ModelRequest,
-    ModelStream, PermissionBroker, PermissionDecision, PermissionRequest, Role, ToolChoice,
-    Verdict,
+    MediaSource, Message, MessageProvenance, Middleware, MiddlewareContext, ModelEvent,
+    ModelRequest, ModelStream, Next, PermissionBroker, PermissionDecision, PermissionRequest, Role,
+    ToolChoice, Verdict,
 };
 use loom_runtime::{
     ProviderModelConfig, ProviderSettings, RuntimeConfig, RuntimeHooks, S3BudgetConfig,
@@ -119,9 +119,14 @@ impl Middleware for MutatingMiddleware {
         self.name
     }
 
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        mut request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         (self.mutate)(&mut request);
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 

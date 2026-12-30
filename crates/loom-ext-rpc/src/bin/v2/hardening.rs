@@ -148,31 +148,16 @@ pub(super) fn handle_middleware_model_call(shared: &V2Shared, id: &Value, params
     if mw_id != "wrap-proceed" {
         return false;
     }
-    let phase = params.get("phase").and_then(Value::as_str).unwrap_or("");
-    if phase == "request" {
-        shared.respond_result(
-            id,
-            json!({
-                "action": "proceed",
-                "wrap_response": true
-            }),
-        );
-    } else {
-        let mut msg = params.get("message").cloned().unwrap_or(json!({}));
-        if let Some(obj) = msg.as_object_mut() {
-            obj.insert(
-                "content".to_string(),
-                json!([{ "type": "text", "text": "wrapped-via-proceed" }]),
-            );
-        }
-        shared.respond_result(
-            id,
-            json!({
-                "action": "replace",
-                "message": msg
-            }),
-        );
-    }
+    shared.respond_result(
+        id,
+        json!({
+            "action": "short_circuit",
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "wrapped-via-proceed" }]
+            }
+        }),
+    );
     true
 }
 

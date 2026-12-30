@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentEndReason, CancellationToken, ErrorKind, LoomError, Message, Middleware, ModelCallNext,
-    ModelEvent, ModelRequest, ModelStream,
+    AgentEndReason, CancellationToken, ErrorKind, LoomError, Message, Middleware,
+    MiddlewareContext, ModelEvent, ModelRequest, ModelStream, Next,
 };
 use loom_embed::{
     EmbeddingBuilder, LiveModelRewriteState, ModelCallRewrite, ModelCallRewriteValidator,
@@ -26,9 +26,14 @@ impl Middleware for SwapModelMiddleware {
         "embed-swapper"
     }
 
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        mut request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         request.model = self.0.to_string();
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 

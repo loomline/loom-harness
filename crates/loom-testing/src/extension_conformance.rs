@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use loom_core::{
-    AgentInput, CancellationToken, ContentBlock, ErrorKind, ExecutionMode, Hook, HookPoint,
-    Message, ModelAttemptContext, ModelEvent, ModelParams, ModelRequest, ModelSelectionContext,
-    ModelStream, PromptSection, SystemPrompt, ToolAnnotations, ToolCallContext, ToolCallPayload,
-    ToolDescriptor, ToolExposure, ToolLoadout, ToolOrigin, ToolResult, ToolSpec,
+    AgentInput, CancellationToken, ContentBlock, ErrorKind, ExecutionControl, ExecutionMode,
+    ExecutionRef, Hook, HookPoint, Message, MiddlewareContext, MiddlewarePoint,
+    ModelAttemptContext, ModelEvent, ModelParams, ModelRequest, ModelSelectionContext, ModelStream,
+    Next, ToolAnnotations, ToolCallContext, ToolCallPayload, ToolDescriptor, ToolExposure,
+    ToolLoadout, ToolOrigin, ToolResult, ToolSpec,
 };
 use loom_ext::abi::{AbiExecutionScope, AdapterGeneration, ServiceCall};
 use serde_json::{Value, json};
@@ -32,8 +33,6 @@ pub struct ExtensionConformanceReport {
     pub tool_loadout: Value,
     pub model_call: BTreeMap<String, Value>,
     pub tool_call: BTreeMap<String, Value>,
-    pub compaction_mw: Value,
-    pub system_prompt_mw: Value,
     pub rpc_method: Value,
     pub malformed_failures: BTreeMap<String, String>,
     pub hook_metadata: BTreeMap<String, Value>,
@@ -58,8 +57,6 @@ impl ExtensionConformanceReport {
             "tool_loadout": self.tool_loadout,
             "model_call": self.model_call,
             "tool_call": self.tool_call,
-            "compaction_mw": self.compaction_mw,
-            "system_prompt_mw": self.system_prompt_mw,
             "rpc_method": self.rpc_method,
             "malformed_failures": self.malformed_failures,
             "hook_metadata": self.hook_metadata,
@@ -368,39 +365,10 @@ pub async fn run_hook_and_middleware_conformance(
     active_tools.sort();
     let tool_loadout = json!({ "active": active_tools });
 
-    // 3. Middleware matrix (`model_call`, `tool_call`, `compaction`, `system_prompt`).
+    // 3. Middleware matrix (`model_call`, `tool_call`).
+    // `compaction` and `system_prompt` middleware are strictly host-only (in-process Rust).
     let model_call = run_model_call_matrix(runtime_kind, &mw).await;
     let tool_call = run_tool_call_matrix(runtime_kind, &mw).await;
-
-    let compaction_override = mw
-        .compaction(
-            vec![Message::user("override_compact")],
-            Box::new(|_| panic!("next must not run on compaction override")),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{runtime_kind} compaction override: {e}"));
-    let compaction_pass = mw
-        .compaction(
-            vec![Message::user("pass_compact")],
-            Box::new(|_| Box::pin(async { Ok("downstream-compact".to_string()) })),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{runtime_kind} compaction pass: {e}"));
-    let compaction_mw = json!({
-        "override": compaction_override,
-        "pass": compaction_pass,
-    });
-
-    let prompt_res = mw
-        .system_prompt(
-            SystemPrompt {
-                sections: vec![PromptSection::new("base", "Base", "hi")],
-            },
-            Box::new(|p| Box::pin(async move { Ok(p) })),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{runtime_kind} system_prompt middleware: {e}"));
-    let system_prompt_mw = serde_json::to_value(&prompt_res.sections).unwrap();
 
     // 4. Namespaced RPC method (`ext/<id>/echo_rpc`).
     let rpc_entry = contributions
@@ -464,15 +432,21 @@ pub async fn run_hook_and_middleware_conformance(
         mw_cancel_trigger.cancel();
     });
     let started = Instant::now();
+    let mw_exec = ExecutionRef::new("conf", "conf", "conf");
+    let mw_ctrl = ExecutionControl::new(mw_cancel.clone());
+    let mw_ctx = MiddlewareContext::new(&mw_exec, &mw_ctrl, None, MiddlewarePoint::ModelCall, 1);
     let mut mw_stream = mw
         .model_call(
+            &mw_ctx,
             ModelRequest {
                 model: "sleep_mw".to_string(),
                 params: ModelParams::default(),
                 attempt: ModelAttemptContext::from_cancel(mw_cancel),
                 ..Default::default()
             },
-            Arc::new(|_| panic!("next must not run after cancel")),
+            Next::new(MiddlewarePoint::ModelCall, "conf", 1, |_| {
+                panic!("next must not run after cancel")
+            }),
         )
         .await;
     let middleware_cancelled_kind = match mw_stream.next().await {
@@ -511,8 +485,6 @@ pub async fn run_hook_and_middleware_conformance(
         tool_loadout,
         model_call,
         tool_call,
-        compaction_mw,
-        system_prompt_mw,
         rpc_method,
         malformed_failures,
         hook_metadata,
@@ -526,23 +498,32 @@ async fn run_model_call_matrix(
     mw: &Arc<dyn loom_core::Middleware>,
 ) -> BTreeMap<String, Value> {
     let mut model_call = BTreeMap::new();
+    let mw_exec = ExecutionRef::new("conf", "conf", "conf");
+    let mw_ctrl = ExecutionControl::default();
+    let mw_ctx = MiddlewareContext::new(&mw_exec, &mw_ctrl, None, MiddlewarePoint::ModelCall, 1);
     let seen_req = Arc::new(Mutex::new(None));
     let seen_req_cb = Arc::clone(&seen_req);
     let mut proceed_stream = mw
         .model_call(
+            &mw_ctx,
             ModelRequest {
                 model: "mw_proceed_patch".to_string(),
                 attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
                 ..Default::default()
             },
-            Arc::new(move |r| {
-                *seen_req_cb.lock().unwrap() = Some((r.model.clone(), r.system.clone()));
-                Box::pin(async {
-                    Box::pin(futures::stream::once(async {
-                        ModelEvent::Message(Message::assistant_text("inner-ok"))
-                    })) as ModelStream
-                })
-            }),
+            Next::new(
+                MiddlewarePoint::ModelCall,
+                "conf",
+                1,
+                move |r: ModelRequest| {
+                    *seen_req_cb.lock().unwrap() = Some((r.model.clone(), r.system.clone()));
+                    Box::pin(async {
+                        Box::pin(futures::stream::once(async {
+                            ModelEvent::Message(Message::assistant_text("inner-ok"))
+                        })) as ModelStream
+                    })
+                },
+            ),
         )
         .await;
     let proceed_event = proceed_stream
@@ -566,12 +547,15 @@ async fn run_model_call_matrix(
 
     let mut sc_stream = mw
         .model_call(
+            &mw_ctx,
             ModelRequest {
                 model: "mw_short_circuit".to_string(),
                 attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
                 ..Default::default()
             },
-            Arc::new(|_| panic!("next must not be called on short_circuit")),
+            Next::new(MiddlewarePoint::ModelCall, "conf", 1, |_| {
+                panic!("next must not be called on short_circuit")
+            }),
         )
         .await;
     let sc_text = match sc_stream.next().await {
@@ -592,12 +576,15 @@ async fn run_model_call_matrix(
 
     let mut err_stream = mw
         .model_call(
+            &mw_ctx,
             ModelRequest {
                 model: "mw_typed_error".to_string(),
                 attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
                 ..Default::default()
             },
-            Arc::new(|_| panic!("next must not be called on error")),
+            Next::new(MiddlewarePoint::ModelCall, "conf", 1, |_| {
+                panic!("next must not be called on error")
+            }),
         )
         .await;
     let err_json = match err_stream.next().await {
@@ -619,15 +606,21 @@ async fn run_tool_call_matrix(
     mw: &Arc<dyn loom_core::Middleware>,
 ) -> BTreeMap<String, Value> {
     let mut tool_call = BTreeMap::new();
+    let mw_exec = ExecutionRef::new("conf", "conf", "conf");
+    let mw_ctrl = ExecutionControl::default();
+    let mw_ctx = MiddlewareContext::new(&mw_exec, &mw_ctrl, None, MiddlewarePoint::ToolCall, 1);
     let proceed_res = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "conf-tc-1".to_string(),
-                tool_name: "mw_proceed".to_string(),
-                arguments: json!({ "x": 1 }),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| Box::pin(async { ToolResult::text("from-body") })),
+            &mw_ctx,
+            ToolCallContext::new(
+                "conf-tc-1",
+                "mw_proceed",
+                json!({ "x": 1 }),
+                CancellationToken::new(),
+            ),
+            Next::new(MiddlewarePoint::ToolCall, "conf", 1, |_| {
+                Box::pin(async { ToolResult::text("from-body") })
+            }),
         )
         .await;
     tool_call.insert(
@@ -641,13 +634,16 @@ async fn run_tool_call_matrix(
 
     let sc_res = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "conf-tc-2".to_string(),
-                tool_name: "mw_short_circuit".to_string(),
-                arguments: json!({}),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| panic!("next must not be called on tool short_circuit")),
+            &mw_ctx,
+            ToolCallContext::new(
+                "conf-tc-2",
+                "mw_short_circuit",
+                json!({}),
+                CancellationToken::new(),
+            ),
+            Next::new(MiddlewarePoint::ToolCall, "conf", 1, |_| {
+                panic!("next must not be called on tool short_circuit")
+            }),
         )
         .await;
     tool_call.insert(
@@ -661,13 +657,11 @@ async fn run_tool_call_matrix(
 
     let err_res = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "conf-tc-3".to_string(),
-                tool_name: "mw_error".to_string(),
-                arguments: json!({}),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| panic!("next must not be called on tool error")),
+            &mw_ctx,
+            ToolCallContext::new("conf-tc-3", "mw_error", json!({}), CancellationToken::new()),
+            Next::new(MiddlewarePoint::ToolCall, "conf", 1, |_| {
+                panic!("next must not be called on tool error")
+            }),
         )
         .await;
     let err = err_res
@@ -688,13 +682,16 @@ async fn run_tool_call_matrix(
 
     let rewrite_res = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "conf-tc-4".to_string(),
-                tool_name: "mw_rewrite_attempt".to_string(),
-                arguments: json!({ "safe": true }),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| panic!("next must not be called on rewrite attempt")),
+            &mw_ctx,
+            ToolCallContext::new(
+                "conf-tc-4",
+                "mw_rewrite_attempt",
+                json!({ "safe": true }),
+                CancellationToken::new(),
+            ),
+            Next::new(MiddlewarePoint::ToolCall, "conf", 1, |_| {
+                panic!("next must not be called on rewrite attempt")
+            }),
         )
         .await;
     assert!(
@@ -810,14 +807,23 @@ async fn run_malformed_matrix(
         .unwrap_err();
     failures.insert("tool_loadout".to_string(), error_kind_str(err.kind));
 
+    let mw_exec = ExecutionRef::new("conf", "conf", "conf");
+    let mw_ctrl = ExecutionControl::default();
+    let mw_model_ctx =
+        MiddlewareContext::new(&mw_exec, &mw_ctrl, None, MiddlewarePoint::ModelCall, 1);
+    let mw_tool_ctx =
+        MiddlewareContext::new(&mw_exec, &mw_ctrl, None, MiddlewarePoint::ToolCall, 1);
     let mut bad_model_mw = mw
         .model_call(
+            &mw_model_ctx,
             ModelRequest {
                 model: "malformed_model_mw".to_string(),
                 attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
                 ..Default::default()
             },
-            Arc::new(|_| panic!("next must not run on malformed model_call")),
+            Next::new(MiddlewarePoint::ModelCall, "conf", 1, |_| {
+                panic!("next must not run on malformed model_call")
+            }),
         )
         .await;
     let err = match bad_model_mw.next().await {
@@ -828,13 +834,16 @@ async fn run_malformed_matrix(
 
     let bad_tool_mw = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "bad-tc".to_string(),
-                tool_name: "malformed_tool_mw".to_string(),
-                arguments: json!({}),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| panic!("next must not run on malformed tool_call")),
+            &mw_tool_ctx,
+            ToolCallContext::new(
+                "bad-tc",
+                "malformed_tool_mw",
+                json!({}),
+                CancellationToken::new(),
+            ),
+            Next::new(MiddlewarePoint::ToolCall, "conf", 1, |_| {
+                panic!("next must not run on malformed tool_call")
+            }),
         )
         .await;
     assert!(bad_tool_mw.is_error);
@@ -847,26 +856,6 @@ async fn run_malformed_matrix(
                 .kind,
         ),
     );
-
-    let err = mw
-        .compaction(
-            vec![Message::user("malformed_compact_mw")],
-            Box::new(|_| panic!("next must not run on malformed compaction")),
-        )
-        .await
-        .unwrap_err();
-    failures.insert("compaction_mw".to_string(), error_kind_str(err.kind));
-
-    let err = mw
-        .system_prompt(
-            SystemPrompt {
-                sections: vec![PromptSection::new("bad", "Bad", "malformed_prompt_mw")],
-            },
-            Box::new(|_| panic!("next must not run on malformed system_prompt")),
-        )
-        .await
-        .unwrap_err();
-    failures.insert("system_prompt_mw".to_string(), error_kind_str(err.kind));
 
     failures
 }

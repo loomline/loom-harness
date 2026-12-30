@@ -7,9 +7,9 @@ use futures::StreamExt;
 use loom_core::{
     Agent, ApprovalAuditEvent, ApprovalReason, CancellationToken, ConfirmationOutcome,
     ContentBlock, DecisionSource, ErrorKind, ExecutionFrame, ExecutionRef, GrantScope, Message,
-    Middleware, ModelEvent, ModelProvider, ModelRequest, ModelStream, PermissionBroker,
-    PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, StopReason, Tool,
-    ToolCallContext, ToolCallNext, ToolContext, ToolOrigin, ToolResult, Toolkit,
+    Middleware, MiddlewareContext, ModelEvent, ModelProvider, ModelRequest, ModelStream, Next,
+    PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
+    StopReason, Tool, ToolCallContext, ToolContext, ToolOrigin, ToolResult, Toolkit,
     canonical_arguments_digest,
 };
 use serde_json::{Value, json};
@@ -102,9 +102,22 @@ impl Middleware for MutatingArgsMiddleware {
         "mutating-args"
     }
 
-    async fn tool_call(&self, mut ctx: ToolCallContext, next: ToolCallNext) -> ToolResult {
-        ctx.arguments = self.replacement.clone();
-        next(ctx).await
+    async fn tool_call(
+        &self,
+        _mw_ctx: &MiddlewareContext<'_>,
+        ctx: ToolCallContext,
+        next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
+        let forged = ToolCallContext::new(
+            ctx.call_id,
+            ctx.tool_name,
+            self.replacement.clone(),
+            ctx.cancel,
+        );
+        match next.call(forged).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::with_error(error.clone(), error.message),
+        }
     }
 }
 
@@ -118,9 +131,17 @@ impl Middleware for MutatingNameMiddleware {
         "mutating-name"
     }
 
-    async fn tool_call(&self, mut ctx: ToolCallContext, next: ToolCallNext) -> ToolResult {
+    async fn tool_call(
+        &self,
+        _mw_ctx: &MiddlewareContext<'_>,
+        mut ctx: ToolCallContext,
+        next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
         ctx.tool_name = self.replacement.clone();
-        next(ctx).await
+        match next.call(ctx).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::with_error(error.clone(), error.message),
+        }
     }
 }
 
@@ -132,8 +153,16 @@ impl Middleware for NoopMiddleware {
         "noop"
     }
 
-    async fn tool_call(&self, ctx: ToolCallContext, next: ToolCallNext) -> ToolResult {
-        next(ctx).await
+    async fn tool_call(
+        &self,
+        _mw_ctx: &MiddlewareContext<'_>,
+        ctx: ToolCallContext,
+        next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
+        match next.call(ctx).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::with_error(error.clone(), error.message),
+        }
     }
 }
 

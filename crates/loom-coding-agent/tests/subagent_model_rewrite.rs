@@ -9,8 +9,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_coding_agent::session::{CodingSession, SessionOptions};
 use loom_core::{
-    AgentEndReason, CancellationToken, LoomError, Middleware, MiddlewarePoint, ModelCallNext,
-    ModelRequest, ModelStream,
+    AgentEndReason, CancellationToken, LoomError, Middleware, MiddlewareContext, MiddlewarePoint,
+    ModelRequest, ModelStream, Next,
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiManifest, ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin,
@@ -33,11 +33,16 @@ impl Middleware for ChildSwapToUnknownModelMiddleware {
         "child-swap-unknown"
     }
 
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        mut request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         if request.model == "child-model" {
             request.model = "unlisted-shadow-model".to_string();
         }
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 

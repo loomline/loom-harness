@@ -107,7 +107,7 @@ fn permission_request(
     let mut request = PermissionRequest::new(
         ctx.call_id.clone(),
         ctx.tool_name.clone(),
-        ctx.arguments.clone(),
+        ctx.arguments().clone(),
         config.permission_mode.clone(),
         is_read_only,
     )
@@ -352,12 +352,7 @@ pub(crate) async fn preflight_tool_call(
             result: ToolResult::error_kind(ErrorKind::InvalidRequest, error),
         };
     }
-    let mut ctx = ToolCallContext {
-        call_id,
-        tool_name,
-        arguments,
-        cancel: tool_cancel.clone(),
-    };
+    let mut ctx = ToolCallContext::new(call_id, tool_name, arguments, tool_cancel.clone());
 
     // (1) Unknown tools fail before hooks or validation.
     let Some(initial_tool) = tools
@@ -372,12 +367,13 @@ pub(crate) async fn preflight_tool_call(
     };
 
     // (2) Validate and coerce before any hook or approval can observe the call.
-    if let Some(result) = coerce_and_validate(&initial_tool, &ctx.tool_name, &mut ctx.arguments) {
+    let initial_name = ctx.tool_name.clone();
+    if let Some(result) = coerce_and_validate(&initial_tool, &initial_name, ctx.arguments_mut()) {
         cancel_guard.disarm();
         return PreflightOutcome::Result { result };
     }
     let original_name = ctx.tool_name.clone();
-    let original_arguments = ctx.arguments.clone();
+    let original_arguments = ctx.arguments().clone();
     if tool_cancel.is_cancelled() {
         return PreflightOutcome::Cancelled;
     }
@@ -414,7 +410,7 @@ pub(crate) async fn preflight_tool_call(
     ))
     .await;
     ctx.tool_name = payload.tool_name;
-    ctx.arguments = payload.arguments;
+    *ctx.arguments_mut() = payload.arguments;
     if tool_cancel.is_cancelled() || cancel.is_cancelled() {
         return PreflightOutcome::Cancelled;
     }
@@ -474,12 +470,14 @@ pub(crate) async fn preflight_tool_call(
             }
         }
     };
-    if (ctx.tool_name != original_name || ctx.arguments != original_arguments)
-        && let Some(result) =
-            coerce_and_validate(&effective_tool, &ctx.tool_name, &mut ctx.arguments)
-    {
-        cancel_guard.disarm();
-        return PreflightOutcome::Result { result };
+    if ctx.tool_name != original_name || *ctx.arguments() != original_arguments {
+        let effective_name = ctx.tool_name.clone();
+        if let Some(result) =
+            coerce_and_validate(&effective_tool, &effective_name, ctx.arguments_mut())
+        {
+            cancel_guard.disarm();
+            return PreflightOutcome::Result { result };
+        }
     }
 
     if tool_cancel.is_cancelled() || cancel.is_cancelled() {
@@ -762,12 +760,12 @@ async fn execute_tool_call_inner(
         },
         None => (None, None),
     };
-    let call = ToolCallContext {
-        call_id: ctx.call_id.clone(),
-        tool_name: ctx.tool_name.clone(),
-        arguments: ctx.arguments.clone(),
-        cancel: tool_cancel.clone(),
-    };
+    let call = ToolCallContext::new(
+        ctx.call_id.clone(),
+        ctx.tool_name.clone(),
+        ctx.arguments().clone(),
+        tool_cancel.clone(),
+    );
     let updates_for_call = updates.clone();
     let body_cancel = tool_cancel.clone();
     let parent_cancel = (*cancel).clone();
@@ -803,52 +801,73 @@ async fn execute_tool_call_inner(
     let body_state_for_call = body_state.clone();
     // Timeout and cancellation race the whole middleware onion,
     // not just the inner tool call.
-    let exec_fut = middlewares.run_tool_call(call, move |call| {
-        Box::pin(async move {
-            // A synchronous body future is ready immediately; never enter it
-            // once cancellation has been requested.
-            if call.cancel.is_cancelled()
-                || body_cancel.is_cancelled()
-                || parent_cancel.is_cancelled()
-            {
-                body_state_for_call
+    let (exec_fut, _mw_report) = middlewares.run_tool_call_with_report(
+        operation_execution.clone(),
+        crate::execution::ExecutionControl {
+            cancel: tool_cancel.clone(),
+            deadline: deadline.map(Deadline::from_instant),
+            drain: Default::default(),
+            budget: None,
+            trace: Default::default(),
+        },
+        call,
+        move |call| {
+            let body_cancel = body_cancel.clone();
+            let parent_cancel = parent_cancel.clone();
+            let body_state_for_call = body_state_for_call.clone();
+            let updates_for_call = updates_for_call.clone();
+            let op_exec_for_call = op_exec_for_call.clone();
+            let resume_for_call = resume_for_call.clone();
+            let op_ctx_for_call = op_ctx_for_call.clone();
+            let body_tool = body_tool.clone();
+            let approved_tool_name = approved.tool_name.clone();
+            let approved_digest = approved.digest.clone();
+            Box::pin(async move {
+                // A synchronous body future is ready immediately; never enter it
+                // once cancellation has been requested.
+                if call.cancel.is_cancelled()
+                    || body_cancel.is_cancelled()
+                    || parent_cancel.is_cancelled()
+                {
+                    body_state_for_call
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cancelled_before_body = true;
+                    return ToolResult::error_kind(ErrorKind::Cancelled, "tool call cancelled");
+                }
+                // Fail closed if any `tool_call` middleware replaced the tool name
+                // or arguments after approval was bound.
+                if call.tool_name != approved_tool_name
+                    || canonical_arguments_digest(call.arguments()) != approved_digest
+                {
+                    return ToolResult::error_kind(
+                        ErrorKind::Permission,
+                        "post-approval tool argument or name mutation rejected (TOCTOU digest mismatch)",
+                    );
+                }
+                let executed_call = call.clone();
+                let tool_ctx = ToolContext {
+                    call_id: call.call_id,
+                    tool_name: call.tool_name,
+                    cancel: call.cancel,
+                    updates: updates_for_call,
+                    nested_depth,
+                    execution: op_exec_for_call,
+                    attempt,
+                    resume: resume_for_call,
+                    context: Some(op_ctx_for_call),
+                };
+                let result = body_tool.execute(executed_call.arguments().clone(), tool_ctx).await;
+                let mut state = body_state_for_call
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .cancelled_before_body = true;
-                return ToolResult::error_kind(ErrorKind::Cancelled, "tool call cancelled");
-            }
-            // Fail closed if any `tool_call` middleware mutated the tool name
-            // or arguments after approval was bound.
-            if call.tool_name != approved.tool_name
-                || canonical_arguments_digest(&call.arguments) != approved.digest
-            {
-                return ToolResult::error_kind(
-                    ErrorKind::Permission,
-                    "post-approval tool argument or name mutation rejected (TOCTOU digest mismatch)",
-                );
-            }
-            let executed_call = call.clone();
-            let tool_ctx = ToolContext {
-                call_id: call.call_id,
-                tool_name: call.tool_name,
-                cancel: call.cancel,
-                updates: updates_for_call,
-                nested_depth,
-                execution: op_exec_for_call,
-                attempt,
-                resume: resume_for_call,
-                context: Some(op_ctx_for_call),
-            };
-            let result = body_tool.execute(call.arguments, tool_ctx).await;
-            let mut state = body_state_for_call
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            state.ran = true;
-            state.executed_call = Some(executed_call);
-            drop(state);
-            result
-        })
-    });
+                    .unwrap_or_else(|e| e.into_inner());
+                state.ran = true;
+                state.executed_call = Some(executed_call);
+                drop(state);
+                result
+            })
+        },
+    );
     let guarded_exec = guarded(crate::error::ErrorPhase::Tool, "tool", exec_fut);
     let mut guarded_exec = Box::pin(guarded_exec);
     let cancel_fut = cancel.cancelled();

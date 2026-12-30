@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use loom_core::{
-    InputClaimOutcome, MAX_BOUNDARY_ENTRIES_PER_BATCH, MAX_BOUNDARY_ENTRY_BYTES,
+    HookMatcher, InputClaimOutcome, MAX_BOUNDARY_ENTRIES_PER_BATCH, MAX_BOUNDARY_ENTRY_BYTES,
     PendingBoundaryEntry, StreamMode, ToolGate, ToolResultAction, TurnControl, TurnEndAction,
     Verdict, validate_boundary_entries,
 };
@@ -105,6 +105,7 @@ impl WireToolResult {
 
 /// Field-specific request patch returned by `model_call` middleware.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelRequestPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -120,7 +121,7 @@ pub struct ModelRequestPatch {
 
 /// Unified `model_call` middleware wire decision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModelCallDecision {
     Proceed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,7 +144,7 @@ pub enum ModelCallDecision {
 /// Argument rewrites and response-phase mutations are forbidden in `tool_call`
 /// middleware; post-execution tool result rewriting belongs to `tool.after`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToolCallDecision {
     Proceed,
     ShortCircuit { result: WireToolResult },

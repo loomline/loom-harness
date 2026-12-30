@@ -12,7 +12,7 @@ use loom_core::error::{ErrorKind, ErrorPhase};
 use loom_core::event::{AgentEndReason, AgentEvent, ModelEvent};
 use loom_core::hooks::{Hook, ToolCallContext, ToolCallPayload, ToolResultAction, Verdict};
 use loom_core::message::{AgentInput, ContentBlock, Message, ToolResult};
-use loom_core::middleware::{Middleware, ModelCallNext, ToolCallNext};
+use loom_core::middleware::{Middleware, MiddlewareContext, Next};
 use loom_core::provider::{ModelProvider, ModelRequest, ModelStream};
 use loom_core::tool::{ExecutionMode, Tool, ToolContext};
 use loom_testing::ScriptedProvider;
@@ -329,7 +329,12 @@ struct PanicModelMiddleware;
 
 #[async_trait]
 impl Middleware for PanicModelMiddleware {
-    async fn model_call(&self, _request: ModelRequest, _next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        _request: ModelRequest,
+        _next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         panic!("middleware boom");
     }
 }
@@ -360,7 +365,12 @@ struct PanicToolMiddleware;
 
 #[async_trait]
 impl Middleware for PanicToolMiddleware {
-    async fn tool_call(&self, _call: ToolCallContext, _next: ToolCallNext) -> ToolResult {
+    async fn tool_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        _call: ToolCallContext,
+        _next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
         panic!("tool mw boom");
     }
 }

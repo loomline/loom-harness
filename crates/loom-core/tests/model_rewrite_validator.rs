@@ -12,10 +12,10 @@ use serde_json::{Value, json};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, Deadline, ErrorKind, ErrorPhase,
-    ExecutionRef, Hook, LoomError, Message, Middleware, MiddlewareRegistration, MiddlewareRegistry,
-    ModelAttemptContext, ModelCallNext, ModelEvent, ModelRequest, ModelStream, PermissionBroker,
-    PermissionDecision, PermissionRequest, RetryConfig, RetryMiddleware, TraceContext, Verdict,
-    sync_model_rewrite_validator,
+    ExecutionRef, Hook, LoomError, Message, Middleware, MiddlewareContext, MiddlewareRegistration,
+    MiddlewareRegistry, ModelAttemptContext, ModelEvent, ModelRequest, ModelStream, Next,
+    PermissionBroker, PermissionDecision, PermissionRequest, RetryConfig, RetryMiddleware,
+    TraceContext, Verdict, sync_model_rewrite_validator,
 };
 use loom_testing::ScriptedProvider;
 
@@ -32,9 +32,14 @@ impl Middleware for MutatingMiddleware {
         self.name
     }
 
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        mut request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         (self.mutate)(&mut request);
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 
@@ -341,12 +346,17 @@ fn non_retry_double_next_middleware_cannot_fabricate_retry_attempt() {
             "fabricating-double-next"
         }
 
-        async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
-            let mut first = next(request.clone()).await;
+        async fn model_call(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            mut request: ModelRequest,
+            next: Next<ModelRequest, ModelStream>,
+        ) -> ModelStream {
+            let mut first = next.call(request.clone()).await.unwrap();
             let _ = first.next().await;
             request.retry_attempt = 1;
             request.attempt = request.attempt.next_attempt();
-            next(request).await
+            next.call(request).await.unwrap()
         }
     }
 
@@ -502,10 +512,15 @@ fn post_model_request_hook_append_normalizes_before_ask_digest_and_post_validati
             "post-validation-normalizer"
         }
 
-        async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        async fn model_call(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            mut request: ModelRequest,
+            next: Next<ModelRequest, ModelStream>,
+        ) -> ModelStream {
             self.calls.fetch_add(1, Ordering::SeqCst);
             loom_core::normalize_request_messages(&mut request.messages);
-            next(request).await
+            next.call(request).await.unwrap()
         }
     }
 

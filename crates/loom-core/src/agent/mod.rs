@@ -602,12 +602,12 @@ impl Agent {
             effect_commit: self.effect_commit.clone(),
             resume_contexts,
         };
-        let call_ctx = crate::hooks::ToolCallContext {
-            call_id: call_id.clone(),
-            tool_name: tool_name.clone(),
+        let call_ctx = crate::hooks::ToolCallContext::new(
+            call_id.clone(),
+            tool_name.clone(),
             arguments,
-            cancel: cancel.child_token(),
-        };
+            cancel.child_token(),
+        );
         match execute_tool_call(
             exec,
             tool,

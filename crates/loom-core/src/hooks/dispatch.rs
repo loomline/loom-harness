@@ -372,7 +372,7 @@ impl HookRegistry {
         // an error) cannot be silently masked by an earlier `Ask`.
         let mut pending_ask: Option<String> = None;
         for entry in plan.iter() {
-            if !self.should_dispatch(entry, HookPoint::ToolBefore) {
+            if !self.should_dispatch_tool(entry, HookPoint::ToolBefore, call) {
                 continue;
             }
             refresh(call)?;
@@ -465,7 +465,7 @@ impl HookRegistry {
     ) -> Result<(), LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
-            if !self.should_dispatch(entry, HookPoint::ToolAfter) {
+            if !self.should_dispatch_tool(entry, HookPoint::ToolAfter, call) {
                 continue;
             }
             if let Some(action) = self

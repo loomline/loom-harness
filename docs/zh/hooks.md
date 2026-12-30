@@ -2,7 +2,7 @@
 
 [English](../hooks.md) | 中文
 
-> 配套设计记录：[2026-12-23-hooks-system.md](../../.agents/notes/proposed/architecture/2026-12-23-hooks-system.md)
+> 配套设计记录：[2026-12-23-hooks-system.md](../../.agents/notes/implemented/architecture/2026-12-23-hooks-system.md)
 >
 > 横切计划：[系统优化计划](system-optimization-plan.md) · 基础底座：[执行上下文](execution-context.md)
 >

@@ -7,8 +7,8 @@ use futures::StreamExt;
 use loom_artifacts::BlobStore;
 use loom_core::{
     AgentEndReason, CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind,
-    MediaSource, Message, Middleware, ModelAttemptContext, ModelCallNext, ModelEvent, ModelParams,
-    ModelProvider, ModelRequest, ModelStream, Role,
+    MediaSource, Message, Middleware, MiddlewareContext, MiddlewarePoint, ModelAttemptContext,
+    ModelEvent, ModelParams, ModelProvider, ModelRequest, ModelStream, Next, Role,
 };
 use loom_embed::{
     EmbeddingBuilder, MemoryApiKeyStore, ModelCapabilities, ModelCatalog, ModelInfo, RuntimeConfig,
@@ -205,7 +205,7 @@ async fn runtime_media_middleware_dereferences_artifacts_standalone() {
 
     let captured = Arc::new(Mutex::new(None));
     let cap_clone = Arc::clone(&captured);
-    let next: ModelCallNext = Arc::new(move |req| {
+    let next = Next::new(MiddlewarePoint::ModelCall, "media", 1, move |req| {
         *cap_clone.lock().unwrap() = Some(req);
         Box::pin(async move {
             let s: ModelStream = Box::pin(futures::stream::iter(vec![ModelEvent::Message(
@@ -214,7 +214,11 @@ async fn runtime_media_middleware_dereferences_artifacts_standalone() {
             s
         })
     });
-    let events: Vec<ModelEvent> = middleware.model_call(req, next).await.collect().await;
+    let attempt = req.attempt.clone();
+    let exec = loom_core::ExecutionRef::new("t", "a", "i");
+    let ctrl = loom_core::ExecutionControl::new(attempt.cancel.clone());
+    let ctx = MiddlewareContext::new(&exec, &ctrl, Some(&attempt), MiddlewarePoint::ModelCall, 1);
+    let events: Vec<ModelEvent> = middleware.model_call(&ctx, req, next).await.collect().await;
     assert_eq!(
         events,
         vec![ModelEvent::Message(Message::assistant_text("ok"))]

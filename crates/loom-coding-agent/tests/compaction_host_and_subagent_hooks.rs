@@ -8,8 +8,8 @@ use loom_coding_agent::config::{
 use loom_coding_agent::host::{CodingHostAssembly, CodingHostOptions};
 use loom_coding_agent::session::SessionOptions;
 use loom_core::{
-    CancellationToken, CompactionNext, ContentBlock, ErrorKind, Hook, HookEvent, HookPoint,
-    LoomError, Message, Middleware, MiddlewarePoint, ModelEvent,
+    CancellationToken, ContentBlock, ErrorKind, Hook, HookEvent, HookPoint, LoomError, Message,
+    Middleware, MiddlewareContext, MiddlewarePoint, ModelEvent, Next,
 };
 use loom_ext::abi::{
     AbiManifest, CONTEXT_READ, ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin,
@@ -96,14 +96,15 @@ impl Middleware for WrappingCompactionMiddleware {
 
     async fn compaction(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         messages: Vec<Message>,
-        next: CompactionNext,
+        next: Next<Vec<Message>, Result<String, LoomError>>,
     ) -> Result<String, LoomError> {
         self.trace
             .lock()
             .unwrap()
             .push(format!("{}:enter", self.label));
-        let summary = next(messages).await?;
+        let summary = next.call(messages).await??;
         self.trace
             .lock()
             .unwrap()

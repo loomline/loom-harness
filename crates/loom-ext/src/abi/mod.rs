@@ -92,7 +92,7 @@ pub use service::{
     UiBrokerBackend, UiService,
 };
 pub use wire::{
-    InputClaimOutcome, MAX_BOUNDARY_ENTRIES_PER_BATCH, MAX_BOUNDARY_ENTRY_BYTES,
+    HookMatcher, InputClaimOutcome, MAX_BOUNDARY_ENTRIES_PER_BATCH, MAX_BOUNDARY_ENTRY_BYTES,
     MAX_SUSPEND_CHECKPOINT_BYTES, ModelCallDecision, ModelRequestPatch, PendingBoundaryEntry,
     StreamMode, ToolCallDecision, ToolGate, ToolResultAction, TurnControl, TurnEndAction, Verdict,
     WireError, WireModelSelectionAction, WireSessionMutationDecision, WireToolCallPayload,

@@ -655,7 +655,9 @@ pub(crate) fn lua_support_matrix() -> RuntimeSupportMatrix {
     }
     RuntimeSupportMatrix {
         supported_hooks,
-        supported_middlewares: MiddlewareKind::ALL.iter().copied().collect(),
+        supported_middlewares: [MiddlewareKind::ModelCall, MiddlewareKind::ToolCall]
+            .into_iter()
+            .collect(),
         supports_providers: true,
         supports_resources: true,
         supports_subagents: true,

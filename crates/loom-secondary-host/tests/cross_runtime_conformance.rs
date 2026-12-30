@@ -8,11 +8,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    AgentInput, CompactionNext, ContentBlock, ErrorKind, ErrorPhase, Hook, HookPoint,
-    HookRegistration, InputClaimed, LoomError, Message, Middleware, ModelCallNext, ModelEvent,
-    ModelRequest, ModelSelectionAction, ModelSelectionContext, ModelStream, PromptSection,
-    SystemPrompt, SystemPromptNext, ToolCallContext, ToolCallNext, ToolCallPayload, ToolGate,
-    ToolLoadout, ToolResult, ToolResultAction, TurnControl, TurnEndAction, Verdict,
+    AgentInput, ContentBlock, ErrorKind, ErrorPhase, Hook, HookPoint, HookRegistration,
+    InputClaimed, LoomError, Message, Middleware, MiddlewareContext, ModelEvent, ModelRequest,
+    ModelSelectionAction, ModelSelectionContext, ModelStream, Next, ToolCallContext,
+    ToolCallPayload, ToolGate, ToolLoadout, ToolResult, ToolResultAction, TurnControl,
+    TurnEndAction, Verdict,
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview,
@@ -288,12 +288,22 @@ struct SecondaryConformanceMiddleware;
 
 #[async_trait]
 impl Middleware for SecondaryConformanceMiddleware {
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        mut request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         match request.model.as_str() {
             "mw_proceed_patch" => {
                 request.model = "patched-model".to_string();
                 request.system = Some("patched-sys".to_string());
-                next(request).await
+                match next.call(request).await {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        futures::stream::once(async move { ModelEvent::Error(err) }).boxed()
+                    }
+                }
             }
             "mw_short_circuit" => futures::stream::once(async {
                 ModelEvent::Message(Message::assistant_text("short-circuited"))
@@ -313,13 +323,24 @@ impl Middleware for SecondaryConformanceMiddleware {
                 request.attempt.cancel.cancelled().await;
                 futures::stream::once(async { ModelEvent::Error(LoomError::cancel()) }).boxed()
             }
-            _ => next(request).await,
+            _ => match next.call(request).await {
+                Ok(stream) => stream,
+                Err(err) => futures::stream::once(async move { ModelEvent::Error(err) }).boxed(),
+            },
         }
     }
 
-    async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
+    async fn tool_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        call: ToolCallContext,
+        next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
         match call.tool_name.as_str() {
-            "mw_proceed" => next(call).await,
+            "mw_proceed" => match next.call(call).await {
+                Ok(result) => result,
+                Err(err) => ToolResult::with_error(err.clone(), err.message),
+            },
             "mw_short_circuit" => ToolResult {
                 content: vec![ContentBlock::text("cached-result")],
                 is_error: false,
@@ -345,36 +366,11 @@ impl Middleware for SecondaryConformanceMiddleware {
                 let err = invalid_req("invalid ToolCallDecision", ErrorPhase::Middleware);
                 ToolResult::with_error(err.clone(), err.message)
             }
-            _ => next(call).await,
+            _ => match next.call(call).await {
+                Ok(result) => result,
+                Err(err) => ToolResult::with_error(err.clone(), err.message),
+            },
         }
-    }
-
-    async fn compaction(
-        &self,
-        messages: Vec<Message>,
-        next: CompactionNext,
-    ) -> Result<String, LoomError> {
-        match first_text(&messages).as_str() {
-            "override_compact" => Ok("mw-compacted".to_string()),
-            "malformed_compact_mw" => {
-                Err(invalid_req("invalid compaction", ErrorPhase::Middleware))
-            }
-            _ => next(messages).await,
-        }
-    }
-
-    async fn system_prompt(
-        &self,
-        mut prompt: SystemPrompt,
-        next: SystemPromptNext,
-    ) -> Result<SystemPrompt, LoomError> {
-        if prompt.render().contains("malformed_prompt_mw") {
-            return Err(invalid_req("invalid system_prompt", ErrorPhase::Middleware));
-        }
-        prompt
-            .sections
-            .push(PromptSection::new("mw-sec", "MW", "injected-by-mw"));
-        next(prompt).await
     }
 }
 

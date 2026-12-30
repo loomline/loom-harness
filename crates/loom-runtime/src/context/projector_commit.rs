@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use futures::Stream;
 use loom_compaction::estimate_messages_tokens;
 use loom_core::{
-    ContentBlock, EphemeralItemMeta, ErrorKind, Message, Middleware, ModelCallNext, ModelEvent,
-    ModelRequest, ModelStream, ToolDefinition, Usage, normalize_ephemeral_tail_with_meta,
+    ContentBlock, EphemeralItemMeta, ErrorKind, Message, Middleware, MiddlewareContext, ModelEvent,
+    ModelRequest, ModelStream, Next, ToolDefinition, Usage, normalize_ephemeral_tail_with_meta,
     normalize_request_messages,
 };
 
@@ -893,7 +893,12 @@ impl Middleware for ProjectionCommitMiddleware {
         "projection_commit"
     }
 
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        mut request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         // Normalize idempotently here so committed prefix bytes and token
         // counts match the exact wire messages passed to `provider.stream()`.
         normalize_request_messages(&mut request.messages);
@@ -958,11 +963,23 @@ impl Middleware for ProjectionCommitMiddleware {
         };
 
         let Some(pending) = pending else {
-            return next(request).await;
+            return match next.call(request).await {
+                Ok(stream) => stream,
+                Err(error) => Box::pin(futures::stream::once(
+                    async move { ModelEvent::Error(error) },
+                )),
+            };
         };
 
         let projector = Arc::clone(&self.projector);
-        let inner = next(request).await;
+        let inner = match next.call(request).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                return Box::pin(futures::stream::once(
+                    async move { ModelEvent::Error(error) },
+                ));
+            }
+        };
         Box::pin(CommitTelemetryStream {
             inner,
             projector,

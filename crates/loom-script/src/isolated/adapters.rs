@@ -7,10 +7,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    CancellationToken, CompactionNext, ErrorKind, ErrorPhase, LoomError, Message, Middleware,
-    ModelCallNext, ModelEvent, ModelProvider, ModelRequest, ModelStream, SystemPrompt,
-    SystemPromptNext, Tool, ToolAnnotations, ToolCallContext, ToolCallNext, ToolContext,
-    ToolExposure, ToolResult, ToolScope,
+    CancellationToken, ErrorKind, ErrorPhase, LoomError, Middleware, MiddlewareContext, ModelEvent,
+    ModelProvider, ModelRequest, ModelStream, Next, Tool, ToolAnnotations, ToolCallContext,
+    ToolContext, ToolExposure, ToolResult, ToolScope,
 };
 use loom_ext::abi::{
     AbiCommand, AbiExecutionScope, AbiResourceDiscoveryHook, AbiSessionMutationHandler, CallLease,
@@ -20,7 +19,6 @@ use loom_ext::abi::{
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::convert::{LuaReply, json_type_name};
-use crate::decision::{parse_messages_json, parse_model_params, parse_sections_json};
 use crate::isolated::lua_api::{
     IsolatedMiddlewarePoint, IsolatedSessionMutationKind, IsolatedToolSpec,
 };
@@ -270,10 +268,18 @@ fn error_stream(error: LoomError) -> ModelStream {
 
 #[async_trait]
 impl Middleware for IsolatedMiddleware {
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         let point = IsolatedMiddlewarePoint::ModelCall;
         if self.key(point).is_none() {
-            return next(request).await;
+            return match next.call(request).await {
+                Ok(stream) => stream,
+                Err(error) => error_stream(error),
+            };
         }
         let Ok(messages) = serde_json::to_value(&request.messages) else {
             return error_stream(self.fail(point, "failed to serialize messages"));
@@ -304,220 +310,132 @@ impl Middleware for IsolatedMiddleware {
             Err(error) => return error_stream(error),
         };
         match reply {
-            LuaReply::Nil | LuaReply::Bool(false) => next(request).await,
+            LuaReply::Nil => match next.call(request).await {
+                Ok(stream) => stream,
+                Err(error) => error_stream(error),
+            },
             LuaReply::Table(JsonValue::Object(map)) => {
-                if map.contains_key("action") {
-                    let decision: ModelCallDecision =
-                        match serde_json::from_value(JsonValue::Object(map)) {
-                            Ok(decision) => decision,
-                            Err(e) => {
-                                return error_stream(self.fail_kind(
-                                    point,
-                                    ErrorKind::InvalidRequest,
-                                    e.to_string(),
-                                ));
-                            }
-                        };
-                    return match decision {
-                        ModelCallDecision::Proceed { request: patch } => {
-                            let mut updated = request;
-                            if let Some(patch) = patch {
-                                apply_model_request_patch(&mut updated, patch);
-                            }
-                            next(updated).await
-                        }
-                        ModelCallDecision::ShortCircuit { message } => {
-                            futures::stream::once(async move { ModelEvent::Message(message) })
-                                .boxed()
-                        }
-                        ModelCallDecision::Error { error } => {
-                            error_stream(error.to_loom_error(ErrorPhase::Middleware))
-                        }
-                        ModelCallDecision::Accept | ModelCallDecision::Replace { .. } => {
-                            error_stream(self.fail_kind(
+                let decision: ModelCallDecision =
+                    match serde_json::from_value(JsonValue::Object(map)) {
+                        Ok(decision) => decision,
+                        Err(e) => {
+                            return error_stream(self.fail_kind(
                                 point,
                                 ErrorKind::InvalidRequest,
-                                "accept/replace decisions are only valid in response phase",
-                            ))
+                                format!("invalid ModelCallDecision: {e}"),
+                            ));
                         }
                     };
-                }
-                let mut updated = request;
-                if let Some(JsonValue::String(model)) = map.get("model") {
-                    updated.model = model.clone();
-                }
-                if let Some(value) = map.get("system") {
-                    updated.system = value.as_str().map(str::to_string);
-                }
-                if let Some(value) = map.get("messages") {
-                    match parse_messages_json(value.clone()) {
-                        Ok(messages) => updated.messages = messages,
-                        Err(e) => return error_stream(self.fail(point, e)),
+                match decision {
+                    ModelCallDecision::Proceed { request: patch } => {
+                        let mut updated = request;
+                        if let Some(patch) = patch {
+                            apply_model_request_patch(&mut updated, patch);
+                        }
+                        match next.call(updated).await {
+                            Ok(stream) => stream,
+                            Err(error) => error_stream(error),
+                        }
+                    }
+                    ModelCallDecision::ShortCircuit { message } => {
+                        futures::stream::once(async move { ModelEvent::Message(message) }).boxed()
+                    }
+                    ModelCallDecision::Error { error } => {
+                        error_stream(error.to_loom_error(ErrorPhase::Middleware))
+                    }
+                    ModelCallDecision::Accept | ModelCallDecision::Replace { .. } => {
+                        error_stream(self.fail_kind(
+                            point,
+                            ErrorKind::InvalidRequest,
+                            "accept/replace decisions are only valid in response phase",
+                        ))
                     }
                 }
-                if let Some(value) = map.get("params") {
-                    match parse_model_params(value.clone()) {
-                        Ok(params) => updated.params = params,
-                        Err(e) => return error_stream(self.fail(point, e)),
-                    }
-                }
-                next(updated).await
             }
-            other => error_stream(self.fail(
+            other => error_stream(self.fail_kind(
                 point,
-                format!("expected object table or nil, got {}", other.type_name()),
+                ErrorKind::InvalidRequest,
+                format!(
+                    "expected ModelCallDecision table or nil, got {}",
+                    other.type_name()
+                ),
             )),
         }
     }
 
-    async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
+    async fn tool_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        call: ToolCallContext,
+        next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
         let point = IsolatedMiddlewarePoint::ToolCall;
         if self.key(point).is_none() {
-            return next(call).await;
+            return match next.call(call).await {
+                Ok(result) => result,
+                Err(error) => ToolResult::with_error(error.clone(), error.message),
+            };
         }
         let payload = json!({
             "tool_call_id": call.call_id,
             "tool_name": call.tool_name,
-            "arguments": call.arguments,
+            "arguments": call.arguments(),
         });
         let reply = match self.call(point, payload, call.cancel.clone()).await {
             Ok(reply) => reply,
             Err(error) => return ToolResult::with_error(error.clone(), error.message),
         };
         match reply {
-            LuaReply::Nil | LuaReply::Bool(false) => next(call).await,
+            LuaReply::Nil => match next.call(call).await {
+                Ok(result) => result,
+                Err(error) => ToolResult::with_error(error.clone(), error.message),
+            },
             LuaReply::Table(JsonValue::Object(map)) => {
                 // Per contract: wire `tool_call` middleware cannot rewrite
                 // approved tool arguments or tool names (use `tool.before`).
-                // Check before deserializing `ToolCallDecision` so extra keys
-                // on `action = "proceed"` fail closed instead of being ignored.
                 if map.contains_key("arguments") || map.contains_key("tool_name") {
-                    let error = self
-                        .fail(
-                            point,
-                            "tool_call middleware cannot rewrite approved tool arguments; use tool.before hook",
-                        );
-                    return ToolResult::with_error(
-                        LoomError::new(ErrorKind::InvalidRequest, error.message.clone())
-                            .with_phase(ErrorPhase::Middleware),
-                        error.message,
-                    );
-                }
-                if map.contains_key("action") {
-                    let decision: ToolCallDecision =
-                        match serde_json::from_value(JsonValue::Object(map)) {
-                            Ok(decision) => decision,
-                            Err(e) => {
-                                let error =
-                                    self.fail_kind(point, ErrorKind::InvalidRequest, e.to_string());
-                                return ToolResult::with_error(error.clone(), error.message);
-                            }
-                        };
-                    return match decision {
-                        ToolCallDecision::Proceed => next(call).await,
-                        ToolCallDecision::ShortCircuit { result } => result.into_tool_result(),
-                        ToolCallDecision::Error { error } => {
-                            let loom_err = error.to_loom_error(ErrorPhase::Middleware);
-                            ToolResult::with_error(loom_err.clone(), loom_err.message)
-                        }
-                    };
-                }
-                if !map.is_empty() {
                     let error = self.fail_kind(
                         point,
                         ErrorKind::InvalidRequest,
-                        "expected ToolCallDecision (`action`: proceed|short_circuit|error), nil, or empty table",
+                        "tool_call middleware cannot rewrite approved tool arguments; use tool.before hook",
                     );
                     return ToolResult::with_error(error.clone(), error.message);
                 }
-                next(call).await
+                let decision: ToolCallDecision =
+                    match serde_json::from_value(JsonValue::Object(map)) {
+                        Ok(decision) => decision,
+                        Err(e) => {
+                            let error = self.fail_kind(
+                                point,
+                                ErrorKind::InvalidRequest,
+                                format!("invalid ToolCallDecision: {e}"),
+                            );
+                            return ToolResult::with_error(error.clone(), error.message);
+                        }
+                    };
+                match decision {
+                    ToolCallDecision::Proceed => match next.call(call).await {
+                        Ok(result) => result,
+                        Err(error) => ToolResult::with_error(error.clone(), error.message),
+                    },
+                    ToolCallDecision::ShortCircuit { result } => result.into_tool_result(),
+                    ToolCallDecision::Error { error } => {
+                        let loom_err = error.to_loom_error(ErrorPhase::Middleware);
+                        ToolResult::with_error(loom_err.clone(), loom_err.message)
+                    }
+                }
             }
             other => {
-                let error = self.fail(
+                let error = self.fail_kind(
                     point,
-                    format!("expected object table or nil, got {}", other.type_name()),
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "expected ToolCallDecision table or nil, got {}",
+                        other.type_name()
+                    ),
                 );
                 ToolResult::with_error(error.clone(), error.message)
             }
-        }
-    }
-
-    async fn compaction(
-        &self,
-        messages: Vec<Message>,
-        next: CompactionNext,
-    ) -> Result<String, LoomError> {
-        let point = IsolatedMiddlewarePoint::Compaction;
-        if self.key(point).is_none() {
-            return next(messages).await;
-        }
-        let serialized = serde_json::to_value(&messages)
-            .map_err(|e| self.fail(point, format!("failed to serialize messages: {e}")))?;
-        let reply = self
-            .call(
-                point,
-                json!({ "messages": serialized }),
-                self.vm.child_cancel(),
-            )
-            .await?;
-        match reply {
-            LuaReply::Nil | LuaReply::Bool(false) => next(messages).await,
-            LuaReply::Table(JsonValue::Object(map)) => {
-                if let Some(JsonValue::String(result)) = map.get("result") {
-                    return Ok(result.clone());
-                }
-                if let Some(value) = map.get("messages") {
-                    let parsed = parse_messages_json(value.clone())
-                        .map_err(|e| self.fail_kind(point, ErrorKind::InvalidRequest, e))?;
-                    return next(parsed).await;
-                }
-                Err(self.fail_kind(
-                    point,
-                    ErrorKind::InvalidRequest,
-                    "compaction middleware must return `messages` or `result`",
-                ))
-            }
-            other => Err(self.fail_kind(
-                point,
-                ErrorKind::InvalidRequest,
-                format!("expected object table or nil, got {}", other.type_name()),
-            )),
-        }
-    }
-
-    async fn system_prompt(
-        &self,
-        prompt: SystemPrompt,
-        next: SystemPromptNext,
-    ) -> Result<SystemPrompt, LoomError> {
-        let point = IsolatedMiddlewarePoint::SystemPrompt;
-        if self.key(point).is_none() {
-            return next(prompt).await;
-        }
-        let sections = serde_json::to_value(&prompt.sections)
-            .map_err(|e| self.fail(point, format!("failed to serialize sections: {e}")))?;
-        let reply = self
-            .call(
-                point,
-                json!({ "sections": sections, "prompt": prompt.render() }),
-                self.vm.child_cancel(),
-            )
-            .await?;
-        match reply {
-            LuaReply::Nil | LuaReply::Bool(false) => next(prompt).await,
-            LuaReply::Table(JsonValue::Object(map)) => {
-                let value = map.get("sections").cloned().ok_or_else(|| {
-                    self.fail_kind(point, ErrorKind::InvalidRequest, "missing `sections`")
-                })?;
-                let parsed = parse_sections_json(value)
-                    .map_err(|e| self.fail_kind(point, ErrorKind::InvalidRequest, e))?;
-                next(SystemPrompt { sections: parsed }).await
-            }
-            other => Err(self.fail_kind(
-                point,
-                ErrorKind::InvalidRequest,
-                format!("expected object table or nil, got {}", other.type_name()),
-            )),
         }
     }
 }

@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use loom_core::{ErrorKind, ErrorPhase, HookRegistration, LoomError, MiddlewarePoint};
+use loom_core::{ErrorKind, ErrorPhase, HookMatcher, HookRegistration, LoomError, MiddlewarePoint};
 use loom_ext::abi::{
-    ABI_API_VERSION, ALL_MIDDLEWARE_POINTS, AbiExecutionScope, AbiExecutionView, COMMAND_REGISTER,
-    COMPACTION_REGISTER, CallLease, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER,
-    MCP_REGISTER, MIDDLEWARE_REGISTER, PROMPT_MODIFY, PROVIDER_REGISTER, PromptSectionContribution,
+    ABI_API_VERSION, AbiExecutionScope, AbiExecutionView, COMMAND_REGISTER, COMPACTION_REGISTER,
+    CallLease, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER, MCP_REGISTER,
+    MIDDLEWARE_REGISTER, PROMPT_MODIFY, PROVIDER_REGISTER, PromptSectionContribution,
     RichCommandSpec, SUBAGENT_REGISTER, ServiceError, TOOL_REGISTER, ToolGroupContribution,
     required_middleware_capability,
 };
@@ -48,11 +48,13 @@ pub const SUPPORTED_RPC_HOOKS: &[&str] = &[
 ];
 
 /// Middleware around-points supported over the bidirectional RPC bridge.
-pub const SUPPORTED_RPC_MIDDLEWARE_POINTS: &[&str] =
-    &["model_call", "tool_call", "compaction", "system_prompt"];
+///
+/// `compaction` and `system_prompt` middleware are strictly in-process Rust
+/// host-only.
+pub const SUPPORTED_RPC_MIDDLEWARE_POINTS: &[&str] = &["model_call", "tool_call"];
 
 /// Hook declaration accepted either as a bare point name or an object carrying
-/// per-handler registration metadata (`stage`, `once`, `timeout_ms`, `handler_id`).
+/// per-handler registration metadata (`stage`, `once`, `timeout_ms`, `handler_id`, `matcher`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RpcHookDescriptor {
@@ -68,6 +70,8 @@ pub enum RpcHookDescriptor {
         once: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matcher: Option<HookMatcher>,
     },
 }
 
@@ -119,6 +123,7 @@ impl RpcHookDescriptor {
             stage,
             once,
             timeout_ms,
+            matcher,
             ..
         } = self
         {
@@ -130,6 +135,9 @@ impl RpcHookDescriptor {
             }
             if let Some(ms) = timeout_ms {
                 reg.timeout = Some(Duration::from_millis(*ms));
+            }
+            if let Some(matcher) = matcher {
+                reg = reg.with_matcher(matcher.clone());
             }
         }
         reg
@@ -247,19 +255,19 @@ impl MiddlewareDescriptor {
         }
     }
 
-    /// Resolves declared middleware points, defaulting to all four points when
-    /// none were listed (fail-closed for capability checks and wrapping).
+    /// Resolves declared middleware points, defaulting to the wire-supported
+    /// around-points (`model_call`, `tool_call`).
     pub fn resolved_points(&self) -> BTreeSet<MiddlewarePoint> {
         if self.points().is_empty() {
-            return ALL_MIDDLEWARE_POINTS.iter().copied().collect();
+            return [MiddlewarePoint::ModelCall, MiddlewarePoint::ToolCall]
+                .into_iter()
+                .collect();
         }
         self.points()
             .iter()
             .filter_map(|p| match p.as_str() {
                 "model_call" => Some(MiddlewarePoint::ModelCall),
                 "tool_call" => Some(MiddlewarePoint::ToolCall),
-                "compaction" => Some(MiddlewarePoint::Compaction),
-                "system_prompt" => Some(MiddlewarePoint::SystemPrompt),
                 _ => None,
             })
             .collect()
@@ -272,7 +280,7 @@ impl MiddlewareDescriptor {
         for point in self.points() {
             if !SUPPORTED_RPC_MIDDLEWARE_POINTS.contains(&point.as_str()) {
                 return Err(format!(
-                    "unsupported RPC middleware point `{point}` (supported: model_call, tool_call, compaction, system_prompt)"
+                    "unsupported RPC middleware point `{point}` (supported: model_call, tool_call; compaction and system_prompt are host-only)"
                 ));
             }
         }
@@ -414,6 +422,7 @@ impl RpcCustomPointDescriptor {
                 scope: None,
                 point: None,
                 target: loom_core::HookDispatchTarget::Any,
+                matcher: None,
             },
         }
     }
@@ -780,48 +789,6 @@ pub struct MiddlewareToolCallParams {
     pub tool_name: String,
     #[serde(default)]
     pub arguments: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_lease: Option<CallLease>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution: Option<AbiExecutionView>,
-    pub scope: AbiExecutionScope,
-}
-
-/// Plugin response for `middleware/model_call`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MiddlewareModelCallResponse {
-    pub action: String,
-    pub request: Option<Value>,
-    pub message: Option<Value>,
-    pub reason: Option<String>,
-    pub wrap_response: bool,
-}
-
-/// Host -> plugin `middleware/compaction` request payload.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MiddlewareCompactionParams {
-    pub call_id: String,
-    pub middleware_id: String,
-    pub messages: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_lease: Option<CallLease>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution: Option<AbiExecutionView>,
-    pub scope: AbiExecutionScope,
-}
-
-/// Host -> plugin `middleware/system_prompt` request payload.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MiddlewareSystemPromptParams {
-    pub call_id: String,
-    pub middleware_id: String,
-    pub sections: Value,
-    pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

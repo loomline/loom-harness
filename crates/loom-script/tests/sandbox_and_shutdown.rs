@@ -5,14 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use loom_core::{
-    CancellationToken, ContentBlock, Message, PromptSection, SystemPrompt, ToolContext,
-};
+use loom_core::{CancellationToken, ContentBlock, Message, ToolContext};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiManifest, CONTEXT_READ, EVENT_SUBSCRIBE,
-    ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, LifecycleEvent,
-    MIDDLEWARE_REGISTER, RuntimeAdapter, SERVICE_INPUT_ADMISSION, SERVICE_UI, ServiceCall,
-    ServiceError, TOOL_REGISTER, TURN_REQUEST, UI_REQUEST,
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, EVENT_SUBSCRIBE, ExtensionLoadSpec,
+    ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, LifecycleEvent, MIDDLEWARE_REGISTER,
+    RuntimeAdapter, SERVICE_INPUT_ADMISSION, SERVICE_UI, ServiceCall, ServiceError, TOOL_REGISTER,
+    TURN_REQUEST, UI_REQUEST,
 };
 use loom_script::isolated::LuaRuntimeAdapter;
 use serde_json::{Value, json};
@@ -363,8 +361,8 @@ end)
 }
 
 #[tokio::test]
-async fn compaction_and_system_prompt_middleware_unblock_on_vm_shutdown() {
-    for point in ["compaction", "system_prompt"] {
+async fn model_and_tool_middleware_unblock_on_vm_shutdown() {
+    for point in ["model_call", "tool_call"] {
         let dir = TempDir::new().unwrap();
         let script = format!(
             r#"
@@ -377,11 +375,16 @@ loom.register_middleware({{
 }})
 "#
         );
+        let req_cap = if point == "model_call" {
+            loom_ext::abi::MODEL_REQUEST
+        } else {
+            loom_ext::abi::TOOL_INTERCEPT
+        };
         let spec = lua_spec(
             &dir,
             &format!("mw-{point}"),
             &script,
-            &[MIDDLEWARE_REGISTER, CONTEXT_READ, UI_REQUEST],
+            &[MIDDLEWARE_REGISTER, req_cap, UI_REQUEST],
         );
         let wait_started = Arc::new(tokio::sync::Notify::new());
         let router = Arc::new(HangingUiRouter {
@@ -395,7 +398,7 @@ loom.register_middleware({{
                 .load_generation(
                     1,
                     &[spec],
-                    &caps(&[MIDDLEWARE_REGISTER, CONTEXT_READ, UI_REQUEST]),
+                    &caps(&[MIDDLEWARE_REGISTER, req_cap, UI_REQUEST]),
                     router,
                 )
                 .await
@@ -409,22 +412,64 @@ loom.register_middleware({{
             .middleware
             .clone();
         let task = tokio::spawn(async move {
-            if point == "compaction" {
-                mw.compaction(
-                    vec![Message::user("hi")],
-                    Box::new(|_| Box::pin(async { Ok("ok".to_string()) })),
-                )
-                .await
-                .map(|_| ())
+            use futures::StreamExt;
+            let exec = loom_core::ExecutionRef::new("s1", "a", "i");
+            let ctrl = loom_core::ExecutionControl::default();
+            if point == "model_call" {
+                let ctx = loom_core::MiddlewareContext::new(
+                    &exec,
+                    &ctrl,
+                    None,
+                    loom_core::MiddlewarePoint::ModelCall,
+                    1,
+                );
+                let mut stream = mw
+                    .model_call(
+                        &ctx,
+                        loom_core::ModelRequest {
+                            model: "m".into(),
+                            messages: vec![Message::user("hi")],
+                            ..Default::default()
+                        },
+                        loom_core::Next::new(
+                            loom_core::MiddlewarePoint::ModelCall,
+                            "mw",
+                            1,
+                            |_| panic!("next must not run"),
+                        ),
+                    )
+                    .await;
+                match stream.next().await {
+                    Some(loom_core::ModelEvent::Error(e)) => Err(e),
+                    _ => Ok(()),
+                }
             } else {
-                mw.system_prompt(
-                    SystemPrompt {
-                        sections: vec![PromptSection::new("sys", "sys", "sys")],
-                    },
-                    Box::new(|p| Box::pin(async move { Ok(p) })),
-                )
-                .await
-                .map(|_| ())
+                let ctx = loom_core::MiddlewareContext::new(
+                    &exec,
+                    &ctrl,
+                    None,
+                    loom_core::MiddlewarePoint::ToolCall,
+                    1,
+                );
+                let res = mw
+                    .tool_call(
+                        &ctx,
+                        loom_core::ToolCallContext::new(
+                            "c1",
+                            "t1",
+                            json!({}),
+                            CancellationToken::new(),
+                        ),
+                        loom_core::Next::new(loom_core::MiddlewarePoint::ToolCall, "mw", 1, |_| {
+                            panic!("next must not run")
+                        }),
+                    )
+                    .await;
+                if let Some(e) = res.error {
+                    Err(e)
+                } else {
+                    Ok(())
+                }
             }
         });
 
@@ -436,7 +481,7 @@ loom.register_middleware({{
             generation.shutdown(Duration::from_millis(500)),
         )
         .await
-        .expect("shutdown must cancel compaction/system_prompt middleware promptly")
+        .expect("shutdown must cancel model_call/tool_call middleware promptly")
         .unwrap();
         let outcome = tokio::time::timeout(Duration::from_secs(3), task)
             .await

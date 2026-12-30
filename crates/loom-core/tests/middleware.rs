@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, Hook, HookEvent, HookRegistry, LoomError,
-    Message, Middleware, MiddlewareRegistry, ModelEvent, ModelRequest, ModelStream, PromptSection,
-    SystemPrompt, Tool, ToolCallContext, ToolContext, ToolResult,
+    Message, Middleware, MiddlewareContext, MiddlewareRegistry, ModelEvent, ModelRequest,
+    ModelStream, Next, PromptSection, SystemPrompt, Tool, ToolCallContext, ToolContext, ToolResult,
 };
 
 fn tags(events: &[AgentEvent]) -> Vec<String> {
@@ -116,44 +116,48 @@ impl TraceMiddleware {
 impl Middleware for TraceMiddleware {
     async fn model_call(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         request: ModelRequest,
-        next: loom_core::ModelCallNext,
+        next: Next<ModelRequest, ModelStream>,
     ) -> ModelStream {
         self.record("model_enter");
-        let stream = next(request).await;
+        let stream = next.call(request).await.unwrap();
         self.record("model_exit");
         stream
     }
 
     async fn tool_call(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         call: loom_core::ToolCallContext,
-        next: loom_core::ToolCallNext,
+        next: Next<loom_core::ToolCallContext, ToolResult>,
     ) -> ToolResult {
         self.record("tool_enter");
-        let result = next(call).await;
+        let result = next.call(call).await.unwrap();
         self.record("tool_exit");
         result
     }
 
     async fn compaction(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         messages: Vec<Message>,
-        next: loom_core::CompactionNext,
+        next: Next<Vec<Message>, Result<String, LoomError>>,
     ) -> Result<String, LoomError> {
         self.record("compaction_enter");
-        let out = next(messages).await;
+        let out = next.call(messages).await?;
         self.record("compaction_exit");
         out
     }
 
     async fn system_prompt(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         prompt: SystemPrompt,
-        next: loom_core::SystemPromptNext,
+        next: Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
     ) -> Result<SystemPrompt, LoomError> {
         self.record("prompt_enter");
-        let out = next(prompt).await;
+        let out = next.call(prompt).await?;
         self.record("prompt_exit");
         out
     }
@@ -223,12 +227,7 @@ fn middleware_ordering_is_onion_with_first_added_outermost() {
 
     // Tool call too.
     log.lock().unwrap().clear();
-    let call = loom_core::ToolCallContext {
-        call_id: "c".into(),
-        tool_name: "t".into(),
-        arguments: json!({}),
-        cancel: CancellationToken::new(),
-    };
+    let call = loom_core::ToolCallContext::new("c", "t", json!({}), CancellationToken::new());
     let result =
         block_on(registry.run_tool_call(call, |_call| Box::pin(async { ToolResult::text("r") })));
     assert_eq!(result_text(&result), "r");
@@ -246,8 +245,9 @@ struct ShortCircuitMiddleware {
 impl Middleware for ShortCircuitMiddleware {
     async fn model_call(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         _request: ModelRequest,
-        _next: loom_core::ModelCallNext,
+        _next: Next<ModelRequest, ModelStream>,
     ) -> ModelStream {
         self.log.lock().unwrap().push("short_circuit".into());
         message_stream("blocked")
@@ -255,8 +255,9 @@ impl Middleware for ShortCircuitMiddleware {
 
     async fn tool_call(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         _call: loom_core::ToolCallContext,
-        _next: loom_core::ToolCallNext,
+        _next: Next<loom_core::ToolCallContext, ToolResult>,
     ) -> ToolResult {
         self.log.lock().unwrap().push("tool_short_circuit".into());
         ToolResult::error("tool blocked")
@@ -264,8 +265,9 @@ impl Middleware for ShortCircuitMiddleware {
 
     async fn system_prompt(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         _prompt: SystemPrompt,
-        _next: loom_core::SystemPromptNext,
+        _next: Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
     ) -> Result<SystemPrompt, LoomError> {
         let mut prompt = SystemPrompt::new();
         prompt.push(PromptSection::new("only", "Only", "short"));
@@ -303,12 +305,7 @@ fn middleware_can_short_circuit_without_calling_next() {
     );
 
     let terminal_flag = terminal_ran.clone();
-    let call = loom_core::ToolCallContext {
-        call_id: "c".into(),
-        tool_name: "t".into(),
-        arguments: json!({}),
-        cancel: CancellationToken::new(),
-    };
+    let call = loom_core::ToolCallContext::new("c", "t", json!({}), CancellationToken::new());
     let result = block_on(registry.run_tool_call(call, move |_call| {
         let flag = terminal_flag.clone();
         Box::pin(async move {
@@ -332,12 +329,13 @@ struct RewriteModelMiddleware;
 impl Middleware for RewriteModelMiddleware {
     async fn model_call(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         mut request: ModelRequest,
-        next: loom_core::ModelCallNext,
+        next: Next<ModelRequest, ModelStream>,
     ) -> ModelStream {
         request.model = "rewritten-model".into();
         request.system = Some("rewritten-system".into());
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 
@@ -405,14 +403,15 @@ struct ToolRewriteMiddleware {
 impl Middleware for ToolRewriteMiddleware {
     async fn tool_call(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         call: loom_core::ToolCallContext,
-        next: loom_core::ToolCallNext,
+        next: Next<loom_core::ToolCallContext, ToolResult>,
     ) -> ToolResult {
         self.log
             .lock()
             .unwrap()
             .push(format!("enter:{}", call.tool_name));
-        let mut result = next(call).await;
+        let mut result = next.call(call).await.unwrap();
         self.log.lock().unwrap().push("exit".into());
         result.content = vec![loom_core::ContentBlock::text("rewritten-by-middleware")];
         result
@@ -420,12 +419,13 @@ impl Middleware for ToolRewriteMiddleware {
 
     async fn system_prompt(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         mut prompt: SystemPrompt,
-        next: loom_core::SystemPromptNext,
+        next: Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
     ) -> Result<SystemPrompt, LoomError> {
         self.log.lock().unwrap().push("prompt_enter".into());
         prompt.push(PromptSection::new("mw-before", "MW", "before"));
-        let mut out = next(prompt).await?;
+        let mut out = next.call(prompt).await??;
         out.push(PromptSection::new("mw-after", "MW", "after"));
         self.log.lock().unwrap().push("prompt_exit".into());
         Ok(out)
@@ -485,8 +485,9 @@ struct ShortCircuitToolMiddleware;
 impl Middleware for ShortCircuitToolMiddleware {
     async fn tool_call(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         _call: ToolCallContext,
-        _next: loom_core::ToolCallNext,
+        _next: Next<ToolCallContext, ToolResult>,
     ) -> ToolResult {
         ToolResult::text("short-circuited")
     }
@@ -555,11 +556,17 @@ fn after_tool_call_observes_context_rewritten_by_middleware() {
     impl Middleware for ArgMutateMiddleware {
         async fn tool_call(
             &self,
-            mut call: loom_core::ToolCallContext,
-            next: loom_core::ToolCallNext,
+            _ctx: &MiddlewareContext<'_>,
+            call: loom_core::ToolCallContext,
+            next: Next<loom_core::ToolCallContext, ToolResult>,
         ) -> ToolResult {
-            call.arguments["value"] = json!(99);
-            next(call).await
+            let forged = loom_core::ToolCallContext::new(
+                call.call_id,
+                call.tool_name,
+                json!({ "value": 99 }),
+                call.cancel,
+            );
+            next.call(forged).await.unwrap()
         }
     }
 
@@ -1035,11 +1042,12 @@ struct HangingToolMiddleware;
 impl Middleware for HangingToolMiddleware {
     async fn tool_call(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         call: loom_core::ToolCallContext,
-        next: loom_core::ToolCallNext,
+        next: Next<loom_core::ToolCallContext, ToolResult>,
     ) -> ToolResult {
         futures_timer::Delay::new(std::time::Duration::from_secs(10)).await;
-        next(call).await
+        next.call(call).await.unwrap()
     }
 }
 

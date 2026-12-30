@@ -7,8 +7,9 @@ use futures::StreamExt;
 use futures::executor::block_on;
 
 use loom_core::{
-    CancellationToken, ErrorKind, LoomError, Message, Middleware, ModelCallNext, ModelEvent,
-    ModelRequest, RetryConfig, RetryMiddleware, RetryOutcome, retry_with_backoff,
+    CancellationToken, ErrorKind, ExecutionControl, ExecutionRef, LoomError, Message, Middleware,
+    MiddlewareContext, MiddlewarePoint, ModelEvent, ModelRequest, ModelStream, Next, RetryConfig,
+    RetryMiddleware, RetryOutcome, retry_with_backoff,
 };
 
 fn request() -> ModelRequest {
@@ -23,15 +24,22 @@ fn request() -> ModelRequest {
     }
 }
 
-fn make_next(responses: Vec<Vec<ModelEvent>>) -> (ModelCallNext, Arc<AtomicUsize>) {
+fn make_next(
+    responses: Vec<Vec<ModelEvent>>,
+) -> (Next<ModelRequest, ModelStream>, Arc<AtomicUsize>) {
     let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_clone = calls.clone();
-    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
-        calls_clone.fetch_add(1, Ordering::SeqCst);
-        let events = queue.lock().unwrap().pop_front().unwrap_or_default();
-        Box::pin(async move { futures::stream::iter(events).boxed() })
-    });
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "retry",
+        16,
+        move |_req: ModelRequest| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            let events = queue.lock().unwrap().pop_front().unwrap_or_default();
+            Box::pin(async move { futures::stream::iter(events).boxed() })
+        },
+    );
     (next, calls)
 }
 
@@ -47,10 +55,14 @@ fn fast_config(max_retries: u32) -> RetryConfig {
 fn run_middleware(
     middleware: &RetryMiddleware,
     request: ModelRequest,
-    next: ModelCallNext,
+    next: Next<ModelRequest, ModelStream>,
 ) -> Vec<ModelEvent> {
+    let attempt = request.attempt.clone();
+    let exec = ExecutionRef::new("t", "a", "i");
+    let ctrl = ExecutionControl::new(attempt.cancel.clone());
+    let ctx = MiddlewareContext::new(&exec, &ctrl, Some(&attempt), MiddlewarePoint::ModelCall, 16);
     block_on(async {
-        let stream = middleware.model_call(request, next).await;
+        let stream = middleware.model_call(&ctx, request, next).await;
         stream.collect().await
     })
 }
@@ -139,20 +151,25 @@ fn cancel_racing_leading_retryable_error_attaches_redacted_interrupted_error() {
     let middleware = RetryMiddleware::new(fast_config(2));
     let cancel = CancellationToken::new();
     let cancel_for_next = cancel.clone();
-    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
-        let cancel_for_stream = cancel_for_next.clone();
-        Box::pin(async move {
-            cancel_for_stream.cancel();
-            let err = LoomError::new(
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "retry",
+        16,
+        move |_req: ModelRequest| {
+            let cancel_for_stream = cancel_for_next.clone();
+            Box::pin(async move {
+                cancel_for_stream.cancel();
+                let err = LoomError::new(
                 ErrorKind::RateLimit,
                 "upstream failed with https://alice:s3cr3t@example.com/api key=AKIAIOSFODNN7EXAMPLE",
             )
             .with_provider_code("rate_limit_exceeded")
             .with_request_id("req_abc123")
             .with_retryable(true);
-            futures::stream::iter(vec![ModelEvent::Error(err)]).boxed()
-        })
-    });
+                futures::stream::iter(vec![ModelEvent::Error(err)]).boxed()
+            })
+        },
+    );
     let mut req = request();
     req.attempt = loom_core::ModelAttemptContext::from_cancel(cancel);
 

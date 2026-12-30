@@ -97,13 +97,13 @@ pub fn order_middlewares(
 }
 
 /// Filter disabled names and order layers for a specific [`MiddlewarePoint`]
-/// using the authoritative C1 slot order. Slots excluded from `point` (for
-/// example `OutputBudget` on `model_call`) are omitted.
-pub fn order_middlewares_for_point(
+/// using the authoritative C1 slot order, preserving each layer's numeric slot
+/// rank for [`loom_core::MiddlewareRegistry`] ordering.
+pub fn order_middlewares_for_point_with_rank(
     layers: Vec<MiddlewareLayer>,
     point: MiddlewarePoint,
     is_disabled: &dyn Fn(&str) -> bool,
-) -> Vec<Arc<dyn Middleware>> {
+) -> Vec<(u8, MiddlewareLayer)> {
     let mut ordered: Vec<(u8, MiddlewareLayer)> = layers
         .into_iter()
         .filter(|layer| !is_disabled(&layer.name))
@@ -111,6 +111,17 @@ pub fn order_middlewares_for_point(
         .collect();
     ordered.sort_by_key(|(rank, _)| *rank);
     ordered
+}
+
+/// Filter disabled names and order layers for a specific [`MiddlewarePoint`]
+/// using the authoritative C1 slot order. Slots excluded from `point` (for
+/// example `OutputBudget` on `model_call`) are omitted.
+pub fn order_middlewares_for_point(
+    layers: Vec<MiddlewareLayer>,
+    point: MiddlewarePoint,
+    is_disabled: &dyn Fn(&str) -> bool,
+) -> Vec<Arc<dyn Middleware>> {
+    order_middlewares_for_point_with_rank(layers, point, is_disabled)
         .into_iter()
         .map(|(_, layer)| layer.middleware)
         .collect()

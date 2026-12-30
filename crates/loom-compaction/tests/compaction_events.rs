@@ -15,8 +15,9 @@ use loom_compaction::{
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionOutcome, CompactionTrigger,
-    ContentBlock, LoomError, MediaKind, MediaSource, Message, Middleware, ModelCallNext,
-    ModelEvent, ModelRequest, RetryOutcome, Role, Tool, ToolContext, ToolResult,
+    ContentBlock, ExecutionControl, ExecutionRef, LoomError, MediaKind, MediaSource, Message,
+    Middleware, MiddlewareContext, MiddlewarePoint, ModelEvent, ModelRequest, ModelStream, Next,
+    RetryOutcome, Role, Tool, ToolContext, ToolResult,
 };
 
 struct EchoTool;
@@ -73,22 +74,31 @@ fn request(messages: Vec<Message>) -> ModelRequest {
 fn make_next(
     responses: Vec<Vec<ModelEvent>>,
     seen: Arc<Mutex<Vec<ModelRequest>>>,
-) -> ModelCallNext {
+) -> Next<ModelRequest, ModelStream> {
     let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
-    Arc::new(move |req: ModelRequest| {
-        seen.lock().unwrap().push(req);
-        let events = queue.lock().unwrap().pop_front().unwrap_or_default();
-        Box::pin(async move { futures::stream::iter(events).boxed() })
-    })
+    Next::new(
+        MiddlewarePoint::ModelCall,
+        "compaction",
+        16,
+        move |req: ModelRequest| {
+            seen.lock().unwrap().push(req);
+            let events = queue.lock().unwrap().pop_front().unwrap_or_default();
+            Box::pin(async move { futures::stream::iter(events).boxed() })
+        },
+    )
 }
 
 fn run_middleware(
     middleware: &CompactionMiddleware,
     request: ModelRequest,
-    next: ModelCallNext,
+    next: Next<ModelRequest, ModelStream>,
 ) -> Vec<ModelEvent> {
+    let attempt = request.attempt.clone();
+    let exec = ExecutionRef::new("t", "a", "i");
+    let ctrl = ExecutionControl::new(attempt.cancel.clone());
+    let ctx = MiddlewareContext::new(&exec, &ctrl, Some(&attempt), MiddlewarePoint::ModelCall, 16);
     block_on(async {
-        let stream = middleware.model_call(request, next).await;
+        let stream = middleware.model_call(&ctx, request, next).await;
         stream.collect().await
     })
 }

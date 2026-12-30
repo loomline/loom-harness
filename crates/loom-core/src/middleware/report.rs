@@ -18,6 +18,10 @@ pub const DEFAULT_SYSTEM_PROMPT_MAX_NEXT_CALLS: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MiddlewareRegistration {
     pub name: String,
+    pub point: Option<MiddlewarePoint>,
+    pub slot_order: i32,
+    pub stage: i32,
+    pub scope: Option<String>,
     pub max_next_calls: Option<u32>,
     pub stream_mode: StreamMode,
 }
@@ -26,9 +30,33 @@ impl MiddlewareRegistration {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            point: None,
+            slot_order: 0,
+            stage: 0,
+            scope: None,
             max_next_calls: None,
             stream_mode: StreamMode::Passthrough,
         }
+    }
+
+    pub fn with_point(mut self, point: MiddlewarePoint) -> Self {
+        self.point = Some(point);
+        self
+    }
+
+    pub fn with_slot_order(mut self, slot_order: i32) -> Self {
+        self.slot_order = slot_order;
+        self
+    }
+
+    pub fn with_stage(mut self, stage: i32) -> Self {
+        self.stage = stage;
+        self
+    }
+
+    pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
     }
 
     pub fn with_max_next_calls(mut self, limit: u32) -> Self {

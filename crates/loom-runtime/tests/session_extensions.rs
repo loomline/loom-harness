@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentEndReason, ContentBlock, Hook, LoomError, Middleware, ModelCallNext, ModelEvent,
-    ModelProvider, ModelRequest, ModelStream, PermissionMode, PromptSection, ToolOrigin,
+    AgentEndReason, ContentBlock, Hook, LoomError, Middleware, MiddlewareContext, ModelEvent,
+    ModelProvider, ModelRequest, ModelStream, Next, PermissionMode, PromptSection, ToolOrigin,
 };
 use loom_ext::abi::{SERVICE_SESSION_CONTROL, SessionStartReason};
 use loom_ext_host::StaticRustAdapter;
@@ -45,9 +45,14 @@ struct CountingMiddleware {
 
 #[async_trait]
 impl Middleware for CountingMiddleware {
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 

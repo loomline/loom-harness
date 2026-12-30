@@ -180,8 +180,6 @@ impl IsolatedLifecycleKind {
 pub(crate) enum IsolatedMiddlewarePoint {
     ModelCall,
     ToolCall,
-    Compaction,
-    SystemPrompt,
 }
 
 impl IsolatedMiddlewarePoint {
@@ -189,8 +187,6 @@ impl IsolatedMiddlewarePoint {
         match self {
             Self::ModelCall => "model_call",
             Self::ToolCall => "tool_call",
-            Self::Compaction => "compaction",
-            Self::SystemPrompt => "system_prompt",
         }
     }
 
@@ -198,8 +194,6 @@ impl IsolatedMiddlewarePoint {
         match self {
             Self::ModelCall => MiddlewarePoint::ModelCall,
             Self::ToolCall => MiddlewarePoint::ToolCall,
-            Self::Compaction => MiddlewarePoint::Compaction,
-            Self::SystemPrompt => MiddlewarePoint::SystemPrompt,
         }
     }
 }
@@ -998,11 +992,16 @@ fn install_middleware_registration(
             let spec = expect_table(arg, "loom.register_middleware")?;
             let explicit_name = optional_string(&spec, "name", "loom.register_middleware")?;
             let mut callbacks = Vec::new();
+            for host_only in ["compaction", "system_prompt"] {
+                if !matches!(field(&spec, host_only), Value::Nil) {
+                    return Err(reg_err(format!(
+                        "loom.register_middleware: `{host_only}` middleware is host-only (in-process Rust); Lua extensions support only `model_call` and `tool_call`"
+                    )));
+                }
+            }
             for point in [
                 IsolatedMiddlewarePoint::ModelCall,
                 IsolatedMiddlewarePoint::ToolCall,
-                IsolatedMiddlewarePoint::Compaction,
-                IsolatedMiddlewarePoint::SystemPrompt,
             ] {
                 match field(&spec, point.as_str()) {
                     Value::Nil => {}

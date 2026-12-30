@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    Hook, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelProvider, ModelRequest,
-    ModelStream, PromptSection, Tool, ToolAnnotations, ToolContext, ToolResult,
+    Hook, LoomError, Message, Middleware, MiddlewareContext, ModelEvent, ModelProvider,
+    ModelRequest, ModelStream, Next, PromptSection, Tool, ToolAnnotations, ToolContext, ToolResult,
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, HostCapabilities, STANDARD_CAPABILITIES,
@@ -208,9 +208,14 @@ pub struct CountingMiddleware {
 
 #[async_trait]
 impl Middleware for CountingMiddleware {
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 

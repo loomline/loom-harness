@@ -472,7 +472,71 @@ pub(crate) fn parse_hook_options(
             )));
         }
     }
+    if let Some(matcher) = parse_hook_matcher(&table, &context)? {
+        registration = registration.with_matcher(matcher);
+    }
     Ok(registration)
+}
+
+fn parse_hook_matcher(table: &Table, context: &str) -> LuaResult<Option<loom_core::HookMatcher>> {
+    let raw = field(table, "matcher");
+    let matcher_table = match raw {
+        Value::Nil => return Ok(None),
+        Value::Table(t) => t,
+        other => {
+            return Err(reg_err(format!(
+                "{context}: `matcher` must be a table, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    let matcher_ctx = format!("{context}.matcher");
+    for pair in matcher_table.clone().pairs::<Value, Value>() {
+        let (k, _) = pair?;
+        let key = match k {
+            Value::String(s) => s.to_string_lossy(),
+            other => {
+                return Err(reg_err(format!(
+                    "{matcher_ctx}: keys must be strings, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        if !matches!(
+            key.as_str(),
+            "tool_name" | "namespace" | "read_only" | "destructive"
+        ) {
+            return Err(reg_err(format!(
+                "{matcher_ctx}: unknown matcher key `{key}` (expected tool_name, namespace, read_only, or destructive)"
+            )));
+        }
+    }
+    let mut matcher = loom_core::HookMatcher::new();
+    if let Some(tool_name) = optional_string(&matcher_table, "tool_name", &matcher_ctx)? {
+        matcher = matcher.with_tool_name(tool_name);
+    }
+    if let Some(namespace) = optional_string(&matcher_table, "namespace", &matcher_ctx)? {
+        matcher = matcher.with_namespace(namespace);
+    }
+    for (key, is_read_only) in [("read_only", true), ("destructive", false)] {
+        match field(&matcher_table, key) {
+            Value::Nil => {}
+            Value::Boolean(b) => {
+                matcher = if is_read_only {
+                    matcher.with_read_only(b)
+                } else {
+                    matcher.with_destructive(b)
+                };
+            }
+            other => {
+                return Err(reg_err(format!(
+                    "{matcher_ctx}: `{key}` must be a boolean, got {}",
+                    other.type_name()
+                )));
+            }
+        }
+    }
+    Ok((!matcher.is_empty()).then_some(matcher))
 }
 
 fn install_rpc_method_registration(

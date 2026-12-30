@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use loom_core::{
-    CompactionNext, ContextItem, Hook, HookPoint, LoomError, Message, Middleware, MiddlewarePoint,
-    ModelCallNext, ModelEvent, ModelRequest, ModelStream, RequestContext, SystemPrompt,
-    SystemPromptNext, ToolCallContext, ToolCallNext, ToolResult, TurnEndAction,
+    ContextItem, ExecutionControl, ExecutionRef, Hook, HookPoint, LoomError, Message, Middleware,
+    MiddlewareContext, MiddlewarePoint, ModelEvent, ModelRequest, ModelStream, Next,
+    RequestContext, SystemPrompt, ToolCallContext, ToolResult, TurnEndAction,
 };
 use loom_ext::abi::{
     AbiManifest, CONTEXT_READ, ExtensionContribution, ExtensionOrigin, HOOK_REGISTER,
@@ -67,32 +67,44 @@ impl Middleware for CountingMiddleware {
         "counting-mw"
     }
 
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         self.model_calls.fetch_add(1, Ordering::SeqCst);
-        next(request).await
+        next.call(request).await.unwrap()
     }
 
-    async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
+    async fn tool_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        call: ToolCallContext,
+        next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
         self.tool_calls.fetch_add(1, Ordering::SeqCst);
-        next(call).await
+        next.call(call).await.unwrap()
     }
 
     async fn compaction(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         messages: Vec<Message>,
-        next: CompactionNext,
+        next: Next<Vec<Message>, Result<String, LoomError>>,
     ) -> Result<String, LoomError> {
         self.compaction_calls.fetch_add(1, Ordering::SeqCst);
-        next(messages).await
+        next.call(messages).await?
     }
 
     async fn system_prompt(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         prompt: SystemPrompt,
-        next: SystemPromptNext,
+        next: Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
     ) -> Result<SystemPrompt, LoomError> {
         self.system_prompt_calls.fetch_add(1, Ordering::SeqCst);
-        next(prompt).await
+        next.call(prompt).await?
     }
 }
 
@@ -270,10 +282,17 @@ async fn filtered_point_middleware_blocks_undeclared_points() {
         messages: vec![Message::user("hi")],
         ..Default::default()
     };
+    let exec = ExecutionRef::new("t", "a", "i");
+    let ctrl = ExecutionControl::default();
+    let model_ctx = MiddlewareContext::new(&exec, &ctrl, None, MiddlewarePoint::ModelCall, 1);
+    let tool_ctx = MiddlewareContext::new(&exec, &ctrl, None, MiddlewarePoint::ToolCall, 1);
+    let sys_ctx = MiddlewareContext::new(&exec, &ctrl, None, MiddlewarePoint::SystemPrompt, 1);
+    let cmp_ctx = MiddlewareContext::new(&exec, &ctrl, None, MiddlewarePoint::Compaction, 1);
     let _ = wrapped
         .model_call(
+            &model_ctx,
             req,
-            Arc::new(|_| {
+            Next::new(MiddlewarePoint::ModelCall, "t", 1, |_| {
                 Box::pin(async {
                     Box::pin(futures::stream::iter(Vec::<ModelEvent>::new())) as ModelStream
                 })
@@ -284,21 +303,27 @@ async fn filtered_point_middleware_blocks_undeclared_points() {
 
     let _ = wrapped
         .tool_call(
-            ToolCallContext {
-                call_id: "c1".to_string(),
-                tool_name: "t1".to_string(),
-                arguments: serde_json::json!({}),
-                cancel: loom_core::CancellationToken::new(),
-            },
-            Box::new(|_| Box::pin(async { ToolResult::text("ok") })),
+            &tool_ctx,
+            ToolCallContext::new(
+                "c1",
+                "t1",
+                serde_json::json!({}),
+                loom_core::CancellationToken::new(),
+            ),
+            Next::new(MiddlewarePoint::ToolCall, "t", 1, |_| {
+                Box::pin(async { ToolResult::text("ok") })
+            }),
         )
         .await;
     assert_eq!(inner.tool_calls.load(Ordering::SeqCst), 0);
 
     let prompt = wrapped
         .system_prompt(
+            &sys_ctx,
             SystemPrompt::default(),
-            Box::new(|p| Box::pin(async move { Ok(p) })),
+            Next::new(MiddlewarePoint::SystemPrompt, "t", 1, |p| {
+                Box::pin(async move { Ok(p) })
+            }),
         )
         .await
         .unwrap();
@@ -306,7 +331,13 @@ async fn filtered_point_middleware_blocks_undeclared_points() {
     assert_eq!(inner.system_prompt_calls.load(Ordering::SeqCst), 0);
 
     let summary = wrapped
-        .compaction(vec![], Box::new(|_| Box::pin(async { Ok("sum".into()) })))
+        .compaction(
+            &cmp_ctx,
+            vec![],
+            Next::new(MiddlewarePoint::Compaction, "t", 1, |_| {
+                Box::pin(async { Ok("sum".into()) })
+            }),
+        )
         .await
         .unwrap();
     assert_eq!(summary, "sum");

@@ -18,7 +18,7 @@ use loom_core::error::{ErrorKind, LoomError};
 use loom_core::event::{CompactionOutcome, CompactionTrigger, ModelEvent};
 use loom_core::hooks::{HookEvent, HookRegistry, Verdict};
 use loom_core::message::{ContentBlock, MediaKind, Message};
-use loom_core::middleware::{Middleware, ModelCallNext};
+use loom_core::middleware::{Middleware, MiddlewareContext, Next};
 use loom_core::provider::{ModelRequest, ModelStream};
 
 /// Flat token estimates for media blocks: providers bill images/audio/video as
@@ -317,7 +317,12 @@ impl Middleware for CompactionMiddleware {
         "compaction"
     }
 
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         let handler = self.handler.clone();
         let max_retries = self.max_overflow_retries;
         let check_before_call = self.check_before_call;
@@ -438,7 +443,13 @@ impl Middleware for CompactionMiddleware {
 
                 let overflow_attempt = request.overflow_compaction_attempt;
                 let overflow_messages = request.messages.clone();
-                let mut stream = next(request).await;
+                let mut stream = match next.call(request).await {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        yield ModelEvent::Error(error);
+                        return;
+                    }
+                };
                 // Scan past all leading non-content lifecycle/metadata notices
                 // (forwarding them cleanly) until either a terminal error or
                 // actual assistant content arrives. Once content has been

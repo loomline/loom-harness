@@ -5,8 +5,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, ExecutionMode, ModelAttemptContext,
-    ModelEvent, ModelRequest, ToolAnnotations, ToolCallContext, ToolCallPayload, ToolContext,
+    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, ExecutionControl, ExecutionMode,
+    ExecutionRef, MiddlewareContext, MiddlewarePoint, ModelAttemptContext, ModelEvent,
+    ModelRequest, Next, ToolAnnotations, ToolCallContext, ToolCallPayload, ToolContext,
     ToolExposure, ToolGate, ToolOrigin, ToolResult, ToolResultAction, ToolSpec, Verdict,
 };
 use loom_ext::abi::{
@@ -293,14 +294,23 @@ loom.register_middleware({
         tokio::time::sleep(Duration::from_millis(40)).await;
         mw_cancel_clone.cancel();
     });
+    let mw_exec = ExecutionRef::new("lua-s1", "a", "i");
+    let mw_ctrl = ExecutionControl::new(mw_cancel.clone());
+    let mw_model_ctx =
+        MiddlewareContext::new(&mw_exec, &mw_ctrl, None, MiddlewarePoint::ModelCall, 1);
+    let mw_tool_ctx =
+        MiddlewareContext::new(&mw_exec, &mw_ctrl, None, MiddlewarePoint::ToolCall, 1);
     let mut spin_stream = mw
         .model_call(
+            &mw_model_ctx,
             ModelRequest {
                 model: "spin".to_string(),
                 attempt: ModelAttemptContext::from_cancel(mw_cancel),
                 ..Default::default()
             },
-            Arc::new(|_| panic!("next must not run")),
+            Next::new(MiddlewarePoint::ModelCall, "lua", 1, |_| {
+                panic!("next must not run")
+            }),
         )
         .await;
     match spin_stream.next().await {
@@ -311,12 +321,15 @@ loom.register_middleware({
     // Shared ModelCallDecision::ShortCircuit.
     let mut sc_stream = mw
         .model_call(
+            &mw_model_ctx,
             ModelRequest {
                 model: "short".to_string(),
                 attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
                 ..Default::default()
             },
-            Arc::new(|_| panic!("next must not run")),
+            Next::new(MiddlewarePoint::ModelCall, "lua", 1, |_| {
+                panic!("next must not run")
+            }),
         )
         .await;
     match sc_stream.next().await {
@@ -331,13 +344,11 @@ loom.register_middleware({
     // ToolCallDecision::{ShortCircuit, Error} and forbidden argument rewrite.
     let sc_res = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "mw-1".to_string(),
-                tool_name: "sc".to_string(),
-                arguments: json!({}),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| panic!("next must not run")),
+            &mw_tool_ctx,
+            ToolCallContext::new("mw-1", "sc", json!({}), CancellationToken::new()),
+            Next::new(MiddlewarePoint::ToolCall, "lua", 1, |_| {
+                panic!("next must not run")
+            }),
         )
         .await;
     assert_eq!(
@@ -347,13 +358,11 @@ loom.register_middleware({
 
     let err_res = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "mw-2".to_string(),
-                tool_name: "err".to_string(),
-                arguments: json!({}),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| panic!("next must not run")),
+            &mw_tool_ctx,
+            ToolCallContext::new("mw-2", "err", json!({}), CancellationToken::new()),
+            Next::new(MiddlewarePoint::ToolCall, "lua", 1, |_| {
+                panic!("next must not run")
+            }),
         )
         .await;
     assert!(err_res.is_error);
@@ -361,13 +370,16 @@ loom.register_middleware({
 
     let rw_res = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "mw-3".to_string(),
-                tool_name: "rewrite_forbidden".to_string(),
-                arguments: json!({ "safe": true }),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| panic!("next must not run")),
+            &mw_tool_ctx,
+            ToolCallContext::new(
+                "mw-3",
+                "rewrite_forbidden",
+                json!({ "safe": true }),
+                CancellationToken::new(),
+            ),
+            Next::new(MiddlewarePoint::ToolCall, "lua", 1, |_| {
+                panic!("next must not run")
+            }),
         )
         .await;
     assert!(rw_res.is_error);

@@ -12,7 +12,8 @@ use loom_artifacts::BlobStore;
 use loom_compaction::CompactionHandler;
 use loom_core::{
     CancellationToken, CompactionTrigger, HookRegistry, LoomError, Message, Middleware,
-    ModelCallNext, ModelRequest, ModelStream, PermissionBroker, PermissionMode, Tool, ToolOrigin,
+    MiddlewareContext, ModelRequest, ModelStream, Next, PermissionBroker, PermissionMode, Tool,
+    ToolOrigin,
 };
 use loom_ext::abi::BackgroundWorkSummary;
 use loom_providers::ModelCatalog;
@@ -92,10 +93,15 @@ struct DynamicMediaMiddleware {
 
 #[async_trait]
 impl Middleware for DynamicMediaMiddleware {
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         let capabilities = self.state.media_capabilities();
         let media = MediaMiddleware::new(Arc::clone(&self.store), capabilities);
-        <MediaMiddleware as Middleware>::model_call(&media, request, next).await
+        <MediaMiddleware as Middleware>::model_call(&media, ctx, request, next).await
     }
 }
 

@@ -22,7 +22,9 @@ use crate::context::s3_budget::RuntimeRequestHook;
 use crate::context_files::load_context_files;
 #[cfg(feature = "mcp")]
 use crate::mcp::McpManager;
-use crate::middleware::{MiddlewareLayer, MiddlewareSlot, order_middlewares};
+use crate::middleware::{
+    MiddlewareLayer, MiddlewareSlot, order_middlewares, order_middlewares_for_point_with_rank,
+};
 use crate::prompt::{PromptParts, build_prompt};
 use crate::provider::ProviderBuildRequest;
 use crate::services::SessionServices;
@@ -226,7 +228,7 @@ impl RuntimeSession {
         #[cfg(feature = "extensions")] extension_grants: Option<
             &BTreeMap<String, loom_ext_host::GrantedCapabilities>,
         >,
-    ) -> Vec<Arc<dyn Middleware>> {
+    ) -> (Vec<Arc<dyn Middleware>>, loom_core::MiddlewareRegistry) {
         let mut layers = self.hook_config.middlewares.clone();
         if !self.config.is_middleware_disabled("retry") {
             let retry = RetryMiddleware::new(self.config.retry.resolved());
@@ -371,7 +373,41 @@ impl RuntimeSession {
             ));
         }
         let is_disabled = |name: &str| self.config.is_middleware_disabled(name);
-        order_middlewares(layers, &is_disabled)
+        let flat = order_middlewares(layers.clone(), &is_disabled);
+        let mut mw_registry = loom_core::MiddlewareRegistry::new();
+        mw_registry.add_registered(
+            Arc::new(SystemPromptCaptureMiddleware::new(
+                self.prompt_capture.clone(),
+            )),
+            loom_core::MiddlewareRegistration::new("system_prompt_capture")
+                .with_point(loom_core::MiddlewarePoint::SystemPrompt)
+                .with_slot_order(i32::MIN),
+        );
+        for point in [
+            loom_core::MiddlewarePoint::ModelCall,
+            loom_core::MiddlewarePoint::ToolCall,
+            loom_core::MiddlewarePoint::Compaction,
+            loom_core::MiddlewarePoint::SystemPrompt,
+        ] {
+            for (rank, layer) in
+                order_middlewares_for_point_with_rank(layers.clone(), point, &is_disabled)
+            {
+                let stream_mode = layer.middleware.stream_mode();
+                let report_name = if layer.name.starts_with("extra:") {
+                    layer.middleware.name().to_string()
+                } else {
+                    layer.name
+                };
+                mw_registry.add_registered(
+                    layer.middleware,
+                    loom_core::MiddlewareRegistration::new(report_name)
+                        .with_point(point)
+                        .with_slot_order(i32::from(rank))
+                        .with_stream_mode(stream_mode),
+                );
+            }
+        }
+        (flat, mw_registry)
     }
 
     pub fn rebuild_agent(&mut self) -> Result<(), LoomError> {
@@ -706,7 +742,7 @@ impl RuntimeSession {
         );
         let system_prompt = build_prompt(&parts);
 
-        let middlewares = self.build_middlewares(
+        let (middlewares, mut mw_registry) = self.build_middlewares(
             effective_provider,
             effective_resolved,
             &definitions,
@@ -766,13 +802,6 @@ impl RuntimeSession {
             loom_core::HookRegistration::new("runtime:request_gate")
                 .with_stage(loom_core::HookRegistration::STAGE_FINAL),
         );
-        let mut mw_registry = loom_core::MiddlewareRegistry::new();
-        mw_registry.add(Arc::new(SystemPromptCaptureMiddleware::new(
-            self.prompt_capture.clone(),
-        )));
-        for middleware in &middlewares {
-            mw_registry.add(Arc::clone(middleware));
-        }
         mw_registry.add_post_validation(Arc::new(ModelRequestCaptureMiddleware::new(
             self.prompt_capture.clone(),
         )));

@@ -53,7 +53,7 @@ pub(super) fn parity_init_result(init_mode: &str) -> Option<Value> {
                 { "point": "thinking_select", "handler_id": "ts-1" },
                 { "point": "on_event", "handler_id": "oe-1" }
             ],
-            "middlewares": [{ "id": "full-mw", "points": ["model_call", "tool_call", "compaction", "system_prompt"] }],
+            "middlewares": [{ "id": "full-mw", "points": ["model_call", "tool_call"] }],
             "providers": [{ "name": "rpc-prov", "catalog_models": [{ "id": "rpc-model", "provider": "rpc-prov" }] }],
             "subagents": [{ "name": "rpc-sub", "description": "RPC subagent" }],
             "session_mutations": ["session_before_fork"],
@@ -96,7 +96,7 @@ pub(super) fn parity_init_result(init_mode: &str) -> Option<Value> {
                 { "point": "model_select", "handler_id": "ms-1", "stage": 0, "once": false, "timeout_ms": 2500 },
                 { "point": "tool_loadout", "handler_id": "tl-1", "stage": 0, "once": false, "timeout_ms": 2500 }
             ],
-            "middlewares": [{ "id": "parity-mw", "points": ["model_call", "tool_call", "compaction", "system_prompt"] }],
+            "middlewares": [{ "id": "parity-mw", "points": ["model_call", "tool_call"] }],
             "rpc_methods": [{ "method": "echo_rpc" }],
             "protocol_version": 1,
             "api_version": 1

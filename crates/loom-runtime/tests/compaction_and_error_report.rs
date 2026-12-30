@@ -341,10 +341,19 @@ async fn hard_input_limit_error_emits_terminal_context_report() {
         messages: projected,
         ..Default::default()
     };
-    let next: loom_core::ModelCallNext = Arc::new(|_| {
+    let next = loom_core::Next::new(loom_core::MiddlewarePoint::ModelCall, "test", 1, |_| {
         Box::pin(async { Box::pin(futures::stream::empty()) as loom_core::ModelStream })
     });
-    let mut stream = middleware.model_call(request, next).await;
+    let exec = loom_core::ExecutionRef::new("t", "a", "i");
+    let ctrl = loom_core::ExecutionControl::default();
+    let ctx = loom_core::MiddlewareContext::new(
+        &exec,
+        &ctrl,
+        None,
+        loom_core::MiddlewarePoint::ModelCall,
+        1,
+    );
+    let mut stream = middleware.model_call(&ctx, request, next).await;
     let event = stream.next().await.expect("error event");
     match event {
         ModelEvent::Error(err) => assert_eq!(err.kind, ErrorKind::InvalidRequest),

@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use loom_artifacts::BlobStore;
-use loom_core::middleware::ModelCallNext;
+use loom_core::middleware::{MiddlewareContext, Next};
 use loom_core::{
     AgentInput, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, MediaSource, Message,
     Middleware, ModelEvent, ModelRequest, ModelStream, Role,
@@ -273,7 +273,12 @@ impl Middleware for MediaMiddleware {
         "media"
     }
 
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        mut request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         if let Err(error) =
             resolve_messages_with_limit(&mut request.messages, self.store.as_ref(), self.max_bytes)
                 .await
@@ -289,6 +294,9 @@ impl Middleware for MediaMiddleware {
         {
             return Self::error_stream(error.with_phase(ErrorPhase::Setup));
         }
-        next(request).await
+        match next.call(request).await {
+            Ok(stream) => stream,
+            Err(error) => Self::error_stream(error),
+        }
     }
 }

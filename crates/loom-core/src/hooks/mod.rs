@@ -5,6 +5,7 @@ mod audit;
 mod catalog;
 mod decisions;
 mod dispatch;
+mod matcher;
 mod registry;
 
 pub use audit::{
@@ -18,4 +19,5 @@ pub use decisions::{
     ProviderHeaderContext, RequestContext, ToolCallContext, ToolCallPayload, ToolGate,
     ToolResultAction, TurnControl, TurnEndAction, Verdict, validate_boundary_entries,
 };
+pub use matcher::HookMatcher;
 pub use registry::{Hook, HookDispatchTarget, HookRegistration, HookRegistry, HookSubscription};

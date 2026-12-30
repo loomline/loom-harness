@@ -5,9 +5,22 @@ use futures::StreamExt;
 use futures::executor::block_on;
 use loom_compaction::{CompactionHandler, CompactionMiddleware};
 use loom_core::{
-    CancellationToken, CompactionTrigger, ContentBlock, LoomError, Message, Middleware,
-    ModelCallNext, ModelEvent, ModelRequest,
+    CancellationToken, CompactionTrigger, ContentBlock, ExecutionControl, ExecutionRef, LoomError,
+    Message, Middleware, MiddlewareContext, MiddlewarePoint, ModelEvent, ModelRequest, ModelStream,
+    Next,
 };
+
+async fn call_mw(
+    middleware: &dyn Middleware,
+    request: ModelRequest,
+    next: Next<ModelRequest, ModelStream>,
+) -> ModelStream {
+    let attempt = request.attempt.clone();
+    let exec = ExecutionRef::new("t", "a", "i");
+    let ctrl = ExecutionControl::new(attempt.cancel.clone());
+    let ctx = MiddlewareContext::new(&exec, &ctrl, Some(&attempt), MiddlewarePoint::ModelCall, 16);
+    middleware.model_call(&ctx, request, next).await
+}
 
 struct RecordingHandler {
     seen: Mutex<Option<CancellationToken>>,
@@ -48,15 +61,20 @@ fn middleware_forwards_request_cancel_token_to_handler() {
         attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
         ..Default::default()
     };
-    let next: ModelCallNext = Arc::new(move |_request: ModelRequest| {
-        let events = vec![ModelEvent::Message(Message::assistant(vec![
-            ContentBlock::text("ok"),
-        ]))];
-        Box::pin(async move { futures::stream::iter(events).boxed() })
-    });
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "c",
+        16,
+        move |_request: ModelRequest| {
+            let events = vec![ModelEvent::Message(Message::assistant(vec![
+                ContentBlock::text("ok"),
+            ]))];
+            Box::pin(async move { futures::stream::iter(events).boxed() })
+        },
+    );
 
     let events = block_on(async {
-        let stream = middleware.model_call(request, next).await;
+        let stream = call_mw(&middleware, request, next).await;
         stream.collect::<Vec<_>>().await
     });
     assert!(
@@ -116,17 +134,22 @@ fn proactive_compaction_cancellation_stops_before_provider_call() {
     };
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_for_next = calls.clone();
-    let next: ModelCallNext = Arc::new(move |_request: ModelRequest| {
-        calls_for_next.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move {
-            futures::stream::iter(vec![ModelEvent::Message(Message::assistant(vec![
-                ContentBlock::text("should not run"),
-            ]))])
-            .boxed()
-        })
-    });
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "c",
+        16,
+        move |_request: ModelRequest| {
+            calls_for_next.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                futures::stream::iter(vec![ModelEvent::Message(Message::assistant(vec![
+                    ContentBlock::text("should not run"),
+                ]))])
+                .boxed()
+            })
+        },
+    );
     let events = block_on(async {
-        let stream = middleware.model_call(request, next).await;
+        let stream = call_mw(&middleware, request, next).await;
         stream.collect::<Vec<_>>().await
     });
     assert_eq!(
@@ -162,16 +185,21 @@ fn overflow_compaction_cancellation_reports_cancelled_not_overflow() {
         attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
         ..Default::default()
     };
-    let next: ModelCallNext = Arc::new(move |_request: ModelRequest| {
-        Box::pin(async move {
-            futures::stream::iter(vec![ModelEvent::Error(LoomError::context_overflow(
-                "too long",
-            ))])
-            .boxed()
-        })
-    });
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "c",
+        16,
+        move |_request: ModelRequest| {
+            Box::pin(async move {
+                futures::stream::iter(vec![ModelEvent::Error(LoomError::context_overflow(
+                    "too long",
+                ))])
+                .boxed()
+            })
+        },
+    );
     let events = block_on(async {
-        let stream = middleware.model_call(request, next).await;
+        let stream = call_mw(&middleware, request, next).await;
         stream.collect::<Vec<_>>().await
     });
     let last = events.last().expect("terminal event");
@@ -244,12 +272,17 @@ fn proactive_post_commit_cancel_emits_compact_after_end_and_context_replaced() {
         attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
         ..Default::default()
     };
-    let next: ModelCallNext = Arc::new(move |_request: ModelRequest| {
-        panic!("provider must not be called after post-commit cancellation");
-    });
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "c",
+        16,
+        move |_request: ModelRequest| {
+            panic!("provider must not be called after post-commit cancellation");
+        },
+    );
 
     let events = block_on(async {
-        let stream = middleware.model_call(request, next).await;
+        let stream = call_mw(&middleware, request, next).await;
         stream.collect::<Vec<_>>().await
     });
 
@@ -313,17 +346,22 @@ fn overflow_post_commit_cancel_emits_compact_after_end_and_context_replaced() {
         attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
         ..Default::default()
     };
-    let next: ModelCallNext = Arc::new(move |_request: ModelRequest| {
-        Box::pin(async move {
-            futures::stream::iter(vec![ModelEvent::Error(LoomError::context_overflow(
-                "too long",
-            ))])
-            .boxed()
-        })
-    });
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "c",
+        16,
+        move |_request: ModelRequest| {
+            Box::pin(async move {
+                futures::stream::iter(vec![ModelEvent::Error(LoomError::context_overflow(
+                    "too long",
+                ))])
+                .boxed()
+            })
+        },
+    );
 
     let events = block_on(async {
-        let stream = middleware.model_call(request, next).await;
+        let stream = call_mw(&middleware, request, next).await;
         stream.collect::<Vec<_>>().await
     });
 
@@ -675,27 +713,37 @@ fn retry_wrapping_compaction_delivers_context_replaced_and_completes_async_compa
             attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
             ..Default::default()
         };
-        let inner_next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
-            if overflow {
-                Box::pin(async move {
-                    futures::stream::iter(vec![ModelEvent::Error(LoomError::context_overflow(
-                        "too long",
-                    ))])
-                    .boxed()
-                })
-            } else {
-                panic!("provider must not be called in proactive mode");
-            }
-        });
+        let inner_next: Next<ModelRequest, ModelStream> = Next::new(
+            MiddlewarePoint::ModelCall,
+            "c",
+            16,
+            move |_req: ModelRequest| {
+                if overflow {
+                    Box::pin(async move {
+                        futures::stream::iter(vec![ModelEvent::Error(LoomError::context_overflow(
+                            "too long",
+                        ))])
+                        .boxed()
+                    })
+                } else {
+                    panic!("provider must not be called in proactive mode");
+                }
+            },
+        );
         let compaction_clone = compaction.clone();
-        let retry_next: ModelCallNext = Arc::new(move |req: ModelRequest| {
-            let compaction = compaction_clone.clone();
-            let inner_next = inner_next.clone();
-            Box::pin(async move { compaction.model_call(req, inner_next).await })
-        });
+        let retry_next = Next::new(
+            MiddlewarePoint::ModelCall,
+            "r",
+            16,
+            move |req: ModelRequest| {
+                let compaction = compaction_clone.clone();
+                let inner_next = inner_next.clone();
+                Box::pin(async move { call_mw(compaction.as_ref(), req, inner_next).await })
+            },
+        );
 
         let events = block_on(async {
-            let stream = retry.model_call(request, retry_next).await;
+            let stream = call_mw(&retry, request, retry_next).await;
             stream.collect::<Vec<_>>().await
         });
 
@@ -913,16 +961,23 @@ fn mid_compact_after_external_cancellation_completes_cleanly_with_and_without_re
         attempt: loom_core::ModelAttemptContext::from_cancel(cancel),
         ..Default::default()
     };
-    let inner_next: ModelCallNext =
-        Arc::new(|_req: ModelRequest| panic!("provider must not be called"));
+    let inner_next: Next<ModelRequest, ModelStream> =
+        Next::new(MiddlewarePoint::ModelCall, "c", 16, |_req: ModelRequest| {
+            panic!("provider must not be called")
+        });
     let compaction_clone = compaction.clone();
-    let retry_next: ModelCallNext = Arc::new(move |req: ModelRequest| {
-        let compaction = compaction_clone.clone();
-        let inner_next = inner_next.clone();
-        Box::pin(async move { compaction.model_call(req, inner_next).await })
-    });
+    let retry_next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "r",
+        16,
+        move |req: ModelRequest| {
+            let compaction = compaction_clone.clone();
+            let inner_next = inner_next.clone();
+            Box::pin(async move { call_mw(compaction.as_ref(), req, inner_next).await })
+        },
+    );
     let events = block_on(async {
-        let stream = retry.model_call(request, retry_next).await;
+        let stream = call_mw(&retry, request, retry_next).await;
         let collect = stream.collect::<Vec<_>>();
         let canceller = async move {
             entered_rx.await.expect("CompactAfter entered");

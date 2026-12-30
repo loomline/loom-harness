@@ -9,9 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    AgentEvent, CancellationToken, ErrorKind, Hook, LoomError, Message, Middleware, ModelProvider,
-    ModelRequest, ModelStream, PromptSection, SystemPrompt, SystemPromptNext, Tool, ToolContext,
-    ToolResult, UserInputBroker,
+    AgentEvent, CancellationToken, ErrorKind, Hook, LoomError, Message, Middleware,
+    MiddlewareContext, ModelProvider, ModelRequest, ModelStream, Next, PromptSection, SystemPrompt,
+    Tool, ToolContext, ToolResult, UserInputBroker,
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiCommand, AbiExecutionScope, AbiManifest, AbiResourceDiscoveryHook,
@@ -513,15 +513,16 @@ pub struct MarkerMiddleware;
 impl Middleware for MarkerMiddleware {
     async fn system_prompt(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         mut prompt: SystemPrompt,
-        next: SystemPromptNext,
+        next: Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
     ) -> Result<SystemPrompt, LoomError> {
         prompt.sections.push(PromptSection::new(
             "ext-marker-middleware",
             "Extension Middleware",
             "marker-middleware",
         ));
-        next(prompt).await
+        next.call(prompt).await?
     }
 }
 

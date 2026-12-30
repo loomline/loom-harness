@@ -7,7 +7,7 @@ use loom_core::ArtifactRef;
 use loom_core::error::LoomError;
 use loom_core::hooks::ToolCallContext;
 use loom_core::message::{ContentBlock, ToolResult};
-use loom_core::middleware::{Middleware, ToolCallNext};
+use loom_core::middleware::{Middleware, MiddlewareContext, Next};
 use serde::{Deserialize, Serialize};
 
 const MIDDLE_OMITTED_MARKER: &str = "\n... [middle omitted] ...\n";
@@ -701,10 +701,18 @@ impl OutputBudgetMiddleware {
 
 #[async_trait]
 impl Middleware for OutputBudgetMiddleware {
-    async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
+    async fn tool_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        call: ToolCallContext,
+        next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
         let call_id = call.call_id.clone();
         let tool_name = call.tool_name.clone();
-        let result = next(call).await;
+        let result = match next.call(call).await {
+            Ok(result) => result,
+            Err(error) => return ToolResult::with_error(error.clone(), error.message),
+        };
         if self.config.max_output_chars == 0 {
             return result;
         }

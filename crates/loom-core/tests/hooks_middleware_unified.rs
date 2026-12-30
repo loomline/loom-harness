@@ -12,9 +12,9 @@ use loom_core::{
     Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock,
     DEFAULT_HOOK_QUARANTINE_STRIKES, DEFAULT_MAX_CONTINUATIONS, ErrorKind, ErrorPhase, Hook,
     HookDispatchKind, HookEvent, HookFailurePolicy, HookPoint, HookRegistration, HookRegistry,
-    InputClaimOutcome, InputClaimed, LoomError, Message, Middleware, MiddlewarePoint,
-    MiddlewareRegistration, MiddlewareRegistry, ModelCallNext, ModelEvent, ModelRequest,
-    ModelStream, PermissionBroker, PermissionDecision, PermissionRequest, RetryConfig,
+    InputClaimOutcome, InputClaimed, LoomError, Message, Middleware, MiddlewareContext,
+    MiddlewarePoint, MiddlewareRegistration, MiddlewareRegistry, ModelEvent, ModelRequest,
+    ModelStream, Next, PermissionBroker, PermissionDecision, PermissionRequest, RetryConfig,
     RetryMiddleware, Tool, ToolCallPayload, ToolContext, ToolGate, ToolResult, ToolResultAction,
     TurnControl, TurnEndAction, Verdict,
 };
@@ -782,10 +782,23 @@ fn middleware_next_limit_rewrite_validator_and_report() {
             "doubler"
         }
 
-        async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
-            let mut first = next(request.clone()).await;
+        async fn model_call(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            request: ModelRequest,
+            next: Next<ModelRequest, ModelStream>,
+        ) -> ModelStream {
+            let mut first = match next.call(request.clone()).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    return Box::pin(futures::stream::once(async move { ModelEvent::Error(err) }));
+                }
+            };
             let _ = first.next().await;
-            next(request).await
+            match next.call(request).await {
+                Ok(stream) => stream,
+                Err(err) => Box::pin(futures::stream::once(async move { ModelEvent::Error(err) })),
+            }
         }
     }
 
@@ -829,9 +842,14 @@ fn middleware_next_limit_rewrite_validator_and_report() {
             "swapper"
         }
 
-        async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        async fn model_call(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            mut request: ModelRequest,
+            next: Next<ModelRequest, ModelStream>,
+        ) -> ModelStream {
             request.model = "forbidden".into();
-            next(request).await
+            next.call(request).await.unwrap()
         }
     }
 
@@ -935,8 +953,13 @@ fn retry_middleware_reenters_inner_single_call_layers_without_hitting_next_limit
             Some(1)
         }
 
-        async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
-            next(request).await
+        async fn model_call(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            request: ModelRequest,
+            next: Next<ModelRequest, ModelStream>,
+        ) -> ModelStream {
+            next.call(request).await.unwrap()
         }
     }
 

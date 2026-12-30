@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use loom_artifacts::BlobStore;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind, ErrorPhase,
-    Hook, LoomError, MediaKind, MediaSource, Message, Middleware, ModelCallNext, ModelEvent,
-    ModelRequest, ModelStream, PermissionBroker, PermissionDecision, PermissionRequest, Role,
+    Hook, LoomError, MediaKind, MediaSource, Message, Middleware, MiddlewareContext, ModelEvent,
+    ModelRequest, ModelStream, Next, PermissionBroker, PermissionDecision, PermissionRequest, Role,
     ToolDefinition, Verdict, sync_model_rewrite_validator,
 };
 use loom_runtime::{
@@ -114,9 +114,14 @@ impl Middleware for MutatingMiddleware {
         self.name
     }
 
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        mut request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         (self.mutate)(&mut request);
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 

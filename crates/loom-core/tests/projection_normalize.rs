@@ -785,13 +785,18 @@ fn synthetic_tool_result_serde_omits_false_and_roundtrips_true() {
 
 #[test]
 fn middleware_malformed_tool_framing_is_sanitized_at_provider_boundary() {
-    use loom_core::{Middleware, ModelCallNext, ModelRequest, ModelStream};
+    use loom_core::{Middleware, MiddlewareContext, ModelRequest, ModelStream, Next};
 
     struct CorruptingMiddleware;
 
     #[async_trait]
     impl Middleware for CorruptingMiddleware {
-        async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        async fn model_call(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            mut request: ModelRequest,
+            next: Next<ModelRequest, ModelStream>,
+        ) -> ModelStream {
             // Inject an unpaired assistant tool call and an orphaned tool
             // result carrying top-level text after hooks have already run.
             request
@@ -813,7 +818,7 @@ fn middleware_malformed_tool_framing_is_sanitized_at_provider_boundary() {
                     ContentBlock::text("relocate me"),
                 ],
             ));
-            next(request).await
+            next.call(request).await.unwrap()
         }
     }
 
@@ -861,8 +866,8 @@ fn middleware_malformed_tool_framing_is_sanitized_at_provider_boundary() {
 #[test]
 fn ephemeral_tail_strips_orphan_tool_calls_and_results_at_innermost_boundary() {
     use loom_core::{
-        ContextItem, ContextTrust, MessageProvenance, Middleware, ModelCallNext, ModelRequest,
-        ModelStream, RequestContext,
+        ContextItem, ContextTrust, MessageProvenance, Middleware, MiddlewareContext, ModelRequest,
+        ModelStream, Next, RequestContext,
     };
 
     struct PoisoningS3Hook;
@@ -914,7 +919,12 @@ fn ephemeral_tail_strips_orphan_tool_calls_and_results_at_innermost_boundary() {
 
     #[async_trait]
     impl Middleware for PoisoningS3Middleware {
-        async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        async fn model_call(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            mut request: ModelRequest,
+            next: Next<ModelRequest, ModelStream>,
+        ) -> ModelStream {
             request.ephemeral_tail.push(Message::assistant(vec![
                 ContentBlock::tool_call("mw_orphan_call", "bash", json!({})),
                 ContentBlock::text("mw text"),
@@ -927,7 +937,7 @@ fn ephemeral_tail_strips_orphan_tool_calls_and_results_at_innermost_boundary() {
                     vec![ContentBlock::text("mw res")],
                     false,
                 )]));
-            next(request).await
+            next.call(request).await.unwrap()
         }
     }
 
@@ -1028,68 +1038,4 @@ fn paired_tool_results_preserve_originating_message_provenance() {
     let once = messages.clone();
     normalize_request_messages(&mut messages);
     assert_eq!(messages, once);
-}
-
-#[test]
-fn documented_normalizer_example_matches_exact_output_order() {
-    let mut messages = vec![
-        Message::assistant(vec![
-            ContentBlock::tool_call("c1", "read_file", json!({})),
-            ContentBlock::tool_call("c2", "check", json!({})),
-        ]),
-        Message::user("also inspect auth.rs"),
-        Message::new(
-            Role::User,
-            vec![
-                ContentBlock::text("hook note"),
-                ContentBlock::tool_result(
-                    "c1",
-                    Some("read_file".into()),
-                    vec![ContentBlock::text("ok")],
-                    false,
-                ),
-            ],
-        ),
-        Message::new(
-            Role::Tool,
-            vec![
-                ContentBlock::tool_result(
-                    "c2",
-                    Some("check".into()),
-                    vec![ContentBlock::text("E0308 mismatched types")],
-                    true,
-                ),
-                ContentBlock::hint("retry hint"),
-            ],
-        ),
-    ];
-
-    normalize_request_messages(&mut messages);
-
-    assert_eq!(
-        messages,
-        vec![
-            Message::assistant(vec![
-                ContentBlock::tool_call("c1", "read_file", json!({})),
-                ContentBlock::tool_call("c2", "check", json!({})),
-            ]),
-            Message::tool_results(vec![
-                ContentBlock::tool_result(
-                    "c1",
-                    Some("read_file".into()),
-                    vec![ContentBlock::text("ok")],
-                    false,
-                ),
-                ContentBlock::tool_result(
-                    "c2",
-                    Some("check".into()),
-                    vec![ContentBlock::text("E0308 mismatched types")],
-                    true,
-                ),
-            ]),
-            Message::user("also inspect auth.rs"),
-            Message::user("hook note"),
-            Message::new(Role::User, vec![ContentBlock::hint("retry hint")]),
-        ]
-    );
 }

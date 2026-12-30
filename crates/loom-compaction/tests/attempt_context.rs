@@ -82,20 +82,33 @@ fn compaction_middleware_preserves_attempt_context_when_forwarding() {
 
         let captured = Arc::new(Mutex::new(None));
         let captured_slot = captured.clone();
-        let next = Arc::new(move |req: ModelRequest| {
-            let captured_slot = captured_slot.clone();
-            Box::pin(async move {
-                *captured_slot.lock().unwrap() = Some(req.attempt.clone());
-                let stream: ModelStream =
-                    Box::pin(futures::stream::iter(vec![ModelEvent::Message(
-                        Message::assistant_text("ok"),
-                    )]));
-                stream
-            })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = ModelStream> + Send>>
-        });
+        let next = loom_core::Next::new(
+            loom_core::MiddlewarePoint::ModelCall,
+            "compaction",
+            16,
+            move |req: ModelRequest| {
+                let captured_slot = captured_slot.clone();
+                Box::pin(async move {
+                    *captured_slot.lock().unwrap() = Some(req.attempt.clone());
+                    let stream: ModelStream =
+                        Box::pin(futures::stream::iter(vec![ModelEvent::Message(
+                            Message::assistant_text("ok"),
+                        )]));
+                    stream
+                })
+            },
+        );
 
-        let events: Vec<ModelEvent> = mw.model_call(request, next).await.collect().await;
+        let exec = loom_core::ExecutionRef::new("t", "a", "i");
+        let ctrl = loom_core::ExecutionControl::new(expected.cancel.clone());
+        let ctx = loom_core::MiddlewareContext::new(
+            &exec,
+            &ctrl,
+            Some(&expected),
+            loom_core::MiddlewarePoint::ModelCall,
+            16,
+        );
+        let events: Vec<ModelEvent> = mw.model_call(&ctx, request, next).await.collect().await;
         assert!(events.iter().any(|e| matches!(
             e,
             ModelEvent::CompactionEnd {
@@ -136,19 +149,34 @@ fn compaction_middleware_propagates_cancel_on_overflow_recovery() {
         };
 
         let cancel_trigger = cancel.clone();
-        let next = Arc::new(move |_req: ModelRequest| {
-            let cancel_trigger = cancel_trigger.clone();
-            Box::pin(async move {
-                cancel_trigger.cancel();
-                let stream: ModelStream = Box::pin(futures::stream::iter(vec![ModelEvent::Error(
-                    LoomError::context_overflow("too large"),
-                )]));
-                stream
-            })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = ModelStream> + Send>>
-        });
+        let next = loom_core::Next::new(
+            loom_core::MiddlewarePoint::ModelCall,
+            "compaction",
+            16,
+            move |_req: ModelRequest| {
+                let cancel_trigger = cancel_trigger.clone();
+                Box::pin(async move {
+                    cancel_trigger.cancel();
+                    let stream: ModelStream =
+                        Box::pin(futures::stream::iter(vec![ModelEvent::Error(
+                            LoomError::context_overflow("too large"),
+                        )]));
+                    stream
+                })
+            },
+        );
 
-        let events: Vec<ModelEvent> = mw.model_call(request, next).await.collect().await;
+        let attempt_ref = request.attempt.clone();
+        let exec = loom_core::ExecutionRef::new("t", "a", "i");
+        let ctrl = loom_core::ExecutionControl::new(cancel.clone());
+        let ctx = loom_core::MiddlewareContext::new(
+            &exec,
+            &ctrl,
+            Some(&attempt_ref),
+            loom_core::MiddlewarePoint::ModelCall,
+            16,
+        );
+        let events: Vec<ModelEvent> = mw.model_call(&ctx, request, next).await.collect().await;
         assert!(events.iter().any(|e| matches!(
             e,
             ModelEvent::Error(err) if err.kind == loom_core::ErrorKind::Cancelled

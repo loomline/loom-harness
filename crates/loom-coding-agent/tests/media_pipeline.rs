@@ -50,16 +50,32 @@ async fn run_middleware(
 ) -> (Vec<ModelEvent>, Option<ModelRequest>) {
     let captured: Arc<Mutex<Option<ModelRequest>>> = Arc::new(Mutex::new(None));
     let next_captured = captured.clone();
-    let next: loom_core::middleware::ModelCallNext = Arc::new(move |req| {
-        *next_captured.lock().unwrap() = Some(req);
-        Box::pin(async move {
-            let stream: ModelStream = Box::pin(futures::stream::iter(vec![ModelEvent::Message(
-                Message::assistant_text("ok"),
-            )]));
-            stream
-        })
-    });
-    let stream = middleware.model_call(request, next).await;
+    let next = loom_core::middleware::Next::new(
+        loom_core::MiddlewarePoint::ModelCall,
+        "media",
+        1,
+        move |req: ModelRequest| {
+            *next_captured.lock().unwrap() = Some(req);
+            Box::pin(async move {
+                let stream: ModelStream =
+                    Box::pin(futures::stream::iter(vec![ModelEvent::Message(
+                        Message::assistant_text("ok"),
+                    )]));
+                stream
+            })
+        },
+    );
+    let attempt = request.attempt.clone();
+    let exec = loom_core::ExecutionRef::new("t", "a", "i");
+    let ctrl = loom_core::ExecutionControl::new(attempt.cancel.clone());
+    let ctx = loom_core::MiddlewareContext::new(
+        &exec,
+        &ctrl,
+        Some(&attempt),
+        loom_core::MiddlewarePoint::ModelCall,
+        1,
+    );
+    let stream = middleware.model_call(&ctx, request, next).await;
     let events: Vec<ModelEvent> = stream.collect().await;
     let captured = captured.lock().unwrap().clone();
     (events, captured)

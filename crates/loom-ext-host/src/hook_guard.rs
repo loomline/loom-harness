@@ -6,16 +6,16 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentInput, CompactionNext, ContextItem, ContextTransform, Hook, HookDispatchTarget, HookEvent,
-    HookPoint, InputClaimed, LoomError, Message, Middleware, MiddlewarePoint, ModelCallNext,
-    ModelRequest, ModelSelectionAction, ModelSelectionContext, ModelStream, PromptSection,
+    AgentInput, ContextItem, ContextTransform, Hook, HookDispatchTarget, HookEvent, HookPoint,
+    InputClaimed, LoomError, Message, Middleware, MiddlewareContext, MiddlewarePoint, ModelEvent,
+    ModelRequest, ModelSelectionAction, ModelSelectionContext, ModelStream, Next, PromptSection,
     ProviderHeaderContext, ReadonlyContext, RequestContext, StreamMode, SystemPrompt,
-    SystemPromptNext, ToolCallContext, ToolCallNext, ToolCallPayload, ToolGate, ToolLoadout,
-    ToolResult, ToolResultAction, TurnEndAction, Verdict,
+    ToolCallContext, ToolCallPayload, ToolGate, ToolLoadout, ToolResult, ToolResultAction,
+    TurnEndAction, Verdict,
 };
 use loom_ext::abi::{
     COMMAND_REGISTER, COMPACTION_REGISTER, ExtensionContribution, ExtensionLoadError,
-    HOOK_REGISTER, INPUT_ADMIT, MCP_REGISTER, MIDDLEWARE_REGISTER, PROMPT_MODIFY,
+    HOOK_REGISTER, INPUT_ADMIT, MCP_REGISTER, MIDDLEWARE_REGISTER, MiddlewareKind, PROMPT_MODIFY,
     PROVIDER_REGISTER, RESOURCE_REGISTER, ResourceKind, RuntimeSupportMatrix, SKILL_REGISTER,
     SUBAGENT_REGISTER, TEMPLATE_REGISTER, THEME_REGISTER, TOOL_REGISTER,
     required_data_plane_capability, required_middleware_capability,
@@ -332,40 +332,60 @@ impl Middleware for FilteredPointMiddleware {
         self.allows(MiddlewarePoint::ModelCall) && self.inner.allows_retry_attempt_increment()
     }
 
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         if !self.allows(MiddlewarePoint::ModelCall) {
-            return next(request).await;
+            return match next.call(request).await {
+                Ok(stream) => stream,
+                Err(error) => Box::pin(futures::stream::once(
+                    async move { ModelEvent::Error(error) },
+                )),
+            };
         }
-        self.inner.model_call(request, next).await
+        self.inner.model_call(ctx, request, next).await
     }
 
-    async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
+    async fn tool_call(
+        &self,
+        ctx: &MiddlewareContext<'_>,
+        call: ToolCallContext,
+        next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
         if !self.allows(MiddlewarePoint::ToolCall) {
-            return next(call).await;
+            return match next.call(call).await {
+                Ok(result) => result,
+                Err(error) => ToolResult::with_error(error.clone(), error.message),
+            };
         }
-        self.inner.tool_call(call, next).await
+        self.inner.tool_call(ctx, call, next).await
     }
 
     async fn compaction(
         &self,
+        ctx: &MiddlewareContext<'_>,
         messages: Vec<Message>,
-        next: CompactionNext,
+        next: Next<Vec<Message>, Result<String, LoomError>>,
     ) -> Result<String, LoomError> {
         if !self.allows(MiddlewarePoint::Compaction) {
-            return next(messages).await;
+            return next.call(messages).await?;
         }
-        self.inner.compaction(messages, next).await
+        self.inner.compaction(ctx, messages, next).await
     }
 
     async fn system_prompt(
         &self,
+        ctx: &MiddlewareContext<'_>,
         prompt: SystemPrompt,
-        next: SystemPromptNext,
+        next: Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
     ) -> Result<SystemPrompt, LoomError> {
         if !self.allows(MiddlewarePoint::SystemPrompt) {
-            return next(prompt).await;
+            return next.call(prompt).await?;
         }
-        self.inner.system_prompt(prompt, next).await
+        self.inner.system_prompt(ctx, prompt, next).await
     }
 }
 
@@ -495,6 +515,23 @@ pub fn validate_contribution_capabilities(
             ));
         }
         for &point in &middleware.points {
+            let kind = match point {
+                MiddlewarePoint::ModelCall => MiddlewareKind::ModelCall,
+                MiddlewarePoint::ToolCall => MiddlewareKind::ToolCall,
+                MiddlewarePoint::Compaction => MiddlewareKind::Compaction,
+                MiddlewarePoint::SystemPrompt => MiddlewareKind::SystemPrompt,
+            };
+            if !support_matrix.supports_middleware(kind) {
+                return Err(ExtensionLoadError::new(
+                    extension_id,
+                    runtime_kind,
+                    format!(
+                        "middleware `{}` point `{}` is not supported by runtime `{runtime_kind}`",
+                        middleware.id,
+                        point.as_str()
+                    ),
+                ));
+            }
             let cap = required_middleware_capability(point);
             if !grants.contains(cap) {
                 return Err(ExtensionLoadError::new(

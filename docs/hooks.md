@@ -2,7 +2,7 @@
 
 English | [中文](zh/hooks.md)
 
-> Companion design record: [2026-12-23-hooks-system.md](../.agents/notes/proposed/architecture/2026-12-23-hooks-system.md)
+> Companion design record: [2026-12-23-hooks-system.md](../.agents/notes/implemented/architecture/2026-12-23-hooks-system.md)
 >
 > Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md) · Substrate: [Execution Context](execution-context.md)
 >

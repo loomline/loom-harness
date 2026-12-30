@@ -208,8 +208,8 @@ flowchart TD
 | [执行上下文](execution-context.md) | 已实现 | [2026-12-23-execution-context.md](../../.agents/notes/implemented/architecture/2026-12-23-execution-context.md) | Phase 1、2、5、6 |
 | [会话持久化与恢复](session-persistence.md) | 已实现 | [2026-12-23-session-persistence.md](../../.agents/notes/proposed/architecture/2026-12-23-session-persistence.md) | Phase 1、3、5、6 |
 | [上下文工程](context-engineering.md) | 已实现 | [2026-12-23-context-engineering-system.md](../../.agents/notes/implemented/architecture/2026-12-23-context-engineering-system.md) | Phase 1、4A、4B、6 |
-| [Hooks](hooks.md) | 已实现 | [2026-12-23-hooks-system.md](../../.agents/notes/proposed/architecture/2026-12-23-hooks-system.md) | Phase 2、6 |
-| [Middleware](middleware.md) | 已实现 | [2026-12-23-middleware-system.md](../../.agents/notes/proposed/architecture/2026-12-23-middleware-system.md) | Phase 2、6 |
+| [Hooks](hooks.md) | 已实现 | [2026-12-23-hooks-system.md](../../.agents/notes/implemented/architecture/2026-12-23-hooks-system.md) | Phase 2、6 |
+| [Middleware](middleware.md) | 已实现 | [2026-12-23-middleware-system.md](../../.agents/notes/implemented/architecture/2026-12-23-middleware-system.md) | Phase 2、6 |
 | [扩展系统](extension-system.md) | 已实现（高级包生态与内建能力迁移已延后） | [2026-12-21-microkernel-extension-architecture-redesign.md](../../.agents/notes/implemented/architecture/2026-12-21-microkernel-extension-architecture-redesign.md) | Phase 2、4B、5 |
 | [审批与权限](approval.md) | 已实现（`AutoReviewer` 已延后） | [2026-12-23-approval-system.md](../../.agents/notes/proposed/architecture/2026-12-23-approval-system.md) | Phase 3、5、6 |
 | [模型与 Provider 层](model-provider.md) | 已实现（可选路由/回退 middleware 已延后） | [2026-12-23-model-provider-layer.md](../../.agents/notes/proposed/architecture/2026-12-23-model-provider-layer.md) | Phase 4A、6 |

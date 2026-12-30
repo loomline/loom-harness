@@ -923,24 +923,6 @@ fn handle_hook_call(shared: &V2Shared, id: &Value, params: Value) {
 }
 
 fn handle_middleware(shared: &V2Shared, id: &Value, params: Value) {
-    let phase = params
-        .get("phase")
-        .and_then(Value::as_str)
-        .unwrap_or("request");
-    if phase == "response" {
-        if let Some(mut message) = params.get("message").cloned() {
-            if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut)
-                && let Some(first) = blocks.first_mut()
-                && let Some(text) = first.get("text").and_then(Value::as_str)
-            {
-                first["text"] = Value::String(format!("{text} [mw]"));
-            }
-            shared.respond_result(id, json!({ "message": message }));
-        } else {
-            shared.respond_result(id, json!({}));
-        }
-        return;
-    }
     let model = params
         .get("request")
         .and_then(|r| r.get("model"))
@@ -948,12 +930,19 @@ fn handle_middleware(shared: &V2Shared, id: &Value, params: Value) {
         .unwrap_or("");
     let result = match model {
         "rewrite" => json!({
+            "action": "proceed",
+            "request": { "model": "rewritten-model", "system": "mw-system" }
+        }),
+        "legacy_rewrite" => json!({
             "action": "rewrite",
             "request": { "model": "rewritten-model", "system": "mw-system" },
             "wrap_response": true
         }),
-        "error" => json!({ "action": "error", "reason": "denied by middleware" }),
-        _ => json!({ "action": "continue" }),
+        "error" => json!({
+            "action": "error",
+            "error": { "code": "permission", "message": "denied by middleware", "retryable": false }
+        }),
+        _ => json!({ "action": "proceed" }),
     };
     shared.respond_result(id, result);
 }

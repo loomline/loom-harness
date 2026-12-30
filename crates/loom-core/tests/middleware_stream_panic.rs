@@ -6,7 +6,7 @@ use futures::{StreamExt, stream::BoxStream};
 
 use loom_core::{
     Agent, AgentEvent, CancellationToken, ErrorKind, ErrorPhase, Message, Middleware,
-    ModelCallNext, ModelEvent, ModelProvider, ModelRequest, ModelStream,
+    MiddlewareContext, ModelEvent, ModelProvider, ModelRequest, ModelStream, Next,
 };
 use loom_testing::ScriptedProvider;
 
@@ -16,8 +16,13 @@ struct PanickingStreamMiddleware;
 
 #[async_trait]
 impl Middleware for PanickingStreamMiddleware {
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
-        let inner = next(request).await;
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
+        let inner = next.call(request).await.unwrap();
         let _ = inner;
         futures::stream::once(async {
             panic!("middleware stream boom");

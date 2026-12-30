@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use loom_compaction::CompactionHandler;
 use loom_core::{
-    CompactionNext, CompactionTrigger, Hook, HookRegistry, LoomError, Message, Middleware,
-    MiddlewareRegistry,
+    CompactionTrigger, Hook, HookRegistry, LoomError, Message, Middleware, MiddlewareContext,
+    MiddlewareRegistry, Next,
 };
 use loom_runtime::session::compaction::{MiddlewareRegistryResolver, RuntimeCompactionHandler};
 use loom_session::{CompactionConfig, EntryKind, SessionStore, Summarizer};
@@ -48,8 +48,9 @@ impl Middleware for RecordingCompactionMiddleware {
 
     async fn compaction(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         messages: Vec<Message>,
-        next: CompactionNext,
+        next: Next<Vec<Message>, Result<String, LoomError>>,
     ) -> Result<String, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.trace
@@ -63,7 +64,7 @@ impl Middleware for RecordingCompactionMiddleware {
                 .push(format!("{}:short_circuit", self.label));
             return Ok(summary.clone());
         }
-        let inner = next(messages).await?;
+        let inner = next.call(messages).await??;
         self.trace
             .lock()
             .unwrap()

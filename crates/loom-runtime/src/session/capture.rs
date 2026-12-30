@@ -8,8 +8,8 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use futures::Stream;
 use loom_core::{
-    LoomError, Middleware, ModelCallNext, ModelEvent, ModelRequest, ModelStream, PromptSection,
-    SystemPrompt, SystemPromptNext,
+    LoomError, Middleware, MiddlewareContext, ModelEvent, ModelRequest, ModelStream, Next,
+    PromptSection, SystemPrompt,
 };
 
 #[derive(Clone, Default)]
@@ -83,10 +83,11 @@ impl SystemPromptCaptureMiddleware {
 impl Middleware for SystemPromptCaptureMiddleware {
     async fn system_prompt(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         prompt: SystemPrompt,
-        next: SystemPromptNext,
+        next: Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
     ) -> Result<SystemPrompt, LoomError> {
-        let prompt = next(prompt).await?;
+        let prompt = next.call(prompt).await??;
         self.capture.set_system_prompt(prompt.clone());
         Ok(prompt)
     }
@@ -106,11 +107,23 @@ impl ModelRequestCaptureMiddleware {
 
 #[async_trait]
 impl Middleware for ModelRequestCaptureMiddleware {
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         let system = request.system.clone();
         let tools: Vec<String> = request.tools.iter().map(|tool| tool.name.clone()).collect();
         let capture = self.capture.clone();
-        let inner = next(request).await;
+        let inner = match next.call(request).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                return Box::pin(futures::stream::once(
+                    async move { ModelEvent::Error(error) },
+                ));
+            }
+        };
         Box::pin(CaptureOnAcceptStream {
             inner,
             capture,
@@ -160,8 +173,6 @@ impl Stream for CaptureOnAcceptStream {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use futures::StreamExt;
     use loom_core::{CompactionOutcome, CompactionTrigger, Message, RetryOutcome};
 
@@ -179,7 +190,7 @@ mod tests {
             system: Some("REJECTED".to_string()),
             ..Default::default()
         };
-        let next_meta: ModelCallNext = Arc::new(|_| {
+        let next_meta = Next::new(loom_core::MiddlewarePoint::ModelCall, "test", 1, |_| {
             Box::pin(async {
                 Box::pin(futures::stream::iter(vec![
                     ModelEvent::RetryStart {
@@ -206,8 +217,17 @@ mod tests {
                 ])) as ModelStream
             })
         });
+        let exec = loom_core::ExecutionRef::new("t", "a", "i");
+        let ctrl = loom_core::ExecutionControl::default();
+        let ctx = loom_core::MiddlewareContext::new(
+            &exec,
+            &ctrl,
+            None,
+            loom_core::MiddlewarePoint::ModelCall,
+            1,
+        );
         let _: Vec<_> = metadata_only
-            .model_call(reject_req, next_meta)
+            .model_call(&ctx, reject_req, next_meta)
             .await
             .collect()
             .await;
@@ -221,7 +241,7 @@ mod tests {
             system: Some("ACCEPTED".to_string()),
             ..Default::default()
         };
-        let next_ok: ModelCallNext = Arc::new(|_| {
+        let next_ok = Next::new(loom_core::MiddlewarePoint::ModelCall, "test", 1, |_| {
             Box::pin(async {
                 Box::pin(futures::stream::iter(vec![ModelEvent::Message(
                     Message::assistant_text("ok"),
@@ -229,7 +249,7 @@ mod tests {
             })
         });
         let _: Vec<_> = metadata_only
-            .model_call(accepted_req, next_ok)
+            .model_call(&ctx, accepted_req, next_ok)
             .await
             .collect()
             .await;

@@ -526,11 +526,12 @@ struct RecordingCompactionMiddleware {
 impl loom_core::Middleware for RecordingCompactionMiddleware {
     async fn compaction(
         &self,
+        _ctx: &loom_core::MiddlewareContext<'_>,
         messages: Vec<Message>,
-        next: loom_core::CompactionNext,
+        next: loom_core::Next<Vec<Message>, Result<String, loom_core::LoomError>>,
     ) -> Result<String, loom_core::LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let summary = next(messages).await?;
+        let summary = next.call(messages).await??;
         Ok(format!("{}:{summary}", self.marker))
     }
 }

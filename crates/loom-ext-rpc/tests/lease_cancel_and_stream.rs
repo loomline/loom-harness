@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    CancellationToken, ContentBlock, ExecutionMode, Message, ModelEvent, ModelParams, ModelRequest,
+    CancellationToken, ContentBlock, ExecutionControl, ExecutionMode, ExecutionRef, Message,
+    MiddlewareContext, MiddlewarePoint, ModelEvent, ModelParams, ModelRequest, Next,
     ToolAnnotations, ToolCallPayload, ToolContext, ToolExposure, ToolGate, ToolSpec,
 };
 use loom_ext::abi::{
@@ -324,7 +325,7 @@ async fn rpc_extension_leases_cover_initialize_lifecycle_and_bus_and_features() 
         }
     );
 
-    // 3. RpcAbiMiddleware::model_call Proceed with wrap_response wraps response phase.
+    // 3. RpcAbiMiddleware::model_call returns canonical ModelCallDecision::ShortCircuit.
     let mw = contribs.middlewares().next().unwrap().middleware.clone();
     let req = ModelRequest {
         model: "m".to_string(),
@@ -341,17 +342,15 @@ async fn rpc_extension_leases_cover_initialize_lifecycle_and_bus_and_features() 
         overflow_compaction_attempt: 0,
         reprojection_attempt: 0,
     };
+    let mw_exec = ExecutionRef::new("rpc-s1", "a", "i");
+    let mw_ctrl = ExecutionControl::default();
+    let mw_ctx = MiddlewareContext::new(&mw_exec, &mw_ctrl, None, MiddlewarePoint::ModelCall, 1);
     let mut mw_stream = mw
         .model_call(
+            &mw_ctx,
             req,
-            Arc::new(|_| {
-                Box::pin(async {
-                    Box::pin(futures::stream::once(async {
-                        ModelEvent::Message(Message::assistant(vec![ContentBlock::text(
-                            "original",
-                        )]))
-                    })) as loom_core::ModelStream
-                })
+            Next::new(MiddlewarePoint::ModelCall, "rpc", 1, |_| {
+                panic!("next must not run on short_circuit")
             }),
         )
         .await;

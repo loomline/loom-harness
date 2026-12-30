@@ -1,6 +1,6 @@
 # Agent Note: Middleware System
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -57,17 +57,17 @@ selection, response-only interceptors with ad-hoc composition, fail-open
 defaults, truthiness decision protocols, and transforms leaking into durable
 state or traces.
 
-This proposal complements [System Optimization Roadmap](2026-12-23-system-optimization-roadmap.md)
+This note complements [System Optimization Roadmap](../../proposed/architecture/2026-12-23-system-optimization-roadmap.md)
 (authoritative conflict resolutions `C1`, `C3`, `C5`, `C8`, `C11`),
 [Unified Hooks Architecture](2026-12-23-hooks-system.md)
 (which keeps `Around` as the middleware onion and owns flat dispatch
-semantics), [Execution Context](../../implemented/architecture/2026-12-23-execution-context.md) (identity,
-cancellation, deadlines, scopes), [Approval](2026-12-23-approval-system.md)
-(argument-digest binding and permission ownership), and [Context Engineering](../../implemented/architecture/2026-12-23-context-engineering-system.md)
+semantics), [Execution Context](2026-12-23-execution-context.md) (identity,
+cancellation, deadlines, scopes), [Approval](../../proposed/architecture/2026-12-23-approval-system.md)
+(argument-digest binding and permission ownership), and [Context Engineering](2026-12-23-context-engineering-system.md)
 (projection and compaction re-projection). No existing note owns the middleware
 contract, so there is no full supersession.
 
-## Proposal
+## Decision
 
 Define a complete middleware contract built on the existing onion: a closed
 around-point catalog, explicit `MiddlewareContext`, a typed and bounded `Next`
@@ -271,7 +271,7 @@ outside budget). Allowing plugins to reorder breaks invariants; name-relative
 insertion is fragile and non-portable. Host-owned slots with extension bands
 and `(stage, registration_seq)` ties are deterministic and inspectable.
 
-## Acceptance criteria
+## Consequences
 
 - Every middleware method receives explicit `MiddlewareContext`; cancelling a
   run interrupts in-flight Rust, Lua, and RPC middleware, and abandoned RPC
@@ -303,6 +303,29 @@ and `(stage, registration_seq)` ties are deterministic and inspectable.
   completely disabling every middleware point and slot policy without
   `loom-coding-agent`; `python tools/check_changes.py` and
   `python tools/verify_agent_notes.py` pass.
+
+## Implemented Notes
+
+- **Unified `Middleware` signature:** all four methods on `loom_core::Middleware`
+  take `(&MiddlewareContext<'_>, Req, Next<Req, Resp>)`, dropping legacy
+  `ModelCallNext`/`ToolCallNext`/`CompactionNext`/`SystemPromptNext` aliases.
+- **Immutable `ToolCallContext` arguments:** `arguments` is private behind
+  `ToolCallContext::arguments(&self)` and `ToolCallContext::new(...)`, while
+  keeping the post-approval digest check in `tool_exec.rs` as defense-in-depth.
+- **`NextBudget`, `MiddlewareReport`, and `ttft_cost_ms`:** enforced across all
+  four points (including `DEFAULT_COMPACTION_MAX_NEXT_CALLS = 2` for compaction
+  retries and `SPAN_MIDDLEWARE_CALL` spans). `StreamMode::RequiresCompleteResponse`
+  buffers stream events before forwarding and records `ttft_cost_ms`.
+- **Per-point ordering & scoping:** `MiddlewareRegistry` orders by
+  `(slot_order, stage, registration_seq)` and supports `scope`/`revoke_scope`.
+  `RuntimeSession::build_middlewares` registers each point via
+  `order_middlewares_for_point_with_rank`.
+- **Strict Lua/RPC wire parity:** `compaction` and `system_prompt` middleware
+  are strictly in-process Rust host-only (rejected at `loom.register_middleware`
+  and `AbiInitializeResult::validate`, and excluded from both adapters'
+  `RuntimeSupportMatrix`). Legacy ad-hoc table patches and `phase`+`wrap_response`
+  fallbacks are removed; `ModelCallDecision`, `ModelRequestPatch`, and
+  `ToolCallDecision` enforce `#[serde(deny_unknown_fields)]`.
 
 ## Risks
 

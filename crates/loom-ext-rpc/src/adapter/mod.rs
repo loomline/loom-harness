@@ -38,9 +38,8 @@ pub use contributions_custom_points::CustomPointCallParams;
 pub use protocol::{
     AbiCommandCallParams, AbiCommandCompleteParams, AbiCommandDescriptor, AbiInitializeParams,
     AbiInitializeResult, AbiToolCallParams, HookCallParams, HookDecisionResponse,
-    MAX_RPC_VIRTUAL_RESOURCE_BYTES, MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, MiddlewareCompactionParams,
-    MiddlewareDescriptor, MiddlewareModelCallParams, MiddlewareModelCallResponse,
-    MiddlewareSystemPromptParams, MiddlewareToolCallParams, RpcCustomPointDescriptor,
+    MAX_RPC_VIRTUAL_RESOURCE_BYTES, MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, MiddlewareDescriptor,
+    MiddlewareModelCallParams, MiddlewareToolCallParams, RpcCustomPointDescriptor,
     RpcHookDescriptor, RpcMcpServerSpec, RpcMethodDescriptor, RpcProviderDescriptor,
     RpcResourceKind, RpcResourceSpec, SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS,
     ServiceInvokeParams,
@@ -766,7 +765,9 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
         }
         RuntimeSupportMatrix {
             supported_hooks,
-            supported_middlewares: MiddlewareKind::ALL.iter().copied().collect(),
+            supported_middlewares: [MiddlewareKind::ModelCall, MiddlewareKind::ToolCall]
+                .into_iter()
+                .collect(),
             supports_providers: true,
             supports_resources: true,
             supports_subagents: true,

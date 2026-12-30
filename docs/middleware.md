@@ -2,7 +2,7 @@
 
 English | [中文](zh/middleware.md)
 
-> Companion design record: [2026-12-23-middleware-system.md](../.agents/notes/proposed/architecture/2026-12-23-middleware-system.md)
+> Companion design record: [2026-12-23-middleware-system.md](../.agents/notes/implemented/architecture/2026-12-23-middleware-system.md)
 >
 > Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md) · Persistence: [Session Persistence](session-persistence.md)
 >

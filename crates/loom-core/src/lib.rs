@@ -67,7 +67,7 @@ pub use execution::{
 pub use hooks::{
     ContextItem, ContextTransform, DEFAULT_HOOK_QUARANTINE_STRIKES, DEFAULT_MAX_CONTINUATIONS,
     Hook, HookAuditRecord, HookDispatchKind, HookDispatchSummary, HookDispatchTarget, HookEvent,
-    HookFailurePolicy, HookPoint, HookRegistration, HookRegistry, HookSubscription,
+    HookFailurePolicy, HookMatcher, HookPoint, HookRegistration, HookRegistry, HookSubscription,
     InputClaimOutcome, InputClaimed, MAX_AUDIT_RECORDS, MAX_BOUNDARY_ENTRIES_PER_BATCH,
     MAX_BOUNDARY_ENTRY_BYTES, ModelSelectionAction, ModelSelectionContext, PendingBoundaryEntry,
     ProviderHeaderContext, RequestContext, ToolCallContext, ToolCallPayload, ToolGate,
@@ -82,11 +82,10 @@ pub use message::{
     Role, StopReason, ToolResult, Usage,
 };
 pub use middleware::{
-    BoxFuture, CompactionNext, DEFAULT_COMPACTION_MAX_NEXT_CALLS,
-    DEFAULT_MODEL_CALL_MAX_NEXT_CALLS, DEFAULT_SYSTEM_PROMPT_MAX_NEXT_CALLS,
-    DEFAULT_TOOL_CALL_MAX_NEXT_CALLS, Middleware, MiddlewareContext, MiddlewarePoint,
-    MiddlewareRegistration, MiddlewareRegistry, MiddlewareReport, ModelCallNext, ModelCallRewrite,
-    ModelCallRewriteValidator, Next, NextBudget, StreamMode, SystemPromptNext, ToolCallNext,
+    BoxFuture, DEFAULT_COMPACTION_MAX_NEXT_CALLS, DEFAULT_MODEL_CALL_MAX_NEXT_CALLS,
+    DEFAULT_SYSTEM_PROMPT_MAX_NEXT_CALLS, DEFAULT_TOOL_CALL_MAX_NEXT_CALLS, Middleware,
+    MiddlewareContext, MiddlewarePoint, MiddlewareRegistration, MiddlewareRegistry,
+    MiddlewareReport, ModelCallRewrite, ModelCallRewriteValidator, Next, NextBudget, StreamMode,
     model_request_gate_digest, next_limit_error, sync_model_rewrite_validator,
 };
 pub use nested_tool::{

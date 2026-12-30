@@ -10,8 +10,8 @@ use futures::executor::block_on;
 use loom_compaction::{CompactionHandler, CompactionMiddleware};
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionTrigger, ContentBlock,
-    ErrorKind, LoomError, Message, Middleware, MiddlewareRegistry, ModelCallNext, ModelEvent,
-    ModelRequest, ModelStream, RetryConfig, RetryMiddleware, RetryOutcome, Role,
+    ErrorKind, LoomError, Message, Middleware, MiddlewareContext, MiddlewareRegistry, ModelEvent,
+    ModelRequest, ModelStream, Next, RetryConfig, RetryMiddleware, RetryOutcome, Role,
 };
 use loom_testing::ScriptedProvider;
 
@@ -78,8 +78,13 @@ fn overflow_recovery_scans_past_leading_non_content_lifecycle_events() {
 
     #[async_trait]
     impl Middleware for LeadingLifecycleMiddleware {
-        async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
-            let mut inner = next(request).await;
+        async fn model_call(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            request: ModelRequest,
+            next: Next<ModelRequest, ModelStream>,
+        ) -> ModelStream {
+            let mut inner = next.call(request).await.unwrap();
             Box::pin(async_stream::stream! {
                 yield ModelEvent::RetryStart {
                     attempt: 1,

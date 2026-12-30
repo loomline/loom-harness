@@ -844,8 +844,9 @@ impl loom_core::Middleware for FailFirstAttemptRateLimitMiddleware {
 
     async fn model_call(
         &self,
+        _ctx: &loom_core::MiddlewareContext<'_>,
         request: loom_core::ModelRequest,
-        next: loom_core::ModelCallNext,
+        next: loom_core::Next<loom_core::ModelRequest, loom_core::ModelStream>,
     ) -> loom_core::ModelStream {
         if request.retry_attempt == 0 {
             return Box::pin(futures::stream::once(async {
@@ -855,7 +856,7 @@ impl loom_core::Middleware for FailFirstAttemptRateLimitMiddleware {
                 ))
             }));
         }
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 

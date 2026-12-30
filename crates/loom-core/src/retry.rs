@@ -8,7 +8,7 @@ use crate::cancellation::CancellationToken;
 use crate::error::{ErrorPhase, LoomError};
 use crate::error_records::redact_and_truncate;
 use crate::event::{CompactionOutcome, ModelEvent, RetryOutcome};
-use crate::middleware::{Middleware, MiddlewarePoint, ModelCallNext};
+use crate::middleware::{Middleware, MiddlewareContext, MiddlewarePoint, Next};
 use crate::provider::{ModelRequest, ModelStream};
 
 const MAX_INTERRUPTED_ERROR_MESSAGE_CHARS: usize = 500;
@@ -272,7 +272,12 @@ impl Middleware for RetryMiddleware {
         true
     }
 
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         let config = self.config.clone();
         Box::pin(
             async_stream::stream! {
@@ -286,7 +291,13 @@ impl Middleware for RetryMiddleware {
                         request.attempt = request.attempt.next_attempt();
                         request.retry_attempt = attempt;
                     }
-                    let mut stream = next(request.clone()).await;
+                    let mut stream = match next.call(request.clone()).await {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            yield ModelEvent::Error(error);
+                            return;
+                        }
+                    };
                     // Compaction lifecycle notices can precede the provider's
                     // first event when CompactionMiddleware runs inside this
                     // one. They are metadata, not content: buffer them so a

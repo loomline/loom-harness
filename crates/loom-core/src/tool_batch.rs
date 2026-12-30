@@ -200,7 +200,7 @@ pub(crate) fn run_tool_batch(
                         source_ordinal: item.index,
                         attempt: attempts[item.index],
                         argument_digest: approved.digest.clone(),
-                        arguments: Some(call.arguments.clone()),
+                        arguments: Some(call.arguments().clone()),
                         policy_fingerprint: None,
                         extension_generation: None,
                         replay_safety: ReplaySafety::NotReplaySafe,

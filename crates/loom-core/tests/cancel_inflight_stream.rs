@@ -7,9 +7,10 @@ use futures::channel::oneshot;
 use futures::executor::block_on;
 
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, ErrorKind, LoomError, Message,
-    MessageDelta, Middleware, ModelCallNext, ModelEvent, ModelProvider, ModelRequest, ModelStream,
-    RetryConfig, RetryMiddleware, RetryOutcome, Role, StopReason,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ErrorKind, ExecutionControl,
+    ExecutionRef, LoomError, Message, MessageDelta, Middleware, MiddlewareContext, MiddlewarePoint,
+    ModelEvent, ModelProvider, ModelRequest, ModelStream, Next, RetryConfig, RetryMiddleware,
+    RetryOutcome, Role, StopReason,
 };
 use loom_testing::ScriptedProvider;
 
@@ -288,11 +289,21 @@ fn retry_forwarding_loop_stops_on_cancel_with_cancelled_error() {
     let started = provider.started_channel();
     let cancel = CancellationToken::new();
     let middleware = RetryMiddleware::new(fast_config());
-    let next: ModelCallNext = Arc::new(move |req: ModelRequest| {
-        let provider = provider.clone();
-        Box::pin(async move { provider.stream(req) })
-    });
-    let stream = block_on(middleware.model_call(request(cancel.clone()), next));
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "retry",
+        16,
+        move |req: ModelRequest| {
+            let provider = provider.clone();
+            Box::pin(async move { provider.stream(req) })
+        },
+    );
+    let req = request(cancel.clone());
+    let attempt = req.attempt.clone();
+    let exec = ExecutionRef::new("t", "a", "i");
+    let ctrl = ExecutionControl::new(cancel.clone());
+    let ctx = MiddlewareContext::new(&exec, &ctrl, Some(&attempt), MiddlewarePoint::ModelCall, 16);
+    let stream = block_on(middleware.model_call(&ctx, req, next));
     let events = block_on(async {
         let collect = stream.collect::<Vec<_>>();
         let canceller = async move {

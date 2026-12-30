@@ -937,7 +937,10 @@ loom.register_tool{
 loom.register_middleware{
   name = "inject",
   model_call = function(ev)
-    return { model = "mw-model", system = "mw:" .. (ev.system or "") }
+    return {
+      action = "proceed",
+      request = { model = "mw-model", system = "mw:" .. (ev.system or "") },
+    }
   end,
   tool_call = function(ev)
     if ev.tool_name == "ext_echo" then

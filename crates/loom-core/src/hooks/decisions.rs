@@ -235,8 +235,34 @@ pub struct ProviderHeaderContext {
 pub struct ToolCallContext {
     pub call_id: String,
     pub tool_name: String,
-    pub arguments: Value,
+    arguments: Value,
     pub cancel: CancellationToken,
+}
+
+impl ToolCallContext {
+    pub fn new(
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        arguments: Value,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            arguments,
+            cancel,
+        }
+    }
+
+    /// Read-only view of approved tool arguments. Middleware cannot mutate
+    /// arguments in place; pre-approval rewrites belong in `tool.before`.
+    pub fn arguments(&self) -> &Value {
+        &self.arguments
+    }
+
+    pub(crate) fn arguments_mut(&mut self) -> &mut Value {
+        &mut self.arguments
+    }
 }
 
 /// Typed tool-call payload passed to `Hook::before_tool_call` and
@@ -269,7 +295,7 @@ impl ToolCallPayload {
         Self {
             call_id: call.call_id.clone(),
             tool_name: call.tool_name.clone(),
-            arguments: call.arguments.clone(),
+            arguments: call.arguments().clone(),
             cancel: call.cancel.clone(),
             spec,
             origin,
@@ -282,12 +308,12 @@ impl ToolCallPayload {
 
     /// Project the payload back to the four-field call context.
     pub fn call_context(&self) -> ToolCallContext {
-        ToolCallContext {
-            call_id: self.call_id.clone(),
-            tool_name: self.tool_name.clone(),
-            arguments: self.arguments.clone(),
-            cancel: self.cancel.clone(),
-        }
+        ToolCallContext::new(
+            self.call_id.clone(),
+            self.tool_name.clone(),
+            self.arguments.clone(),
+            self.cancel.clone(),
+        )
     }
 }
 

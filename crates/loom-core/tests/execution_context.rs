@@ -16,8 +16,8 @@ use loom_core::execution::{
 };
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, AgentInput, ArtifactRef, CancellationToken, ContentBlock,
-    ErrorKind, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelProvider,
-    ModelRequest, ModelStream, RetryConfig, RetryMiddleware, StopReason, Tool, ToolContext,
+    ErrorKind, LoomError, Message, Middleware, MiddlewareContext, ModelEvent, ModelProvider,
+    ModelRequest, ModelStream, Next, RetryConfig, RetryMiddleware, StopReason, Tool, ToolContext,
     ToolResult,
 };
 
@@ -222,7 +222,12 @@ fn retry_middleware_increments_model_attempt_preserving_call_id() {
 
         #[async_trait]
         impl Middleware for AttemptCaptureMiddleware {
-            async fn model_call(&self, request: ModelRequest, _next: ModelCallNext) -> ModelStream {
+            async fn model_call(
+                &self,
+                _ctx: &MiddlewareContext<'_>,
+                request: ModelRequest,
+                _next: Next<ModelRequest, ModelStream>,
+            ) -> ModelStream {
                 self.seen.lock().unwrap().push((
                     request.attempt.model_call_id.clone(),
                     request.attempt.attempt,

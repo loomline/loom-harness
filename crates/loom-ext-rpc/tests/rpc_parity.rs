@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, ExecutionMode, Message,
-    ModelAttemptContext, ModelEvent, ModelParams, ModelRequest, ToolAnnotations, ToolCallContext,
-    ToolCallPayload, ToolContext, ToolDescriptor, ToolExposure, ToolGate, ToolLoadout, ToolOrigin,
-    ToolResult, ToolResultAction, ToolSpec, TurnControl, Verdict,
+    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, ExecutionControl, ExecutionMode,
+    ExecutionRef, Message, MiddlewareContext, MiddlewarePoint, ModelAttemptContext, ModelEvent,
+    ModelParams, ModelRequest, Next, ToolAnnotations, ToolCallContext, ToolCallPayload,
+    ToolContext, ToolDescriptor, ToolExposure, ToolGate, ToolLoadout, ToolOrigin, ToolResult,
+    ToolResultAction, ToolSpec, TurnControl, Verdict,
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, COMMAND_REGISTER, CONTEXT_READ, CallLease,
@@ -418,14 +419,22 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     // Shared middleware decisions: model_call & pre-call tool_call.
     let mw = leased.middlewares().next().unwrap().middleware.clone();
 
+    let mw_exec = ExecutionRef::new("rpc-s1", "a", "i");
+    let mw_ctrl = ExecutionControl::default();
+    let mw_model_ctx =
+        MiddlewareContext::new(&mw_exec, &mw_ctrl, None, MiddlewarePoint::ModelCall, 1);
+    let mw_tool_ctx =
+        MiddlewareContext::new(&mw_exec, &mw_ctrl, None, MiddlewarePoint::ToolCall, 1);
+
     let mut stream = mw
         .model_call(
+            &mw_model_ctx,
             ModelRequest {
                 model: "mw_proceed_patch".to_string(),
                 attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
                 ..Default::default()
             },
-            Arc::new(|r| {
+            Next::new(MiddlewarePoint::ModelCall, "rpc", 1, |r: ModelRequest| {
                 assert_eq!(r.model, "patched-model");
                 assert_eq!(r.system.as_deref(), Some("patched-sys"));
                 Box::pin(async {
@@ -440,12 +449,15 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
 
     let mut sc_stream = mw
         .model_call(
+            &mw_model_ctx,
             ModelRequest {
                 model: "mw_short_circuit".to_string(),
                 attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
                 ..Default::default()
             },
-            Arc::new(|_| panic!("next must not be called on short_circuit")),
+            Next::new(MiddlewarePoint::ModelCall, "rpc", 1, |_| {
+                panic!("next must not be called on short_circuit")
+            }),
         )
         .await;
     match sc_stream.next().await {
@@ -459,12 +471,15 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
 
     let mut err_stream = mw
         .model_call(
+            &mw_model_ctx,
             ModelRequest {
                 model: "mw_typed_error".to_string(),
                 attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
                 ..Default::default()
             },
-            Arc::new(|_| panic!("next must not be called on error")),
+            Next::new(MiddlewarePoint::ModelCall, "rpc", 1, |_| {
+                panic!("next must not be called on error")
+            }),
         )
         .await;
     match err_stream.next().await {
@@ -478,39 +493,43 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     // tool_call middleware: proceed, short_circuit, error, reject rewrite.
     let proceed_res = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "tc-1".to_string(),
-                tool_name: "mw_proceed".to_string(),
-                arguments: json!({ "x": 1 }),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| Box::pin(async { ToolResult::text("from-body") })),
+            &mw_tool_ctx,
+            ToolCallContext::new(
+                "tc-1",
+                "mw_proceed",
+                json!({ "x": 1 }),
+                CancellationToken::new(),
+            ),
+            Next::new(MiddlewarePoint::ToolCall, "rpc", 1, |_| {
+                Box::pin(async { ToolResult::text("from-body") })
+            }),
         )
         .await;
     assert_eq!(text_of(&proceed_res), "from-body");
 
     let sc_res = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "tc-2".to_string(),
-                tool_name: "mw_short_circuit".to_string(),
-                arguments: json!({}),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| panic!("next must not be called on short_circuit")),
+            &mw_tool_ctx,
+            ToolCallContext::new(
+                "tc-2",
+                "mw_short_circuit",
+                json!({}),
+                CancellationToken::new(),
+            ),
+            Next::new(MiddlewarePoint::ToolCall, "rpc", 1, |_| {
+                panic!("next must not be called on short_circuit")
+            }),
         )
         .await;
     assert_eq!(text_of(&sc_res), "cached-result");
 
     let err_res = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "tc-3".to_string(),
-                tool_name: "mw_error".to_string(),
-                arguments: json!({}),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| panic!("next must not be called on error")),
+            &mw_tool_ctx,
+            ToolCallContext::new("tc-3", "mw_error", json!({}), CancellationToken::new()),
+            Next::new(MiddlewarePoint::ToolCall, "rpc", 1, |_| {
+                panic!("next must not be called on error")
+            }),
         )
         .await;
     assert!(err_res.is_error);
@@ -518,13 +537,16 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
 
     let rewrite_err = mw
         .tool_call(
-            ToolCallContext {
-                call_id: "tc-4".to_string(),
-                tool_name: "mw_rewrite_attempt".to_string(),
-                arguments: json!({ "safe": true }),
-                cancel: CancellationToken::new(),
-            },
-            Box::new(|_| panic!("next must not be called on rewrite attempt")),
+            &mw_tool_ctx,
+            ToolCallContext::new(
+                "tc-4",
+                "mw_rewrite_attempt",
+                json!({ "safe": true }),
+                CancellationToken::new(),
+            ),
+            Next::new(MiddlewarePoint::ToolCall, "rpc", 1, |_| {
+                panic!("next must not be called on rewrite attempt")
+            }),
         )
         .await;
     assert!(rewrite_err.is_error);
@@ -560,13 +582,16 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     let started = Instant::now();
     let mut mw_stream = mw
         .model_call(
+            &mw_model_ctx,
             ModelRequest {
                 model: "sleep_mw".to_string(),
                 params: ModelParams::default(),
                 attempt: ModelAttemptContext::from_cancel(mw_cancel),
                 ..Default::default()
             },
-            Arc::new(|_| panic!("next must not run after cancel")),
+            Next::new(MiddlewarePoint::ModelCall, "rpc", 1, |_| {
+                panic!("next must not run after cancel")
+            }),
         )
         .await;
     match mw_stream.next().await {

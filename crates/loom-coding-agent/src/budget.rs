@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use loom_core::middleware::ModelCallNext;
+use loom_core::middleware::{MiddlewareContext, Next};
 use loom_core::{
     ContentBlock, ContextItem, ContextTrust, Hook, LoomError, Message, MessageProvenance,
     Middleware, ModelEvent, ModelRequest, ModelStream, RequestContext,
@@ -38,11 +38,19 @@ impl Middleware for BudgetMiddleware {
         "budget"
     }
 
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         if let Err(error) = self.budget.check_exhausted() {
             return futures::stream::once(async move { ModelEvent::Error(error) }).boxed();
         }
-        next(request).await
+        match next.call(request).await {
+            Ok(stream) => stream,
+            Err(error) => futures::stream::once(async move { ModelEvent::Error(error) }).boxed(),
+        }
     }
 }
 

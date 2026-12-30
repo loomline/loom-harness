@@ -3,8 +3,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_core::{
     AgentInput, ContextTransform, ErrorKind, Hook, HookRegistry, LoomError, Middleware,
-    ModelCallNext, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, Tool,
-    ToolContext, ToolExposure, ToolOrigin, ToolResult, ToolScope, Toolkit, Verdict,
+    MiddlewareContext, Next, PermissionDecision, PermissionMode, PermissionPolicy,
+    PermissionRequest, Tool, ToolContext, ToolExposure, ToolOrigin, ToolResult, ToolScope, Toolkit,
+    Verdict,
 };
 use loom_policy::PermissionRule;
 use serde_json::{Value, json};
@@ -114,10 +115,11 @@ struct MarkerMiddleware;
 impl Middleware for MarkerMiddleware {
     async fn model_call(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         request: loom_core::ModelRequest,
-        next: ModelCallNext,
+        next: Next<loom_core::ModelRequest, loom_core::ModelStream>,
     ) -> loom_core::ModelStream {
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 

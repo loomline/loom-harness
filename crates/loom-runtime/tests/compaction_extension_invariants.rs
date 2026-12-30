@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use loom_compaction::CompactionHandler;
 use loom_core::{
-    CancellationToken, CompactionNext, CompactionTrigger, ErrorKind, Hook, HookRegistry, LoomError,
-    Message, Middleware, MiddlewareRegistry,
+    CancellationToken, CompactionTrigger, ErrorKind, Hook, HookRegistry, LoomError, Message,
+    Middleware, MiddlewareContext, MiddlewareRegistry, Next,
 };
 use loom_runtime::session::compaction::{MiddlewareRegistryResolver, RuntimeCompactionHandler};
 use loom_session::{CompactionConfig, EntryKind, SessionStore, Summarizer};
@@ -73,14 +73,15 @@ impl Middleware for TracingCompactionMiddleware {
 
     async fn compaction(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         messages: Vec<Message>,
-        next: CompactionNext,
+        next: Next<Vec<Message>, Result<String, LoomError>>,
     ) -> Result<String, LoomError> {
         self.trace
             .lock()
             .unwrap()
             .push(format!("{}:enter", self.label));
-        let result = next(messages).await?;
+        let result = next.call(messages).await??;
         self.trace
             .lock()
             .unwrap()

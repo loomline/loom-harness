@@ -140,6 +140,11 @@ impl HookContribution {
         self
     }
 
+    pub fn with_matcher(mut self, matcher: loom_core::HookMatcher) -> Self {
+        self.registration = self.registration.with_matcher(matcher);
+        self
+    }
+
     pub fn with_point(mut self, point: HookPoint) -> Self {
         self.points.insert(point);
         self

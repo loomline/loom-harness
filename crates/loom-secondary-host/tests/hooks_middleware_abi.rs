@@ -21,8 +21,8 @@ use futures::StreamExt;
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, DEFAULT_HOOK_QUARANTINE_STRIKES,
     DEFAULT_MAX_CONTINUATIONS, ErrorKind, Hook, HookPoint, HookRegistration, HookRegistry,
-    LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelParams, ModelRequest,
-    ModelStream, ToolCallPayload, ToolGate, TurnControl, TurnEndAction,
+    LoomError, Message, Middleware, MiddlewareContext, ModelEvent, ModelParams, ModelRequest,
+    ModelStream, Next, ToolCallPayload, ToolGate, TurnControl, TurnEndAction,
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview,
@@ -50,12 +50,17 @@ impl Middleware for TagMiddleware {
         self.0
     }
 
-    async fn model_call(&self, mut req: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        mut req: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         req.system = Some(match req.system.take() {
             Some(existing) => format!("{existing}|{}", self.0),
             None => self.0.to_string(),
         });
-        next(req).await
+        next.call(req).await.unwrap()
     }
 }
 

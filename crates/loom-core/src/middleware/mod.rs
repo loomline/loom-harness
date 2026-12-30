@@ -4,37 +4,40 @@
 mod context;
 mod next;
 mod report;
+mod run_points;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::json;
+use tracing::Instrument;
 
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::ModelEvent;
+use crate::execution::ExecutionControl;
 use crate::hooks::ToolCallContext;
 use crate::message::{Message, ToolResult};
 use crate::observability::SPAN_MIDDLEWARE_CALL;
 use crate::prompt::SystemPrompt;
 use crate::provider::{ModelRequest, ModelStream};
-use tracing::Instrument;
 
 use context::FrozenExecutionIdentity;
 pub use context::{
     MiddlewareContext, MiddlewarePoint, ModelCallRewrite, ModelCallRewriteValidator, StreamMode,
     model_request_gate_digest, sync_model_rewrite_validator,
 };
-pub use next::{
-    BoxFuture, CompactionNext, ModelCallNext, Next, NextBudget, SystemPromptNext, ToolCallNext,
-    next_limit_error,
-};
+pub use next::{BoxFuture, Next, NextBudget, next_limit_error};
 pub use report::{
     DEFAULT_COMPACTION_MAX_NEXT_CALLS, DEFAULT_MODEL_CALL_MAX_NEXT_CALLS,
     DEFAULT_SYSTEM_PROMPT_MAX_NEXT_CALLS, DEFAULT_TOOL_CALL_MAX_NEXT_CALLS, MiddlewareRegistration,
     MiddlewareReport,
 };
+
+type ModelCallRunner = Arc<dyn Fn(ModelRequest) -> BoxFuture<'static, ModelStream> + Send + Sync>;
 
 /// Around-advice extension point: middleware wraps a call as an onion layer
 /// and may transform inputs, outputs, retry within its `max_next_calls`
@@ -63,29 +66,53 @@ pub trait Middleware: Send + Sync {
         false
     }
 
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
-        next(request).await
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
+        match next.call(request).await {
+            Ok(stream) => stream,
+            Err(error) => error_stream(error),
+        }
     }
 
-    async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
-        next(call).await
+    async fn tool_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        call: ToolCallContext,
+        next: Next<ToolCallContext, ToolResult>,
+    ) -> ToolResult {
+        match next.call(call).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::with_error(error.clone(), error.message),
+        }
     }
 
     async fn compaction(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         messages: Vec<Message>,
-        next: CompactionNext,
+        next: Next<Vec<Message>, Result<String, LoomError>>,
     ) -> Result<String, LoomError> {
-        next(messages).await
+        next.call(messages).await?
     }
 
     async fn system_prompt(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         prompt: SystemPrompt,
-        next: SystemPromptNext,
+        next: Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
     ) -> Result<SystemPrompt, LoomError> {
-        next(prompt).await
+        next.call(prompt).await?
     }
+}
+
+pub(crate) fn error_stream(error: LoomError) -> ModelStream {
+    Box::pin(futures::stream::once(
+        async move { ModelEvent::Error(error) },
+    ))
 }
 
 fn has_gated_field_change(original: &ModelRequest, current: &ModelRequest) -> bool {
@@ -98,31 +125,143 @@ fn has_gated_field_change(original: &ModelRequest, current: &ModelRequest) -> bo
         || current.prompt_cache_key != original.prompt_cache_key
 }
 
+fn execution_control_for_request(request: &ModelRequest) -> ExecutionControl {
+    ExecutionControl {
+        cancel: request.attempt.cancel.clone(),
+        deadline: request.attempt.deadline,
+        drain: Default::default(),
+        budget: None,
+        trace: request.attempt.trace.clone(),
+    }
+}
+
+fn record_stream_event(report: &Arc<Mutex<MiddlewareReport>>, event: &ModelEvent) {
+    if let ModelEvent::Error(err) = event {
+        let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
+        if err.kind == ErrorKind::Cancelled {
+            guard.cancelled = true;
+        } else if guard.error.is_none() {
+            guard.error = Some(err.clone());
+        }
+    }
+}
+
+fn wrap_model_stream_with_mode(
+    mut stream: ModelStream,
+    mode: StreamMode,
+    report: Arc<Mutex<MiddlewareReport>>,
+    called_flag: Arc<AtomicBool>,
+    layer_name: String,
+    start: Instant,
+) -> ModelStream {
+    match mode {
+        StreamMode::RequiresCompleteResponse => Box::pin(async_stream::stream! {
+            let mut buffer = Vec::new();
+            while let Some(event) = stream.next().await {
+                record_stream_event(&report, &event);
+                buffer.push(event);
+            }
+            let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            {
+                let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
+                guard.buffered = true;
+                guard.ttft_cost_ms = Some(
+                    guard
+                        .ttft_cost_ms
+                        .map_or(elapsed_ms, |prev| prev.max(elapsed_ms)),
+                );
+                if !called_flag.load(Ordering::Acquire) && guard.short_circuited_by.is_none() {
+                    guard.short_circuited_by = Some(layer_name);
+                }
+            }
+            for event in buffer {
+                yield event;
+            }
+        }),
+        StreamMode::WrapStream => Box::pin(async_stream::stream! {
+            let mut recorded_ttft = false;
+            while let Some(event) = stream.next().await {
+                record_stream_event(&report, &event);
+                if !recorded_ttft {
+                    recorded_ttft = true;
+                    let elapsed_ms =
+                        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.ttft_cost_ms = Some(
+                        guard
+                            .ttft_cost_ms
+                            .map_or(elapsed_ms, |prev| prev.max(elapsed_ms)),
+                    );
+                }
+                yield event;
+            }
+            if !called_flag.load(Ordering::Acquire) {
+                let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.short_circuited_by.is_none() {
+                    guard.short_circuited_by = Some(layer_name);
+                }
+            }
+        }),
+        StreamMode::Passthrough => Box::pin(async_stream::stream! {
+            while let Some(event) = stream.next().await {
+                record_stream_event(&report, &event);
+                yield event;
+            }
+            if !called_flag.load(Ordering::Acquire) {
+                let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.short_circuited_by.is_none() {
+                    guard.short_circuited_by = Some(layer_name);
+                }
+            }
+        }),
+    }
+}
+
 #[derive(Clone)]
-struct RegisteredMiddleware {
-    middleware: Arc<dyn Middleware>,
-    registration: MiddlewareRegistration,
+pub(super) struct RegisteredMiddleware {
+    pub(super) middleware: Arc<dyn Middleware>,
+    pub(super) registration: MiddlewareRegistration,
+    pub(super) seq: u64,
 }
 
 impl RegisteredMiddleware {
-    fn max_next_calls(&self, point: MiddlewarePoint, default_limit: Option<u32>) -> u32 {
+    pub(super) fn max_next_calls(&self, point: MiddlewarePoint, default_limit: Option<u32>) -> u32 {
         self.registration
             .max_next_calls
             .or_else(|| self.middleware.max_next_calls(point))
             .or(default_limit)
             .unwrap_or_else(|| point.default_max_next_calls())
     }
+
+    fn effective_stream_mode(&self) -> StreamMode {
+        match self.registration.stream_mode {
+            StreamMode::Passthrough => self.middleware.stream_mode(),
+            explicit => explicit,
+        }
+    }
 }
 
-/// Ordered middleware chain. The first-added middleware is outermost: it
-/// enters first and exits last.
+fn sort_entries(entries: &mut [RegisteredMiddleware]) {
+    entries.sort_by_key(|entry| {
+        (
+            entry.registration.slot_order,
+            entry.registration.stage,
+            entry.seq,
+        )
+    });
+}
+
+/// Ordered middleware chain. Entries sort deterministically by
+/// `(slot_order, stage, registration_seq)` with the lowest key outermost
+/// (enters first and exits last).
 #[derive(Clone, Default)]
 pub struct MiddlewareRegistry {
-    middlewares: Vec<RegisteredMiddleware>,
-    post_validation_middlewares: Vec<RegisteredMiddleware>,
-    default_max_next_calls: Option<u32>,
+    pub(super) middlewares: Vec<RegisteredMiddleware>,
+    pub(super) post_validation_middlewares: Vec<RegisteredMiddleware>,
+    pub(super) default_max_next_calls: Option<u32>,
+    next_seq: u64,
     model_rewrite_validator: Option<ModelCallRewriteValidator>,
-    last_report: Arc<Mutex<Option<Arc<Mutex<MiddlewareReport>>>>>,
+    last_reports: Arc<Mutex<BTreeMap<MiddlewarePoint, Arc<Mutex<MiddlewareReport>>>>>,
 }
 
 impl MiddlewareRegistry {
@@ -130,13 +269,16 @@ impl MiddlewareRegistry {
         Self::default()
     }
 
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        seq
+    }
+
     pub fn add(&mut self, middleware: Arc<dyn Middleware>) {
         let registration = MiddlewareRegistration::new(middleware.name())
             .with_stream_mode(middleware.stream_mode());
-        self.middlewares.push(RegisteredMiddleware {
-            middleware,
-            registration,
-        });
+        self.add_registered(middleware, registration);
     }
 
     pub fn with(mut self, middleware: Arc<dyn Middleware>) -> Self {
@@ -149,10 +291,13 @@ impl MiddlewareRegistry {
         middleware: Arc<dyn Middleware>,
         registration: MiddlewareRegistration,
     ) {
+        let seq = self.alloc_seq();
         self.middlewares.push(RegisteredMiddleware {
             middleware,
             registration,
+            seq,
         });
+        sort_entries(&mut self.middlewares);
     }
 
     pub fn with_registered(
@@ -171,16 +316,31 @@ impl MiddlewareRegistry {
     /// or commit/overflow state.
     pub fn add_post_validation(&mut self, middleware: Arc<dyn Middleware>) {
         let registration = MiddlewareRegistration::new(middleware.name())
+            .with_point(MiddlewarePoint::ModelCall)
             .with_stream_mode(middleware.stream_mode());
+        let seq = self.alloc_seq();
         self.post_validation_middlewares.push(RegisteredMiddleware {
             middleware,
             registration,
+            seq,
         });
+        sort_entries(&mut self.post_validation_middlewares);
     }
 
     pub fn with_post_validation(mut self, middleware: Arc<dyn Middleware>) -> Self {
         self.add_post_validation(middleware);
         self
+    }
+
+    /// Remove every middleware registered with `scope` and return the count
+    /// removed.
+    pub fn revoke_scope(&mut self, scope: &str) -> usize {
+        let before = self.len();
+        self.middlewares
+            .retain(|entry| entry.registration.scope.as_deref() != Some(scope));
+        self.post_validation_middlewares
+            .retain(|entry| entry.registration.scope.as_deref() != Some(scope));
+        before.saturating_sub(self.len())
     }
 
     pub fn with_max_next_calls(mut self, limit: u32) -> Self {
@@ -233,38 +393,84 @@ impl MiddlewareRegistry {
             .collect()
     }
 
+    pub fn chain_names_for_point(&self, point: MiddlewarePoint) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .middlewares
+            .iter()
+            .filter(|entry| entry.registration.point.is_none_or(|p| p == point))
+            .map(|entry| entry.registration.name.clone())
+            .collect();
+        if point == MiddlewarePoint::ModelCall {
+            names.extend(
+                self.post_validation_middlewares
+                    .iter()
+                    .map(|entry| entry.registration.name.clone()),
+            );
+        }
+        names
+    }
+
     pub fn has_buffered_model_call(&self) -> bool {
         self.middlewares
             .iter()
+            .filter(|entry| {
+                entry
+                    .registration
+                    .point
+                    .is_none_or(|p| p == MiddlewarePoint::ModelCall)
+            })
             .chain(self.post_validation_middlewares.iter())
-            .any(|entry| entry.registration.stream_mode == StreamMode::RequiresCompleteResponse)
+            .any(|entry| entry.effective_stream_mode() == StreamMode::RequiresCompleteResponse)
+    }
+
+    pub(crate) fn set_last_report_for(
+        &self,
+        point: MiddlewarePoint,
+        report: Arc<Mutex<MiddlewareReport>>,
+    ) {
+        self.last_reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(point, report);
     }
 
     pub(crate) fn set_last_report(&self, report: Arc<Mutex<MiddlewareReport>>) {
-        *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        self.set_last_report_for(MiddlewarePoint::ModelCall, report);
     }
 
     /// Snapshot of the most recent `model_call` [`MiddlewareReport`] recorded
     /// by this registry, if any.
     pub fn last_report(&self) -> Option<MiddlewareReport> {
+        self.last_report_for(MiddlewarePoint::ModelCall)
+    }
+
+    /// Snapshot of the most recent [`MiddlewareReport`] recorded for `point`.
+    pub fn last_report_for(&self, point: MiddlewarePoint) -> Option<MiddlewareReport> {
         let handle = self
-            .last_report
+            .last_reports
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()?;
+            .get(&point)
+            .cloned()?;
         let snapshot = handle.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Some(snapshot)
     }
 
-    /// Returns a weak-backed reader for the latest [`MiddlewareReport`] that
-    /// avoids retaining this registry or any registered middleware instances.
+    /// Returns a weak-backed reader for the latest `model_call`
+    /// [`MiddlewareReport`] that avoids retaining this registry or any
+    /// registered middleware instances.
     pub fn weak_last_report_reader(
         &self,
     ) -> impl Fn() -> Option<MiddlewareReport> + Send + Sync + 'static {
-        let weak = Arc::downgrade(&self.last_report);
+        let weak = Arc::downgrade(&self.last_reports);
         move || {
             weak.upgrade()
-                .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .and_then(|map| {
+                    map.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&MiddlewarePoint::ModelCall)
+                        .cloned()
+                })
                 .map(|report| report.lock().unwrap_or_else(|e| e.into_inner()).clone())
         }
     }
@@ -280,7 +486,8 @@ impl MiddlewareRegistry {
 
     /// Run the `model_call` middleware onion, enforcing per-layer
     /// `max_next_calls`, frozen execution identity, post-rewrite validation,
-    /// and populating a shared [`MiddlewareReport`].
+    /// `StreamMode::RequiresCompleteResponse` buffering, and populating a
+    /// shared [`MiddlewareReport`].
     pub fn run_model_call_with_report(
         &self,
         request: ModelRequest,
@@ -301,13 +508,14 @@ impl MiddlewareRegistry {
         BoxFuture<'static, ModelStream>,
         Arc<Mutex<MiddlewareReport>>,
     ) {
-        let chain = self.chain_names();
+        let chain = self.chain_names_for_point(MiddlewarePoint::ModelCall);
         let buffered = self.has_buffered_model_call();
         let report = Arc::new(Mutex::new(MiddlewareReport::new(
             MiddlewarePoint::ModelCall,
             chain,
             buffered,
         )));
+        self.set_last_report_for(MiddlewarePoint::ModelCall, Arc::clone(&report));
         let report_terminal = Arc::clone(&report);
         let frozen_identity = FrozenExecutionIdentity::from_request(&request);
         let retries_observed = Arc::new(AtomicU32::new(0));
@@ -317,7 +525,7 @@ impl MiddlewareRegistry {
         let validator = self.model_rewrite_validator.clone();
         let terminal = Arc::new(terminal);
         let report_inner = Arc::clone(&report_terminal);
-        let mut inner_next: ModelCallNext = Arc::new(move |req| {
+        let mut inner_next: ModelCallRunner = Arc::new(move |req| {
             let report = Arc::clone(&report_inner);
             let call_num = {
                 let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
@@ -355,75 +563,17 @@ impl MiddlewareRegistry {
 
         let default_limit = self.default_max_next_calls;
         for entry in self.post_validation_middlewares.clone().into_iter().rev() {
-            let prev = inner_next;
-            let name = entry.registration.name.clone();
-            let limit = entry.max_next_calls(MiddlewarePoint::ModelCall, default_limit);
-            let middleware = entry.middleware;
-            let report_outer = Arc::clone(&report);
-            inner_next = Arc::new(move |req| {
-                let budget = NextBudget::new(limit);
-                let called_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let prev_inner = Arc::clone(&prev);
-                let report_layer = Arc::clone(&report_outer);
-                let layer_name = name.clone();
-                let called_for_prev = Arc::clone(&called_flag);
-                let tracked_prev: ModelCallNext = Arc::new(move |req| {
-                    called_for_prev.store(true, std::sync::atomic::Ordering::Release);
-                    if let Err(err) = budget.try_acquire(MiddlewarePoint::ModelCall, &layer_name) {
-                        let mut guard = report_layer.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.error = Some(err.clone());
-                        return Box::pin(async move {
-                            let stream: ModelStream =
-                                Box::pin(futures::stream::once(
-                                    async move { ModelEvent::Error(err) },
-                                ));
-                            stream
-                        });
-                    }
-                    prev_inner(req)
-                });
-                let middleware = Arc::clone(&middleware);
-                let report = Arc::clone(&report_outer);
-                let name = name.clone();
-                Box::pin(async move {
-                    let mw_span = tracing::debug_span!(
-                        SPAN_MIDDLEWARE_CALL,
-                        middleware = %name,
-                        point = "model_call",
-                    );
-                    let mut stream = middleware
-                        .model_call(req, tracked_prev)
-                        .instrument(mw_span)
-                        .await;
-                    let wrapped: ModelStream = Box::pin(async_stream::stream! {
-                        while let Some(event) = stream.next().await {
-                            yield event;
-                        }
-                        if !called_flag.load(std::sync::atomic::Ordering::Acquire) {
-                            let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
-                            if guard.short_circuited_by.is_none() {
-                                guard.short_circuited_by = Some(name);
-                            }
-                        }
-                    });
-                    wrapped
-                })
-            });
+            inner_next =
+                wrap_model_layer(entry, inner_next, Arc::clone(&report), default_limit, None);
         }
 
-        let mut next: ModelCallNext = Arc::new(move |req| {
+        let mut next: ModelCallRunner = Arc::new(move |req| {
             let report = Arc::clone(&report_terminal);
             let expected_retry_delta = retries_for_terminal.load(Ordering::Acquire);
             if let Err(error) = frozen_identity.verify(&req, expected_retry_delta) {
                 let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
                 guard.error = Some(error.clone());
-                return Box::pin(async move {
-                    let stream: ModelStream =
-                        Box::pin(futures::stream::once(
-                            async move { ModelEvent::Error(error) },
-                        ));
-                    stream
-                });
+                return Box::pin(async move { error_stream(error) });
             }
             let rewrite_check = original.as_ref().and_then(|orig| {
                 has_gated_field_change(orig, &req)
@@ -452,165 +602,100 @@ impl MiddlewareRegistry {
                     if let Err(error) = validation_result {
                         let mut guard = report_stream.lock().unwrap_or_else(|e| e.into_inner());
                         guard.error = Some(error.clone());
-                        let stream: ModelStream =
-                            Box::pin(futures::stream::once(
-                                async move { ModelEvent::Error(error) },
-                            ));
-                        return stream;
+                        return error_stream(error);
                     }
                 }
                 inner_next(req).await
             })
         });
 
-        for entry in self.middlewares.clone().into_iter().rev() {
-            let prev = next;
-            let name = entry.registration.name.clone();
-            let limit = entry.max_next_calls(MiddlewarePoint::ModelCall, default_limit);
-            let middleware = entry.middleware;
-            let allows_retry_increment = middleware.allows_retry_attempt_increment();
-            let report_outer = Arc::clone(&report);
-            let retries_outer = Arc::clone(&retries_observed);
-            next = Arc::new(move |req| {
-                // Allocate per-entry budget and call tracking per invocation so
-                // an outer RetryMiddleware re-entering an inner single-call
-                // layer gets a fresh budget on each retry attempt.
-                let budget = NextBudget::new(limit);
-                let called_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let prev_inner = Arc::clone(&prev);
-                let report_layer = Arc::clone(&report_outer);
-                let retries_layer = Arc::clone(&retries_outer);
-                let layer_name = name.clone();
-                let called_for_prev = Arc::clone(&called_flag);
-                let tracked_prev: ModelCallNext = Arc::new(move |req| {
-                    called_for_prev.store(true, std::sync::atomic::Ordering::Release);
-                    match budget.try_acquire(MiddlewarePoint::ModelCall, &layer_name) {
-                        Ok(layer_attempt) => {
-                            if layer_attempt > 1 && allows_retry_increment {
-                                retries_layer.fetch_add(1, Ordering::AcqRel);
-                            }
-                        }
-                        Err(err) => {
-                            let mut guard = report_layer.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.error = Some(err.clone());
-                            return Box::pin(async move {
-                                let stream: ModelStream =
-                                    Box::pin(futures::stream::once(async move {
-                                        ModelEvent::Error(err)
-                                    }));
-                                stream
-                            });
-                        }
-                    }
-                    prev_inner(req)
-                });
-                let middleware = Arc::clone(&middleware);
-                let report = Arc::clone(&report_outer);
-                let name = name.clone();
-                Box::pin(async move {
-                    let mw_span = tracing::debug_span!(
-                        SPAN_MIDDLEWARE_CALL,
-                        middleware = %name,
-                        point = "model_call",
-                    );
-                    let mut stream = middleware
-                        .model_call(req, tracked_prev)
-                        .instrument(mw_span)
-                        .await;
-                    let wrapped: ModelStream = Box::pin(async_stream::stream! {
-                        while let Some(event) = stream.next().await {
-                            yield event;
-                        }
-                        if !called_flag.load(std::sync::atomic::Ordering::Acquire) {
-                            let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
-                            if guard.short_circuited_by.is_none() {
-                                guard.short_circuited_by = Some(name);
-                            }
-                        }
-                    });
-                    wrapped
-                })
-            });
+        let model_entries: Vec<RegisteredMiddleware> = self
+            .middlewares
+            .iter()
+            .filter(|entry| {
+                entry
+                    .registration
+                    .point
+                    .is_none_or(|p| p == MiddlewarePoint::ModelCall)
+            })
+            .cloned()
+            .collect();
+        for entry in model_entries.into_iter().rev() {
+            next = wrap_model_layer(
+                entry,
+                next,
+                Arc::clone(&report),
+                default_limit,
+                Some(Arc::clone(&retries_observed)),
+            );
         }
         (next(request), report)
     }
+}
 
-    pub fn run_tool_call(
-        &self,
-        call: ToolCallContext,
-        terminal: impl FnOnce(ToolCallContext) -> BoxFuture<'static, ToolResult> + Send + 'static,
-    ) -> BoxFuture<'static, ToolResult> {
-        let mut next: ToolCallNext = Box::new(terminal);
-        for entry in self.middlewares.clone().into_iter().rev() {
-            let prev = next;
-            let middleware = entry.middleware;
-            let name = entry.registration.name.clone();
-            next = Box::new(move |call| {
-                let mw_span = tracing::debug_span!(
-                    SPAN_MIDDLEWARE_CALL,
-                    middleware = %name,
-                    point = "tool_call",
-                );
-                Box::pin(async move { middleware.tool_call(call, prev).instrument(mw_span).await })
-            });
-        }
-        next(call)
-    }
-
-    pub fn run_compaction(
-        &self,
-        messages: Vec<Message>,
-        terminal: impl FnOnce(Vec<Message>) -> BoxFuture<'static, Result<String, LoomError>>
-        + Send
-        + 'static,
-    ) -> BoxFuture<'static, Result<String, LoomError>> {
-        let mut next: CompactionNext = Box::new(terminal);
-        for entry in self.middlewares.clone().into_iter().rev() {
-            let prev = next;
-            let middleware = entry.middleware;
-            let name = entry.registration.name.clone();
-            next = Box::new(move |messages| {
-                let mw_span = tracing::debug_span!(
-                    SPAN_MIDDLEWARE_CALL,
-                    middleware = %name,
-                    point = "compaction",
-                );
-                Box::pin(async move {
-                    middleware
-                        .compaction(messages, prev)
-                        .instrument(mw_span)
-                        .await
-                })
-            });
-        }
-        next(messages)
-    }
-
-    pub fn run_system_prompt(
-        &self,
-        prompt: SystemPrompt,
-        terminal: impl FnOnce(SystemPrompt) -> BoxFuture<'static, SystemPrompt> + Send + 'static,
-    ) -> BoxFuture<'static, Result<SystemPrompt, LoomError>> {
-        let mut next: SystemPromptNext =
-            Box::new(move |prompt| Box::pin(async move { Ok(terminal(prompt).await) }));
-        for entry in self.middlewares.clone().into_iter().rev() {
-            let prev = next;
-            let middleware = entry.middleware;
-            let name = entry.registration.name.clone();
-            next = Box::new(move |prompt| {
-                let mw_span = tracing::debug_span!(
-                    SPAN_MIDDLEWARE_CALL,
-                    middleware = %name,
-                    point = "system_prompt",
-                );
-                Box::pin(async move {
-                    middleware
-                        .system_prompt(prompt, prev)
-                        .instrument(mw_span)
-                        .await
-                })
-            });
-        }
-        next(prompt)
-    }
+fn wrap_model_layer(
+    entry: RegisteredMiddleware,
+    prev: ModelCallRunner,
+    report_outer: Arc<Mutex<MiddlewareReport>>,
+    default_limit: Option<u32>,
+    retries_outer: Option<Arc<AtomicU32>>,
+) -> ModelCallRunner {
+    let name = entry.registration.name.clone();
+    let stream_mode = entry.effective_stream_mode();
+    let limit = entry.max_next_calls(MiddlewarePoint::ModelCall, default_limit);
+    let middleware = entry.middleware;
+    let allows_retry_increment =
+        retries_outer.is_some() && middleware.allows_retry_attempt_increment();
+    Arc::new(move |req| {
+        // Allocate per-entry budget and call tracking per invocation so an
+        // outer RetryMiddleware re-entering an inner single-call layer gets a
+        // fresh budget on each retry attempt.
+        let budget = NextBudget::new(limit);
+        let called_flag = Arc::new(AtomicBool::new(false));
+        let layer_calls = Arc::new(AtomicU32::new(0));
+        let prev_inner = Arc::clone(&prev);
+        let retries_layer = retries_outer.clone();
+        let layer_name = name.clone();
+        let called_for_prev = Arc::clone(&called_flag);
+        let mw_next = Next::with_budget(
+            MiddlewarePoint::ModelCall,
+            name.clone(),
+            budget,
+            move |req| {
+                called_for_prev.store(true, Ordering::Release);
+                let attempt_num = layer_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                if attempt_num > 1
+                    && allows_retry_increment
+                    && let Some(counter) = &retries_layer
+                {
+                    counter.fetch_add(1, Ordering::AcqRel);
+                }
+                prev_inner(req)
+            },
+        );
+        let middleware = Arc::clone(&middleware);
+        let report = Arc::clone(&report_outer);
+        Box::pin(async move {
+            let start = Instant::now();
+            let mw_span = tracing::debug_span!(
+                SPAN_MIDDLEWARE_CALL,
+                middleware = %layer_name,
+                point = "model_call",
+            );
+            let control = execution_control_for_request(&req);
+            let attempt = req.attempt.clone();
+            let mw_ctx = MiddlewareContext::new(
+                &attempt.execution,
+                &control,
+                Some(&attempt),
+                MiddlewarePoint::ModelCall,
+                limit,
+            );
+            let stream = middleware
+                .model_call(&mw_ctx, req, mw_next)
+                .instrument(mw_span)
+                .await;
+            wrap_model_stream_with_mode(stream, stream_mode, report, called_flag, layer_name, start)
+        })
+    })
 }

@@ -2,7 +2,7 @@
 
 [English](../middleware.md) | 中文
 
-> 配套设计记录：[2026-12-23-middleware-system.md](../../.agents/notes/proposed/architecture/2026-12-23-middleware-system.md)
+> 配套设计记录：[2026-12-23-middleware-system.md](../../.agents/notes/implemented/architecture/2026-12-23-middleware-system.md)
 >
 > 横切计划：[系统优化计划](system-optimization-plan.md) · 持久化：[会话持久化](session-persistence.md)
 >

@@ -7,10 +7,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    ArtifactRef, CancellationToken, ContentBlock, ErrorKind, ErrorPhase, MediaKind, MediaSource,
-    Message, Middleware, ModelAttemptContext, ModelCallNext, ModelEvent, ModelParams,
-    ModelProvider, ModelRequest, RetryConfig, RetryMiddleware, Role, ThinkingConfig,
-    ToolDefinition,
+    ArtifactRef, CancellationToken, ContentBlock, ErrorKind, ErrorPhase, ExecutionControl,
+    ExecutionRef, MediaKind, MediaSource, Message, Middleware, MiddlewareContext, MiddlewarePoint,
+    ModelAttemptContext, ModelEvent, ModelParams, ModelProvider, ModelRequest, Next, RetryConfig,
+    RetryMiddleware, Role, ThinkingConfig, ToolDefinition,
 };
 use loom_providers::{
     AnthropicMessagesProvider, AuthProvider, MaxTokensField, Modality, ModelCapabilities,
@@ -377,15 +377,16 @@ async fn custom_auth_provider_signs_body_and_refreshes_once_on_401() {
         max_backoff: Duration::from_millis(5),
         jitter: false,
     });
-    let next: ModelCallNext = Arc::new(move |req| {
+    let next = Next::new(MiddlewarePoint::ModelCall, "retry", 16, move |req| {
         let provider = Arc::clone(&provider);
         Box::pin(async move { provider.stream(req) })
     });
-    let events: Vec<ModelEvent> = retry
-        .model_call(basic_request("gpt-4o"), next)
-        .await
-        .collect()
-        .await;
+    let req = basic_request("gpt-4o");
+    let attempt = req.attempt.clone();
+    let exec = ExecutionRef::new("t", "a", "i");
+    let ctrl = ExecutionControl::new(attempt.cancel.clone());
+    let ctx = MiddlewareContext::new(&exec, &ctrl, Some(&attempt), MiddlewarePoint::ModelCall, 16);
+    let events: Vec<ModelEvent> = retry.model_call(&ctx, req, next).await.collect().await;
     assert!(
         events
             .iter()

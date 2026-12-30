@@ -9,8 +9,9 @@ use futures::executor::block_on;
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionOutcome, CompactionTrigger,
-    ErrorKind, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelRequest,
-    RetryConfig, RetryMiddleware, RetryOutcome, Role, StopReason, backoff_delay,
+    ErrorKind, ExecutionControl, ExecutionRef, LoomError, Message, Middleware, MiddlewareContext,
+    MiddlewarePoint, ModelEvent, ModelRequest, ModelStream, Next, RetryConfig, RetryMiddleware,
+    RetryOutcome, Role, StopReason, backoff_delay,
 };
 
 fn request() -> ModelRequest {
@@ -25,15 +26,22 @@ fn request() -> ModelRequest {
     }
 }
 
-fn make_next(responses: Vec<Vec<ModelEvent>>) -> (ModelCallNext, Arc<AtomicUsize>) {
+fn make_next(
+    responses: Vec<Vec<ModelEvent>>,
+) -> (Next<ModelRequest, ModelStream>, Arc<AtomicUsize>) {
     let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_clone = calls.clone();
-    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
-        calls_clone.fetch_add(1, Ordering::SeqCst);
-        let events = queue.lock().unwrap().pop_front().unwrap_or_default();
-        Box::pin(async move { futures::stream::iter(events).boxed() })
-    });
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "retry",
+        16,
+        move |_req: ModelRequest| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            let events = queue.lock().unwrap().pop_front().unwrap_or_default();
+            Box::pin(async move { futures::stream::iter(events).boxed() })
+        },
+    );
     (next, calls)
 }
 
@@ -46,13 +54,29 @@ fn fast_config(max_retries: u32) -> RetryConfig {
     .with_jitter(false)
 }
 
+async fn call_mw(
+    middleware: &RetryMiddleware,
+    request: ModelRequest,
+    next: Next<ModelRequest, ModelStream>,
+) -> ModelStream {
+    let attempt = request.attempt.clone();
+    let exec = ExecutionRef::new("t", "a", "i");
+    let ctrl = ExecutionControl::new(attempt.cancel.clone());
+    let ctx = MiddlewareContext::new(&exec, &ctrl, Some(&attempt), MiddlewarePoint::ModelCall, 16);
+    middleware.model_call(&ctx, request, next).await
+}
+
 fn run_middleware(
     middleware: &RetryMiddleware,
     request: ModelRequest,
-    next: ModelCallNext,
+    next: Next<ModelRequest, ModelStream>,
 ) -> Vec<ModelEvent> {
+    let attempt = request.attempt.clone();
+    let exec = ExecutionRef::new("t", "a", "i");
+    let ctrl = ExecutionControl::new(attempt.cancel.clone());
+    let ctx = MiddlewareContext::new(&exec, &ctrl, Some(&attempt), MiddlewarePoint::ModelCall, 16);
     block_on(async {
-        let stream = middleware.model_call(request, next).await;
+        let stream = middleware.model_call(&ctx, request, next).await;
         stream.collect().await
     })
 }
@@ -271,7 +295,7 @@ fn cancel_during_backoff_ends_with_cancelled() {
     let cancel = CancellationToken::new();
     let mut req = request();
     req.attempt.cancel = cancel.clone();
-    let mut stream = block_on(middleware.model_call(req, next));
+    let mut stream = block_on(call_mw(&middleware, req, next));
     let first = block_on(stream.next()).unwrap();
     assert!(matches!(
         first,
@@ -373,7 +397,7 @@ fn zero_delay_retry_does_not_retry_after_cancel() {
     let cancel = CancellationToken::new();
     let mut req = request();
     req.attempt.cancel = cancel.clone();
-    let mut stream = block_on(middleware.model_call(req, next));
+    let mut stream = block_on(call_mw(&middleware, req, next));
     let first = block_on(stream.next()).unwrap();
     assert!(matches!(first, ModelEvent::RetryStart { attempt: 1, .. }));
     cancel.cancel();
@@ -405,19 +429,24 @@ fn cancel_during_inflight_error_reports_cancelled() {
     let middleware = RetryMiddleware::new(fast_config(3));
     let cancel = CancellationToken::new();
     let cancel_for_stream = cancel.clone();
-    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
-        let cancel = cancel_for_stream.clone();
-        Box::pin(async move {
-            futures::stream::once(async move {
-                cancel.cancelled().await;
-                ModelEvent::Error(LoomError::provider("interrupted"))
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "retry",
+        16,
+        move |_req: ModelRequest| {
+            let cancel = cancel_for_stream.clone();
+            Box::pin(async move {
+                futures::stream::once(async move {
+                    cancel.cancelled().await;
+                    ModelEvent::Error(LoomError::provider("interrupted"))
+                })
+                .boxed()
             })
-            .boxed()
-        })
-    });
+        },
+    );
     let mut req = request();
     req.attempt.cancel = cancel.clone();
-    let stream = block_on(middleware.model_call(req, next));
+    let stream = block_on(call_mw(&middleware, req, next));
     let cancel_now = cancel.clone();
     let events = block_on(async {
         let collect = stream.collect::<Vec<_>>();
@@ -453,30 +482,35 @@ fn cancel_during_retry_attempt_error_emits_retry_end_cancelled() {
     let cancel_for_stream = cancel.clone();
     let (started_tx, started_rx) = futures::channel::oneshot::channel::<()>();
     let started_tx = Arc::new(Mutex::new(Some(started_tx)));
-    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
-        let attempt = calls_for_next.fetch_add(1, Ordering::SeqCst);
-        let cancel = cancel_for_stream.clone();
-        let started_tx = started_tx.clone();
-        Box::pin(async move {
-            if attempt == 0 {
-                futures::stream::iter(vec![ModelEvent::Error(LoomError::provider("transient"))])
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "retry",
+        16,
+        move |_req: ModelRequest| {
+            let attempt = calls_for_next.fetch_add(1, Ordering::SeqCst);
+            let cancel = cancel_for_stream.clone();
+            let started_tx = started_tx.clone();
+            Box::pin(async move {
+                if attempt == 0 {
+                    futures::stream::iter(vec![ModelEvent::Error(LoomError::provider("transient"))])
+                        .boxed()
+                } else {
+                    let tx = started_tx.lock().unwrap().take();
+                    futures::stream::once(async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        cancel.cancelled().await;
+                        ModelEvent::Error(LoomError::provider("interrupted"))
+                    })
                     .boxed()
-            } else {
-                let tx = started_tx.lock().unwrap().take();
-                futures::stream::once(async move {
-                    if let Some(tx) = tx {
-                        let _ = tx.send(());
-                    }
-                    cancel.cancelled().await;
-                    ModelEvent::Error(LoomError::provider("interrupted"))
-                })
-                .boxed()
-            }
-        })
-    });
+                }
+            })
+        },
+    );
     let mut req = request();
     req.attempt.cancel = cancel.clone();
-    let mut stream = block_on(middleware.model_call(req, next));
+    let mut stream = block_on(call_mw(&middleware, req, next));
     let first = block_on(stream.next()).unwrap();
     assert!(matches!(first, ModelEvent::RetryStart { attempt: 1, .. }));
     let cancel_after_started = async move {
@@ -514,28 +548,33 @@ fn cancel_during_pending_retry_attempt_emits_retry_end_cancelled() {
     let calls_for_next = calls.clone();
     let (started_tx, started_rx) = futures::channel::oneshot::channel::<()>();
     let started_tx = Arc::new(Mutex::new(Some(started_tx)));
-    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
-        let attempt = calls_for_next.fetch_add(1, Ordering::SeqCst);
-        let started_tx = started_tx.clone();
-        Box::pin(async move {
-            if attempt == 0 {
-                futures::stream::iter(vec![ModelEvent::Error(LoomError::provider("transient"))])
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "retry",
+        16,
+        move |_req: ModelRequest| {
+            let attempt = calls_for_next.fetch_add(1, Ordering::SeqCst);
+            let started_tx = started_tx.clone();
+            Box::pin(async move {
+                if attempt == 0 {
+                    futures::stream::iter(vec![ModelEvent::Error(LoomError::provider("transient"))])
+                        .boxed()
+                } else {
+                    let tx = started_tx.lock().unwrap().take();
+                    futures::stream::once(async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        futures::future::pending::<ModelEvent>().await
+                    })
                     .boxed()
-            } else {
-                let tx = started_tx.lock().unwrap().take();
-                futures::stream::once(async move {
-                    if let Some(tx) = tx {
-                        let _ = tx.send(());
-                    }
-                    futures::future::pending::<ModelEvent>().await
-                })
-                .boxed()
-            }
-        })
-    });
+                }
+            })
+        },
+    );
     let mut req = request();
     req.attempt.cancel = cancel.clone();
-    let mut stream = block_on(middleware.model_call(req, next));
+    let mut stream = block_on(call_mw(&middleware, req, next));
     let first = block_on(stream.next()).unwrap();
     assert!(matches!(first, ModelEvent::RetryStart { attempt: 1, .. }));
 
@@ -689,47 +728,52 @@ fn retry_retains_context_replaced_for_next_attempt_and_emits_before_content() {
     let seen_clone = seen_requests.clone();
     let calls_clone = calls.clone();
     let compacted_for_attempt1 = compacted.clone();
-    let next: ModelCallNext = Arc::new(move |req: ModelRequest| {
-        seen_clone.lock().unwrap().push(req.messages.clone());
-        let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
-        let events = if attempt == 0 {
-            vec![
-                ModelEvent::CompactionStart {
-                    trigger: CompactionTrigger::Threshold {
-                        estimated_tokens: 100,
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "retry",
+        16,
+        move |req: ModelRequest| {
+            seen_clone.lock().unwrap().push(req.messages.clone());
+            let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
+            let events = if attempt == 0 {
+                vec![
+                    ModelEvent::CompactionStart {
+                        trigger: CompactionTrigger::Threshold {
+                            estimated_tokens: 100,
+                        },
                     },
-                },
-                ModelEvent::CompactionEnd {
-                    trigger: CompactionTrigger::Threshold {
-                        estimated_tokens: 100,
+                    ModelEvent::CompactionEnd {
+                        trigger: CompactionTrigger::Threshold {
+                            estimated_tokens: 100,
+                        },
+                        outcome: CompactionOutcome::Compacted,
+                        error: None,
                     },
-                    outcome: CompactionOutcome::Compacted,
-                    error: None,
-                },
-                ModelEvent::ContextReplaced {
-                    messages: compacted_for_attempt1.clone(),
-                },
-                ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
-            ]
-        } else {
-            vec![
-                ModelEvent::CompactionStart {
-                    trigger: CompactionTrigger::Threshold {
-                        estimated_tokens: 10,
+                    ModelEvent::ContextReplaced {
+                        messages: compacted_for_attempt1.clone(),
                     },
-                },
-                ModelEvent::CompactionEnd {
-                    trigger: CompactionTrigger::Threshold {
-                        estimated_tokens: 10,
+                    ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
+                ]
+            } else {
+                vec![
+                    ModelEvent::CompactionStart {
+                        trigger: CompactionTrigger::Threshold {
+                            estimated_tokens: 10,
+                        },
                     },
-                    outcome: CompactionOutcome::Skipped,
-                    error: None,
-                },
-                ModelEvent::Message(Message::assistant_text("ok")),
-            ]
-        };
-        Box::pin(async move { futures::stream::iter(events).boxed() })
-    });
+                    ModelEvent::CompactionEnd {
+                        trigger: CompactionTrigger::Threshold {
+                            estimated_tokens: 10,
+                        },
+                        outcome: CompactionOutcome::Skipped,
+                        error: None,
+                    },
+                    ModelEvent::Message(Message::assistant_text("ok")),
+                ]
+            };
+            Box::pin(async move { futures::stream::iter(events).boxed() })
+        },
+    );
 
     let middleware = RetryMiddleware::new(fast_config(2));
     let events = run_middleware(&middleware, request(), next);
@@ -765,20 +809,25 @@ fn retry_emits_retained_context_replaced_on_non_retryable_or_exhausted_error() {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = calls.clone();
         let compacted_clone = compacted.clone();
-        let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
-            let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
-            let events = if attempt == 0 {
-                vec![
-                    ModelEvent::ContextReplaced {
-                        messages: compacted_clone.clone(),
-                    },
-                    ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
-                ]
-            } else {
-                vec![ModelEvent::Error(terminal_err.clone())]
-            };
-            Box::pin(async move { futures::stream::iter(events).boxed() })
-        });
+        let next = Next::new(
+            MiddlewarePoint::ModelCall,
+            "retry",
+            16,
+            move |_req: ModelRequest| {
+                let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
+                let events = if attempt == 0 {
+                    vec![
+                        ModelEvent::ContextReplaced {
+                            messages: compacted_clone.clone(),
+                        },
+                        ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
+                    ]
+                } else {
+                    vec![ModelEvent::Error(terminal_err.clone())]
+                };
+                Box::pin(async move { futures::stream::iter(events).boxed() })
+            },
+        );
         let middleware = RetryMiddleware::new(fast_config(1));
         let events = run_middleware(&middleware, request(), next);
         let replaced_pos = events
@@ -801,25 +850,30 @@ fn retry_does_not_duplicate_context_replaced_when_later_attempt_replaces_again()
     let calls_clone = calls.clone();
     let first_clone = first.clone();
     let second_clone = second.clone();
-    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
-        let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
-        let events = if attempt == 0 {
-            vec![
-                ModelEvent::ContextReplaced {
-                    messages: first_clone.clone(),
-                },
-                ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
-            ]
-        } else {
-            vec![
-                ModelEvent::ContextReplaced {
-                    messages: second_clone.clone(),
-                },
-                ModelEvent::Message(Message::assistant_text("ok")),
-            ]
-        };
-        Box::pin(async move { futures::stream::iter(events).boxed() })
-    });
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "retry",
+        16,
+        move |_req: ModelRequest| {
+            let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
+            let events = if attempt == 0 {
+                vec![
+                    ModelEvent::ContextReplaced {
+                        messages: first_clone.clone(),
+                    },
+                    ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
+                ]
+            } else {
+                vec![
+                    ModelEvent::ContextReplaced {
+                        messages: second_clone.clone(),
+                    },
+                    ModelEvent::Message(Message::assistant_text("ok")),
+                ]
+            };
+            Box::pin(async move { futures::stream::iter(events).boxed() })
+        },
+    );
 
     let middleware = RetryMiddleware::new(fast_config(2));
     let events = run_middleware(&middleware, request(), next);
@@ -839,20 +893,25 @@ fn retry_emits_retained_context_replaced_when_retry_attempt_ends_empty() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_clone = calls.clone();
     let compacted_clone = compacted.clone();
-    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
-        let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
-        let events = if attempt == 0 {
-            vec![
-                ModelEvent::ContextReplaced {
-                    messages: compacted_clone.clone(),
-                },
-                ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
-            ]
-        } else {
-            vec![]
-        };
-        Box::pin(async move { futures::stream::iter(events).boxed() })
-    });
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "retry",
+        16,
+        move |_req: ModelRequest| {
+            let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
+            let events = if attempt == 0 {
+                vec![
+                    ModelEvent::ContextReplaced {
+                        messages: compacted_clone.clone(),
+                    },
+                    ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
+                ]
+            } else {
+                vec![]
+            };
+            Box::pin(async move { futures::stream::iter(events).boxed() })
+        },
+    );
 
     let middleware = RetryMiddleware::new(fast_config(1));
     let events = run_middleware(&middleware, request(), next);
@@ -874,27 +933,32 @@ fn cancel_during_backoff_sleep_flushes_committed_compaction_and_context_replaced
     let compacted_clone = compacted.clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_clone = calls.clone();
-    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
-        calls_clone.fetch_add(1, Ordering::SeqCst);
-        let compacted = compacted_clone.clone();
-        Box::pin(async move {
-            futures::stream::iter(vec![
-                ModelEvent::CompactionStart {
-                    trigger: CompactionTrigger::Overflow { attempt: 1 },
-                },
-                ModelEvent::CompactionEnd {
-                    trigger: CompactionTrigger::Overflow { attempt: 1 },
-                    outcome: CompactionOutcome::Compacted,
-                    error: None,
-                },
-                ModelEvent::ContextReplaced {
-                    messages: compacted,
-                },
-                ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
-            ])
-            .boxed()
-        })
-    });
+    let next = Next::new(
+        MiddlewarePoint::ModelCall,
+        "retry",
+        16,
+        move |_req: ModelRequest| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            let compacted = compacted_clone.clone();
+            Box::pin(async move {
+                futures::stream::iter(vec![
+                    ModelEvent::CompactionStart {
+                        trigger: CompactionTrigger::Overflow { attempt: 1 },
+                    },
+                    ModelEvent::CompactionEnd {
+                        trigger: CompactionTrigger::Overflow { attempt: 1 },
+                        outcome: CompactionOutcome::Compacted,
+                        error: None,
+                    },
+                    ModelEvent::ContextReplaced {
+                        messages: compacted,
+                    },
+                    ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
+                ])
+                .boxed()
+            })
+        },
+    );
 
     let middleware = RetryMiddleware::new(
         RetryConfig::new(2, Duration::from_secs(30), Duration::from_secs(30)).with_jitter(false),
@@ -902,7 +966,7 @@ fn cancel_during_backoff_sleep_flushes_committed_compaction_and_context_replaced
     let cancel = CancellationToken::new();
     let mut req = request();
     req.attempt.cancel = cancel.clone();
-    let mut stream = block_on(middleware.model_call(req, next));
+    let mut stream = block_on(call_mw(&middleware, req, next));
     let first = block_on(stream.next()).unwrap();
     assert!(matches!(first, ModelEvent::RetryStart { attempt: 1, .. }));
     cancel.cancel();

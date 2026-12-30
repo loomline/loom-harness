@@ -6,25 +6,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde_json::json;
 
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
-use crate::hooks::ToolCallContext;
-use crate::message::{Message, ToolResult};
-use crate::prompt::SystemPrompt;
-use crate::provider::{ModelRequest, ModelStream};
 
 use super::context::MiddlewarePoint;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Continuation passed to the next layer of the onion. Owned and `'static` so
-/// middleware can move it into the future they return. Model calls are
-/// repeatable (`Fn` + `Clone` via `Arc`) so middleware can retry within the
-/// registration's `max_next_calls` budget.
-pub type ModelCallNext = Arc<dyn Fn(ModelRequest) -> BoxFuture<'static, ModelStream> + Send + Sync>;
-pub type ToolCallNext = Box<dyn FnOnce(ToolCallContext) -> BoxFuture<'static, ToolResult> + Send>;
-pub type CompactionNext =
-    Box<dyn FnOnce(Vec<Message>) -> BoxFuture<'static, Result<String, LoomError>> + Send>;
-pub type SystemPromptNext =
-    Box<dyn FnOnce(SystemPrompt) -> BoxFuture<'static, Result<SystemPrompt, LoomError>> + Send>;
 
 /// Construct the structured error returned when a middleware exceeds its
 /// `max_next_calls` ceiling.
@@ -94,7 +79,7 @@ impl NextBudget {
     }
 }
 
-/// Typed, bounded continuation wrapper for around-advice invocations.
+/// Typed, cloneable, bounded continuation wrapper for around-advice invocations.
 pub struct Next<Req, Resp> {
     point: MiddlewarePoint,
     name: String,
@@ -124,6 +109,20 @@ impl<Req, Resp> Next<Req, Resp> {
             point,
             name: name.into(),
             budget: NextBudget::new(limit),
+            inner: Arc::new(inner),
+        }
+    }
+
+    pub fn with_budget(
+        point: MiddlewarePoint,
+        name: impl Into<String>,
+        budget: NextBudget,
+        inner: impl Fn(Req) -> BoxFuture<'static, Resp> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            point,
+            name: name.into(),
+            budget,
             inner: Arc::new(inner),
         }
     }

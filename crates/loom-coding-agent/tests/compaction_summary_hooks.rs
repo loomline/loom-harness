@@ -10,8 +10,9 @@ use loom_coding_agent::host::{CodingHostAssembly, CodingHostOptions};
 use loom_coding_agent::session::SessionOptions;
 use loom_compaction::CompactionHandler;
 use loom_core::{
-    AgentEndReason, CancellationToken, CompactionNext, CompactionTrigger, ContentBlock, ErrorKind,
-    Hook, HookRegistry, LoomError, Message, Middleware, MiddlewareRegistry, ModelEvent,
+    AgentEndReason, CancellationToken, CompactionTrigger, ContentBlock, ErrorKind, Hook,
+    HookRegistry, LoomError, Message, Middleware, MiddlewareContext, MiddlewareRegistry,
+    ModelEvent, Next,
 };
 use loom_session::{CompactionConfig, EntryKind, SessionStore, Summarizer};
 use loom_testing::{MemoryBlobStore, MemorySessionStore, ScriptedProvider};
@@ -52,15 +53,16 @@ impl Middleware for RecordingCompactionMiddleware {
 
     async fn compaction(
         &self,
+        _ctx: &MiddlewareContext<'_>,
         messages: Vec<Message>,
-        next: CompactionNext,
+        next: Next<Vec<Message>, Result<String, LoomError>>,
     ) -> Result<String, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.trace
             .lock()
             .unwrap()
             .push(format!("{}:enter", self.label));
-        let inner = next(messages).await?;
+        let inner = next.call(messages).await??;
         self.trace
             .lock()
             .unwrap()

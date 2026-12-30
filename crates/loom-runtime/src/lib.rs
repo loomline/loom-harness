@@ -151,7 +151,7 @@ pub use media::{
 };
 pub use middleware::{
     MiddlewareLayer, MiddlewareSlot, MiddlewareStack, order_middlewares,
-    order_middlewares_for_point,
+    order_middlewares_for_point, order_middlewares_for_point_with_rank,
 };
 pub use model_rewrite::{
     LiveModelRewriteState, ModelRewritePolicy, RuntimeModelRewriteContext,

@@ -688,6 +688,7 @@ impl Summarizer for MiddlewareSummarizer {
         let inner = Arc::clone(&self.inner);
         self.registry()
             .run_compaction(messages.to_vec(), move |messages| {
+                let inner = Arc::clone(&inner);
                 Box::pin(async move { inner.summarize(&messages).await })
             })
             .await
@@ -702,6 +703,8 @@ impl Summarizer for MiddlewareSummarizer {
         let instructions = instructions.map(str::to_string);
         self.registry()
             .run_compaction(messages.to_vec(), move |messages| {
+                let inner = Arc::clone(&inner);
+                let instructions = instructions.clone();
                 Box::pin(async move {
                     inner
                         .summarize_with_instructions(&messages, instructions.as_deref())
@@ -720,6 +723,8 @@ impl Summarizer for MiddlewareSummarizer {
         let cancel = cancel.clone();
         self.registry()
             .run_compaction(messages.to_vec(), move |messages| {
+                let inner = Arc::clone(&inner);
+                let cancel = cancel.clone();
                 Box::pin(async move { inner.summarize_with_cancel(&messages, &cancel).await })
             })
             .await
@@ -736,6 +741,9 @@ impl Summarizer for MiddlewareSummarizer {
         let cancel = cancel.clone();
         self.registry()
             .run_compaction(messages.to_vec(), move |messages| {
+                let inner = Arc::clone(&inner);
+                let instructions = instructions.clone();
+                let cancel = cancel.clone();
                 Box::pin(async move {
                     inner
                         .summarize_with_instructions_and_cancel(
@@ -760,6 +768,9 @@ impl Summarizer for MiddlewareSummarizer {
         let cancel = cancel.clone();
         self.registry()
             .run_compaction(messages.to_vec(), move |messages| {
+                let inner = Arc::clone(&inner);
+                let instructions = instructions.clone();
+                let cancel = cancel.clone();
                 Box::pin(async move {
                     inner
                         .summarize_turn_prefix_with_cancel(

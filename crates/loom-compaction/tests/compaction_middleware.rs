@@ -12,8 +12,8 @@ use loom_compaction::{
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionTrigger, ContentBlock,
-    LoomError, Message, Middleware, MiddlewareRegistry, ModelCallNext, ModelEvent, ModelRequest,
-    ModelStream,
+    LoomError, Message, Middleware, MiddlewareContext, MiddlewareRegistry, ModelEvent,
+    ModelRequest, ModelStream, Next,
 };
 
 fn run_all(agent: &Agent, context: Vec<Message>, input: &str) -> Vec<AgentEvent> {
@@ -558,16 +558,21 @@ struct RetryOnErrorMiddleware;
 
 #[async_trait]
 impl Middleware for RetryOnErrorMiddleware {
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         // Clone the next handle before consuming one copy to prove both
         // cloning and repeated invocation work through the chain.
         let retry = next.clone();
-        let first: Vec<ModelEvent> = next(request.clone()).await.collect().await;
+        let first: Vec<ModelEvent> = next.call(request.clone()).await.unwrap().collect().await;
         if first
             .iter()
             .any(|event| matches!(event, ModelEvent::Error(_)))
         {
-            retry(request).await
+            retry.call(request).await.unwrap()
         } else {
             futures::stream::iter(first).boxed()
         }
@@ -603,9 +608,14 @@ struct RewriteModelMiddleware;
 
 #[async_trait]
 impl Middleware for RewriteModelMiddleware {
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(
+        &self,
+        _ctx: &MiddlewareContext<'_>,
+        mut request: ModelRequest,
+        next: Next<ModelRequest, ModelStream>,
+    ) -> ModelStream {
         request.model = "rewritten".into();
-        next(request).await
+        next.call(request).await.unwrap()
     }
 }
 
@@ -855,7 +865,12 @@ fn compaction_reprojection_reruns_projector_hooks_outer_middleware_and_normalize
 
     #[async_trait]
     impl Middleware for ArtifactResolverOuterMiddleware {
-        async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        async fn model_call(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            mut request: ModelRequest,
+            next: Next<ModelRequest, ModelStream>,
+        ) -> ModelStream {
             self.calls
                 .lock()
                 .unwrap()
@@ -871,7 +886,7 @@ fn compaction_reprojection_reruns_projector_hooks_outer_middleware_and_normalize
                     }
                 }
             }
-            next(request).await
+            next.call(request).await.unwrap()
         }
     }
 

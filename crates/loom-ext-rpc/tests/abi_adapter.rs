@@ -372,7 +372,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
         .unwrap();
     assert!(sections.iter().any(|s| s.id == "v2-hook"));
 
-    // Middleware request/response wrapping.
+    // Middleware canonical ModelCallDecision::Proceed request patch.
     let mw = contributions.middlewares().next().unwrap().clone();
     assert_eq!(mw.id, "v2-mw");
     let req = ModelRequest {
@@ -384,19 +384,34 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
         attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
+    let mw_exec = loom_core::ExecutionRef::new("rpc-s1", "a", "i");
+    let mw_ctrl = loom_core::ExecutionControl::default();
+    let mw_ctx = loom_core::MiddlewareContext::new(
+        &mw_exec,
+        &mw_ctrl,
+        None,
+        loom_core::MiddlewarePoint::ModelCall,
+        1,
+    );
     let mut stream = mw
         .middleware
         .model_call(
+            &mw_ctx,
             req,
-            Arc::new(|r| {
-                assert_eq!(r.model, "rewritten-model");
-                assert_eq!(r.system.as_deref(), Some("mw-system"));
-                Box::pin(async {
-                    Box::pin(futures::stream::once(async {
-                        ModelEvent::Message(Message::assistant_text("hello"))
-                    })) as loom_core::ModelStream
-                })
-            }),
+            loom_core::Next::new(
+                loom_core::MiddlewarePoint::ModelCall,
+                "v2-mw",
+                1,
+                |r: ModelRequest| {
+                    assert_eq!(r.model, "rewritten-model");
+                    assert_eq!(r.system.as_deref(), Some("mw-system"));
+                    Box::pin(async {
+                        Box::pin(futures::stream::once(async {
+                            ModelEvent::Message(Message::assistant_text("hello"))
+                        })) as loom_core::ModelStream
+                    })
+                },
+            ),
         )
         .await;
     let first = stream.next().await.unwrap();
@@ -410,9 +425,32 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(text, "hello [mw]");
+            assert_eq!(text, "hello");
         }
         other => panic!("unexpected model event: {other:?}"),
+    }
+
+    // Legacy `action: "rewrite"` + `wrap_response` payload must fail closed.
+    let legacy_req = ModelRequest {
+        model: "legacy_rewrite".to_string(),
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
+        ..Default::default()
+    };
+    let mut legacy_stream = mw
+        .middleware
+        .model_call(
+            &mw_ctx,
+            legacy_req,
+            loom_core::Next::new(loom_core::MiddlewarePoint::ModelCall, "v2-mw", 1, |_| {
+                panic!("next must not run on legacy middleware response")
+            }),
+        )
+        .await;
+    match legacy_stream.next().await {
+        Some(ModelEvent::Error(err)) => {
+            assert_eq!(err.kind, loom_core::ErrorKind::InvalidRequest);
+        }
+        other => panic!("expected InvalidRequest for legacy rewrite, got {other:?}"),
     }
 
     // Lifecycle & bus delivery.
