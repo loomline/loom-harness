@@ -15,6 +15,7 @@ pub mod commands;
 pub mod compaction;
 mod context_controls;
 mod context_window;
+pub mod contributors;
 pub mod erasure;
 pub mod extensions;
 pub(crate) mod extensions_load;
@@ -81,6 +82,14 @@ pub use commands::{
 pub use compaction::{
     CompactionThrashState, DEFAULT_COMPACTION_THRASH_THRESHOLD, RuntimeCompactionHandler,
     latest_relevant_usage, latest_relevant_usage_and_delta, should_compact_for_threshold,
+};
+#[cfg(feature = "app-server")]
+pub use contributors::{ApprovalRecorderWrapper, apply_approval_recorder_wrappers};
+pub use contributors::{
+    AsyncShutdownHook, DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT, SessionAttachContext,
+    SessionContribution, SessionContributor, attach_session_contributors,
+    attach_session_contributors_with_timeout, cleanup_contributions_reverse,
+    merge_contributions_into_hooks,
 };
 pub use erasure::{SecurityErasureReport, SecurityErasureRequest};
 pub use hooks::{
@@ -213,7 +222,8 @@ pub struct RuntimeSession {
     pub(crate) commands_changed: bool,
     pub(crate) last_command_list: Vec<loom_protocol::results::CommandInfo>,
     pub(crate) settled_wake_continuations: usize,
-    pub(crate) shutdown_called: bool,
+    pub(crate) parent_session_id: Option<String>,
+    pub(crate) shutdown_guard: contributors::ShutdownGuard,
 }
 
 impl RuntimeSession {
@@ -227,6 +237,7 @@ impl RuntimeSession {
         options: SessionOptions,
         hooks: RuntimeHooks,
     ) -> Result<Self, LoomError> {
+        contributors::ensure_no_session_contributors(&hooks)?;
         let services = SessionServices::new(paths, options);
         let (config, resolved, permission_mode, permission_rules, catalog) =
             prepare_construction(&config, resolved_model, &services, &hooks)?;
@@ -581,7 +592,7 @@ impl RuntimeSession {
                 hook_config.readonly_shell_classifier.clone(),
             ),
             hook_config.session_grants.clone().unwrap_or_default(),
-            hook_config.permission_overlay.clone(),
+            hook_config.effective_permission_overlay(),
             hook_config.grant_store.clone(),
         );
         let mut session = Self {
@@ -665,7 +676,8 @@ impl RuntimeSession {
             commands_changed: false,
             last_command_list: Vec::new(),
             settled_wake_continuations: 0,
-            shutdown_called: false,
+            parent_session_id: None,
+            shutdown_guard: contributors::ShutdownGuard::default(),
         };
         if !initial_entries {
             let existing = session.store.load(&session.session_id)?;
@@ -828,7 +840,7 @@ impl RuntimeSession {
     }
 
     pub fn permission_overlay(&self) -> Option<Arc<dyn crate::permission::PermissionOverlay>> {
-        self.hook_config.permission_overlay.clone()
+        self.hook_config.effective_permission_overlay()
     }
 
     pub fn protected_paths(&self) -> &[String] {
@@ -1047,33 +1059,7 @@ impl RuntimeSession {
     /// Cancel in-flight MCP work, close MCP connections, and run host shutdown
     /// hooks. Idempotent and called automatically when the session is dropped.
     pub fn shutdown(&mut self) {
-        if self.shutdown_called {
-            return;
-        }
-        self.shutdown_called = true;
-        self.skill_load_cache.clear();
-        #[cfg(feature = "mcp")]
-        if let Some(mcp) = &mut self.mcp {
-            mcp.shutdown();
-        }
-        #[cfg(feature = "tasks")]
-        if let Some(registry) = &self.task_registry {
-            registry.shutdown_session(&self.session_id);
-        }
-        #[cfg(all(feature = "extensions", feature = "tasks"))]
-        self.task_observer_guard.take();
-        #[cfg(feature = "extensions")]
-        {
-            self.live_scoped_contributions = None;
-            self.shutdown_extensions();
-        }
-        if let Some(hook) = &self.hook_config.background_input_hook {
-            hook.shutdown();
-        }
-        if let Some(hook) = &self.hook_config.shutdown_hook {
-            hook.shutdown();
-        }
-        self.release_writer_lease();
+        self.finish_shutdown_sync();
     }
 }
 

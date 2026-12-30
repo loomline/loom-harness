@@ -39,6 +39,11 @@ use crate::prompt::PromptParts;
 use crate::tools::{ContextToolsConfig, HandleAccessPolicy, ToolOverlayPolicy, ToolSearchIndex};
 
 use super::commands::CommandSpec;
+#[cfg(feature = "app-server")]
+use super::contributors::ApprovalRecorderWrapper;
+use super::contributors::{
+    AsyncShutdownHook, DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT, SessionContributor,
+};
 use super::seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, SessionSwitchHook,
     ShutdownHook,
@@ -161,6 +166,9 @@ pub struct RuntimeHooks {
     pub middlewares: Vec<MiddlewareLayer>,
     pub extra_middlewares: Vec<Arc<dyn Middleware>>,
     pub permission_overlay: Option<Arc<dyn PermissionOverlay>>,
+    /// Additive permission overlays evaluated after [`Self::permission_overlay`]
+    /// in registration order; any denial short-circuits subsequent overlays.
+    pub permission_overlays: Vec<Arc<dyn PermissionOverlay>>,
     pub permission_broker: Option<Arc<dyn PermissionBroker>>,
     /// Host-supplied protected authority-bearing path glob patterns passed to
     /// [`loom_policy::PolicyEngine::with_protected_paths`].
@@ -184,6 +192,9 @@ pub struct RuntimeHooks {
     /// Optional callback contributing host-owned UI descriptors without
     /// wrapping the app-server backend.
     pub host_ui_descriptors: Option<HostUiDescriptorsProvider>,
+    /// Additive host UI descriptor providers merged after
+    /// [`Self::host_ui_descriptors`] in registration order.
+    pub host_ui_descriptor_providers: Vec<HostUiDescriptorsProvider>,
     /// Host-provided extension feature names advertised as `feature:<name>`.
     pub extension_features: Vec<String>,
     /// Rich command registrations (`RuntimeCommandHandler` or `ActionOnly`)
@@ -213,6 +224,23 @@ pub struct RuntimeHooks {
     pub rebuild_hooks: Vec<Arc<dyn RebuildHook>>,
     /// Host cleanup invoked once during session shutdown.
     pub shutdown_hook: Option<Arc<dyn ShutdownHook>>,
+    /// Additive sync cleanup hooks invoked in reverse registration order
+    /// before [`Self::shutdown_hook`].
+    pub shutdown_hooks: Vec<Arc<dyn ShutdownHook>>,
+    /// Additive async cleanup hooks invoked in reverse registration order
+    /// under [`Self::async_shutdown_timeout`] before sync shutdown hooks.
+    pub async_shutdown_hooks: Vec<Arc<dyn AsyncShutdownHook>>,
+    /// Per-hook timeout applied to [`Self::async_shutdown_hooks`].
+    pub async_shutdown_timeout: Duration,
+    /// Wrappers applied in registration order around the base/host
+    /// [`loom_app_server::ApprovalRecorder`].
+    #[cfg(feature = "app-server")]
+    pub approval_recorder_wrappers: Vec<ApprovalRecorderWrapper>,
+    /// Async session contributors attached before session construction returns.
+    pub session_contributors: Vec<Arc<dyn SessionContributor>>,
+    /// Whether this session is attached to an interactive frontend (forwarded
+    /// in [`super::SessionAttachContext::interactive`]).
+    pub interactive: bool,
     /// Extra capability tool names advertised to extension packages in
     /// addition to host base tools.
     pub capability_tools: Vec<String>,
@@ -311,6 +339,7 @@ impl Default for RuntimeHooks {
             middlewares: Vec::new(),
             extra_middlewares: Vec::new(),
             permission_overlay: None,
+            permission_overlays: Vec::new(),
             permission_broker: None,
             protected_paths: Vec::new(),
             readonly_shell_classifier: None,
@@ -321,6 +350,7 @@ impl Default for RuntimeHooks {
             custom_permission_modes: Vec::new(),
             scope_metadata_provider: None,
             host_ui_descriptors: None,
+            host_ui_descriptor_providers: Vec::new(),
             extension_features: Vec::new(),
             command_specs: BTreeMap::new(),
             command_handlers: BTreeMap::new(),
@@ -333,6 +363,13 @@ impl Default for RuntimeHooks {
             extension_load_policy: None,
             rebuild_hooks: Vec::new(),
             shutdown_hook: None,
+            shutdown_hooks: Vec::new(),
+            async_shutdown_hooks: Vec::new(),
+            async_shutdown_timeout: DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT,
+            #[cfg(feature = "app-server")]
+            approval_recorder_wrappers: Vec::new(),
+            session_contributors: Vec::new(),
+            interactive: false,
             capability_tools: Vec::new(),
             package_dirs: Vec::new(),
             resource_filters: ResourceFilterSet::default(),
@@ -444,6 +481,23 @@ impl RuntimeHooks {
         self
     }
 
+    /// Appends a [`PermissionOverlay`] evaluated after
+    /// [`Self::permission_overlay`] and previously added overlays. Once any
+    /// overlay returns a denial, subsequent overlays are skipped.
+    pub fn add_permission_overlay(mut self, overlay: Arc<dyn PermissionOverlay>) -> Self {
+        self.permission_overlays.push(overlay);
+        self
+    }
+
+    /// Returns the composed permission overlay (host built-in first, then
+    /// additive overlays in registration order).
+    pub fn effective_permission_overlay(&self) -> Option<Arc<dyn PermissionOverlay>> {
+        crate::permission::PermissionOverlayChain::from_host_and_extras(
+            self.permission_overlay.as_ref(),
+            &self.permission_overlays,
+        )
+    }
+
     pub fn with_permission_broker(mut self, broker: Arc<dyn PermissionBroker>) -> Self {
         self.permission_broker = Some(broker);
         self
@@ -523,6 +577,34 @@ impl RuntimeHooks {
         self
     }
 
+    /// Appends an additive host UI descriptor provider merged after
+    /// [`Self::host_ui_descriptors`] and previously added providers.
+    pub fn add_host_ui_descriptors(mut self, provider: HostUiDescriptorsProvider) -> Self {
+        self.host_ui_descriptor_providers.push(provider);
+        self
+    }
+
+    /// Collects and merges UI descriptors from [`Self::host_ui_descriptors`]
+    /// followed by all additive providers in registration order.
+    pub fn collect_host_ui_descriptors(
+        &self,
+    ) -> (
+        Vec<loom_ui_contract::UiDescriptor>,
+        Vec<loom_ui_contract::UiRenderDescriptor>,
+    ) {
+        let (mut descriptors, mut renders) = self
+            .host_ui_descriptors
+            .as_ref()
+            .map(|provider| provider())
+            .unwrap_or_default();
+        for provider in &self.host_ui_descriptor_providers {
+            let (extra_descriptors, extra_renders) = provider();
+            descriptors.extend(extra_descriptors);
+            renders.extend(extra_renders);
+        }
+        (descriptors, renders)
+    }
+
     /// Advertise host-provided extension feature names as `feature:<name>` in
     /// host capabilities.
     pub fn with_extension_features<I, S>(mut self, features: I) -> Self
@@ -562,6 +644,29 @@ impl RuntimeHooks {
         for spec in specs {
             self.command_specs
                 .insert(spec.descriptor.name.clone(), spec);
+        }
+        self
+    }
+
+    /// Appends a [`CommandSpec`] only when no existing spec matches its name
+    /// case-insensitively.
+    pub fn add_command_spec(mut self, spec: CommandSpec) -> Self {
+        let exists = self
+            .command_specs
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case(&spec.descriptor.name));
+        if !exists {
+            self.command_specs
+                .insert(spec.descriptor.name.clone(), spec);
+        }
+        self
+    }
+
+    /// Appends multiple [`CommandSpec`] entries without overwriting existing
+    /// specs.
+    pub fn add_command_specs(mut self, specs: impl IntoIterator<Item = CommandSpec>) -> Self {
+        for spec in specs {
+            self = self.add_command_spec(spec);
         }
         self
     }
@@ -631,6 +736,57 @@ impl RuntimeHooks {
         F: Fn() + Send + Sync + 'static,
     {
         self.shutdown_hook = Some(Arc::new(super::seams::ShutdownHookFn::new(hook)));
+        self
+    }
+
+    /// Appends a synchronous shutdown hook executed in reverse registration
+    /// order before [`Self::shutdown_hook`].
+    pub fn add_shutdown_hook(mut self, hook: Arc<dyn ShutdownHook>) -> Self {
+        self.shutdown_hooks.push(hook);
+        self
+    }
+
+    /// Appends a closure as a synchronous shutdown hook.
+    pub fn add_shutdown_fn<F>(mut self, hook: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.shutdown_hooks
+            .push(Arc::new(super::seams::ShutdownHookFn::new(hook)));
+        self
+    }
+
+    /// Appends an async shutdown hook executed in reverse registration order
+    /// under [`Self::async_shutdown_timeout`] before sync shutdown hooks.
+    pub fn add_async_shutdown_hook(mut self, hook: Arc<dyn AsyncShutdownHook>) -> Self {
+        self.async_shutdown_hooks.push(hook);
+        self
+    }
+
+    /// Overrides the per-hook timeout applied to [`Self::async_shutdown_hooks`].
+    pub fn with_async_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.async_shutdown_timeout = timeout;
+        self
+    }
+
+    /// Appends a wrapper applied in registration order around the base/host
+    /// [`loom_app_server::ApprovalRecorder`].
+    #[cfg(feature = "app-server")]
+    pub fn add_approval_recorder_wrapper(mut self, wrapper: ApprovalRecorderWrapper) -> Self {
+        self.approval_recorder_wrappers.push(wrapper);
+        self
+    }
+
+    /// Appends an async [`SessionContributor`] attached during
+    /// `RuntimeSession::new_async` / `resume_async`.
+    pub fn add_session_contributor(mut self, contributor: Arc<dyn SessionContributor>) -> Self {
+        self.session_contributors.push(contributor);
+        self
+    }
+
+    /// Marks whether the session is attached to an interactive frontend.
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
         self
     }
 

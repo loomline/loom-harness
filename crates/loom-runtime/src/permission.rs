@@ -98,6 +98,69 @@ where
     }
 }
 
+/// Ordered composition of [`PermissionOverlay`] layers.
+///
+/// Overlays execute in registration order (host built-in overlay first, then
+/// additive contributor overlays). Once any overlay returns a denial
+/// ([`PermissionDecision::is_denied`]), evaluation short-circuits immediately
+/// so later overlays cannot weaken a `Deny`, `UserRejected`, or `TimedOut`
+/// decision into `Allow` or `Ask`.
+#[derive(Clone, Default)]
+pub struct PermissionOverlayChain {
+    overlays: Vec<Arc<dyn PermissionOverlay>>,
+}
+
+impl PermissionOverlayChain {
+    pub fn new(overlays: Vec<Arc<dyn PermissionOverlay>>) -> Self {
+        Self { overlays }
+    }
+
+    /// Composes an optional host built-in overlay with additive contributor
+    /// overlays. Returns `None` when empty and the single overlay directly when
+    /// only one layer is registered.
+    pub fn from_host_and_extras(
+        host: Option<&Arc<dyn PermissionOverlay>>,
+        extras: &[Arc<dyn PermissionOverlay>],
+    ) -> Option<Arc<dyn PermissionOverlay>> {
+        let mut all = Vec::with_capacity(usize::from(host.is_some()) + extras.len());
+        if let Some(host) = host {
+            all.push(Arc::clone(host));
+        }
+        all.extend(extras.iter().cloned());
+        match all.len() {
+            0 => None,
+            1 => all.into_iter().next(),
+            _ => Some(Arc::new(Self { overlays: all })),
+        }
+    }
+
+    pub fn overlays(&self) -> &[Arc<dyn PermissionOverlay>] {
+        &self.overlays
+    }
+}
+
+impl PermissionOverlay for PermissionOverlayChain {
+    fn overlay(
+        &self,
+        request: &PermissionRequest,
+        base: PermissionDecision,
+        base_has_matching_rule: bool,
+    ) -> PermissionDecision {
+        // The first overlay (host built-in) always sees `base` so mode-level
+        // exemptions (such as `dont-ask` with no matching rule) stay intact.
+        // Once any overlay returns a denial variant, stop immediately so no
+        // subsequent overlay can weaken it.
+        let mut decision = base;
+        for overlay in &self.overlays {
+            decision = overlay.overlay(request, decision, base_has_matching_rule);
+            if decision.is_denied() {
+                return decision;
+            }
+        }
+        decision
+    }
+}
+
 fn evaluate_with_overlay(
     base: &PolicyEngine,
     overlay: Option<&dyn PermissionOverlay>,

@@ -228,6 +228,47 @@ pub(crate) fn acquire_session_lease(
     Ok(Some(lease))
 }
 
+pub(crate) fn complete_resume_load(session: &RuntimeSession) -> Result<ResumeReport, LoomError> {
+    let loaded = session.load_session()?;
+    let scan = scan_branch_for_recovery(&loaded)?;
+    let mut closed_orphan_operations = Vec::new();
+    if !scan.orphan_intents.is_empty() {
+        let mut entries = Vec::with_capacity(scan.orphan_intents.len());
+        for intent in &scan.orphan_intents {
+            if let Some(op_id) = &intent.execution.operation_id {
+                closed_orphan_operations.push(op_id.clone());
+            }
+            entries.push(EntryKind::OperationOutcome {
+                outcome: OperationOutcomeRecord {
+                    execution: intent.execution.clone(),
+                    tool_call_id: intent.tool_call_id.clone(),
+                    tool_name: intent.tool_name.clone(),
+                    attempt: intent.attempt,
+                    status: OperationOutcomeStatus::Interrupted {
+                        outcome_unknown: true,
+                    },
+                    result: None,
+                    error_kind: None,
+                    artifacts: Vec::new(),
+                    suspension: None,
+                },
+            });
+        }
+        session.commit_entries(entries, DurabilityLevel::PowerLoss)?;
+    }
+    let final_session = session.load_session()?;
+    Ok(ResumeReport {
+        commit_seq: final_session.commit_seq,
+        writer_epoch: final_session.writer_epoch,
+        branch_id: final_session.branch_id,
+        closed_orphan_operations,
+        pending_suspensions: scan.pending_suspensions,
+        abandoned_invocation_id: scan
+            .abandoned_invocation
+            .map(|(exec, _)| exec.invocation_id),
+    })
+}
+
 impl RuntimeSession {
     /// Currently held writer lease, if any.
     pub fn writer_lease(&self) -> Option<WriterLease> {
@@ -282,6 +323,7 @@ impl RuntimeSession {
         hooks: RuntimeHooks,
         takeover: bool,
     ) -> Result<(Self, Session), LoomError> {
+        super::contributors::ensure_no_session_contributors(&hooks)?;
         let services = SessionServices::new(paths, options);
         let (config, resolved, permission_mode, permission_rules, catalog) =
             prepare_construction(&config, resolved_model, &services, &hooks)?;
@@ -399,44 +441,7 @@ impl RuntimeSession {
             hooks,
             takeover,
         )?;
-        let loaded = session.load_session()?;
-        let scan = scan_branch_for_recovery(&loaded)?;
-        let mut closed_orphan_operations = Vec::new();
-        if !scan.orphan_intents.is_empty() {
-            let mut entries = Vec::with_capacity(scan.orphan_intents.len());
-            for intent in &scan.orphan_intents {
-                if let Some(op_id) = &intent.execution.operation_id {
-                    closed_orphan_operations.push(op_id.clone());
-                }
-                entries.push(EntryKind::OperationOutcome {
-                    outcome: OperationOutcomeRecord {
-                        execution: intent.execution.clone(),
-                        tool_call_id: intent.tool_call_id.clone(),
-                        tool_name: intent.tool_name.clone(),
-                        attempt: intent.attempt,
-                        status: OperationOutcomeStatus::Interrupted {
-                            outcome_unknown: true,
-                        },
-                        result: None,
-                        error_kind: None,
-                        artifacts: Vec::new(),
-                        suspension: None,
-                    },
-                });
-            }
-            session.commit_entries(entries, DurabilityLevel::PowerLoss)?;
-        }
-        let final_session = session.load_session()?;
-        let report = ResumeReport {
-            commit_seq: final_session.commit_seq,
-            writer_epoch: final_session.writer_epoch,
-            branch_id: final_session.branch_id,
-            closed_orphan_operations,
-            pending_suspensions: scan.pending_suspensions,
-            abandoned_invocation_id: scan
-                .abandoned_invocation
-                .map(|(exec, _)| exec.invocation_id),
-        };
+        let report = complete_resume_load(&session)?;
         Ok((session, report))
     }
 

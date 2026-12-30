@@ -435,12 +435,7 @@ impl RuntimeSession {
         Vec<loom_ui_contract::UiRenderDescriptor>,
     ) {
         #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
-        let (mut descriptors, mut renders) = self
-            .hook_config
-            .host_ui_descriptors
-            .as_ref()
-            .map(|provider| provider())
-            .unwrap_or_default();
+        let (mut descriptors, mut renders) = self.hook_config.collect_host_ui_descriptors();
         #[cfg(feature = "extensions")]
         if let Some(ui) = self.composite_host.as_ref().and_then(|host| host.ui()) {
             descriptors.extend(ui.descriptors_for_session(&self.session_id));

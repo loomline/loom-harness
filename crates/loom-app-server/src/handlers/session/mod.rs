@@ -44,19 +44,42 @@ pub(super) async fn get_registered(
     state.ownership.get(session_id).await
 }
 
+fn build_runtime_shared(
+    state: &ConnectionState,
+    backend: &dyn SessionBackend,
+) -> Result<Arc<RuntimeShared>, loom_core::LoomError> {
+    let session_id = backend.session_id();
+    let store: Arc<dyn SessionStore> = backend.store();
+    let model = backend.model();
+    let usage = backend.usage_summary();
+    Ok(Arc::new(
+        RuntimeShared::with_ownership_and_journal(
+            session_id,
+            store,
+            state.ownership.clone(),
+            state.config.max_journal_events,
+            model,
+            state.config.journal_dir.as_deref(),
+            usage,
+        )?
+        .with_child_event_seqs(state.child_event_seqs.clone())
+        .with_interaction_timeout(state.config.interaction_timeout),
+    ))
+}
+
 /// Builds a runtime around a backend, optionally resolving stale pending
 /// interactions inherited from a previous process before the snapshot is
 /// served (no historical events are emitted for those resolutions).
-async fn create_runtime(
+async fn create_runtime_with_shared(
     state: &ConnectionState,
     mut backend: Box<dyn SessionBackend>,
+    shared: Arc<RuntimeShared>,
     load_stale: bool,
 ) -> Result<Arc<SessionRuntime>, loom_core::LoomError> {
     let session_id = backend.session_id();
     let store: Arc<dyn SessionStore> = backend.store();
     let model = backend.model();
     let provider = backend.provider();
-    let usage = backend.usage_summary();
     let mut info = backend.session_info();
     if info.model.is_none() {
         info.model = model.clone();
@@ -99,19 +122,6 @@ async fn create_runtime(
     } else {
         (None, Vec::new())
     };
-    let shared = Arc::new(
-        RuntimeShared::with_ownership_and_journal(
-            session_id.clone(),
-            store,
-            state.ownership.clone(),
-            state.config.max_journal_events,
-            model,
-            state.config.journal_dir.as_deref(),
-            usage,
-        )?
-        .with_child_event_seqs(state.child_event_seqs.clone())
-        .with_interaction_timeout(state.config.interaction_timeout),
-    );
     shared.sync_from_backend(backend.as_ref());
     shared.set_model_switch_handle(backend.model_switch_handle());
     shared.set_permission_mode_switch_handle(backend.permission_mode_switch_handle());
@@ -125,8 +135,12 @@ async fn create_runtime(
     }));
     shared.set_extension_content_drainer(backend.extension_content_drainer());
     shared.set_context_event_drainer(backend.context_event_drainer());
-    if load_stale {
-        let _ = crate::runtime::resolve_stale_pending(shared.store.as_ref(), &session_id)?;
+    if load_stale
+        && let Err(error) =
+            crate::runtime::resolve_stale_pending(shared.store.as_ref(), &session_id)
+    {
+        backend.shutdown().await;
+        return Err(error);
     }
     if let Ok(loaded) = shared.store.load(&session_id)
         && let Ok(pending) = loom_session::pending_interactions(&loaded)
@@ -310,17 +324,27 @@ pub(in crate::handlers) async fn load_or_get(
     if state.ownership.is_deleting(session_id).await {
         return Err(RpcError::session_not_found(session_id));
     }
-    let backend = (state.factory)(BackendRequest {
-        session_id: Some(session_id.to_string()),
-        model: None,
-        cwd: None,
-        profile: None,
-        capabilities: state.config.capabilities.clone(),
-    })
-    .map_err(map_session_error)?;
-    let runtime = create_runtime(state, backend, true)
+    let mut backend = state
+        .create_backend(BackendRequest {
+            session_id: Some(session_id.to_string()),
+            model: None,
+            cwd: None,
+            profile: None,
+            capabilities: state.config.capabilities.clone(),
+        })
         .await
         .map_err(map_session_error)?;
+    let shared = match build_runtime_shared(state, backend.as_ref()) {
+        Ok(shared) => shared,
+        Err(error) => {
+            backend.shutdown().await;
+            return Err(map_session_error(error));
+        }
+    };
+    let runtime = match create_runtime_with_shared(state, backend, shared, true).await {
+        Ok(runtime) => runtime,
+        Err(error) => return Err(map_session_error(error)),
+    };
     let actual_id = runtime.shared.session_id.clone();
     sessions.insert(actual_id.clone(), runtime.clone());
     if let Some(ttl) = state.config.idle_runtime_ttl
@@ -336,17 +360,27 @@ pub(super) async fn create(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionCreateParams = parse_params_or_default(request)?;
-    let backend = (state.factory)(BackendRequest {
-        session_id: None,
-        model: params.model,
-        cwd: params.cwd,
-        profile: params.profile,
-        capabilities: state.config.capabilities.clone(),
-    })
-    .map_err(|error| map_loom_error(error, error_codes::INTERNAL_ERROR))?;
-    let runtime = create_runtime(state, backend, false)
+    let mut backend = state
+        .create_backend(BackendRequest {
+            session_id: None,
+            model: params.model,
+            cwd: params.cwd,
+            profile: params.profile,
+            capabilities: state.config.capabilities.clone(),
+        })
         .await
-        .map_err(map_session_error)?;
+        .map_err(|error| map_loom_error(error, error_codes::INTERNAL_ERROR))?;
+    let shared = match build_runtime_shared(state, backend.as_ref()) {
+        Ok(shared) => shared,
+        Err(error) => {
+            backend.shutdown().await;
+            return Err(map_session_error(error));
+        }
+    };
+    let runtime = match create_runtime_with_shared(state, backend, shared, false).await {
+        Ok(runtime) => runtime,
+        Err(error) => return Err(map_session_error(error)),
+    };
     let session_id = runtime.shared.session_id.clone();
     state.ownership.insert(session_id.clone(), runtime).await;
     state.ensure_subscribed(&session_id).await;

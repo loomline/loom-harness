@@ -36,10 +36,10 @@ pub use attachment_processor::{
     PassthroughAttachmentProcessor, ProcessedAttachment,
 };
 pub use backend::{
-    ApprovalRecorder, BackendCapabilities, BackendFactory, BackendRequest, ChildEventSerializer,
-    CommandCompleter, CompactReport, ContextEventDrainer, ExtensionContentDrainer, MethodGate,
-    ModelSwitchHandle, ModelSwitchOutcome, RememberedApproval, SessionBackend, SteerSink,
-    SubsessionControl, WakeInput,
+    ApprovalRecorder, AsyncBackendFactory, BackendCapabilities, BackendFactory, BackendRequest,
+    ChildEventSerializer, CommandCompleter, CompactReport, ContextEventDrainer,
+    ExtensionContentDrainer, MethodGate, ModelSwitchHandle, ModelSwitchOutcome, RememberedApproval,
+    SessionBackend, SteerSink, SubsessionControl, WakeInput, sync_backend_factory,
 };
 pub use board::{ArtifactListProvider, BoardProvider};
 pub use extension_ui::{
@@ -56,6 +56,6 @@ pub use ownership::SessionOwnershipRegistry;
 pub use ownership_timers::{DEFAULT_IDLE_RUNTIME_TTL, SessionDetachPolicy};
 pub use permission_control::{ApprovalScopePlan, PermissionModeSwitchHandle};
 pub use server::{
-    LiveSessionDecorator, ServerConfig, SessionListDecorator, TriggerProvider, serve,
+    LiveSessionDecorator, ServerConfig, SessionListDecorator, TriggerProvider, serve, serve_async,
 };
 pub use task_control::{TaskControl, TaskEventSink, is_active_task_state};

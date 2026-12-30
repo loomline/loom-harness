@@ -357,6 +357,10 @@ pub(in crate::handlers) async fn unsubscribe(
         crate::attachments::remove_session_uploads(&mut uploads, &params.session_id);
     }
     runtime.shared.close_journal();
+    {
+        let mut backend = runtime.backend.lock().await;
+        backend.shutdown().await;
+    }
     to_value(SessionUnsubscribeResult {
         session_id: params.session_id,
         unsubscribed: true,

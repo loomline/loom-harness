@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::attachment_processor::{AttachmentProcessor, DefaultAttachmentProcessor};
 use crate::attachments::Upload;
-use crate::backend::{BackendCapabilities, BackendFactory, MethodGate};
+use crate::backend::{AsyncBackendFactory, BackendCapabilities, BackendFactory, MethodGate};
 use crate::board::{ArtifactListProvider, BoardProvider};
 use crate::extension_ui::{DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiShared};
 use crate::handlers::{self, MethodHandler, MethodOutcome};
@@ -319,6 +319,7 @@ impl Outbound {
 pub struct ConnectionState {
     pub config: ServerConfig,
     pub factory: BackendFactory,
+    pub async_factory: Option<AsyncBackendFactory>,
     pub outbound: mpsc::Sender<Outbound>,
     /// Server-level session ownership registry shared across connections.
     pub ownership: Arc<SessionOwnershipRegistry>,
@@ -373,6 +374,7 @@ impl ConnectionState {
         Self {
             config,
             factory,
+            async_factory: None,
             outbound,
             ownership,
             subscriptions: tokio::sync::Mutex::new(HashMap::new()),
@@ -385,6 +387,40 @@ impl ConnectionState {
             method_handlers,
             initialized: AtomicBool::new(false),
             outbound_close,
+        }
+    }
+
+    /// Constructs connection state backed by an [`AsyncBackendFactory`].
+    pub fn new_async(
+        config: ServerConfig,
+        factory: AsyncBackendFactory,
+        outbound: mpsc::Sender<Outbound>,
+    ) -> Self {
+        let placeholder: BackendFactory = Arc::new(|_| {
+            Err(LoomError::new(
+                loom_core::ErrorKind::Internal,
+                "sync backend factory called on async ConnectionState",
+            ))
+        });
+        Self::new(config, placeholder, outbound).with_async_factory(factory)
+    }
+
+    /// Installs an [`AsyncBackendFactory`] used by [`Self::create_backend`].
+    pub fn with_async_factory(mut self, factory: AsyncBackendFactory) -> Self {
+        self.async_factory = Some(factory);
+        self
+    }
+
+    /// Creates or resumes a backend using [`Self::async_factory`] when set, or
+    /// the synchronous [`Self::factory`] otherwise.
+    pub async fn create_backend(
+        &self,
+        request: crate::backend::BackendRequest,
+    ) -> Result<Box<dyn crate::backend::SessionBackend>, LoomError> {
+        if let Some(factory) = &self.async_factory {
+            (factory)(request).await
+        } else {
+            (self.factory)(request)
         }
     }
 
@@ -553,10 +589,42 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let max_frame_bytes = config.max_frame_bytes;
     let outbound_capacity = config.outbound_capacity.max(1);
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Outbound>(outbound_capacity);
+    let (outbound_tx, outbound_rx) = mpsc::channel::<Outbound>(outbound_capacity);
+    let max_frame_bytes = config.max_frame_bytes;
     let state = Arc::new(ConnectionState::new(config, factory, outbound_tx));
+    serve_with_state(reader, writer, state, outbound_rx, max_frame_bytes).await
+}
+
+/// Asynchronous counterpart to [`serve`] accepting an [`AsyncBackendFactory`].
+pub async fn serve_async<R, W>(
+    reader: R,
+    writer: W,
+    config: ServerConfig,
+    factory: AsyncBackendFactory,
+) -> Result<(), LoomError>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let outbound_capacity = config.outbound_capacity.max(1);
+    let (outbound_tx, outbound_rx) = mpsc::channel::<Outbound>(outbound_capacity);
+    let max_frame_bytes = config.max_frame_bytes;
+    let state = Arc::new(ConnectionState::new_async(config, factory, outbound_tx));
+    serve_with_state(reader, writer, state, outbound_rx, max_frame_bytes).await
+}
+
+async fn serve_with_state<R, W>(
+    reader: R,
+    writer: W,
+    state: Arc<ConnectionState>,
+    mut outbound_rx: mpsc::Receiver<Outbound>,
+    max_frame_bytes: usize,
+) -> Result<(), LoomError>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let mut writer = writer;
     let mut writer_task = tokio::spawn(async move {
         while let Some(message) = outbound_rx.recv().await {

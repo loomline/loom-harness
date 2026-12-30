@@ -188,7 +188,7 @@ pub(crate) async fn teardown_runtimes(runtimes: Vec<Arc<SessionRuntime>>) {
         }
     }
     let mut background = Vec::new();
-    for runtime in runtimes {
+    for runtime in &runtimes {
         runtime.shared.mark_deleted();
         runtime.shared.close_journal();
         if let Ok(mut bg) = runtime.background_tasks.lock() {
@@ -198,6 +198,10 @@ pub(crate) async fn teardown_runtimes(runtimes: Vec<Arc<SessionRuntime>>) {
     for task in background {
         task.abort();
         let _ = task.await;
+    }
+    for runtime in runtimes {
+        let mut backend = runtime.backend.lock().await;
+        backend.shutdown().await;
     }
 }
 

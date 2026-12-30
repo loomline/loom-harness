@@ -16,6 +16,8 @@ mod app_server_approval;
 #[cfg(feature = "app-server")]
 mod app_server_complete;
 #[cfg(feature = "app-server")]
+mod app_server_factory;
+#[cfg(feature = "app-server")]
 mod app_server_model_switch;
 #[cfg(all(feature = "app-server", feature = "tasks"))]
 mod app_server_tasks;
@@ -50,7 +52,9 @@ pub mod trust;
 
 #[cfg(feature = "app-server")]
 pub use app_server::{
-    RuntimeSessionBackend, app_server_factory, app_server_factory_with_default_model,
+    RuntimeSessionBackend, app_server_factory, app_server_factory_async,
+    app_server_factory_async_with_approval_recorder, app_server_factory_async_with_default_model,
+    app_server_factory_with_approval_recorder, app_server_factory_with_default_model,
     model_list_summaries, model_list_summaries_with_config,
 };
 pub use catalog::{
@@ -156,8 +160,9 @@ pub use model_rewrite::{
 pub use observability::{DiagnosticSnapshot, InMemoryObservabilitySink, JsonlObservabilitySink};
 pub use paths::SessionPaths;
 pub use permission::{
-    OverlayPermissionPolicy, PermissionOverlay, PermissionOverlayFn, PermissionPolicySnapshot,
-    always_allow_rule, scoped_always_allow_rules, scoped_always_allow_rules_checked,
+    OverlayPermissionPolicy, PermissionOverlay, PermissionOverlayChain, PermissionOverlayFn,
+    PermissionPolicySnapshot, always_allow_rule, scoped_always_allow_rules,
+    scoped_always_allow_rules_checked,
 };
 pub use permission_grants::{
     ApprovalAuditObserver, FileGrantStore, GrantRecorder, GrantStore, MemoryGrantStore,
@@ -175,17 +180,22 @@ pub use services::{
     session_services,
 };
 pub use session::build_policy::LivePermissionSource;
+#[cfg(feature = "app-server")]
+pub use session::{ApprovalRecorderWrapper, apply_approval_recorder_wrappers};
 pub use session::{
-    CacheClearingCompactionHandler, CommandContext, CommandExecution, CommandExecutionOutcome,
-    CommandHandler, CommandHandlerFn, CommandRegistry, CommandSpec, ContextUsage,
-    ContinuationPolicy, HostUiDescriptorsProvider, PromptAssembler, PromptContext, ReadSnapshot,
-    RecoveryMode, ResolvedCommandCatalog, ResourceReloadPolicy, ResourceReloadReport, ResumeReport,
+    AsyncShutdownHook, CacheClearingCompactionHandler, CommandContext, CommandExecution,
+    CommandExecutionOutcome, CommandHandler, CommandHandlerFn, CommandRegistry, CommandSpec,
+    ContextUsage, ContinuationPolicy, DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT,
+    HostUiDescriptorsProvider, PromptAssembler, PromptContext, ReadSnapshot, RecoveryMode,
+    ResolvedCommandCatalog, ResourceReloadPolicy, ResourceReloadReport, ResumeReport,
     RuntimeCommandHandler, RuntimeCompactionHandler, RuntimeHooks, RuntimeSession,
-    ScopeMetadataProvider, SecurityErasureReport, SecurityErasureRequest, SessionHooks,
-    SessionStatus, SkillsRuntimeConfig, StatelessCommandAdapter, SteerHandle, SuspensionResumePlan,
-    TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE, build_skill_tool,
-    build_skill_tool_from_handle, is_reserved_skill_prefix, latest_relevant_usage,
-    latest_relevant_usage_and_delta, should_compact_for_threshold,
+    ScopeMetadataProvider, SecurityErasureReport, SecurityErasureRequest, SessionAttachContext,
+    SessionContribution, SessionContributor, SessionHooks, SessionStatus, SkillsRuntimeConfig,
+    StatelessCommandAdapter, SteerHandle, SuspensionResumePlan, TOOLKIT_ACTIVATION_KEY,
+    TOOLKIT_METADATA_NAMESPACE, attach_session_contributors,
+    attach_session_contributors_with_timeout, build_skill_tool, build_skill_tool_from_handle,
+    cleanup_contributions_reverse, is_reserved_skill_prefix, latest_relevant_usage,
+    latest_relevant_usage_and_delta, merge_contributions_into_hooks, should_compact_for_threshold,
 };
 pub use summarizer::{ProviderSummarizer, SummarizerCachePrefix, render_transcript};
 pub use tools::{

@@ -1020,6 +1020,8 @@ pub(super) async fn session_delete(
         }
         runtime.shared.mark_deleted();
         runtime.shared.close_journal();
+        let mut backend = runtime.backend.lock().await;
+        backend.shutdown().await;
     }
     state.ownership.clear_subscribers(&params.session_id);
     state.subscriptions.lock().await.remove(&params.session_id);

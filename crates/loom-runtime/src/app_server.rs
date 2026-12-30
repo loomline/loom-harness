@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_app_server::{
-    ApprovalRecorder, BackendFactory, BackendRequest, ChildEventSerializer, ExtensionUiBroker,
-    ModelSwitchHandle, SessionBackend, SteerSink, WakeInput,
+    ApprovalRecorder, ChildEventSerializer, ExtensionUiBroker, ModelSwitchHandle, SessionBackend,
+    SteerSink, WakeInput,
 };
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError,
     PermissionBroker, PermissionMode, UserInputBroker,
 };
 use loom_protocol::results::{
@@ -21,12 +21,14 @@ use loom_session::SessionStore;
 use crate::app_server_model_switch::{SessionModelSwitchHandle, SharedAppliedSwitch};
 use crate::app_server_ui::protocol_ui_state;
 pub use crate::catalog::apply_persisted_model;
-use crate::catalog::{EnvKeys, resolve_requested_model, try_build_catalog_with_base};
-use crate::config::RuntimeConfig;
-use crate::paths::SessionPaths;
-use crate::services::{SessionOptions, SessionServices};
-use crate::session::{RuntimeHooks, RuntimeSession, SteerHandle};
+use crate::session::{RuntimeSession, SteerHandle, apply_approval_recorder_wrappers};
 use loom_providers::ModelCatalog;
+
+pub use crate::app_server_factory::{
+    app_server_factory, app_server_factory_async, app_server_factory_async_with_approval_recorder,
+    app_server_factory_async_with_default_model, app_server_factory_with_approval_recorder,
+    app_server_factory_with_default_model,
+};
 
 struct SessionSteerSink(SteerHandle);
 
@@ -203,9 +205,13 @@ impl RuntimeSessionBackend {
             recorder =
                 recorder.with_protected_paths(session.hook_config.protected_paths.iter().cloned());
         }
+        let wrapped = apply_approval_recorder_wrappers(
+            Arc::new(recorder),
+            &session.hook_config.approval_recorder_wrappers,
+        );
         Self {
             session,
-            approval_recorder: Some(Arc::new(recorder)),
+            approval_recorder: Some(wrapped),
             active_subagents: None,
             subsession_control: None,
             applied_model_switch: Arc::new(std::sync::Mutex::new(None)),
@@ -250,7 +256,11 @@ impl RuntimeSessionBackend {
     }
 
     pub fn with_approval_recorder(mut self, recorder: Arc<dyn ApprovalRecorder>) -> Self {
-        self.approval_recorder = Some(recorder);
+        let wrapped = apply_approval_recorder_wrappers(
+            recorder,
+            &self.session.hook_config.approval_recorder_wrappers,
+        );
+        self.approval_recorder = Some(wrapped);
         self
     }
 
@@ -897,137 +907,10 @@ impl SessionBackend for RuntimeSessionBackend {
         }
         Err(loom_app_server::method_not_found_error(method))
     }
-}
 
-/// Builds the backend factory used by `serve`: creates new sessions or
-/// resumes persisted ones using explicit paths, config, options, hooks, and an
-/// optional provider override.
-pub fn app_server_factory(
-    paths: SessionPaths,
-    config: RuntimeConfig,
-    options: SessionOptions,
-    hooks: RuntimeHooks,
-    provider_override: Option<Arc<dyn ModelProvider>>,
-) -> BackendFactory {
-    app_server_factory_with_default_model(paths, config, options, hooks, provider_override, "")
-}
-
-/// Backend factory variant with an explicit fallback model id used when
-/// neither the request nor the config selects a model.
-pub fn app_server_factory_with_default_model(
-    paths: SessionPaths,
-    config: RuntimeConfig,
-    options: SessionOptions,
-    hooks: RuntimeHooks,
-    provider_override: Option<Arc<dyn ModelProvider>>,
-    default_model: &'static str,
-) -> BackendFactory {
-    build_app_server_factory(
-        paths,
-        config,
-        options,
-        hooks,
-        provider_override,
-        default_model,
-        None,
-    )
-}
-
-/// Backend factory variant that installs a host-supplied approval recorder on
-/// every created backend, for hosts that persist remembered approvals across
-/// sessions or processes instead of using [`RuntimeApprovalRecorder`].
-pub fn app_server_factory_with_approval_recorder(
-    paths: SessionPaths,
-    config: RuntimeConfig,
-    options: SessionOptions,
-    hooks: RuntimeHooks,
-    provider_override: Option<Arc<dyn ModelProvider>>,
-    approval_recorder: Arc<dyn ApprovalRecorder>,
-) -> BackendFactory {
-    build_app_server_factory(
-        paths,
-        config,
-        options,
-        hooks,
-        provider_override,
-        "",
-        Some(approval_recorder),
-    )
-}
-
-fn build_app_server_factory(
-    paths: SessionPaths,
-    config: RuntimeConfig,
-    options: SessionOptions,
-    hooks: RuntimeHooks,
-    provider_override: Option<Arc<dyn ModelProvider>>,
-    default_model: &'static str,
-    approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
-) -> BackendFactory {
-    Arc::new(move |request: BackendRequest| {
-        let mut session_config = config.clone();
-        let services = SessionServices::new(paths.clone(), options.clone());
-        let catalog =
-            try_build_catalog_with_base(&session_config, services.base_model_catalog().clone())?;
-        let env_store = services.api_key_store();
-        let env_keys = hooks
-            .env_keys
-            .clone()
-            .unwrap_or_else(|| EnvKeys::new("", "", ""));
-        let env = |key: &str| {
-            if key.is_empty() {
-                None
-            } else {
-                env_store.get(key)
-            }
-        };
-        if request.model.is_none()
-            && let Some(session_id) = request.session_id.as_deref()
-            && let Ok(existing) = services.session_store().load(session_id)
-        {
-            apply_persisted_model(&mut session_config, &catalog, &existing);
-        }
-        let resolved = resolve_requested_model(
-            &mut session_config,
-            &catalog,
-            &env_keys,
-            default_model,
-            request.model.as_deref(),
-            &env,
-        )?;
-        let session = match request.session_id {
-            Some(session_id) => RuntimeSession::resume(
-                paths.clone(),
-                session_config,
-                resolved,
-                session_id,
-                provider_override.clone(),
-                options.clone(),
-                hooks.clone(),
-            ),
-            None => RuntimeSession::new(
-                paths.clone(),
-                session_config,
-                resolved,
-                provider_override.clone(),
-                options.clone(),
-                hooks.clone(),
-            ),
-        }
-        .map_err(map_missing_session)?;
-        let backend = RuntimeSessionBackend::new(session);
-        let backend = match approval_recorder.clone() {
-            Some(recorder) => backend.with_approval_recorder(recorder),
-            None => backend,
-        };
-        Ok(Box::new(backend))
-    })
-}
-
-fn map_missing_session(error: LoomError) -> LoomError {
-    if error.kind == ErrorKind::Session && error.message.starts_with("session not found") {
-        LoomError::new(ErrorKind::NotFound, error.message)
-    } else {
-        error
+    async fn shutdown(&mut self) {
+        self.session.shutdown_core_resources();
+        self.session.shutdown_async().await;
+        self.session.release_writer_lease();
     }
 }

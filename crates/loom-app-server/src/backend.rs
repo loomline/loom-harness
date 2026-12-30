@@ -595,6 +595,24 @@ pub type ContextEventDrainer = Arc<dyn Fn() -> Vec<loom_protocol::SessionEvent> 
 pub type BackendFactory =
     Arc<dyn Fn(BackendRequest) -> Result<Box<dyn SessionBackend>, LoomError> + Send + Sync>;
 
+/// Asynchronous factory constructing or resuming a [`SessionBackend`].
+pub type AsyncBackendFactory = Arc<
+    dyn Fn(
+            BackendRequest,
+        )
+            -> futures::future::BoxFuture<'static, Result<Box<dyn SessionBackend>, LoomError>>
+        + Send
+        + Sync,
+>;
+
+/// Adapts a synchronous [`BackendFactory`] to [`AsyncBackendFactory`].
+pub fn sync_backend_factory(factory: BackendFactory) -> AsyncBackendFactory {
+    Arc::new(move |request| {
+        let result = (factory)(request);
+        Box::pin(async move { result })
+    })
+}
+
 /// Result of a manual compaction call, carrying optional pre-compaction token
 /// estimate and summary text for protocol `CompactionEnd` events.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1141,4 +1159,8 @@ pub trait SessionBackend: Send {
     ) -> Result<serde_json::Value, LoomError> {
         Err(crate::facets::method_not_found_error(method))
     }
+
+    /// Gracefully shuts down host resources owned by this backend before the
+    /// runtime releases it. Implementations should be idempotent.
+    async fn shutdown(&mut self) {}
 }
