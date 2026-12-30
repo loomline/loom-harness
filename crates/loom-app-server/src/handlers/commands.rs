@@ -203,6 +203,15 @@ pub(super) async fn command_run(
     if params.name.trim().is_empty() {
         return Err(RpcError::invalid_params("name must not be empty"));
     }
+    if let Some(authorizer) = &state.config.action_authorizer {
+        let action = crate::authorizer::PrivilegedAction::command(
+            &params.session_id,
+            &params.name,
+            &params.arguments,
+            "rpc:command/run",
+        );
+        authorizer.authorize(&action).map_err(map_backend_error)?;
+    }
     let runtime = load_or_get(state, &params.session_id).await?;
     ensure_not_killed(&runtime)?;
     if let Some(key) = params.client_request_id.as_deref() {

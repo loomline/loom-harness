@@ -14,6 +14,8 @@ pub mod app_server;
 #[cfg(feature = "app-server")]
 mod app_server_approval;
 #[cfg(feature = "app-server")]
+mod app_server_authorizer;
+#[cfg(feature = "app-server")]
 mod app_server_complete;
 #[cfg(feature = "app-server")]
 mod app_server_factory;
@@ -57,6 +59,8 @@ pub use app_server::{
     app_server_factory_with_approval_recorder, app_server_factory_with_default_model,
     model_list_summaries, model_list_summaries_with_config,
 };
+#[cfg(feature = "app-server")]
+pub use app_server_authorizer::PolicyPrivilegedActionAuthorizer;
 pub use catalog::{
     EnvKeys, ResolvedModel, apply_persisted_model, build_catalog, build_catalog_with_base,
     extension_catalog_models_from_contributions, fallback_model_info, infer_provider_from_id,

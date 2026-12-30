@@ -714,3 +714,49 @@ async fn plan_before_tool_call_rejects_symlink_parent_traversal() {
         "expected Unavailable(plan_mode) for symlink parent traversal, got: {gate:?}"
     );
 }
+
+#[tokio::test]
+async fn set_plan_mode_survives_resume_without_plan_extension_and_resets_on_new_session() {
+    use loom_coding_agent::session::CodingSession;
+
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let mut cfg = test_config();
+    cfg.extensions
+        .insert("plan".to_string(), json!({ "enabled": false }));
+    let provider: Arc<dyn loom_core::ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session = CodingSession::new_with_provider_and_resolved(
+        &workspace,
+        cfg.clone(),
+        resolved(&cfg),
+        provider.clone(),
+    )
+    .unwrap();
+    let session_id = session.session_id().to_string();
+    session.set_plan_mode(true);
+    assert!(session.is_plan_mode());
+
+    let new_id = session.new_session().unwrap();
+    assert_ne!(new_id, session_id);
+    assert!(
+        !session.is_plan_mode(),
+        "new_session must reset plan mode to inactive"
+    );
+    drop(session);
+
+    let resumed = CodingSession::resume_with_provider_and_resolved(
+        &workspace,
+        cfg.clone(),
+        &session_id,
+        resolved(&cfg),
+        provider,
+        false,
+    )
+    .unwrap();
+    assert!(
+        resumed.is_plan_mode(),
+        "active plan mode must survive resume even when plan extension is disabled"
+    );
+}

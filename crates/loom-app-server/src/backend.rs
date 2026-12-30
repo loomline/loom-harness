@@ -852,13 +852,17 @@ pub trait SessionBackend: Send {
         _interaction_id: &str,
         _resolution: InteractionResolution,
         _cancel: CancellationToken,
-        _on_prepared: Option<tokio::sync::oneshot::Sender<Result<(), LoomError>>>,
+        on_prepared: Option<tokio::sync::oneshot::Sender<Result<(), LoomError>>>,
         _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError> {
-        Err(LoomError::new(
+        let error = LoomError::new(
             ErrorKind::InvalidRequest,
             "backend does not support durable suspension resume",
-        ))
+        );
+        if let Some(tx) = on_prepared {
+            let _ = tx.send(Err(error.clone()));
+        }
+        Err(error)
     }
 
     /// Variant of [`Self::resume_suspension`] forwarding authoritative

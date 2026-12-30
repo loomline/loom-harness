@@ -2,7 +2,7 @@
 
 English | [中文](zh/approval.md)
 
-> Companion design record: [2026-12-23-approval-system.md](../.agents/notes/proposed/architecture/2026-12-23-approval-system.md) | Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md)
+> Companion design record: [2026-12-23-approval-system.md](../.agents/notes/implemented/architecture/2026-12-23-approval-system.md) | Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md)
 >
 > Status: proposed architecture. This document specifies target contracts, not APIs that already exist. Approval suspension, execution identity, state, and resume are defined by [Execution Context](execution-context.md); canonical commit and recovery semantics by [Session Persistence](session-persistence.md); hook interception semantics by [Hooks](hooks.md); request projection by [Context Engineering](context-engineering.md).
 

@@ -33,6 +33,7 @@ mod tool_batch;
 mod tool_batch_types;
 mod tool_exec;
 mod tool_failure;
+mod tool_preflight;
 pub mod tool_validate;
 pub mod toolkit;
 mod toolkit_migrate;

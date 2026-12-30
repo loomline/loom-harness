@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::attachment_processor::{AttachmentProcessor, DefaultAttachmentProcessor};
 use crate::attachments::Upload;
+use crate::authorizer::ActionAuthorizer;
 use crate::backend::{AsyncBackendFactory, BackendCapabilities, BackendFactory, MethodGate};
 use crate::board::{ArtifactListProvider, BoardProvider};
 use crate::extension_ui::{DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiShared};
@@ -100,6 +101,10 @@ pub struct ServerConfig {
     pub ownership: Arc<SessionOwnershipRegistry>,
     /// Optional timeout applied to pending approval and user-input interactions.
     pub interaction_timeout: Option<Duration>,
+    /// Optional policy gate invoked before executing non-tool privileged
+    /// commands (`command/run`) or custom extension RPCs (`ext/*`). Defaults
+    /// to `None` (disabled / pass-through).
+    pub action_authorizer: Option<Arc<dyn ActionAuthorizer>>,
     /// Policy governing runtime lifetime when the last subscriber disconnects.
     pub detach_policy: SessionDetachPolicy,
     /// Optional idle TTL for runtimes cold-loaded via `load_or_get` with zero
@@ -134,6 +139,7 @@ impl ServerConfig {
             method_gates: std::collections::BTreeMap::new(),
             ownership: Arc::new(SessionOwnershipRegistry::new()),
             interaction_timeout: None,
+            action_authorizer: None,
             detach_policy: SessionDetachPolicy::default(),
             idle_runtime_ttl: Some(DEFAULT_IDLE_RUNTIME_TTL),
         }
@@ -166,6 +172,19 @@ impl ServerConfig {
     /// Sets the deadline duration applied to newly created pending interactions.
     pub fn with_interaction_timeout(mut self, timeout: Duration) -> Self {
         self.interaction_timeout = Some(timeout);
+        self
+    }
+
+    /// Installs an [`ActionAuthorizer`] gating `command/run` and custom
+    /// extension RPC (`ext/*`) dispatch.
+    pub fn with_action_authorizer(mut self, authorizer: Arc<dyn ActionAuthorizer>) -> Self {
+        self.action_authorizer = Some(authorizer);
+        self
+    }
+
+    /// Disables non-tool privileged action authorization (pass-through).
+    pub fn without_action_authorizer(mut self) -> Self {
+        self.action_authorizer = None;
         self
     }
 

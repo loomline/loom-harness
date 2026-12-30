@@ -18,8 +18,9 @@ use crate::hooks::{
 use crate::message::{AgentInput, ContentBlock, Message, Role, StopReason};
 use crate::observability::{SPAN_AGENT_INVOCATION, SPAN_AGENT_STEP, SPAN_MODEL_CALL};
 use crate::projector::{
-    AssembleRequestArgs, AssembledModelRequest, NextEvent, StartStreamOutcome,
-    assemble_model_request, next_or_cancel, record_model_error, start_model_stream,
+    AssembleRequestArgs, AssembledModelRequest, ModelRequestAssembly, NextEvent,
+    StartStreamOutcome, assemble_model_request, next_or_cancel, record_model_error,
+    start_model_stream,
 };
 use crate::run::{RunControl, SteerHandle};
 use crate::tool::Tool;
@@ -386,11 +387,25 @@ pub(super) fn run_agent_loop(
                     emit_system_prompt_assembled: reprojection_attempt == 0,
                     permission_mode: &config.permission_mode,
                     permission_broker: config.permission_broker.as_ref(),
+                    durable_confirmations: config.durable_confirmations,
                     turn_span: &turn_span,
                 })
                 .await
                 {
-                    Ok(assembled) => assembled,
+                    Ok(ModelRequestAssembly::Ready(assembled)) => *assembled,
+                    Ok(ModelRequestAssembly::Suspended(suspension)) => {
+                        if let Err(error) = super::loop_helpers::commit_model_suspension(
+                            effect_commit.as_ref(),
+                            &inv_ref,
+                            *suspension,
+                        )
+                        .await
+                        {
+                            yield envelope(&inv_ref, attempt_frame.clone(), AgentEvent::Error { error });
+                            break 'run AgentEndReason::Error;
+                        }
+                        break 'run AgentEndReason::Suspended;
+                    }
                     Err(error) => {
                         if cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
                             break 'run AgentEndReason::Cancelled;

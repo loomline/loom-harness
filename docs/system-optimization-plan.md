@@ -211,7 +211,7 @@ To keep Phases 0–6 tightly focused on the core microkernel foundation, the fol
 | [Hooks](hooks.md) | Implemented | [2026-12-23-hooks-system.md](../.agents/notes/implemented/architecture/2026-12-23-hooks-system.md) | Phase 2, 6 |
 | [Middleware](middleware.md) | Implemented | [2026-12-23-middleware-system.md](../.agents/notes/implemented/architecture/2026-12-23-middleware-system.md) | Phase 2, 6 |
 | [Extension System](extension-system.md) | Implemented (advanced package ecosystem & builtin migration deferred) | [2026-12-21-microkernel-extension-architecture-redesign.md](../.agents/notes/implemented/architecture/2026-12-21-microkernel-extension-architecture-redesign.md) | Phase 2, 4B, 5 |
-| [Approval & Permission](approval.md) | Implemented (`AutoReviewer` deferred) | [2026-12-23-approval-system.md](../.agents/notes/proposed/architecture/2026-12-23-approval-system.md) | Phase 3, 5, 6 |
+| [Approval & Permission](approval.md) | Implemented (`AutoReviewer` deferred) | [2026-12-23-approval-system.md](../.agents/notes/implemented/architecture/2026-12-23-approval-system.md) | Phase 3, 5, 6 |
 | [Model & Provider Layer](model-provider.md) | Implemented (optional routing/fallback middleware deferred) | [2026-12-23-model-provider-layer.md](../.agents/notes/proposed/architecture/2026-12-23-model-provider-layer.md) | Phase 4A, 6 |
 | [Tools, Skills & MCP](tools-skills-mcp.md) | Implemented (MCP 2026-07-28 stateless revision deferred) | [2026-12-23-tools-skills-mcp.md](../.agents/notes/implemented/architecture/2026-12-23-tools-skills-mcp.md) | Phase 4B |
 | [Subagent Architecture](subagent.md) | Implemented | [2026-12-23-subagent-system.md](../.agents/notes/implemented/architecture/2026-12-23-subagent-system.md) | Phase 5, 6 |

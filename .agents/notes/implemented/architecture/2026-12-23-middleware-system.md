@@ -62,7 +62,7 @@ This note complements [System Optimization Roadmap](../../proposed/architecture/
 [Unified Hooks Architecture](2026-12-23-hooks-system.md)
 (which keeps `Around` as the middleware onion and owns flat dispatch
 semantics), [Execution Context](2026-12-23-execution-context.md) (identity,
-cancellation, deadlines, scopes), [Approval](../../proposed/architecture/2026-12-23-approval-system.md)
+cancellation, deadlines, scopes), [Approval](2026-12-23-approval-system.md)
 (argument-digest binding and permission ownership), and [Context Engineering](2026-12-23-context-engineering-system.md)
 (projection and compaction re-projection). No existing note owns the middleware
 contract, so there is no full supersession.

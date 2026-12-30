@@ -150,4 +150,4 @@ Two authoritative context paths would preserve ambient fallbacks and make every 
 
 - Separate `HostEnvironment` and `SessionContext` wrapper structs are intentionally deferred; runtime composes session and host services via `RuntimeExecutionServices`, `SessionServices`, and `SessionContributor`.
 - Full durable write-ahead `OperationIntent`/`OperationOutcome` and `CommitSeq` unification remain tracked in [Session Persistence](2026-12-23-session-persistence.md).
-- Full `PROTOCOL_VERSION = 1` wire-level `execution`/`frame` evolution and request-level cancellation remain coordinated with [Model Provider Layer](../../proposed/architecture/2026-12-23-model-provider-layer.md) and [Approval System](../../proposed/architecture/2026-12-23-approval-system.md).
+- Full `PROTOCOL_VERSION = 1` wire-level `execution`/`frame` evolution and request-level cancellation remain coordinated with [Model Provider Layer](../../proposed/architecture/2026-12-23-model-provider-layer.md) and [Approval System](2026-12-23-approval-system.md).

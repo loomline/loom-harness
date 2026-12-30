@@ -33,6 +33,12 @@ pub(crate) enum PreparedState {
         sequential: bool,
         approved: ApprovedCall,
     },
+    Suspend {
+        tool: Arc<dyn Tool>,
+        call: crate::hooks::ToolCallContext,
+        approved: ApprovedCall,
+        request: SuspensionRequest,
+    },
     Result(ToolResult),
 }
 

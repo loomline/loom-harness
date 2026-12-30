@@ -370,6 +370,9 @@ impl EmbeddingBuilder {
         if let Some(ownership) = &self.ownership {
             config = config.with_ownership(ownership.clone());
         }
+        if let Some(authorizer) = &self.action_authorizer {
+            config = config.with_action_authorizer(authorizer.clone());
+        }
         if let Some(hook) = &self.server_config_hook {
             config = hook(config);
         }

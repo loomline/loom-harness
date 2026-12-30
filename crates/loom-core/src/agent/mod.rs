@@ -47,6 +47,11 @@ pub struct AgentConfig {
     pub permission_mode: PermissionMode,
     pub permission_policy: Option<Arc<dyn PermissionPolicy>>,
     pub permission_broker: Option<Arc<dyn PermissionBroker>>,
+    /// When `true` and no synchronous [`PermissionBroker`] is installed,
+    /// `Ask` decisions from preflight hooks/policy and `model.request` emit
+    /// durable [`SuspensionRequest::ConfirmationRequired`] suspensions instead
+    /// of failing closed with a bare permission denial.
+    pub durable_confirmations: bool,
 }
 
 impl Default for AgentConfig {
@@ -60,6 +65,7 @@ impl Default for AgentConfig {
             permission_mode: PermissionMode::default(),
             permission_policy: None,
             permission_broker: None,
+            durable_confirmations: false,
         }
     }
 }
@@ -106,6 +112,7 @@ pub struct AgentBuilder {
     permission_mode: PermissionMode,
     permission_policy: Option<Arc<dyn PermissionPolicy>>,
     permission_broker: Option<Arc<dyn PermissionBroker>>,
+    durable_confirmations: bool,
 }
 
 impl AgentBuilder {
@@ -138,6 +145,13 @@ impl AgentBuilder {
 
     pub fn permission_broker(mut self, broker: Arc<dyn PermissionBroker>) -> Self {
         self.permission_broker = Some(broker);
+        self
+    }
+
+    /// Enable or disable durable [`SuspensionRequest::ConfirmationRequired`]
+    /// suspensions when no synchronous [`PermissionBroker`] is installed.
+    pub fn durable_confirmations(mut self, enabled: bool) -> Self {
+        self.durable_confirmations = enabled;
         self
     }
 
@@ -238,6 +252,7 @@ impl AgentBuilder {
                 permission_mode: self.permission_mode,
                 permission_policy: self.permission_policy,
                 permission_broker: self.permission_broker,
+                durable_confirmations: self.durable_confirmations,
             },
             in_flight: Arc::new(AtomicBool::new(false)),
         }
@@ -274,6 +289,7 @@ impl Agent {
             permission_mode: PermissionMode::default(),
             permission_policy: None,
             permission_broker: None,
+            durable_confirmations: false,
         }
     }
 
@@ -309,6 +325,15 @@ impl Agent {
     pub fn with_params(&self, params: ModelParams) -> Agent {
         let mut derived = self.clone();
         derived.config.params = params;
+        derived.in_flight = Arc::new(AtomicBool::new(false));
+        derived.active_turn_toolkit = Arc::new(RwLock::new(None));
+        derived
+    }
+
+    /// Clone this agent with durable confirmation suspensions enabled or disabled.
+    pub fn with_durable_confirmations(&self, enabled: bool) -> Agent {
+        let mut derived = self.clone();
+        derived.config.durable_confirmations = enabled;
         derived.in_flight = Arc::new(AtomicBool::new(false));
         derived.active_turn_toolkit = Arc::new(RwLock::new(None));
         derived
@@ -483,6 +508,22 @@ impl Agent {
             PreflightOutcome::Cancelled => Err(LoomError::cancel()),
             PreflightOutcome::Abort { error } => Err(error),
             PreflightOutcome::Result { mut result } => {
+                crate::tool_failure::finalize_preflight_result(&mut result);
+                Ok(result)
+            }
+            PreflightOutcome::Suspend { request, .. } => {
+                let mut result = ToolResult::error_kind(
+                    ErrorKind::Permission,
+                    format!(
+                        "tool call denied: approval required: {}",
+                        match &request {
+                            SuspensionRequest::ConfirmationRequired { reason, .. } => {
+                                reason.as_str()
+                            }
+                            _ => "confirmation required",
+                        }
+                    ),
+                );
                 crate::tool_failure::finalize_preflight_result(&mut result);
                 Ok(result)
             }

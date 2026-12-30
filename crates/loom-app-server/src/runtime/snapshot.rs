@@ -664,9 +664,17 @@ pub fn resolve_stale_pending(
     session_id: &str,
 ) -> Result<usize, LoomError> {
     let session = store.load(session_id)?;
+    let durable_ids: std::collections::BTreeSet<String> =
+        loom_session::pending_suspensions(&session)?
+            .into_iter()
+            .map(|(_, req)| req.interaction_id().to_string())
+            .collect();
     let pending = loom_session::pending_ephemeral_interactions(&session)?;
     let mut resolved = 0;
     for interaction in pending {
+        if durable_ids.contains(&interaction.id) {
+            continue;
+        }
         loom_session::resolve_interaction(
             store,
             session_id,

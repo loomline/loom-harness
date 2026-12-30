@@ -89,7 +89,7 @@ Five capabilities are explicitly deferred outside Phases 0–6:
 - [Unified Hooks Architecture](../../implemented/architecture/2026-12-23-hooks-system.md) — Phase 2, 6
 - [Middleware System](../../implemented/architecture/2026-12-23-middleware-system.md) — Phase 2, 6
 - [Microkernel Extension Architecture Redesign](../../implemented/architecture/2026-12-21-microkernel-extension-architecture-redesign.md) — Phase 2, 4B, 5 (ABI/host/adapters/packages landed; leases/parity/catalog-epoch proposed)
-- [Approval System](2026-12-23-approval-system.md) — Phase 3, 5, 6
+- [Approval System](../../implemented/architecture/2026-12-23-approval-system.md) — Phase 3, 5, 6
 - [Model and Provider Layer](2026-12-23-model-provider-layer.md) — Phase 4A, 6
 - [Tools, Skills, and MCP](../../implemented/architecture/2026-12-23-tools-skills-mcp.md) — Phase 4B
 - [Subagent System](../../implemented/architecture/2026-12-23-subagent-system.md) — Phase 5, 6 (implemented; extended by [Subagent and Multi-Agent Collaboration](../../implemented/architecture/2026-12-24-subagent-and-multi-agent-collaboration.md))

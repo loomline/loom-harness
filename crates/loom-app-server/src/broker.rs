@@ -32,6 +32,39 @@ impl ProtocolPermissionBroker {
     }
 }
 
+/// Maximum serialized byte size of tool arguments persisted into an ephemeral
+/// `EntryKind::PendingInteraction` record or emitted on `interaction_pending`.
+pub const MAX_PERSISTED_APPROVAL_ARG_BYTES: usize = 4096;
+
+/// Redacts secrets and bounds serialized size for approval arguments persisted
+/// in `EntryKind::PendingInteraction` and broadcast over the wire. Callers
+/// must compute `argument_digest` from the real preflight arguments before
+/// calling this helper.
+pub fn sanitize_persisted_arguments(arguments: &serde_json::Value) -> serde_json::Value {
+    let redacted = loom_core::redact_json(arguments);
+    let Ok(serialized) = serde_json::to_string(&redacted) else {
+        return serde_json::json!({
+            "_truncated": true,
+            "original_bytes": 0,
+            "preview": "[unserializable arguments]",
+        });
+    };
+    if serialized.len() <= MAX_PERSISTED_APPROVAL_ARG_BYTES {
+        return redacted;
+    }
+    let marker_budget = 160;
+    let preview_cap = MAX_PERSISTED_APPROVAL_ARG_BYTES.saturating_sub(marker_budget);
+    let mut end = preview_cap.min(serialized.len());
+    while end > 0 && !serialized.is_char_boundary(end) {
+        end -= 1;
+    }
+    serde_json::json!({
+        "_truncated": true,
+        "original_bytes": serialized.len(),
+        "preview": format!("{}...", &serialized[..end]),
+    })
+}
+
 #[async_trait]
 impl PermissionBroker for ProtocolPermissionBroker {
     async fn request_approval(&self, request: &PermissionRequest) -> PermissionDecision {
@@ -41,11 +74,12 @@ impl PermissionBroker for ProtocolPermissionBroker {
         } else {
             request.argument_digest.clone()
         };
+        let sanitized_args = sanitize_persisted_arguments(&request.arguments);
         let mut interaction = PendingInteraction::tool_approval(
             interaction_id.clone(),
             request.call_id.clone(),
             request.tool_name.clone(),
-            request.arguments.clone(),
+            sanitized_args,
             request.reason.as_ref().map(format_approval_reason_text),
         )
         .with_tool_annotations(request.annotations.clone())

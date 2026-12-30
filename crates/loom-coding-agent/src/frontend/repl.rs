@@ -333,12 +333,6 @@ fn drain_ui_commands(
 fn approval_prompt(approval: &ApprovalRequest) -> String {
     let arguments = serde_json::to_string(&approval.request.arguments)
         .unwrap_or_else(|_| approval.request.arguments.to_string());
-    let arguments = if arguments.chars().count() > 200 {
-        let preview: String = arguments.chars().take(197).collect();
-        format!("{preview}...")
-    } else {
-        arguments
-    };
     format!(
         "approve tool {} {}? [y/N/a]",
         approval.request.tool_name, arguments

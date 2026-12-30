@@ -174,6 +174,22 @@ pub(crate) fn run_tool_batch(
                         },
                     });
                 }
+                PreflightOutcome::Suspend {
+                    tool,
+                    call: ctx,
+                    approved,
+                    request,
+                } => {
+                    prepared.push(PreparedCall {
+                        index,
+                        state: PreparedState::Suspend {
+                            tool,
+                            call: ctx,
+                            approved,
+                            request,
+                        },
+                    });
+                }
                 PreflightOutcome::Result { mut result } => {
                     finalize_preflight_result(&mut result);
                     results[index] = Some(result.clone());
@@ -194,6 +210,12 @@ pub(crate) fn run_tool_batch(
                 .iter()
                 .filter_map(|item| match &item.state {
                     PreparedState::Execute {
+                        tool,
+                        call,
+                        approved,
+                        ..
+                    }
+                    | PreparedState::Suspend {
                         tool,
                         call,
                         approved,
@@ -239,6 +261,31 @@ pub(crate) fn run_tool_batch(
                     }
                     let call = &calls[index];
                     match state {
+                        PreparedState::Suspend { request, .. } => {
+                            let effects = ExecutionEffects {
+                                suspension: Some(request),
+                                ..Default::default()
+                            };
+                            if let Err(error) = commit_outcome_if_configured(
+                                exec.operation_commit.as_ref(),
+                                &op_execs[index],
+                                call,
+                                attempts[index],
+                                OperationOutcomeStatus::Interrupted {
+                                    outcome_unknown: false,
+                                },
+                                None,
+                                Some(&effects),
+                            )
+                            .await
+                            {
+                                end = BatchEnd::Failed(error);
+                                break 'sequential;
+                            }
+                            outcome_committed[index] = true;
+                            effects_slots[index] = Some(effects);
+                            ended[index] = true;
+                        }
                         PreparedState::Result(result) => {
                             if let Err(error) = commit_outcome_if_configured(
                                 exec.operation_commit.as_ref(),
@@ -447,6 +494,32 @@ pub(crate) fn run_tool_batch(
                 let mut call_tokens = CallTokensGuard::new(count);
                 for PreparedCall { index, state } in prepared {
                     match state {
+                        PreparedState::Suspend { request, .. } => {
+                            let call = &calls[index];
+                            let effects = ExecutionEffects {
+                                suspension: Some(request),
+                                ..Default::default()
+                            };
+                            if let Err(error) = commit_outcome_if_configured(
+                                exec.operation_commit.as_ref(),
+                                &op_execs[index],
+                                call,
+                                attempts[index],
+                                OperationOutcomeStatus::Interrupted {
+                                    outcome_unknown: false,
+                                },
+                                None,
+                                Some(&effects),
+                            )
+                            .await
+                            {
+                                end = BatchEnd::Failed(error);
+                                break;
+                            }
+                            outcome_committed[index] = true;
+                            effects_slots[index] = Some(effects);
+                            ended[index] = true;
+                        }
                         PreparedState::Result(result) => {
                             let call = &calls[index];
                             if let Err(error) = commit_outcome_if_configured(

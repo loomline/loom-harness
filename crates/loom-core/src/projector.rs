@@ -11,11 +11,14 @@ use tracing::Instrument;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::ModelEvent;
-use crate::execution::{InvocationContext, ModelAttemptContext, ReadonlyContext, sha256_hex};
+use crate::execution::{
+    InvocationContext, ModelAttemptContext, ReadonlyContext, SuspensionRequest, sha256_hex,
+};
 use crate::guard::{guard_hook, guard_sync, guarded, panic_error};
 use crate::hooks::{ContextTransform, HookEvent, HookRegistry, RequestContext, Verdict};
 use crate::message::{Message, Role};
 use crate::middleware::{MiddlewareRegistry, model_request_gate_digest};
+use crate::observability::redact_text;
 use crate::permission::{PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest};
 use crate::prompt::SystemPrompt;
 use crate::provider::{EphemeralItemMeta, ModelParams, ModelProvider, ModelRequest, ModelStream};
@@ -89,12 +92,18 @@ pub(crate) struct AssembleRequestArgs<'a> {
     pub emit_system_prompt_assembled: bool,
     pub permission_mode: &'a PermissionMode,
     pub permission_broker: Option<&'a Arc<dyn PermissionBroker>>,
+    pub durable_confirmations: bool,
     pub turn_span: &'a tracing::Span,
 }
 
 pub(crate) struct AssembledModelRequest {
     pub request: ModelRequest,
     pub gate_approved: bool,
+}
+
+pub(crate) enum ModelRequestAssembly {
+    Ready(Box<AssembledModelRequest>),
+    Suspended(Box<SuspensionRequest>),
 }
 
 /// Assemble a provider-bound [`ModelRequest`] for one model attempt:
@@ -104,7 +113,7 @@ pub(crate) struct AssembledModelRequest {
 /// `normalize_request_messages` (S1+S2) -> `before_provider_request`.
 pub(crate) async fn assemble_model_request(
     args: AssembleRequestArgs<'_>,
-) -> Result<AssembledModelRequest, LoomError> {
+) -> Result<ModelRequestAssembly, LoomError> {
     let projection_input = ProjectionInput {
         messages: args.messages,
         system_prompt: args.prompt,
@@ -228,15 +237,43 @@ pub(crate) async fn assemble_model_request(
     );
 
     match verdict {
-        Verdict::Continue => Ok(AssembledModelRequest {
-            request,
-            gate_approved: false,
-        }),
+        Verdict::Continue => Ok(ModelRequestAssembly::Ready(Box::new(
+            AssembledModelRequest {
+                request,
+                gate_approved: false,
+            },
+        ))),
         Verdict::Deny { reason } => Err(model_call_denied(&reason)),
-        // C2: route `model.request` Ask through the permission broker; fail
-        // closed without a broker or on denial/ask/error.
+        // C2: route `model.request` Ask through the permission broker, emit a
+        // durable `ConfirmationRequired` suspension when enabled without a
+        // broker, or fail closed otherwise.
         Verdict::Ask { reason } => {
             let Some(broker) = args.permission_broker else {
+                if args.durable_confirmations {
+                    let request_digest = model_request_gate_digest(&request);
+                    return Ok(ModelRequestAssembly::Suspended(Box::new(
+                        SuspensionRequest::ConfirmationRequired {
+                            interaction_id: format!(
+                                "confirm-model-{}-{}",
+                                args.attempt.model_call_id, args.attempt.attempt
+                            ),
+                            tool_call_id: args.attempt.model_call_id.clone(),
+                            operation_id: args.attempt.model_call_id.clone(),
+                            attempt: args.attempt.attempt,
+                            tool_name: "model.request".to_string(),
+                            argument_digest: request_digest,
+                            reason: redact_text(&reason),
+                            suggestions: Vec::new(),
+                            scope_options: Vec::new(),
+                            remaining_timeout_ms: None,
+                            extension_id: None,
+                            extension_generation: None,
+                            checkpoint: Some(serde_json::json!({
+                                "model": request.model,
+                            })),
+                        },
+                    )));
+                }
                 return Err(model_call_denied(&format!("approval required: {reason}")));
             };
             if cancel.is_cancelled() {
@@ -262,10 +299,12 @@ pub(crate) async fn assemble_model_request(
             futures::pin_mut!(cancel_fut);
             match futures::future::select(approval, cancel_fut).await {
                 Either::Right(_) => Err(LoomError::cancel()),
-                Either::Left((Ok(PermissionDecision::Allow), _)) => Ok(AssembledModelRequest {
-                    request,
-                    gate_approved: true,
-                }),
+                Either::Left((Ok(PermissionDecision::Allow), _)) => Ok(
+                    ModelRequestAssembly::Ready(Box::new(AssembledModelRequest {
+                        request,
+                        gate_approved: true,
+                    })),
+                ),
                 Either::Left((Ok(PermissionDecision::Deny { reason }), _)) => {
                     Err(model_call_denied(&reason))
                 }

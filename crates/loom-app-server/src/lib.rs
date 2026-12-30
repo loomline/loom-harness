@@ -13,6 +13,7 @@
 
 pub mod attachment_processor;
 pub mod attachments;
+pub mod authorizer;
 pub mod backend;
 pub mod board;
 pub mod broker;
@@ -36,6 +37,9 @@ pub mod turn;
 pub use attachment_processor::{
     AttachmentOwnership, AttachmentProcessor, DefaultAttachmentProcessor,
     PassthroughAttachmentProcessor, ProcessedAttachment,
+};
+pub use authorizer::{
+    ActionAuthorizer, MAX_ACTION_SUMMARY_BYTES, PrivilegedAction, PrivilegedActionKind,
 };
 pub use backend::{
     ApprovalRecorder, AsyncBackendFactory, BackendCapabilities, BackendFactory, BackendRequest,

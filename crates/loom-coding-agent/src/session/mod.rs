@@ -428,9 +428,12 @@ impl CodingSession {
     }
 
     pub fn set_plan_mode(&mut self, active: bool) {
+        let session_id = self.host.session().session_id().to_string();
+        let store = self.host.session().store();
+        let plan = self.host.state().plan_ref();
+        plan.set_active(active);
         if let Some(shared) = self.host.state().plan_ext_shared() {
             let scope = self.host.session().main_scope();
-            shared.plan().set_active(active);
             match tokio::runtime::Handle::try_current() {
                 Ok(handle)
                     if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
@@ -440,6 +443,7 @@ impl CodingSession {
                     });
                 }
                 Ok(handle) => {
+                    crate::host::persist_plan_state_to_store(store.as_ref(), &session_id, plan);
                     let shared_clone = shared.clone();
                     handle.spawn(async move {
                         shared_clone.persist_and_sync_ui(active, &scope).await;
@@ -450,7 +454,7 @@ impl CodingSession {
                 }
             }
         } else {
-            self.host.state().plan_ref().set_active(active);
+            crate::host::persist_plan_state_to_store(store.as_ref(), &session_id, plan);
         }
         self.sync_config();
     }

@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use crate::error::ErrorPhase;
 use crate::event::{AgentEvent, CompactionTrigger};
-use crate::execution::{AgentEventEnvelope, ExecutionFrame, ExecutionRef, OperationKind};
+use crate::execution::{
+    AgentEventEnvelope, EffectCommitPort, ExecutionFrame, ExecutionRef, MergedBatchEffects,
+    OperationKind, SuspensionRequest,
+};
 use crate::guard::guard_sync;
 use crate::run::SteerHandle;
 use crate::tool::{Tool, ToolDefinition, ToolSpec};
@@ -69,4 +72,19 @@ pub(super) fn resolve_tool_definitions(
             (defs, specs)
         }),
     }
+}
+
+pub(super) async fn commit_model_suspension(
+    effect_commit: Option<&Arc<dyn EffectCommitPort>>,
+    inv_ref: &ExecutionRef,
+    suspension: SuspensionRequest,
+) -> Result<(), crate::error::LoomError> {
+    let Some(port) = effect_commit else {
+        return Ok(());
+    };
+    let merged = MergedBatchEffects {
+        suspensions: vec![suspension],
+        ..Default::default()
+    };
+    port.commit_effects(inv_ref.clone(), merged).await
 }

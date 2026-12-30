@@ -53,6 +53,21 @@ pub(super) async fn dispatch_extension_rpc(
         .filter(|value| !value.trim().is_empty())
         .map(str::to_string)
         .ok_or_else(|| RpcError::invalid_params("session_id is required for extension RPC"))?;
+    if let Some(authorizer) = &state.config.action_authorizer {
+        let origin = request
+            .method
+            .strip_prefix("ext/")
+            .and_then(|rest| rest.split_once('/').map(|(ext_id, _)| ext_id.to_string()));
+        let action = crate::authorizer::PrivilegedAction::custom_rpc(
+            &session_id,
+            &request.method,
+            &params,
+            origin,
+        );
+        authorizer
+            .authorize(&action)
+            .map_err(map_extension_rpc_error)?;
+    }
     let runtime = super::session::load_or_get(state, &session_id).await?;
     let mut backend = runtime.backend.lock().await;
     let result = match backend.extension_facet_mut() {

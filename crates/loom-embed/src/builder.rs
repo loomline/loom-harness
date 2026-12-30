@@ -217,6 +217,8 @@ pub struct EmbeddingBuilder {
     pub(crate) server_config_hook: Option<ServerConfigHook>,
     #[cfg(feature = "app-server")]
     pub(crate) ownership: Option<Arc<loom_app_server::SessionOwnershipRegistry>>,
+    #[cfg(feature = "app-server")]
+    pub(crate) action_authorizer: Option<Arc<dyn loom_app_server::ActionAuthorizer>>,
 }
 
 impl EmbeddingBuilder {
@@ -292,6 +294,8 @@ impl EmbeddingBuilder {
             server_config_hook: None,
             #[cfg(feature = "app-server")]
             ownership: None,
+            #[cfg(feature = "app-server")]
+            action_authorizer: None,
         }
     }
 
@@ -757,6 +761,24 @@ impl EmbeddingBuilder {
         F: Fn(ServerConfig) -> ServerConfig + Send + Sync + 'static,
     {
         self.server_config_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Installs an [`loom_app_server::ActionAuthorizer`] gating `command/run`
+    /// and custom extension RPC (`ext/*`) dispatch.
+    #[cfg(feature = "app-server")]
+    pub fn with_action_authorizer(
+        mut self,
+        authorizer: Arc<dyn loom_app_server::ActionAuthorizer>,
+    ) -> Self {
+        self.action_authorizer = Some(authorizer);
+        self
+    }
+
+    /// Disables non-tool privileged action authorization (pass-through).
+    #[cfg(feature = "app-server")]
+    pub fn without_action_authorizer(mut self) -> Self {
+        self.action_authorizer = None;
         self
     }
 

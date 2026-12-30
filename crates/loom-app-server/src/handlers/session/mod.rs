@@ -484,6 +484,18 @@ pub(super) async fn resource_message_extension_ui(
     if let Some(method) = params.message.method.as_deref()
         && method.starts_with("ext/")
     {
+        if let Some(authorizer) = &state.config.action_authorizer {
+            let rpc_params = params.message.params.as_ref().unwrap_or(&Value::Null);
+            let action = crate::authorizer::PrivilegedAction::custom_rpc(
+                &params.session_id,
+                method,
+                rpc_params,
+                Some(owner_ext.to_string()),
+            );
+            authorizer
+                .authorize(&action)
+                .map_err(|err| map_loom_error(err, error_codes::INTERNAL_ERROR))?;
+        }
         let mut rpc_params = params
             .message
             .params

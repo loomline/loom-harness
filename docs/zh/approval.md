@@ -2,7 +2,7 @@
 
 [English](../approval.md) | 中文
 
-> 配套设计记录：[2026-12-23-approval-system.md](../../.agents/notes/proposed/architecture/2026-12-23-approval-system.md) | 横切规划：[系统优化计划](system-optimization-plan.md)
+> 配套设计记录：[2026-12-23-approval-system.md](../../.agents/notes/implemented/architecture/2026-12-23-approval-system.md) | 横切规划：[系统优化计划](system-optimization-plan.md)
 >
 > 状态：拟议架构。本文定义目标契约，不代表这些 API 已经落地。审批挂起、执行身份、状态与恢复由[执行上下文架构](execution-context.md)定义；规范提交与恢复语义见[会话持久化](session-persistence.md)；hook 拦截语义见 [Hooks 架构](hooks.md)；请求投影见[上下文工程架构](context-engineering.md)。
 

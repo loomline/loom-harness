@@ -104,3 +104,62 @@ impl SessionSwitchHook for CodingSessionSwitchHook {
         }
     }
 }
+
+/// Persist the current [`crate::permission::PlanModeState`] onto the session's
+/// active branch using the same `ExtensionState` entry format owned by
+/// `PlanExtension` so active plan mode survives resume even when extensions
+/// are disabled or a `current_thread` runtime drops before an async task runs.
+pub(crate) fn persist_plan_state_to_store(
+    store: &dyn loom_session::SessionStore,
+    session_id: &str,
+    plan: &crate::permission::PlanModeState,
+) {
+    let active = plan.is_active();
+    let status = active.then(|| loom_session::ExtensionStateStatus {
+        text: "plan".to_string(),
+        level: loom_session::ExtensionStateLevel::Info,
+    });
+    let value = serde_json::json!({
+        "active": active,
+        "plan_file": plan.plan_path().to_string_lossy(),
+    });
+    let _ = store.append(
+        session_id,
+        loom_session::EntryKind::ExtensionState {
+            extension: crate::builtins::PLAN_EXTENSION_ID.to_string(),
+            key: crate::builtins::PLAN_STATE_KEY.to_string(),
+            value,
+            status,
+        },
+    );
+}
+
+/// Restore persisted [`crate::permission::PlanModeState`] from the session's
+/// active branch when resuming. Keeps `active = false` if no entry is present.
+pub(crate) fn hydrate_plan_state_from_store(
+    store: &dyn loom_session::SessionStore,
+    session_id: &str,
+    plan: &crate::permission::PlanModeState,
+) {
+    let Ok(session) = store.load(session_id) else {
+        return;
+    };
+    let Ok(states) = loom_session::extension_states(&session) else {
+        return;
+    };
+    let Some(state) = states.into_iter().find(|entry| {
+        entry.extension == crate::builtins::PLAN_EXTENSION_ID
+            && entry.key == crate::builtins::PLAN_STATE_KEY
+    }) else {
+        return;
+    };
+    if let Some(plan_file) = state.value.get("plan_file").and_then(|v| v.as_str()) {
+        plan.set_plan_file_if_confined(plan_file);
+    }
+    let active = state
+        .value
+        .get("active")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    plan.set_active(active);
+}

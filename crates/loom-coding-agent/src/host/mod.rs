@@ -67,6 +67,7 @@ use crate::subagent::{
 };
 use hooks::build_runtime_hooks;
 use state::{CodingHostStateInit, disabled_runtime_names};
+pub(crate) use state_support::{hydrate_plan_state_from_store, persist_plan_state_to_store};
 
 pub use loom_runtime::services::UserInputSlot;
 
@@ -352,6 +353,9 @@ pub(crate) fn prepare_coding_host(
             notifications.set_wake_turn_limit(Some(ADVISORY_WAKE_TURN_LIMIT));
         }
         let plan = crate::permission::PlanModeState::new(&workspace, &session_id);
+        if !created_new {
+            hydrate_plan_state_from_store(pinned_store.as_ref(), &session_id, &plan);
+        }
         let disabled = config.disabled_builtins();
         let context_hook = if disabled.is_hook("context") {
             None
