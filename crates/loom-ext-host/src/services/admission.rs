@@ -17,6 +17,7 @@ use loom_ext::abi::{
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use crate::participant::{GenerationCommitContext, GenerationParticipant, ParticipantState};
 use crate::services::jobs::ScopedJobService;
 
 /// Optional host callback that delivers an admitted [`InputRequest`].
@@ -400,5 +401,18 @@ impl ServiceHandler for DefaultInputAdmissionService {
                 "unknown input_admission method `{other}`"
             ))),
         }
+    }
+}
+
+#[async_trait]
+impl GenerationParticipant for DefaultInputAdmissionService {
+    fn on_commit_sync(&self, ctx: &GenerationCommitContext<'_>) -> Option<ParticipantState> {
+        let predicates = ctx
+            .contributions
+            .input_admission_predicates()
+            .cloned()
+            .collect();
+        self.set_extension_predicates(predicates);
+        None
     }
 }

@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -20,6 +21,8 @@ use loom_ext::abi::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
+
+use crate::participant::{GenerationParticipant, ParticipantState};
 
 /// Default neutral log namespace for extension jobs.
 pub const DEFAULT_JOB_LOG_NAMESPACE: &str = "ext:jobs";
@@ -987,6 +990,32 @@ impl ServiceHandler for ScopedJobService {
             other => Err(ServiceError::NotFound(format!(
                 "unknown jobs method `{other}`"
             ))),
+        }
+    }
+}
+
+#[async_trait]
+impl GenerationParticipant for ScopedJobService {
+    async fn on_rollback_async(&self, staged_generation: u64, _grace: Duration) {
+        let _ = self.cancel_generation_records(staged_generation).await;
+    }
+
+    async fn on_quiesce(
+        &self,
+        outgoing_generation: u64,
+        _grace: Duration,
+    ) -> Option<ParticipantState> {
+        let cancelled = self.cancel_generation_records(outgoing_generation).await;
+        if cancelled.is_empty() {
+            None
+        } else {
+            Some(Box::new(cancelled))
+        }
+    }
+
+    async fn on_after_activate(&self, quiesce_state: ParticipantState) {
+        if let Ok(records) = quiesce_state.downcast::<Vec<JobRecord>>() {
+            self.notify_cancelled_records(*records).await;
         }
     }
 }

@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::participant::{GenerationParticipant, ParticipantState};
+
 /// Async callback invoked when a scheduled timer fires.
 pub type TimerFiredSink =
     Arc<dyn Fn(LifecycleEvent, AbiExecutionScope) -> BoxFuture<'static, ()> + Send + Sync>;
@@ -473,5 +475,21 @@ impl ServiceHandler for LazyTimerService {
                 "unknown timer method `{other}`"
             ))),
         }
+    }
+}
+
+#[async_trait]
+impl GenerationParticipant for LazyTimerService {
+    fn on_rollback_sync(&self, staged_generation: u64) {
+        self.cancel_generation(staged_generation);
+    }
+
+    async fn on_quiesce(
+        &self,
+        outgoing_generation: u64,
+        _grace: Duration,
+    ) -> Option<ParticipantState> {
+        self.cancel_generation(outgoing_generation);
+        None
     }
 }

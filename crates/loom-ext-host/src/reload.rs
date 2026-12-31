@@ -31,10 +31,8 @@ use crate::composite::{
 use crate::hook_guard::{
     validate_contribution_capabilities, wrap_contribution_hooks, wrap_contribution_middlewares,
 };
+use crate::participant::{GenerationCommitContext, GenerationParticipant};
 use crate::router::ScopedServiceRouter;
-use crate::services::jobs::ScopedJobService;
-use crate::services::timer::LazyTimerService;
-use crate::services::ui::ScopedUiService;
 
 /// Effective capability token set granted to a loaded extension instance.
 pub type GrantedCapabilities = BTreeSet<String>;
@@ -44,39 +42,35 @@ type PreviewValidator<'a> = &'a (dyn Fn(&AdapterPreview) -> Result<(), LoomError
 fn rollback_staged_sync(
     generation: u64,
     router: &ScopedServiceRouter,
-    timer: Option<&Arc<LazyTimerService>>,
-    ui: Option<&Arc<ScopedUiService>>,
+    participants: &[Arc<dyn GenerationParticipant>],
 ) {
     router.rollback_staged_generation();
     router.leases().revoke_generation(generation);
-    if let Some(timer) = timer {
-        timer.cancel_generation(generation);
-    }
-    if let Some(ui) = ui {
-        ui.discard_generation(generation);
+    for participant in participants {
+        participant.on_rollback_sync(generation);
     }
 }
 
 fn spawn_async_teardown(
     generation: u64,
     adapters: Vec<Box<dyn AdapterGeneration>>,
-    jobs: Option<Arc<ScopedJobService>>,
+    participants: Vec<Arc<dyn GenerationParticipant>>,
     reload_guard: Option<OwnedMutexGuard<()>>,
     grace: Duration,
 ) {
-    if (!adapters.is_empty() || jobs.is_some())
+    if (!adapters.is_empty() || !participants.is_empty())
         && let Ok(handle) = tokio::runtime::Handle::try_current()
     {
         handle.spawn(async move {
             // Keep the reload mutex held until candidate adapter shutdown and
-            // candidate job cancellation complete so no subsequent reload can
+            // async participant rollback complete so no subsequent reload can
             // overlap teardown.
             let _guard = reload_guard;
             for candidate in &adapters {
                 let _ = candidate.shutdown(grace).await;
             }
-            if let Some(jobs) = jobs {
-                let _ = jobs.cancel_generation_records(generation).await;
+            for participant in &participants {
+                participant.on_rollback_async(generation, grace).await;
             }
         });
     }
@@ -84,16 +78,14 @@ fn spawn_async_teardown(
 
 /// Cancellation-safety guard held across candidate adapter load awaits in
 /// `prepare_reload_inner`. If the prepare future is dropped mid-await, its
-/// `Drop` backstop rolls back staged router/UI/leases/timers and holds the
+/// `Drop` backstop rolls back staged router/leases/participants and holds the
 /// reload lock while asynchronously shutting down already-loaded adapters.
 struct StagingRollbackGuard {
     reload_guard: Option<OwnedMutexGuard<()>>,
     generation: u64,
     adapters: Vec<Box<dyn AdapterGeneration>>,
     router: Arc<ScopedServiceRouter>,
-    ui: Option<Arc<ScopedUiService>>,
-    jobs: Option<Arc<ScopedJobService>>,
-    timer: Option<Arc<LazyTimerService>>,
+    participants: Vec<Arc<dyn GenerationParticipant>>,
     shutdown_grace: Duration,
     armed: bool,
 }
@@ -104,16 +96,11 @@ impl Drop for StagingRollbackGuard {
             return;
         }
         self.armed = false;
-        rollback_staged_sync(
-            self.generation,
-            &self.router,
-            self.timer.as_ref(),
-            self.ui.as_ref(),
-        );
+        rollback_staged_sync(self.generation, &self.router, &self.participants);
         spawn_async_teardown(
             self.generation,
             std::mem::take(&mut self.adapters),
-            self.jobs.clone(),
+            self.participants.clone(),
             self.reload_guard.take(),
             self.shutdown_grace,
         );
@@ -143,9 +130,7 @@ pub struct PreparedReload {
     load_errors: Vec<ExtensionLoadError>,
     spec_by_id: HashMap<String, ExtensionLoadSpec>,
     router: Arc<ScopedServiceRouter>,
-    ui: Option<Arc<ScopedUiService>>,
-    jobs: Option<Arc<ScopedJobService>>,
-    timer: Option<Arc<LazyTimerService>>,
+    participants: Vec<Arc<dyn GenerationParticipant>>,
     shutdown_grace: Duration,
     armed: bool,
 }
@@ -245,16 +230,11 @@ impl Drop for PreparedReload {
             return;
         }
         self.armed = false;
-        rollback_staged_sync(
-            self.generation,
-            &self.router,
-            self.timer.as_ref(),
-            self.ui.as_ref(),
-        );
+        rollback_staged_sync(self.generation, &self.router, &self.participants);
         spawn_async_teardown(
             self.generation,
             std::mem::take(&mut self.adapters),
-            self.jobs.clone(),
+            self.participants.clone(),
             self.reload_guard.take(),
             self.shutdown_grace,
         );
@@ -360,8 +340,8 @@ impl CompositeExtensionHost {
         // without touching live state.
         self.router
             .stage_generation(next_generation, partitioned.candidate_grants.clone());
-        if let Some(ui) = &self.ui {
-            ui.stage_generation(next_generation);
+        for participant in &self.participants {
+            participant.on_stage(next_generation);
         }
 
         let mut staging = StagingRollbackGuard {
@@ -369,9 +349,7 @@ impl CompositeExtensionHost {
             generation: next_generation,
             adapters: Vec::new(),
             router: self.router.clone(),
-            ui: self.ui.clone(),
-            jobs: self.jobs.clone(),
-            timer: self.timer.clone(),
+            participants: self.participants.clone(),
             shutdown_grace: self.shutdown_grace,
             armed: true,
         };
@@ -587,9 +565,7 @@ impl CompositeExtensionHost {
             load_errors: new_errors,
             spec_by_id,
             router: self.router.clone(),
-            ui: self.ui.clone(),
-            jobs: self.jobs.clone(),
-            timer: self.timer.clone(),
+            participants: self.participants.clone(),
             shutdown_grace: self.shutdown_grace,
             armed: true,
         })
@@ -609,20 +585,18 @@ impl CompositeExtensionHost {
                 );
             }
         }
-        rollback_staged_sync(
-            generation,
-            &self.router,
-            self.timer.as_ref(),
-            self.ui.as_ref(),
-        );
-        if let Some(jobs) = &self.jobs {
-            let _ = jobs.cancel_generation_records(generation).await;
+        rollback_staged_sync(generation, &self.router, &self.participants);
+        for participant in &self.participants {
+            participant
+                .on_rollback_async(generation, self.shutdown_grace)
+                .await;
         }
     }
 
     /// Commits a [`PreparedReload`]: quiesces the outgoing generation, promotes
-    /// staged UI descriptors and host capabilities, atomically swaps router
-    /// grants and active snapshot, and dispatches `SessionStart`.
+    /// staged participants and host capabilities, atomically swaps router
+    /// grants and active snapshot, runs post-commit plans, and dispatches
+    /// `SessionStart`.
     pub async fn commit_reload(
         &self,
         mut prepared: PreparedReload,
@@ -633,7 +607,7 @@ impl CompositeExtensionHost {
             .expect("composite active lock poisoned")
             .clone();
 
-        let cancelled_jobs = if outgoing.generation > 0 {
+        let quiesce_states = if outgoing.generation > 0 {
             self.quiesce_generation(&outgoing, &prepared.scope, SessionShutdownReason::Reload)
                 .await
         } else {
@@ -644,14 +618,11 @@ impl CompositeExtensionHost {
         }
 
         let next_generation = prepared.generation;
+        let outgoing_generation = (outgoing.generation > 0).then_some(outgoing.generation);
         // Keep `prepared` armed across all async quiesce awaits above so
         // mid-await cancellation triggers `Drop` rollback. Run the entire
         // in-memory commit synchronously with zero `.await` points before
-        // invoking async broker notifications.
-        let ui_plan = self
-            .ui
-            .as_ref()
-            .map(|ui| ui.commit_generation_store(next_generation));
+        // invoking async post-commit/broker notifications.
         if let Some(caps) = prepared.candidate_host_capabilities.take() {
             self.set_host_capabilities(caps);
         }
@@ -693,25 +664,27 @@ impl CompositeExtensionHost {
             rpc_seq: std::sync::atomic::AtomicU64::new(1),
         });
 
-        // Commit router grants, extension admission predicates, and active
-        // snapshot before broker/SessionStart awaits so handlers observe the
-        // live generation with no split-brain window.
-        if let Some(admission) = &self.admission {
-            admission.set_extension_predicates(
-                new_active
-                    .contributions
-                    .input_admission_predicates()
-                    .cloned()
-                    .collect(),
-            );
+        // Commit all participants, router grants, and the active snapshot
+        // synchronously before post-commit/SessionStart awaits so handlers
+        // observe the live generation with no split-brain window.
+        let commit_ctx = GenerationCommitContext {
+            outgoing_generation,
+            new_generation: next_generation,
+            contributions: &new_active.contributions,
+        };
+        let mut post_commit_plans = Vec::new();
+        for participant in &self.participants {
+            if let Some(plan) = participant.on_commit_sync(&commit_ctx) {
+                post_commit_plans.push((participant.clone(), plan));
+            }
         }
         self.router
             .sync_generation(next_generation, committed_grants);
         *self.active.write().expect("composite active lock poisoned") = new_active.clone();
         prepared.armed = false;
 
-        if let (Some(ui), Some(plan)) = (&self.ui, ui_plan) {
-            ui.apply_broker_plan(plan).await;
+        for (participant, plan) in post_commit_plans {
+            participant.on_post_commit(plan).await;
         }
 
         let (_start_guards, start_leases) = self.mint_guarded_leases(
@@ -741,10 +714,8 @@ impl CompositeExtensionHost {
                 );
             }
         }
-        if !cancelled_jobs.is_empty()
-            && let Some(jobs) = &self.jobs
-        {
-            jobs.notify_cancelled_records(cancelled_jobs).await;
+        for (participant, state) in quiesce_states {
+            participant.on_after_activate(state).await;
         }
 
         Ok(ReloadReport {

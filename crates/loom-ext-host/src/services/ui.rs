@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
+use async_trait::async_trait;
 pub use loom_ext::abi::UiBrokerBackend;
 use loom_ext::abi::{AbiExecutionScope, ServiceError};
 use loom_ui_contract::{
@@ -13,6 +15,8 @@ use loom_ui_contract::{
     validate_ui_resource_declaration, validate_ui_resource_message_for_extension,
     validate_ui_resources,
 };
+
+use crate::participant::{GenerationCommitContext, GenerationParticipant, ParticipantState};
 
 /// Maximum number of queued inbound `ui://` resource messages per resource URI.
 pub const MAX_RESOURCE_MESSAGE_QUEUE: usize = 64;
@@ -46,6 +50,13 @@ pub struct UiCommitBrokerPlan {
     broker: Option<Arc<dyn UiBrokerBackend>>,
     evicted_resources: Vec<(AbiExecutionScope, String, String)>,
     staged_resources: Vec<(String, StagedResourceEntry)>,
+}
+
+impl UiCommitBrokerPlan {
+    fn has_broker_work(&self) -> bool {
+        self.broker.is_some()
+            && (!self.evicted_resources.is_empty() || !self.staged_resources.is_empty())
+    }
 }
 
 #[derive(Default)]
@@ -967,6 +978,39 @@ impl ScopedUiService {
 impl Default for ScopedUiService {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[async_trait]
+impl GenerationParticipant for ScopedUiService {
+    fn on_stage(&self, candidate_generation: u64) {
+        self.stage_generation(candidate_generation);
+    }
+
+    fn on_rollback_sync(&self, staged_generation: u64) {
+        self.discard_generation(staged_generation);
+    }
+
+    async fn on_quiesce(
+        &self,
+        outgoing_generation: u64,
+        _grace: Duration,
+    ) -> Option<ParticipantState> {
+        self.clear_ephemeral_for_generation(outgoing_generation)
+            .await;
+        None
+    }
+
+    fn on_commit_sync(&self, ctx: &GenerationCommitContext<'_>) -> Option<ParticipantState> {
+        let plan = self.commit_generation_store(ctx.new_generation);
+        plan.has_broker_work()
+            .then(|| Box::new(plan) as ParticipantState)
+    }
+
+    async fn on_post_commit(&self, plan: ParticipantState) {
+        if let Ok(plan) = plan.downcast::<UiCommitBrokerPlan>() {
+            self.apply_broker_plan(*plan).await;
+        }
     }
 }
 

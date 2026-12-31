@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::warn;
 
+use crate::participant::{GenerationParticipant, ParticipantState};
+
 const DEFAULT_BUS_CAPACITY: usize = 256;
 
 /// Callback invoked by [`LazyBusService`] to deliver each queued envelope.
@@ -228,5 +230,23 @@ impl ServiceHandler for LazyBusService {
                 "unknown bus method `{other}`"
             ))),
         }
+    }
+}
+
+#[async_trait]
+impl GenerationParticipant for LazyBusService {
+    async fn on_quiesce(
+        &self,
+        outgoing_generation: u64,
+        grace: Duration,
+    ) -> Option<ParticipantState> {
+        if let Err(err) = self.drain(outgoing_generation, grace).await {
+            warn!(
+                generation = outgoing_generation,
+                error = %err,
+                "bus drain failed during generation quiesce"
+            );
+        }
+        None
     }
 }

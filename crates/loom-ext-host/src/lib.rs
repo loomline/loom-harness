@@ -9,6 +9,7 @@ pub mod composite;
 pub mod custom_points;
 pub mod hook_guard;
 pub mod lease;
+pub mod participant;
 pub mod partitioned_adapter;
 pub mod reload;
 pub mod router;
@@ -26,6 +27,7 @@ pub use hook_guard::{
     validate_resource_capabilities, wrap_contribution_hooks, wrap_contribution_middlewares,
 };
 pub use lease::{CallLeaseGuard, CallLeaseRegistry};
+pub use participant::{GenerationCommitContext, GenerationParticipant, ParticipantState};
 pub use partitioned_adapter::PartitionedRuntimeAdapter;
 pub use reload::{GrantedCapabilities, PreparedReload};
 pub use router::{ScopePolicyResolver, ScopedServiceRouter};
