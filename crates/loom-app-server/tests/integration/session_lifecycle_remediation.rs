@@ -546,7 +546,9 @@ fn sample_doc() -> UiDocument {
 
 #[tokio::test]
 async fn initialize_intersects_client_ui_capabilities_with_server_flags() {
-    // Server disables ui_rich_documents -> both rich_ui and ui_resources are cleared.
+    // Server disables ui_rich_documents -> ui_resources remains available when
+    // enabled independently, while interactive modals (without modals: true)
+    // fail closed because rich_ui is cleared.
     let shared = SharedState::new();
     let caps = BackendCapabilities {
         ui_rich_documents: false,
@@ -565,13 +567,21 @@ async fn initialize_intersects_client_ui_capabilities_with_server_flags() {
         .await;
     let session_id = client.create_session().await;
     *shared.next_ui_command.lock().unwrap() = Some(PendingUiAction::Declare(sample_resource("a")));
+    let declared = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "ui"}),
+        )
+        .await;
+    assert_eq!(declared["output"], "declared ui://ext/a");
+    *shared.next_ui_command.lock().unwrap() = Some(PendingUiAction::Show(sample_doc()));
     let err = client
         .call_err(
             "command/run",
             json!({"session_id": session_id, "name": "ui"}),
         )
         .await;
-    assert_eq!(err["data"]["details"]["reason"], REASON_UI_UNSUPPORTED);
+    assert_eq!(err["data"]["details"]["reason"], "extension_ui_unsupported");
 
     // Server disables ui_resources only -> declare_resource fails closed, modal via rich_ui still works.
     let shared = SharedState::new();

@@ -39,6 +39,9 @@ pub struct ClientConfig {
     /// Descriptor/render capability slots advertised when `extension_ui` is
     /// enabled. Defaults to every slot.
     pub ui_slots: Vec<UiCapabilitySlot>,
+    /// Advertises interactive modal support (`modals`) in structured
+    /// `extension_ui` capabilities. Defaults to `true`.
+    pub ui_modals: bool,
     /// Advertises the optional rich UI document surface (`rich_ui`).
     pub ui_rich_documents: bool,
     /// Advertises optional `ui://` resource declarations (`ui_resources`).
@@ -57,6 +60,7 @@ impl ClientConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             extension_ui: false,
             ui_slots: UiCapabilitySlot::ALL.to_vec(),
+            ui_modals: true,
             ui_rich_documents: false,
             ui_resources: false,
         }
@@ -81,6 +85,15 @@ impl ClientConfig {
         self
     }
 
+    /// Enables or disables advertising interactive modal support (`modals`).
+    pub fn with_ui_modals(mut self, enabled: bool) -> Self {
+        self.ui_modals = enabled;
+        if enabled {
+            self.extension_ui = true;
+        }
+        self
+    }
+
     /// Enables advertising the optional rich UI document capability.
     pub fn with_rich_ui(mut self, enabled: bool) -> Self {
         self.ui_rich_documents = enabled;
@@ -100,13 +113,14 @@ impl ClientConfig {
     }
 
     /// Builds the `initialize` capabilities payload, preserving the legacy
-    /// `extension_ui: true` form when every default slot is enabled without
-    /// rich flags.
+    /// `extension_ui: true` form when every default slot and modals are enabled
+    /// without rich flags.
     fn initialize_capabilities(&self) -> Option<Value> {
         if !self.extension_ui {
             return None;
         }
         if self.ui_slots == UiCapabilitySlot::ALL.to_vec()
+            && self.ui_modals
             && !self.ui_rich_documents
             && !self.ui_resources
         {
@@ -119,6 +133,7 @@ impl ClientConfig {
                     .iter()
                     .map(|slot| slot.as_str())
                     .collect::<Vec<_>>(),
+                "modals": self.ui_modals,
                 "rich_ui": self.ui_rich_documents,
                 "ui_resources": self.ui_resources,
             }
@@ -318,5 +333,64 @@ impl AppClient {
         let result = self.request_raw(method, params_value).await?;
         serde_json::from_value(result)
             .map_err(|error| ClientError::Protocol(format!("invalid result for {method}: {error}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use loom_protocol::ui_descriptors::parse_client_ui_capabilities;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn with_ui_slots_preserves_modals_true() {
+        let config = ClientConfig::new("client", "0.1.0")
+            .with_ui_slots([UiCapabilitySlot::Status, UiCapabilitySlot::Footer]);
+        let caps = config
+            .initialize_capabilities()
+            .expect("capabilities should be emitted");
+        assert_eq!(
+            caps,
+            json!({
+                "extension_ui": {
+                    "slots": ["status", "footer"],
+                    "modals": true,
+                    "rich_ui": false,
+                    "ui_resources": false,
+                }
+            })
+        );
+        let parsed = parse_client_ui_capabilities(Some(&caps)).expect("parse caps");
+        assert!(parsed.modals);
+        assert!(parsed.supports_interactive_modal());
+    }
+
+    #[test]
+    fn with_ui_modals_false_serializes_false_without_legacy_shortcut() {
+        let config = ClientConfig::new("client", "0.1.0")
+            .with_extension_ui(true)
+            .with_ui_modals(false);
+        let caps = config
+            .initialize_capabilities()
+            .expect("capabilities should be emitted");
+        assert_eq!(caps["extension_ui"]["modals"], json!(false));
+        let parsed = parse_client_ui_capabilities(Some(&caps)).expect("parse caps");
+        assert!(!parsed.modals);
+        assert!(!parsed.supports_interactive_modal());
+    }
+
+    #[test]
+    fn with_ui_resources_true_negotiates_supports_resources_without_rich_ui() {
+        let config = ClientConfig::new("client", "0.1.0").with_ui_resources(true);
+        let caps = config
+            .initialize_capabilities()
+            .expect("capabilities should be emitted");
+        assert_eq!(caps["extension_ui"]["rich_ui"], json!(false));
+        assert_eq!(caps["extension_ui"]["ui_resources"], json!(true));
+        let parsed = parse_client_ui_capabilities(Some(&caps)).expect("parse caps");
+        assert!(!parsed.rich_ui);
+        assert!(parsed.ui_resources);
+        assert!(parsed.supports_resources());
     }
 }

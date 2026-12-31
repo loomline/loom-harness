@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use loom_core::CancellationToken;
-use loom_protocol::jsonrpc::{Incoming, RpcError};
+use loom_protocol::jsonrpc::{Incoming, RequestId, RpcError};
 use loom_protocol::methods;
 use loom_protocol::{FrameError, parse_frame_bytes, parse_incoming, read_frame, write_frame};
 use serde::de::DeserializeOwned;
@@ -156,7 +156,16 @@ async fn reader_task<R>(
                         };
                         let _ = events_tx.send(event);
                     }
-                    Incoming::Invalid { error, .. } => {
+                    Incoming::Invalid { id, error } => {
+                        if let Some(RequestId::Number(id)) = id {
+                            inner.finish_request(
+                                id,
+                                Err(ClientError::Protocol(format!(
+                                    "malformed response for request {id}: {}",
+                                    error.message
+                                ))),
+                            );
+                        }
                         let _ = events_tx.send(ClientEvent::ProtocolError(error));
                     }
                     Incoming::Request(request) => {
@@ -233,6 +242,76 @@ async fn writer_task<W>(
                 inner.shutdown(&events_tx, Some(format!("transport write error: {error}")));
             }
             break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use loom_protocol::{parse_frame_bytes, read_frame, write_frame};
+    use tokio::io::BufReader;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn malformed_response_with_matching_id_fails_pending_request() {
+        let cases = [
+            // Both result and error present.
+            r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true},"error":{"code":-32603,"message":"boom"}}"#,
+            // Null error field.
+            r#"{"jsonrpc":"2.0","id":1,"error":null}"#,
+        ];
+
+        for bad_line in cases {
+            let (client_io, peer_io) = tokio::io::duplex(64 * 1024);
+            let (client, mut events) =
+                connect_stream(client_io, ClientConfig::new("test-client", "0.1.0"))
+                    .await
+                    .expect("connect");
+            let (peer_reader, mut peer_writer) = tokio::io::split(peer_io);
+            let mut peer_reader = BufReader::new(peer_reader);
+
+            let request_task = tokio::spawn({
+                let client = client.clone();
+                async move { client.request_raw("ping", None).await }
+            });
+
+            let frame = timeout(
+                Duration::from_secs(2),
+                read_frame(&mut peer_reader, 1024 * 1024),
+            )
+            .await
+            .expect("read request timeout")
+            .expect("read request ok")
+            .expect("request frame");
+            let request: Value =
+                serde_json::from_str(parse_frame_bytes(&frame).expect("utf8")).expect("json");
+            assert_eq!(request["id"], 1);
+
+            write_frame(&mut peer_writer, bad_line)
+                .await
+                .expect("write malformed response");
+
+            let result = timeout(Duration::from_secs(2), request_task)
+                .await
+                .expect("request_raw must not hang on malformed response")
+                .expect("join");
+            assert!(
+                matches!(result, Err(ClientError::Protocol(_))),
+                "expected Protocol error for {bad_line}, got {result:?}"
+            );
+
+            let event = timeout(Duration::from_secs(2), events.recv())
+                .await
+                .expect("protocol error event timeout")
+                .expect("event stream open");
+            assert!(
+                matches!(event, ClientEvent::ProtocolError(_)),
+                "expected ProtocolError event for {bad_line}, got {event:?}"
+            );
         }
     }
 }

@@ -282,34 +282,66 @@ pub(in crate::handlers) async fn unsubscribe(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionUnsubscribeParams = parse_params(request)?;
-    let (had_sub, has_other_subscribers) = {
-        let sub_id = state
-            .subscriptions
-            .lock()
-            .await
-            .get(&params.session_id)
-            .copied();
-        let has_others = state
-            .ownership
-            .has_other_subscribers(&params.session_id, sub_id);
-        (sub_id.is_some(), has_others)
+    let sub_id = state
+        .subscriptions
+        .lock()
+        .await
+        .get(&params.session_id)
+        .copied();
+    let Some(sub_id) = sub_id else {
+        // Strict connection-scoped semantics: never mutate or tear down a
+        // 0-subscriber runtime (cold-loaded or in GracePeriod/KeepAlive) for a
+        // connection that does not hold a subscription to it.
+        return to_value(SessionUnsubscribeResult {
+            session_id: params.session_id,
+            unsubscribed: false,
+        });
     };
-    if has_other_subscribers {
+    if !state.ownership.has_subscriber(&params.session_id, sub_id) {
         state.detach_subscriber(&params.session_id).await;
         return to_value(SessionUnsubscribeResult {
             session_id: params.session_id,
-            unsubscribed: had_sub,
+            unsubscribed: false,
         });
     }
-    let runtime = {
+    if state
+        .ownership
+        .has_other_subscribers(&params.session_id, Some(sub_id))
+    {
+        state.detach_subscriber(&params.session_id).await;
+        return to_value(SessionUnsubscribeResult {
+            session_id: params.session_id,
+            unsubscribed: true,
+        });
+    }
+    let (runtime, is_parent_hosted_child) = {
         let mut sessions = state.ownership.lock_owners().await;
+        // Re-check after acquiring `owners` in case another connection
+        // subscribed while we waited on the lock.
+        if state
+            .ownership
+            .has_other_subscribers(&params.session_id, Some(sub_id))
+        {
+            drop(sessions);
+            state.detach_subscriber(&params.session_id).await;
+            return to_value(SessionUnsubscribeResult {
+                session_id: params.session_id,
+                unsubscribed: true,
+            });
+        }
         let Some(runtime) = sessions.get(&params.session_id).cloned() else {
+            drop(sessions);
             state.detach_subscriber(&params.session_id).await;
             return to_value(SessionUnsubscribeResult {
                 session_id: params.session_id,
                 unsubscribed: false,
             });
         };
+        let is_parent_hosted_child = state
+            .ownership
+            .get_child_shared(&params.session_id)
+            .await
+            .is_some_and(|child_shared| Arc::ptr_eq(&child_shared, &runtime.shared));
         {
             let mut runtime_state = runtime.shared.state.lock().await;
             if runtime_state.active.is_some() {
@@ -330,10 +362,14 @@ pub(in crate::handlers) async fn unsubscribe(
             runtime_state.follow_ups.clear();
             runtime_state.clear_tracked_follow_ups();
             runtime.shared.sync_user_input_pending(&runtime_state);
-            runtime.shared.mark_unsubscribed();
+            // Keep parent-hosted `child_shared` live so closing a standalone
+            // child tab does not break the parent broker's approvals/events.
+            if !is_parent_hosted_child {
+                runtime.shared.mark_unsubscribed();
+            }
             sessions.remove(&params.session_id);
         }
-        runtime
+        (runtime, is_parent_hosted_child)
     };
     // Close pending extension UI directly on the unsubscribing connection
     // without broadcasting through `ownership` so a concurrently created
@@ -356,7 +392,9 @@ pub(in crate::handlers) async fn unsubscribe(
         let mut uploads = state.uploads.lock().await;
         crate::attachments::remove_session_uploads(&mut uploads, &params.session_id);
     }
-    runtime.shared.close_journal();
+    if !is_parent_hosted_child {
+        runtime.shared.close_journal();
+    }
     {
         let mut backend = runtime.backend.lock().await;
         backend.shutdown().await;

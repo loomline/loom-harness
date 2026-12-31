@@ -334,3 +334,43 @@ fn snapshot_and_event_carry_descriptor_fields_with_skip_empty() {
     let roundtrip: SessionEvent = serde_json::from_value(value).unwrap();
     assert_eq!(roundtrip, event);
 }
+
+#[test]
+fn ui_capability_schemas_include_all_slots_and_modals() {
+    let schema = protocol_schema();
+    let expected_slots: Vec<_> = UiCapabilitySlot::ALL
+        .iter()
+        .map(|slot| json!(slot.as_str()))
+        .collect();
+    assert_eq!(expected_slots.len(), 8);
+
+    assert_eq!(
+        schema["definitions"]["ClientUiCapabilities"]["properties"]["slots"]["items"]["enum"],
+        json!(expected_slots)
+    );
+    assert_eq!(
+        schema["definitions"]["ClientUiCapabilities"]["properties"]["modals"]["type"],
+        json!("boolean")
+    );
+    assert_eq!(
+        schema["definitions"]["InitializeCapabilities"]["properties"]["slots"]["items"]["enum"],
+        json!(expected_slots)
+    );
+    assert_eq!(
+        schema["definitions"]["ServerCapabilities"]["properties"]["ui_descriptors"]["items"]["enum"],
+        json!(expected_slots)
+    );
+
+    let parsed = parse_client_ui_capabilities(Some(&json!({
+        "extension_ui": {
+            "slots": expected_slots,
+            "modals": true,
+            "rich_ui": false,
+            "ui_resources": true
+        }
+    })))
+    .unwrap();
+    assert_eq!(parsed.slots.len(), 8);
+    assert!(parsed.supports_interactive_modal());
+    assert!(parsed.supports_resources());
+}

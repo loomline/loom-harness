@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod mod_tests;
 mod ops;
 mod stream;
 
@@ -134,7 +136,11 @@ async fn create_runtime_with_shared(
     } else {
         (None, Vec::new())
     };
+    let was_narrowed = shared.is_narrowed_child();
     shared.sync_from_backend(backend.as_ref());
+    if was_narrowed {
+        shared.set_narrowed_child(true);
+    }
     shared.set_model_switch_handle(backend.model_switch_handle());
     shared.set_permission_mode_switch_handle(backend.permission_mode_switch_handle());
     shared.set_command_completer(backend.command_completer());
@@ -176,7 +182,9 @@ async fn create_runtime_with_shared(
         runtime_state.provider = info.provider.clone();
         runtime_state.info = info;
         runtime_state.context_window = context_window;
-        runtime_state.approval_recorder = approval_recorder;
+        if approval_recorder.is_some() {
+            runtime_state.approval_recorder = approval_recorder;
+        }
         runtime_state.active_work = active_work;
         if let Some((descriptors, render_descriptors)) = initial_ui_state {
             runtime_state.ui_descriptors = descriptors;
@@ -364,14 +372,23 @@ pub(in crate::handlers) async fn load_or_get_with_cwd(
         })
         .await
         .map_err(map_session_error)?;
-    let shared = match build_runtime_shared(state, backend.as_ref()) {
-        Ok(shared) => shared,
-        Err(error) => {
-            backend.shutdown().await;
-            return Err(map_session_error(error));
-        }
+    let actual_session_id = backend.session_id();
+    let existing_child_shared = state
+        .ownership
+        .get_child_shared(&actual_session_id)
+        .await
+        .filter(|child| !child.is_deleted() && !child.is_deleting() && !child.is_unsubscribed());
+    let (shared, load_stale) = match existing_child_shared {
+        Some(child_shared) => (child_shared, false),
+        None => match build_runtime_shared(state, backend.as_ref()) {
+            Ok(shared) => (shared, true),
+            Err(error) => {
+                backend.shutdown().await;
+                return Err(map_session_error(error));
+            }
+        },
     };
-    let runtime = match create_runtime_with_shared(state, backend, shared, true).await {
+    let runtime = match create_runtime_with_shared(state, backend, shared, load_stale).await {
         Ok(runtime) => runtime,
         Err(error) => return Err(map_session_error(error)),
     };
@@ -427,8 +444,8 @@ pub(super) async fn read(
     let params: SessionReadParams = parse_params(request)?;
     let store = super::control::resolve_store_for(state, &params.session_id).await?;
     let mut snapshot = cold_read_snapshot(store.as_ref(), &params.session_id)?;
-    if let Some(runtime) = state.ownership.get(&params.session_id).await {
-        snapshot.pending_ui_prompt_count = runtime.shared.pending_ui_prompt_count();
+    if let Some(shared) = state.ownership.get_shared(&params.session_id).await {
+        snapshot.pending_ui_prompt_count = shared.pending_ui_prompt_count();
     }
     super::subsession::enrich_cold_snapshot(state, &mut snapshot).await;
     to_value(SessionReadResult { snapshot })

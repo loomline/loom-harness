@@ -790,13 +790,38 @@ fn capabilities_fail_closed_modal_and_intersect() {
     assert!(no_desc.supports_interactive_modal());
     assert!(no_desc.supports_resources());
 
-    // Disabling rich_ui also clears ui_resources and modals when self.modals is false.
+    // Disabling rich_ui clears modals when self.modals is false, while
+    // ui_resources stays independently controlled by allow_ui_resources.
     let no_rich = full.intersect(true, false, true);
     assert!(no_rich.supports_slot(UiSlot::Status));
     assert!(!no_rich.modals);
     assert!(!no_rich.supports_interactive_modal());
-    assert!(!no_rich.ui_resources);
-    assert!(!no_rich.supports_resources());
+    assert!(no_rich.ui_resources);
+    assert!(no_rich.supports_resources());
+
+    // ui_resources works without rich_ui both directly and after intersect.
+    let resources_only = parse_client_ui_capabilities(Some(&json!({
+        "extension_ui": { "ui_resources": true }
+    })))
+    .unwrap();
+    assert!(!resources_only.rich_ui);
+    assert!(resources_only.ui_resources);
+    assert!(resources_only.supports_resources());
+    assert!(!resources_only.supports_interactive_modal());
+    let resources_only_allowed = resources_only.intersect(false, false, true);
+    assert!(resources_only_allowed.ui_resources);
+    assert!(resources_only_allowed.supports_resources());
+    assert!(
+        !resources_only_allowed
+            .intersect(false, false, false)
+            .is_enabled()
+    );
+
+    // modals works without rich_ui both directly and after intersect.
+    let modals_no_rich = modals_only.intersect(true, false, false);
+    assert!(modals_no_rich.modals);
+    assert!(!modals_no_rich.rich_ui);
+    assert!(modals_no_rich.supports_interactive_modal());
 
     let no_res = full.intersect(true, true, false);
     assert!(no_res.supports_interactive_modal());
@@ -826,14 +851,20 @@ fn capabilities_fail_closed_modal_and_intersect() {
     let both_no_rich = both.intersect(true, false, true);
     assert!(both_no_rich.modals);
     assert!(!both_no_rich.rich_ui);
-    assert!(!both_no_rich.ui_resources);
+    assert!(both_no_rich.ui_resources);
+    assert!(both_no_rich.supports_resources());
     assert!(both_no_rich.supports_interactive_modal());
     let both_no_desc = both.intersect(false, true, true);
     assert!(both_no_desc.modals);
     assert!(both_no_desc.rich_ui);
     assert!(both_no_desc.ui_resources);
-    let both_none = both.intersect(false, false, true);
+    let both_res_only = both.intersect(false, false, true);
+    assert!(!both_res_only.modals);
+    assert!(both_res_only.ui_resources);
+    assert!(both_res_only.is_enabled());
+    let both_none = both.intersect(false, false, false);
     assert!(!both_none.modals);
+    assert!(!both_none.ui_resources);
     assert!(!both_none.is_enabled());
 
     // Passive slot-only remains non-modal after intersection.

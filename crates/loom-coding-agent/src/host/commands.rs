@@ -623,12 +623,40 @@ pub(crate) fn coding_command_specs(
     specs
 }
 
-/// Built-in extension metadata followed by external extension metadata.
+fn canonical_extension_id(name: &str) -> &str {
+    name.strip_prefix(BUILTIN_SOURCE)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .unwrap_or(name)
+}
+
+/// Merge host-reported extension entries onto the built-in metadata list
+/// without duplicating built-in adapters that `composite_host` already reports
+/// with `source: None` (or `source: Some("builtin")`).
+fn merge_extension_infos(builtins: &mut Vec<ExtensionInfo>, external: Vec<ExtensionInfo>) {
+    let builtin_index: std::collections::HashMap<String, usize> = builtins
+        .iter()
+        .enumerate()
+        .map(|(idx, info)| (canonical_extension_id(&info.name).to_string(), idx))
+        .collect();
+    for info in external {
+        let is_builtin_origin =
+            info.source.is_none() || info.source.as_deref() == Some(BUILTIN_SOURCE);
+        if is_builtin_origin
+            && let Some(&idx) = builtin_index.get(canonical_extension_id(&info.name))
+        {
+            builtins[idx].errors.extend(info.errors);
+            continue;
+        }
+        builtins.push(info);
+    }
+}
+
+/// Built-in extension metadata followed by non-duplicate extension metadata.
 pub(crate) fn host_extension_infos(session: &RuntimeSession) -> (u64, Vec<ExtensionInfo>) {
     let mut infos = builtin_extension_infos();
     let generation = if session.composite_host().is_some() {
         let (generation, external) = session.extension_infos();
-        infos.extend(external);
+        merge_extension_infos(&mut infos, external);
         generation
     } else {
         BUILTIN_GENERATION
@@ -696,5 +724,147 @@ mod tests {
             doc.body.get(1),
             Some(loom_ui_contract::UiNode::Markdown { text }) if text.contains("# Step 1")
         ));
+    }
+
+    #[test]
+    fn merge_extension_infos_deduplicates_builtins_and_preserves_external() {
+        let mut infos = builtin_extension_infos();
+        let builtin_count = infos.len();
+        let external = vec![
+            ExtensionInfo {
+                name: "context".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                source: None,
+                api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
+                capabilities: vec![loom_ext::abi::HOOK_REGISTER.to_string()],
+                errors: vec!["boom".to_string()],
+            },
+            ExtensionInfo {
+                name: "builtin:mcp".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                source: Some(BUILTIN_SOURCE.to_string()),
+                api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
+                capabilities: vec![loom_ext::abi::TOOL_REGISTER.to_string()],
+                errors: Vec::new(),
+            },
+            ExtensionInfo {
+                name: "plan".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                source: None,
+                api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
+                capabilities: vec![loom_ext::abi::TOOL_REGISTER.to_string()],
+                errors: Vec::new(),
+            },
+            ExtensionInfo {
+                name: "context".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some("/tmp/user/context.lua".to_string()),
+                api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
+                capabilities: vec![loom_ext::abi::HOOK_REGISTER.to_string()],
+                errors: Vec::new(),
+            },
+        ];
+
+        merge_extension_infos(&mut infos, external);
+
+        assert_eq!(infos.len(), builtin_count + 2);
+        let context_builtins: Vec<&ExtensionInfo> = infos
+            .iter()
+            .filter(|info| info.name == "builtin:context")
+            .collect();
+        assert_eq!(context_builtins.len(), 1);
+        assert_eq!(context_builtins[0].source.as_deref(), Some(BUILTIN_SOURCE));
+        assert_eq!(context_builtins[0].errors, vec!["boom".to_string()]);
+        assert_eq!(
+            infos
+                .iter()
+                .filter(|info| canonical_extension_id(&info.name) == "mcp")
+                .count(),
+            1
+        );
+        assert!(infos.iter().any(|info| info.name == "plan"));
+        assert!(infos.iter().any(|info| info.name == "context"
+            && info.source.as_deref() == Some("/tmp/user/context.lua")));
+    }
+
+    #[test]
+    fn host_extension_infos_deduplicates_builtins_and_keeps_metadata_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg = crate::config::Config {
+            model: Some("test-model".to_string()),
+            provider: Some("anthropic".to_string()),
+            ..crate::config::Config::default()
+        };
+        let provider = Arc::new(loom_testing::ScriptedProvider::new(vec![]));
+        let store = Arc::new(loom_testing::MemorySessionStore::new());
+
+        let with_ext = crate::session::CodingSession::builder(&workspace)
+            .config(cfg.clone())
+            .provider(provider.clone())
+            .options(
+                crate::session::SessionOptions::new()
+                    .with_config_dir(&cfg_dir)
+                    .with_session_store(store.clone()),
+            )
+            .build()
+            .unwrap();
+        let (generation, infos) = host_extension_infos(with_ext.runtime_backend().session());
+        assert_eq!(generation, 1);
+        let expected = builtin_extension_infos();
+        let expected_ids: std::collections::BTreeSet<&str> = expected
+            .iter()
+            .map(|info| canonical_extension_id(&info.name))
+            .collect();
+        let (_, raw_composite) = with_ext.runtime_backend().session().extension_infos();
+        let extra_composite_count = raw_composite
+            .iter()
+            .filter(|info| {
+                let is_builtin_origin =
+                    info.source.is_none() || info.source.as_deref() == Some(BUILTIN_SOURCE);
+                !(is_builtin_origin && expected_ids.contains(canonical_extension_id(&info.name)))
+            })
+            .count();
+        assert_eq!(
+            infos.len(),
+            expected.len() + extra_composite_count,
+            "host_extension_infos count mismatch: host={infos:?} composite={raw_composite:?}"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for info in &infos {
+            let canonical = canonical_extension_id(&info.name).to_string();
+            assert!(
+                seen.insert(canonical.clone()),
+                "duplicate extension id `{canonical}` in {infos:?}"
+            );
+        }
+        assert!(seen.contains("plan"));
+        for builtin in &expected {
+            assert!(
+                infos.iter().any(|info| info.name == builtin.name
+                    && info.source.as_deref() == Some(BUILTIN_SOURCE)),
+                "missing builtin `{}` in {infos:?}",
+                builtin.name
+            );
+        }
+
+        let without_ext = crate::session::CodingSession::builder(&workspace)
+            .config(cfg)
+            .provider(provider)
+            .options(
+                crate::session::SessionOptions::new()
+                    .with_config_dir(&cfg_dir)
+                    .with_session_store(store)
+                    .without_extensions(),
+            )
+            .build()
+            .unwrap();
+        let (disabled_gen, disabled_infos) =
+            host_extension_infos(without_ext.runtime_backend().session());
+        assert_eq!(disabled_gen, BUILTIN_GENERATION);
+        assert_eq!(disabled_infos.len(), expected.len());
     }
 }

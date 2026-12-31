@@ -227,6 +227,11 @@ pub(in crate::handlers) async fn session_set_permission_mode(
             .await;
         effective
     } else {
+        ensure_idle(
+            &runtime,
+            "cannot change permission mode while a turn is running",
+        )
+        .await?;
         let mut backend = runtime.backend.lock().await;
         ensure_mutable_locked(&runtime, backend.as_ref())?;
         let control = backend.control_facet_mut().ok_or_else(|| {
@@ -372,5 +377,122 @@ mod tests {
         assert_eq!(thinking_err.code, error_codes::INVALID_PARAMS);
 
         assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct NullSteer;
+    impl crate::backend::SteerSink for NullSteer {
+        fn steer(&self, _input: loom_core::AgentInput) -> bool {
+            true
+        }
+    }
+
+    struct BusyFallbackBackend {
+        session_id: String,
+        store: Arc<dyn loom_session::SessionStore>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::facets::ControlFacet for BusyFallbackBackend {
+        async fn set_permission_mode(&mut self, _mode: &str) -> Result<(), LoomError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::backend::SessionBackend for BusyFallbackBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn store(&self) -> Arc<dyn loom_session::SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn loom_core::PermissionBroker>>) {
+        }
+        fn steering_handle(&self) -> Box<dyn crate::backend::SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn control_facet(&self) -> Option<&dyn crate::facets::ControlFacet> {
+            Some(self)
+        }
+        fn control_facet_mut(&mut self) -> Option<&mut dyn crate::facets::ControlFacet> {
+            Some(self)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: loom_core::AgentInput,
+            _cancel: loom_core::CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a loom_core::AgentEvent) + Send),
+        ) -> Result<loom_core::AgentEndReason, LoomError> {
+            Ok(loom_core::AgentEndReason::Completed)
+        }
+        async fn compact(
+            &mut self,
+            _cancel: loom_core::CancellationToken,
+        ) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn set_permission_mode_returns_invalid_state_without_blocking_when_backend_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn loom_session::SessionStore> =
+            Arc::new(loom_session::FileSessionStore::new(dir.path()));
+        let session_id = store.create().unwrap().id;
+        let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+        let caps = crate::backend::BackendCapabilities {
+            permission_modes: vec!["strict".to_string(), "auto".to_string()],
+            ..Default::default()
+        };
+        let config = crate::server::ServerConfig::new(Arc::new(FileBlobStore::for_dir(
+            dir.path().join("blobs"),
+        )))
+        .with_store(store.clone())
+        .with_capabilities(caps);
+        let factory: crate::backend::BackendFactory =
+            Arc::new(|_| Err(LoomError::new(ErrorKind::Internal, "unused")));
+        let state = Arc::new(ConnectionState::new(config, factory, outbound.clone()));
+        let runtime = Arc::new(crate::runtime::SessionRuntime {
+            shared: Arc::new(crate::runtime::RuntimeShared::new(
+                session_id.clone(),
+                store.clone(),
+                outbound,
+                8,
+            )),
+            backend: tokio::sync::Mutex::new(Box::new(BusyFallbackBackend {
+                session_id: session_id.clone(),
+                store,
+            })),
+            extension_ui: None,
+            extensions_enabled: true,
+            background_tasks: std::sync::Mutex::new(Vec::new()),
+        });
+        state
+            .ownership
+            .insert(session_id.clone(), runtime.clone())
+            .await;
+
+        // Mark the runtime as busy (compacting/active turn) and hold the backend
+        // lock to simulate an active turn on a generic backend with no lock-free
+        // permission_mode_switch_handle().
+        runtime.shared.state.lock().await.compacting = true;
+        let _held = runtime.backend.lock().await;
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            session_set_permission_mode(
+                &state,
+                &Request::new(1, methods::SESSION_SET_PERMISSION_MODE).with_params(json!({
+                    "session_id": session_id,
+                    "mode": "auto"
+                })),
+            ),
+        )
+        .await
+        .expect("session/set_permission_mode must not block when backend lock is held");
+        let err = res.expect_err("busy generic backend must return INVALID_STATE");
+        assert_eq!(err.code, error_codes::INVALID_STATE);
     }
 }

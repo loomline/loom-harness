@@ -16,7 +16,6 @@ use loom_protocol::SessionInfo;
 use loom_protocol::params::StreamingBehavior;
 use loom_protocol::results::{CancelStatus, CommandInfo, ModelSummary, SessionPromptResult};
 use loom_protocol::subsession::SubsessionDescriptor;
-use loom_protocol::triggers::TriggerGroup;
 use loom_providers::ModelCatalog;
 use loom_session::{EntryKind, SessionStore};
 use loom_subagent::{
@@ -32,7 +31,6 @@ use super::registry::{
     SubagentHostRegistry, build_subsession_descriptor, emit_subsession_updated,
     latest_model_identity, persisted_child_ids_in_spawn_order, persisted_child_status,
 };
-use super::triggers::trigger_groups_for_session;
 
 fn is_child_killed(
     store: &dyn SessionStore,
@@ -756,10 +754,6 @@ impl SessionBackend for ChildCodingSessionBackend {
             services: self.services.clone(),
             provider_override: self.provider_override.clone(),
         }))
-    }
-
-    fn list_triggers(&self, prefix: Option<&str>, query: Option<&str>) -> Vec<TriggerGroup> {
-        trigger_groups_for_session(&self.registry, &self.parent_session_id, prefix, query)
     }
 
     async fn run_turn(

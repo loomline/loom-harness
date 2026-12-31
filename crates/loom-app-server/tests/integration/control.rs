@@ -698,14 +698,27 @@ async fn durable_journal_replays_and_continues_seq_across_restart() {
 
     let (mut second, handle) = env.spawn(config.clone());
     second.initialize().await;
-    let response = second
+    // Reopening a durable journal rotates log_epoch so stale pre-restart cursors
+    // receive an authoritative snapshot instead of replaying across a crash boundary.
+    let stale = second
         .call(
             "session/resume",
             json!({"session_id": session_id, "after_seq": 2, "log_epoch": epoch}),
         )
         .await;
+    assert_eq!(stale["replayed"], false);
+    let epoch2 = stale["snapshot"]["log_epoch"].as_u64().unwrap();
+    assert!(epoch2 > epoch);
+    assert_eq!(stale["snapshot"]["seq"], TOTAL_EVENTS);
+
+    let response = second
+        .call(
+            "session/resume",
+            json!({"session_id": session_id, "after_seq": 2, "log_epoch": epoch2}),
+        )
+        .await;
     assert_eq!(response["replayed"], true);
-    assert_eq!(response["snapshot"]["log_epoch"], epoch);
+    assert_eq!(response["snapshot"]["log_epoch"], epoch2);
     assert_eq!(response["snapshot"]["seq"], TOTAL_EVENTS);
     let mut seqs = Vec::new();
     for _ in 0..(TOTAL_EVENTS - 2) {
@@ -716,7 +729,7 @@ async fn durable_journal_replays_and_continues_seq_across_restart() {
     let response = second
         .call(
             "session/resume",
-            json!({"session_id": session_id, "after_seq": 0, "log_epoch": epoch}),
+            json!({"session_id": session_id, "after_seq": 0, "log_epoch": epoch2}),
         )
         .await;
     assert_eq!(response["replayed"], true);
@@ -740,13 +753,26 @@ async fn durable_journal_replays_and_continues_seq_across_restart() {
 
     let (mut third, handle) = env.spawn(config);
     third.initialize().await;
+    let stale_third = third
+        .call(
+            "session/resume",
+            json!({
+                "session_id": session_id,
+                "after_seq": TOTAL_EVENTS,
+                "log_epoch": epoch2
+            }),
+        )
+        .await;
+    assert_eq!(stale_third["replayed"], false);
+    let epoch3 = stale_third["snapshot"]["log_epoch"].as_u64().unwrap();
+    assert!(epoch3 > epoch2);
     let response = third
         .call(
             "session/resume",
             json!({
                 "session_id": session_id,
                 "after_seq": TOTAL_EVENTS,
-                "log_epoch": epoch
+                "log_epoch": epoch3
             }),
         )
         .await;
@@ -824,13 +850,26 @@ async fn durable_journal_is_bounded_and_tolerates_truncated_tail() {
 
     let (mut second, second_handle) = env.spawn(config);
     second.initialize().await;
-    let response = second
+    let stale = second
         .call(
             "session/resume",
             json!({
                 "session_id": session_id,
                 "after_seq": TOTAL_EVENTS - 2,
                 "log_epoch": epoch
+            }),
+        )
+        .await;
+    assert_eq!(stale["replayed"], false);
+    let epoch2 = stale["snapshot"]["log_epoch"].as_u64().unwrap();
+    assert!(epoch2 > epoch);
+    let response = second
+        .call(
+            "session/resume",
+            json!({
+                "session_id": session_id,
+                "after_seq": TOTAL_EVENTS - 2,
+                "log_epoch": epoch2
             }),
         )
         .await;

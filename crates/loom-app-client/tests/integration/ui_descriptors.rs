@@ -105,6 +105,7 @@ async fn initialize_advertises_object_capabilities_for_slots_and_rich_resources(
         json!({
             "extension_ui": {
                 "slots": ["footer", "render"],
+                "modals": true,
                 "rich_ui": false,
                 "ui_resources": false
             }
@@ -132,6 +133,7 @@ async fn initialize_advertises_object_capabilities_for_slots_and_rich_resources(
                     "below_editor",
                     "render"
                 ],
+                "modals": true,
                 "rich_ui": true,
                 "ui_resources": true
             }

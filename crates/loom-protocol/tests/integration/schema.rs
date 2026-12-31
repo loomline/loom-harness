@@ -257,6 +257,10 @@ fn schema_matches_committed_document() {
 #[test]
 fn initialize_and_envelope_samples_match_definitions() {
     let schema = protocol_schema();
+    let all_slots: Vec<&str> = loom_protocol::UiCapabilitySlot::ALL
+        .iter()
+        .map(|slot| slot.as_str())
+        .collect();
     let params = InitializeParams {
         client_info: ClientInfo {
             name: "schema-client".to_string(),
@@ -265,7 +269,8 @@ fn initialize_and_envelope_samples_match_definitions() {
         protocol_version: PROTOCOL_VERSION,
         capabilities: Some(json!({
             "extension_ui": {
-                "slots": ["status", "render"],
+                "slots": all_slots,
+                "modals": true,
                 "rich_ui": true,
                 "ui_resources": true
             }
@@ -301,7 +306,10 @@ fn initialize_and_envelope_samples_match_definitions() {
                 .map(|method| method.to_string())
                 .collect(),
             durable_journal: true,
-            ui_descriptors: vec!["status".to_string(), "render".to_string()],
+            ui_descriptors: loom_protocol::UiCapabilitySlot::ALL
+                .iter()
+                .map(|slot| slot.as_str().to_string())
+                .collect(),
             ui_rich_documents: true,
             ui_resources: true,
             permission_modes: Vec::new(),

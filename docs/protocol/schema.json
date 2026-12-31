@@ -412,6 +412,9 @@
     },
     "ClientUiCapabilities": {
       "properties": {
+        "modals": {
+          "type": "boolean"
+        },
         "rich_ui": {
           "type": "boolean"
         },
@@ -423,6 +426,8 @@
               "header",
               "footer",
               "toast",
+              "above_editor",
+              "below_editor",
               "render"
             ],
             "type": "string"
@@ -1183,6 +1188,8 @@
               "header",
               "footer",
               "toast",
+              "above_editor",
+              "below_editor",
               "render"
             ],
             "type": "string"
@@ -2304,6 +2311,8 @@
               "header",
               "footer",
               "toast",
+              "above_editor",
+              "below_editor",
               "render"
             ],
             "type": "string"

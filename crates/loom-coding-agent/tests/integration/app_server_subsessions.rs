@@ -545,6 +545,30 @@ async fn trigger_list_is_lock_free_disambiguates_duplicates_and_excludes_killed(
 
     gate.notify_one();
     let _ = client.until_agent_end().await;
+    let _ = app_server_support::wait_idle(&mut client, &parent_id).await;
+
+    // On an idle session, trigger/list must not duplicate groups from both
+    // trigger_provider and backend.list_triggers (B-1).
+    for sid in [parent_id.as_str(), ids[0].as_str()] {
+        let idle_triggers = client
+            .call(
+                methods::TRIGGER_LIST,
+                json!({"session_id": sid, "prefix": "@"}),
+            )
+            .await;
+        let idle_groups = idle_triggers["groups"].as_array().unwrap();
+        let idle_sub_groups: Vec<&Value> = idle_groups
+            .iter()
+            .filter(|g| g["kind"] == "subsession")
+            .collect();
+        assert_eq!(
+            idle_sub_groups.len(),
+            1,
+            "idle session {sid} returned duplicate subsession groups: {idle_groups:?}"
+        );
+        let idle_items = idle_sub_groups[0]["items"].as_array().unwrap();
+        assert_eq!(idle_items.len(), 2, "{idle_items:?}");
+    }
 }
 
 #[tokio::test]
@@ -1002,10 +1026,13 @@ async fn trigger_list_profile_group_filters_main_agent_definitions() {
         )
         .await;
     let groups = triggers["groups"].as_array().unwrap();
-    let prof_group = groups
-        .iter()
-        .find(|g| g["kind"] == "profile")
-        .expect("profile group should include main-only");
+    let prof_groups: Vec<&Value> = groups.iter().filter(|g| g["kind"] == "profile").collect();
+    assert_eq!(
+        prof_groups.len(),
+        1,
+        "idle session returned duplicate profile groups: {groups:?}"
+    );
+    let prof_group = prof_groups[0];
     let ids: Vec<&str> = prof_group["items"]
         .as_array()
         .unwrap()

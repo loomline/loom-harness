@@ -167,6 +167,14 @@ async fn builtin_mcp_command_flows_through_app_server_command_methods() {
         .list_extensions(&session_id)
         .await
         .unwrap();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for info in &extensions {
+        let canonical = info.name.strip_prefix("builtin:").unwrap_or(&info.name);
+        assert!(
+            seen_ids.insert(canonical.to_string()),
+            "extension/list returned duplicate extension `{canonical}`: {extensions:?}"
+        );
+    }
     assert!(
         extensions
             .iter()

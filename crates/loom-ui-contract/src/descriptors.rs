@@ -517,7 +517,7 @@ impl ClientUiCapabilities {
     }
 
     pub fn supports_resources(&self) -> bool {
-        self.rich_ui && self.ui_resources
+        self.ui_resources
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -526,9 +526,9 @@ impl ClientUiCapabilities {
 
     /// Intersects client-advertised capabilities with host-enabled surfaces.
     ///
-    /// Disabling `allow_rich_ui` also clears `ui_resources` because resource
-    /// surfaces require `rich_ui`; `modals` remains enabled when either
-    /// `self.modals && allow_descriptors` or `rich_ui` holds.
+    /// `modals` remains enabled when either `self.modals && allow_descriptors`
+    /// or `rich_ui` holds; `ui_resources` is gated independently by
+    /// `allow_ui_resources`.
     pub fn intersect(
         &self,
         allow_descriptors: bool,
@@ -542,7 +542,7 @@ impl ClientUiCapabilities {
         };
         let rich_ui = self.rich_ui && allow_rich_ui;
         let modals = (self.modals && allow_descriptors) || rich_ui;
-        let ui_resources = rich_ui && self.ui_resources && allow_ui_resources;
+        let ui_resources = self.ui_resources && allow_ui_resources;
         ClientUiCapabilities {
             slots,
             modals,

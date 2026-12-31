@@ -158,6 +158,10 @@ fn temp_path(dir: &Path, session_id: &str) -> PathBuf {
     dir.join(format!("{session_id}.jsonl.tmp"))
 }
 
+fn epoch_temp_path(dir: &Path, session_id: &str) -> PathBuf {
+    dir.join(format!("{session_id}.epoch.tmp"))
+}
+
 fn fresh_epoch() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -166,6 +170,28 @@ fn fresh_epoch() -> u64 {
     let counter = NEXT_DURABLE_EPOCH.fetch_add(1, Ordering::SeqCst);
     let epoch = nanos.wrapping_add(counter);
     if epoch == 0 { 1 } else { epoch }
+}
+
+fn next_epoch_after(previous: Option<u64>) -> u64 {
+    let candidate = fresh_epoch();
+    match previous {
+        Some(prev) => candidate.max(prev.saturating_add(1)),
+        None => candidate,
+    }
+}
+
+fn write_epoch_atomically(dir: &Path, session_id: &str, epoch: u64) -> Result<(), LoomError> {
+    let path = epoch_path(dir, session_id);
+    let temp = epoch_temp_path(dir, session_id);
+    {
+        let mut file = File::create(&temp).map_err(|error| io_error("create", &temp, error))?;
+        file.write_all(format!("{epoch}\n").as_bytes())
+            .map_err(|error| io_error("write", &temp, error))?;
+        file.flush()
+            .map_err(|error| io_error("flush", &temp, error))?;
+        let _ = file.sync_all();
+    }
+    fs::rename(&temp, &path).map_err(|error| io_error("replace", &path, error))
 }
 
 fn io_error(action: &str, path: &Path, error: impl std::fmt::Display) -> LoomError {
@@ -210,6 +236,7 @@ pub fn remove_files(dir: &Path, session_id: &str) {
         journal_path(dir, session_id),
         epoch_path(dir, session_id),
         temp_path(dir, session_id),
+        epoch_temp_path(dir, session_id),
     ] {
         let _ = fs::remove_file(path);
     }
@@ -229,7 +256,7 @@ impl JournalFile {
         fs::create_dir_all(dir).map_err(|error| io_error("create directory for", dir, error))?;
 
         let epoch_file = epoch_path(dir, session_id);
-        let log_epoch = match fs::read_to_string(&epoch_file) {
+        let previous_epoch = match fs::read_to_string(&epoch_file) {
             Ok(contents) => contents
                 .trim()
                 .parse::<u64>()
@@ -238,15 +265,11 @@ impl JournalFile {
             Err(error) if error.kind() == IoErrorKind::NotFound => None,
             Err(error) => return Err(io_error("read", &epoch_file, error)),
         };
-        let log_epoch = match log_epoch {
-            Some(epoch) => epoch,
-            None => {
-                let epoch = fresh_epoch();
-                fs::write(&epoch_file, format!("{epoch}\n"))
-                    .map_err(|error| io_error("write", &epoch_file, error))?;
-                epoch
-            }
-        };
+        // Rotate to a strictly greater epoch on every open/restart so an
+        // unflushed pre-crash tail can never roll `seq` back under the same
+        // `log_epoch`.
+        let log_epoch = next_epoch_after(previous_epoch);
+        write_epoch_atomically(dir, session_id, log_epoch)?;
 
         let path = journal_path(dir, session_id);
         let contents = match fs::read_to_string(&path) {
@@ -590,5 +613,54 @@ mod tests {
             .expect("JournalFile::close must not deadlock when a stray Sender exists");
         closer.join().expect("closer thread");
         drop(stray_tx);
+    }
+
+    #[test]
+    fn reopen_advances_log_epoch_monotonically_even_when_persisted_seq_lags() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (file, first) = JournalFile::open(dir.path(), "session-1", 10).expect("open");
+        let first_epoch = first.log_epoch;
+        let mut journal = first.journal;
+        // Persist seq 1..=2 while simulating a pre-crash broadcast through seq 5.
+        for seq in 1..=2u64 {
+            let entry = params(seq);
+            journal.push_back(entry.clone());
+            file.record(&entry, &journal).expect("record");
+        }
+        file.flush().expect("flush");
+        let pre_crash_broadcast_seq = 5u64;
+        drop(file);
+
+        let (_reopened, second) = JournalFile::open(dir.path(), "session-1", 10).expect("reopen");
+        assert!(
+            second.log_epoch > first_epoch,
+            "reopen must strictly advance log_epoch ({} <= {})",
+            second.log_epoch,
+            first_epoch
+        );
+        assert!(second.seq < pre_crash_broadcast_seq);
+        let persisted_epoch: u64 = std::fs::read_to_string(epoch_path(dir.path(), "session-1"))
+            .expect("read epoch file")
+            .trim()
+            .parse()
+            .expect("parse epoch");
+        assert_eq!(persisted_epoch, second.log_epoch);
+
+        // Even if the on-disk epoch is ahead of the current wall clock, reopen
+        // still moves strictly past it.
+        let future_epoch = second.log_epoch.saturating_add(1_000_000);
+        std::fs::write(
+            epoch_path(dir.path(), "session-1"),
+            format!("{future_epoch}\n"),
+        )
+        .expect("seed future epoch");
+        let (_reopened_again, third) =
+            JournalFile::open(dir.path(), "session-1", 10).expect("reopen again");
+        assert!(
+            third.log_epoch > future_epoch,
+            "reopen must advance past persisted future epoch ({} <= {})",
+            third.log_epoch,
+            future_epoch
+        );
     }
 }

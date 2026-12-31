@@ -310,6 +310,9 @@ pub(in crate::handlers) async fn session_switch_leaf(
     }
     let runtime = load_or_get(state, &params.session_id).await?;
     ensure_mutable(&runtime)?;
+    if runtime.shared.is_deleting() || runtime.shared.is_deleted() {
+        return Err(RpcError::session_not_found(&params.session_id));
+    }
     if let Some(key) = params.client_request_id.as_deref() {
         let runtime_state = runtime.shared.state.lock().await;
         if let Some(cached) = runtime_state
@@ -330,6 +333,9 @@ pub(in crate::handlers) async fn session_switch_leaf(
     let result = async {
         let mut backend = runtime.backend.lock().await;
         ensure_mutable_locked(&runtime, backend.as_ref())?;
+        if runtime.shared.is_deleting() || runtime.shared.is_deleted() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
         let control = backend.control_facet_mut().ok_or_else(|| {
             map_backend_error(unsupported_facet_error(
                 "control",
@@ -827,5 +833,153 @@ mod tests {
             conflict_count, 1,
             "expected exactly one conflict: {outcomes:?}"
         );
+    }
+
+    struct NullSteer;
+    impl crate::backend::SteerSink for NullSteer {
+        fn steer(&self, _input: loom_core::AgentInput) -> bool {
+            true
+        }
+    }
+
+    struct SwitchLeafGuardBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        switch_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::facets::ControlFacet for SwitchLeafGuardBackend {
+        async fn switch_leaf(
+            &mut self,
+            _entry_id: &str,
+            _summarize: bool,
+        ) -> Result<Option<String>, LoomError> {
+            self.switch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::backend::SessionBackend for SwitchLeafGuardBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn loom_core::PermissionBroker>>) {
+        }
+        fn steering_handle(&self) -> Box<dyn crate::backend::SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn control_facet(&self) -> Option<&dyn crate::facets::ControlFacet> {
+            Some(self)
+        }
+        fn control_facet_mut(&mut self) -> Option<&mut dyn crate::facets::ControlFacet> {
+            Some(self)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: loom_core::AgentInput,
+            _cancel: loom_core::CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a loom_core::AgentEvent) + Send),
+        ) -> Result<loom_core::AgentEndReason, LoomError> {
+            Ok(loom_core::AgentEndReason::Completed)
+        }
+        async fn compact(
+            &mut self,
+            _cancel: loom_core::CancellationToken,
+        ) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn session_switch_leaf_rejects_deleting_and_deleted_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let session_id = store.create().unwrap().id;
+        let entry = store
+            .append(
+                &session_id,
+                EntryKind::Message {
+                    message: Message::user("anchor"),
+                },
+            )
+            .unwrap();
+        let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+        let config = crate::server::ServerConfig::new(Arc::new(FileBlobStore::for_dir(
+            dir.path().join("blobs"),
+        )))
+        .with_store(store.clone());
+        let factory: crate::backend::BackendFactory =
+            Arc::new(|_| Err(LoomError::new(ErrorKind::Internal, "unused")));
+        let state = Arc::new(ConnectionState::new(config, factory, outbound.clone()));
+        let switch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = Arc::new(SessionRuntime {
+            shared: Arc::new(crate::runtime::RuntimeShared::new(
+                session_id.clone(),
+                store.clone(),
+                outbound,
+                8,
+            )),
+            backend: tokio::sync::Mutex::new(Box::new(SwitchLeafGuardBackend {
+                session_id: session_id.clone(),
+                store,
+                switch_calls: switch_calls.clone(),
+            })),
+            extension_ui: None,
+            extensions_enabled: true,
+            background_tasks: std::sync::Mutex::new(Vec::new()),
+        });
+        state
+            .ownership
+            .insert(session_id.clone(), runtime.clone())
+            .await;
+
+        // Race case: mark_deleting happens while session_switch_leaf waits on the backend lock.
+        let held = runtime.backend.lock().await;
+        let state_bg = state.clone();
+        let sid_bg = session_id.clone();
+        let eid_bg = entry.id.clone();
+        let task = tokio::spawn(async move {
+            session_switch_leaf(
+                &state_bg,
+                &Request::new(1, methods::SESSION_SWITCH_LEAF).with_params(json!({
+                    "session_id": sid_bg,
+                    "entry_id": eid_bg
+                })),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        runtime.shared.mark_deleting();
+        drop(held);
+
+        let err = task
+            .await
+            .unwrap()
+            .expect_err("deleting session must reject switch_leaf");
+        assert_eq!(err.code, error_codes::SESSION_NOT_FOUND);
+        assert_eq!(switch_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Already deleted case also rejects without touching backend.
+        runtime.shared.mark_deleted();
+        let deleted_err = session_switch_leaf(
+            &state,
+            &Request::new(2, methods::SESSION_SWITCH_LEAF).with_params(json!({
+                "session_id": session_id,
+                "entry_id": entry.id
+            })),
+        )
+        .await
+        .expect_err("deleted session must reject switch_leaf");
+        assert_eq!(deleted_err.code, error_codes::SESSION_NOT_FOUND);
+        assert_eq!(switch_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

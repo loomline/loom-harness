@@ -110,6 +110,9 @@ impl BranchOpCancelGuard {
     ) -> Result<Self, RpcError> {
         let token = loom_core::CancellationToken::new();
         let mut state = runtime.shared.state.lock().await;
+        if runtime.shared.is_deleting() || runtime.shared.is_deleted() {
+            return Err(RpcError::session_not_found(&runtime.shared.session_id));
+        }
         if state.active.is_some() || state.compacting || state.branch_op_cancel.is_some() {
             return Err(RpcError::invalid_state(busy_message));
         }
@@ -443,11 +446,9 @@ pub(in crate::handlers) async fn session_list(
                     entry.status = serde_json::to_value(desc.state)
                         .ok()
                         .and_then(|v| v.as_str().map(str::to_string));
-                    entry.resumable = is_resumable_state(
-                        loom_protocol::SessionStatus::Idle,
-                        Some(desc),
-                        abandoned,
-                    );
+                    let mapped_status =
+                        super::subsession::session_status_for_subsession(desc.state);
+                    entry.resumable = is_resumable_state(mapped_status, Some(desc), abandoned);
                 }
                 if let Some(live_decorator) = &live_decorator {
                     live_decorator(&mut entry);
@@ -810,6 +811,9 @@ pub(in crate::handlers) async fn session_delete(
         return Ok(value);
     }
 }
+
+#[cfg(test)]
+mod control_tests;
 
 #[cfg(test)]
 mod tests {

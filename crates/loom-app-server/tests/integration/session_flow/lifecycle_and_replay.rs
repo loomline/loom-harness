@@ -400,9 +400,10 @@ async fn durable_journal_does_not_persist_tool_updates() {
     drop(client);
     let _ = handle.await;
 
-    // The durable log restores only persisted seqs: the transient update left
-    // no gap, so replay from zero succeeds without it and the next session
-    // event continues from the durable head.
+    // The durable log restores only persisted seqs and rotates log_epoch on
+    // restart so a client with a stale pre-crash epoch receives a fresh
+    // snapshot, while subscribing with the current epoch replays 1..=10 without
+    // transient tool_update events and continues from the durable head.
     env.push_behavior(RunBehavior::Script(tool_update_script()));
     let (mut second, handle) = spawn_server_with(&env, config, 64 * 1024);
     second.initialize().await;
@@ -410,10 +411,22 @@ async fn durable_journal_does_not_persist_tool_updates() {
         .call("session/load", json!({"session_id": session_id}))
         .await;
     assert_eq!(load["snapshot"]["seq"], 10);
-    let response = second
+    let new_epoch = load["snapshot"]["log_epoch"].as_u64().unwrap();
+    assert!(
+        new_epoch > epoch,
+        "durable journal reopen must advance log_epoch: old={epoch}, new={new_epoch}"
+    );
+    let stale_response = second
         .call(
             "session/subscribe",
             json!({"session_id": session_id, "after_seq": 0, "log_epoch": epoch}),
+        )
+        .await;
+    assert_eq!(stale_response["replayed"], false);
+    let response = second
+        .call(
+            "session/subscribe",
+            json!({"session_id": session_id, "after_seq": 0, "log_epoch": new_epoch}),
         )
         .await;
     assert_eq!(response["replayed"], true);

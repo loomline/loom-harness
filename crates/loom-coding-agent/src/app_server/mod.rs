@@ -23,7 +23,6 @@ use loom_core::{
 };
 use loom_protocol::results::{ResourceDiagnosticInfo, ResourceReloadResult, ThemeDescriptor};
 use loom_protocol::subsession::SubsessionDescriptor;
-use loom_protocol::triggers::TriggerGroup;
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiSlot};
 use loom_protocol::{ContextUsage, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
@@ -454,19 +453,6 @@ impl SessionBackend for CodingSessionBackend {
 
     fn set_task_event_sink(&mut self, sink: loom_app_server::TaskEventSink) {
         self.session.runtime_backend_mut().set_task_event_sink(sink);
-    }
-
-    fn list_triggers(&self, prefix: Option<&str>, query: Option<&str>) -> Vec<TriggerGroup> {
-        if let Some(registry) = &self.registry {
-            return trigger_groups_for_session(registry, self.session.session_id(), prefix, query);
-        }
-        let temp = SubagentHostRegistry::new().with_store(self.session.store());
-        temp.register_parent(
-            self.session.session_id().to_string(),
-            self.session.subagent_host().clone(),
-            self.session.store(),
-        );
-        trigger_groups_for_session(&temp, self.session.session_id(), prefix, query)
     }
 
     async fn run_turn(
