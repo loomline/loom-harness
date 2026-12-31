@@ -695,6 +695,33 @@ async fn missing_capability_and_invalid_subagent_fail_closed() {
 }
 
 #[tokio::test]
+async fn preview_denies_service_calls_with_canonical_capability_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = make_spec(
+        "preview_probe",
+        dir.path(),
+        r#"
+local ok, err = pcall(function()
+    loom.bus.publish("demo/ping", { hello = "world" })
+end)
+assert(not ok, "service call during preview must fail")
+error(tostring(err))
+"#,
+        vec![EVENT_PUBLISH],
+    );
+    let adapter = LuaRuntimeAdapter::new();
+    let preview = adapter.preview(&[probe], &all_caps()).await.unwrap();
+    assert_eq!(preview.load_errors.len(), 1);
+    assert!(
+        preview.load_errors[0]
+            .message
+            .contains("missing capability: preview:bus:publish"),
+        "unexpected preview error: {}",
+        preview.load_errors[0].message
+    );
+}
+
+#[tokio::test]
 async fn discovery_loads_scripts_and_packages_respecting_config_and_order() {
     let dir = tempfile::tempdir().unwrap();
     let ext_dir = dir.path().join("extensions");

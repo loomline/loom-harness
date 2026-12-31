@@ -57,7 +57,18 @@ pub(super) fn handle_initialize(
             obj.insert("call_id".to_string(), cid);
         }
         match shared_clone.invoke_host("service/invoke", invoke_params) {
-            Ok(_) => shared_clone.respond_result(&id, result),
+            Ok(resp) => {
+                if let Some(err) = resp.get("error") {
+                    let message = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("service/invoke failed");
+                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32001);
+                    shared_clone.respond_error(&id, code, message);
+                } else {
+                    shared_clone.respond_result(&id, result);
+                }
+            }
             Err(err) => shared_clone.respond_error(&id, -32001, &err),
         }
     });

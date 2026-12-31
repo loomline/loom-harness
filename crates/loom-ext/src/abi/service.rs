@@ -158,6 +158,31 @@ pub trait HostServiceRouter: Send + Sync {
     fn service_names(&self) -> Vec<String>;
 }
 
+/// Fail-closed [`HostServiceRouter`] used during side-effect-free extension preview.
+///
+/// Rejects every host service invocation with [`ServiceError::CapabilityDenied`]
+/// (`preview:<service>:<method>`) so native, Lua, and RPC preview handshakes
+/// behave identically and never mutate host state.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DenyAllPreviewRouter;
+
+#[async_trait]
+impl HostServiceRouter for DenyAllPreviewRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        Err(ServiceError::CapabilityDenied {
+            capability: format!("preview:{}:{}", call.service, call.method),
+        })
+    }
+
+    fn supports_service(&self, _service: &str) -> bool {
+        false
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 /// Delivery strategy for extension-initiated runtime input requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

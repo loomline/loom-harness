@@ -465,3 +465,131 @@ fn reserved_point_names_reject_lifecycle_and_hook_collisions() {
         );
     }
 }
+
+#[tokio::test]
+async fn deny_all_preview_router_fails_closed_with_capability_denied() {
+    use loom_ext::abi::{DenyAllPreviewRouter, HostServiceRouter};
+
+    let router = DenyAllPreviewRouter;
+    assert!(!router.supports_service("probe"));
+    assert!(router.service_names().is_empty());
+    let err = router
+        .invoke(ServiceCall::new(
+            "ext-preview",
+            0,
+            AbiExecutionScope::root("preview"),
+            CancellationToken::new(),
+            "probe",
+            "ping",
+            json!({}),
+        ))
+        .await
+        .expect_err("preview router must deny every invocation");
+    assert_eq!(
+        err,
+        ServiceError::CapabilityDenied {
+            capability: "preview:probe:ping".to_string(),
+        }
+    );
+    assert_eq!(err.to_loom_error().kind, ErrorKind::Permission);
+}
+
+#[test]
+fn canonical_wire_codec_maps_hooks_and_decodes_decisions_consistently() {
+    use loom_core::ModelSelectionContext;
+    use loom_ext::abi::wire::{
+        CANONICAL_HOOK_NAMES, apply_tool_loadout_value, decode_and_apply_model_selection,
+        decode_before_settle_reply, decode_compact_summary_reply, decode_model_call_decision,
+        decode_tool_call_decision, decode_turn_end_reply, encode_model_request,
+        hook_points_for_name, primary_hook_point_for_name,
+    };
+
+    for name in CANONICAL_HOOK_NAMES {
+        let points = hook_points_for_name(name, true, true);
+        assert!(!points.is_empty(), "missing HookPoint mapping for `{name}`");
+        if *name == "on_event" {
+            assert_eq!(primary_hook_point_for_name(name), None);
+        } else {
+            assert!(
+                primary_hook_point_for_name(name).is_some(),
+                "missing primary HookPoint for `{name}`"
+            );
+        }
+    }
+    assert!(hook_points_for_name("unknown_hook", true, true).is_empty());
+
+    let request = loom_core::ModelRequest {
+        model: "m1".to_string(),
+        system: None,
+        attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
+        ..Default::default()
+    };
+    let encoded = encode_model_request(&request).unwrap();
+    assert!(
+        encoded.get("system").is_none(),
+        "absent system prompt must be omitted for Lua/RPC parity"
+    );
+
+    assert!(
+        decode_before_settle_reply(json!({}), false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        decode_turn_end_reply(json!({ "items": {}, "entries": {} }), true)
+            .unwrap()
+            .is_some()
+    );
+    assert!(decode_turn_end_reply(json!({ "items": {}, "entries": {} }), false).is_err());
+    assert_eq!(
+        decode_compact_summary_reply(json!({ "summary": "brief" })).unwrap(),
+        Some("brief".to_string())
+    );
+    assert!(decode_compact_summary_reply(json!({ "summary": null })).is_err());
+
+    let mut sel = ModelSelectionContext {
+        provider: "orig".to_string(),
+        model: "m0".to_string(),
+        params: ModelParams::default(),
+        trigger: Some("turn".to_string()),
+    };
+    let action = decode_and_apply_model_selection(
+        json!({ "action": "replace", "provider": "  p1  ", "model": "  m1  " }),
+        &mut sel,
+    )
+    .unwrap();
+    assert!(matches!(action, ModelSelectionAction::Replace { .. }));
+    assert_eq!(sel.provider, "p1");
+    assert_eq!(sel.model, "m1");
+    assert!(
+        decode_and_apply_model_selection(
+            json!({ "action": "replace", "provider": "   " }),
+            &mut sel
+        )
+        .is_err()
+    );
+
+    let mut loadout = ToolLoadout::new(
+        vec![ToolDescriptor {
+            name: "alpha".to_string(),
+            description: String::new(),
+            namespace: Some("ns".to_string()),
+            exposure: ToolExposure::Direct,
+            origin: ToolOrigin::Builtin,
+            groups: Vec::new(),
+            default_active: true,
+            read_only: true,
+            annotations: ToolAnnotations::default(),
+        }],
+        Vec::new(),
+    );
+    apply_tool_loadout_value(json!({ "deny_namespaces": ["ns"] }), &mut loadout, false).unwrap();
+    assert!(!loadout.is_available("alpha"));
+
+    assert!(decode_model_call_decision(json!({ "action": "accept" }), "mw").is_err());
+    let rewrite_err =
+        decode_tool_call_decision(json!({ "action": "proceed", "arguments": {} }), "mw")
+            .unwrap_err();
+    assert_eq!(rewrite_err.kind, ErrorKind::InvalidRequest);
+    assert_eq!(rewrite_err.phase, Some(ErrorPhase::Middleware));
+}

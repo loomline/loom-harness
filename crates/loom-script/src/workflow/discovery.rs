@@ -470,7 +470,6 @@ fn scan_loose_file(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn scan_directory(
     dir: &Path,
     repo_root: Option<&Path>,

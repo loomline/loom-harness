@@ -1,14 +1,15 @@
 //! Additional hook implementations and shared wire parsers for [`super::contributions_hooks::RpcAbiHook`].
 
-use std::collections::BTreeSet;
-
 use loom_core::{
-    AgentInput, ContentBlock, ContextItem, ErrorKind, ErrorPhase, HookDispatchKind, HookEvent,
-    HookPoint, InputClaimOutcome, InputClaimed, LoomError, Message, ModelSelectionAction,
-    ModelSelectionContext, ReadonlyContext, RequestContext, ToolLoadout, TurnEndAction, Verdict,
+    AgentInput, ContentBlock, ContextItem, ErrorKind, ErrorPhase, HookEvent, InputClaimed,
+    LoomError, Message, ModelSelectionAction, ModelSelectionContext, ReadonlyContext,
+    RequestContext, ToolLoadout, TurnEndAction, Verdict,
 };
-use loom_ext::abi::wire::{WireModelSelectionAction, WireToolLoadoutPatch};
-use serde_json::{Map, Value, json};
+use loom_ext::abi::wire::{
+    apply_tool_loadout_value, decode_and_apply_model_selection, decode_before_settle_reply,
+    decode_compact_summary_reply, decode_input_claim_reply, decode_verdict_reply,
+};
+use serde_json::{Value, json};
 
 use crate::adapter::contributions_hooks::RpcAbiHook;
 
@@ -18,55 +19,6 @@ pub(crate) fn hook_invalid_request(hook_name: &str, message: impl Into<String>) 
         format!("RPC hook `{hook_name}` failed: {}", message.into()),
     )
     .with_phase(ErrorPhase::Hook)
-}
-
-pub(crate) fn hook_points_for_name(
-    name: &str,
-    allow_context_read: bool,
-    allow_prompt_modify: bool,
-) -> BTreeSet<HookPoint> {
-    match name {
-        "transform_input" => BTreeSet::from([HookPoint::InputTransform]),
-        "claim_input" => BTreeSet::from([HookPoint::InputClaim]),
-        "transform_context" => BTreeSet::from([HookPoint::ContextTransform]),
-        "request_context" => BTreeSet::from([HookPoint::ContextInject]),
-        "convert_to_llm" => BTreeSet::from([HookPoint::ModelConvert]),
-        "before_provider_request" => BTreeSet::from([HookPoint::ModelRequest]),
-        "after_provider_response" => BTreeSet::from([HookPoint::ModelResponse]),
-        "before_tool_call" => BTreeSet::from([HookPoint::ToolBefore]),
-        "after_tool_call" => BTreeSet::from([HookPoint::ToolAfter]),
-        "on_turn_end" => BTreeSet::from([HookPoint::TurnEnd]),
-        "before_settle" => BTreeSet::from([HookPoint::RunBeforeSettle]),
-        "compact_before" => BTreeSet::from([HookPoint::CompactBefore]),
-        "compact_summary" => BTreeSet::from([HookPoint::CompactSummary]),
-        "tool_loadout" => BTreeSet::from([HookPoint::ToolLoadout]),
-        "on_system_prompt" => BTreeSet::from([HookPoint::PromptAssemble]),
-        "model_select" => BTreeSet::from([HookPoint::ModelSelect]),
-        "thinking_select" => BTreeSet::from([HookPoint::ModelThinking]),
-        "provider_headers" => BTreeSet::from([HookPoint::ModelHeaders]),
-        "on_event" => {
-            let mut points: BTreeSet<HookPoint> = HookPoint::ALL
-                .iter()
-                .copied()
-                .filter(|p| matches!(p.dispatch_kind(), HookDispatchKind::Notify))
-                .collect();
-            if allow_context_read {
-                points.insert(HookPoint::TurnEnd);
-            }
-            if allow_prompt_modify {
-                points.insert(HookPoint::PromptAssemble);
-            }
-            points
-        }
-        _ => BTreeSet::new(),
-    }
-}
-
-pub(crate) fn primary_hook_point_for_name(name: &str) -> Option<HookPoint> {
-    if name == "on_event" {
-        return None;
-    }
-    hook_points_for_name(name, true, true).into_iter().next()
 }
 
 pub(super) async fn call_transform_input(
@@ -146,13 +98,7 @@ pub(super) async fn call_claim_input(
     let value = hook
         .call_hook("claim_input", payload, Some(ctx.cancel()), None)
         .await?;
-    if value.is_null() {
-        return Ok(None);
-    }
-    let outcome: InputClaimOutcome = serde_json::from_value(value).map_err(|e| {
-        hook_invalid_request("claim_input", format!("invalid InputClaimOutcome: {e}"))
-    })?;
-    Ok(outcome.into_option())
+    decode_input_claim_reply(value).map_err(|e| hook_invalid_request("claim_input", e))
 }
 
 pub(super) async fn call_request_context(
@@ -236,16 +182,7 @@ pub(super) async fn call_before_settle(
     let value = hook
         .call_hook("before_settle", payload, Some(ctx.cancel()), None)
         .await?;
-    if value.is_null() || matches!(&value, Value::Object(map) if map.is_empty()) {
-        return Ok(None);
-    }
-    let action: TurnEndAction = serde_json::from_value(value).map_err(|e| {
-        hook_invalid_request("before_settle", format!("invalid TurnEndAction: {e}"))
-    })?;
-    action
-        .validate_before_settle()
-        .map_err(|e| hook_invalid_request("before_settle", e))?;
-    Ok(Some(action))
+    decode_before_settle_reply(value, false).map_err(|e| hook_invalid_request("before_settle", e))
 }
 
 pub(super) async fn call_compact_before(
@@ -257,11 +194,7 @@ pub(super) async fn call_compact_before(
     let value = hook
         .call_hook("compact_before", payload, Some(ctx.cancel()), None)
         .await?;
-    if value.is_null() {
-        return Ok(Verdict::Continue);
-    }
-    serde_json::from_value::<Verdict>(value)
-        .map_err(|e| hook_invalid_request("compact_before", format!("invalid Verdict: {e}")))
+    decode_verdict_reply(value).map_err(|e| hook_invalid_request("compact_before", e))
 }
 
 pub(super) async fn call_compact_summary(
@@ -273,22 +206,7 @@ pub(super) async fn call_compact_summary(
     let value = hook
         .call_hook("compact_summary", payload, Some(ctx.cancel()), None)
         .await?;
-    match value {
-        Value::Null => Ok(None),
-        Value::String(text) => Ok(Some(text)),
-        Value::Object(map) => match map.get("summary") {
-            Some(Value::String(text)) => Ok(Some(text.clone())),
-            Some(Value::Null) | None if map.is_empty() => Ok(None),
-            _ => Err(hook_invalid_request(
-                "compact_summary",
-                "expected null, string, or `{ summary: string }`",
-            )),
-        },
-        other => Err(hook_invalid_request(
-            "compact_summary",
-            format!("expected null, string, or object, got {other}"),
-        )),
-    }
+    decode_compact_summary_reply(value).map_err(|e| hook_invalid_request("compact_summary", e))
 }
 
 pub(super) async fn call_model_selection(
@@ -307,42 +225,8 @@ pub(super) async fn call_model_selection(
     let value = hook
         .call_hook(hook_name, payload, Some(ctx.cancel()), None)
         .await?;
-    if value.is_null() {
-        return Ok(ModelSelectionAction::Continue);
-    }
-    let wire: WireModelSelectionAction = serde_json::from_value(value).map_err(|e| {
-        hook_invalid_request(hook_name, format!("invalid WireModelSelectionAction: {e}"))
-    })?;
-    let action = wire.into_action();
-    if let ModelSelectionAction::Replace {
-        ref provider,
-        ref model,
-        ref params,
-    } = action
-    {
-        if let Some(p) = provider {
-            if p.trim().is_empty() {
-                return Err(hook_invalid_request(
-                    hook_name,
-                    "invalid `provider`: must not be empty",
-                ));
-            }
-            selection.provider = p.trim().to_string();
-        }
-        if let Some(m) = model {
-            if m.trim().is_empty() {
-                return Err(hook_invalid_request(
-                    hook_name,
-                    "invalid `model`: must not be empty",
-                ));
-            }
-            selection.model = m.trim().to_string();
-        }
-        if let Some(p) = params {
-            selection.params = p.clone();
-        }
-    }
-    Ok(action)
+    decode_and_apply_model_selection(value, selection)
+        .map_err(|e| hook_invalid_request(hook_name, e))
 }
 
 pub(super) async fn call_on_event(
@@ -363,68 +247,10 @@ pub(super) async fn call_on_event(
     Ok(())
 }
 
-pub(super) fn parse_wire_tool_loadout_patch(
-    map: Map<String, Value>,
-) -> Result<WireToolLoadoutPatch, LoomError> {
-    let mut normalized = Map::new();
-    for (key, value) in map {
-        match key.as_str() {
-            "allow_only" | "disable" | "enable" | "hide_declarations" | "description_overrides" => {
-                normalized.insert(key, value);
-            }
-            "deny_namespace" | "deny_namespaces" => {
-                merge_string_array(&mut normalized, "deny_namespace", value)?;
-            }
-            "activate_namespace" | "activate_namespaces" => {
-                merge_string_array(&mut normalized, "activate_namespace", value)?;
-            }
-            other => {
-                return Err(hook_invalid_request(
-                    "tool_loadout",
-                    format!("unknown tool_loadout action `{other}`"),
-                ));
-            }
-        }
-    }
-    serde_json::from_value(Value::Object(normalized)).map_err(|e| {
-        hook_invalid_request("tool_loadout", format!("invalid WireToolLoadoutPatch: {e}"))
-    })
-}
-
-fn merge_string_array(
-    target: &mut Map<String, Value>,
-    canonical: &str,
-    value: Value,
-) -> Result<(), LoomError> {
-    let Value::Array(items) = value else {
-        return Err(hook_invalid_request(
-            "tool_loadout",
-            format!("invalid `{canonical}`: expected array of strings"),
-        ));
-    };
-    let slot = target
-        .entry(canonical.to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if let Value::Array(existing) = slot {
-        existing.extend(items);
-    }
-    Ok(())
-}
-
 pub(super) fn apply_loadout_patch(
     value: Value,
     loadout: &mut ToolLoadout,
 ) -> Result<(), LoomError> {
-    if value.is_null() {
-        return Ok(());
-    }
-    let Value::Object(map) = value else {
-        return Err(hook_invalid_request(
-            "tool_loadout",
-            "invalid tool_loadout response: expected JSON object",
-        ));
-    };
-    let patch = parse_wire_tool_loadout_patch(map)?;
-    patch.apply_to(loadout);
-    Ok(())
+    apply_tool_loadout_value(value, loadout, false)
+        .map_err(|e| hook_invalid_request("tool_loadout", e))
 }

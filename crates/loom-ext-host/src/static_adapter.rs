@@ -12,10 +12,10 @@ use async_trait::async_trait;
 use loom_core::LoomError;
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview,
-    BusDispatchRequest, BusEnvelope, CallLease, ExtensionContribution, ExtensionContributionSet,
-    ExtensionLoadError, ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter,
-    LifecycleDispatchRequest, LifecycleEvent, LoadGenerationRequest, RuntimeAdapter,
-    RuntimeSupportMatrix, ScopedContributionsRequest, ServiceCall, ServiceError,
+    BusDispatchRequest, BusEnvelope, CallLease, DenyAllPreviewRouter, ExtensionContribution,
+    ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, ExtensionOrigin,
+    HostServiceRouter, LifecycleDispatchRequest, LifecycleEvent, LoadGenerationRequest,
+    RuntimeAdapter, RuntimeSupportMatrix, ScopedContributionsRequest, ServiceCall, ServiceError,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -73,26 +73,6 @@ pub trait NativeExtension: Send + Sync {
 
     async fn on_shutdown(&self, _grace: Duration) -> Result<(), LoomError> {
         Ok(())
-    }
-}
-
-/// Fail-closed placeholder router passed during side-effect-free `preview()`.
-struct PreviewServiceRouter;
-
-#[async_trait]
-impl HostServiceRouter for PreviewServiceRouter {
-    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
-        Err(ServiceError::ServiceUnavailable {
-            service: call.service,
-        })
-    }
-
-    fn supports_service(&self, _service: &str) -> bool {
-        false
-    }
-
-    fn service_names(&self) -> Vec<String> {
-        Vec::new()
     }
 }
 
@@ -503,7 +483,7 @@ impl RuntimeAdapter for StaticRustAdapter {
         specs: &[ExtensionLoadSpec],
         host_capabilities: &BTreeSet<String>,
     ) -> Result<AdapterPreview, LoomError> {
-        let router: Arc<dyn HostServiceRouter> = Arc::new(PreviewServiceRouter);
+        let router: Arc<dyn HostServiceRouter> = Arc::new(DenyAllPreviewRouter);
         let mut preview = AdapterPreview::default();
         for spec in specs {
             match self.build_one(spec, host_capabilities, 0, router.clone(), None) {
@@ -745,6 +725,71 @@ mod tests {
                 ("ext-b".to_string(), Some("inner-b".to_string())),
             ],
             "explicit bus leases must neither leak outer ext-a lease nor clobber ext-b lease"
+        );
+    }
+
+    struct PreviewProbingExt {
+        seen_error: Arc<Mutex<Option<ServiceError>>>,
+    }
+
+    #[async_trait]
+    impl NativeExtension for PreviewProbingExt {
+        fn id(&self) -> &str {
+            "preview-probe"
+        }
+
+        fn origin(&self) -> ExtensionOrigin {
+            ExtensionOrigin::Builtin
+        }
+
+        fn manifest(&self) -> AbiManifest {
+            AbiManifest::minimal("preview-probe", "0.1.0")
+        }
+
+        fn build_contributions(
+            &self,
+            router: Arc<dyn HostServiceRouter>,
+        ) -> Result<ExtensionContribution, LoomError> {
+            let err = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(router.invoke(ServiceCall::new(
+                    "preview-probe",
+                    0,
+                    AbiExecutionScope::root("preview"),
+                    CancellationToken::new(),
+                    "probe",
+                    "ping",
+                    json!({}),
+                )))
+            })
+            .expect_err("preview router must deny service calls");
+            *self.seen_error.lock().unwrap() = Some(err.clone());
+            Err(err.to_loom_error())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preview_denies_service_calls_with_canonical_capability_denied() {
+        let seen_error = Arc::new(Mutex::new(None));
+        let adapter = StaticRustAdapter::new().with_extension(Arc::new(PreviewProbingExt {
+            seen_error: Arc::clone(&seen_error),
+        }));
+        let preview = adapter
+            .preview(&adapter.extension_specs(), &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            seen_error.lock().unwrap().clone(),
+            Some(ServiceError::CapabilityDenied {
+                capability: "preview:probe:ping".to_string(),
+            })
+        );
+        assert_eq!(preview.load_errors.len(), 1);
+        assert!(
+            preview.load_errors[0]
+                .message
+                .contains("missing capability: preview:probe:ping"),
+            "unexpected preview error: {}",
+            preview.load_errors[0].message
         );
     }
 }

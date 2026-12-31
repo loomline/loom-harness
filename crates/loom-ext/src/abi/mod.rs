@@ -27,6 +27,7 @@ pub mod runtime_types;
 pub mod scope;
 pub mod service;
 pub mod wire;
+pub mod wire_codec;
 
 #[cfg(test)]
 mod tests;
@@ -83,20 +84,24 @@ pub use scope::{
     CallLeaseClaims, ScopePolicy, validate_capability_token,
 };
 pub use service::{
-    BusService, CacheService, HostServiceRouter, InputAdmissionPredicate, InputAdmissionService,
-    InputDelivery, InputOutcome, InputReceipt, InputRefusal, InputRequest, InputVisibility,
-    JobService, NestedToolService, SERVICE_ARTIFACTS, SERVICE_BOARD, SERVICE_BUS, SERVICE_CACHE,
-    SERVICE_INPUT_ADMISSION, SERVICE_JOBS, SERVICE_MODEL_CONTROL, SERVICE_NESTED_TOOL,
-    SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_SUBAGENT, SERVICE_TASKS, SERVICE_TIMER,
-    SERVICE_TOOL_CATALOG, SERVICE_TOOL_CONTROL, SERVICE_UI, ServiceCall, ServiceError,
-    ServiceHandler, SessionControlService, SessionLogService, TerminalRefusal, TransientRefusal,
-    UiBrokerBackend, UiService,
+    BusService, CacheService, DenyAllPreviewRouter, HostServiceRouter, InputAdmissionPredicate,
+    InputAdmissionService, InputDelivery, InputOutcome, InputReceipt, InputRefusal, InputRequest,
+    InputVisibility, JobService, NestedToolService, SERVICE_ARTIFACTS, SERVICE_BOARD, SERVICE_BUS,
+    SERVICE_CACHE, SERVICE_INPUT_ADMISSION, SERVICE_JOBS, SERVICE_MODEL_CONTROL,
+    SERVICE_NESTED_TOOL, SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_SUBAGENT,
+    SERVICE_TASKS, SERVICE_TIMER, SERVICE_TOOL_CATALOG, SERVICE_TOOL_CONTROL, SERVICE_UI,
+    ServiceCall, ServiceError, ServiceHandler, SessionControlService, SessionLogService,
+    TerminalRefusal, TransientRefusal, UiBrokerBackend, UiService,
 };
 pub use wire::{
-    HookMatcher, InputClaimOutcome, MAX_BOUNDARY_ENTRIES_PER_BATCH, MAX_BOUNDARY_ENTRY_BYTES,
-    MAX_SUSPEND_CHECKPOINT_BYTES, ModelCallDecision, ModelRequestPatch, PendingBoundaryEntry,
-    StreamMode, ToolCallDecision, ToolGate, ToolResultAction, TurnControl, TurnEndAction, Verdict,
-    WireError, WireModelSelectionAction, WireSessionMutationDecision, WireToolCallPayload,
-    WireToolLoadoutPatch, WireToolResult, WireToolSpec, parse_tool_suspend_payload,
-    validate_boundary_entries,
+    CANONICAL_HOOK_NAMES, HookMatcher, InputClaimOutcome, MAX_BOUNDARY_ENTRIES_PER_BATCH,
+    MAX_BOUNDARY_ENTRY_BYTES, MAX_SUSPEND_CHECKPOINT_BYTES, ModelCallDecision, ModelRequestPatch,
+    PendingBoundaryEntry, StreamMode, ToolCallDecision, ToolGate, ToolResultAction, TurnControl,
+    TurnEndAction, Verdict, WireError, WireModelSelectionAction, WireSessionMutationDecision,
+    WireToolCallPayload, WireToolLoadoutPatch, WireToolResult, WireToolSpec,
+    apply_tool_loadout_value, decode_and_apply_model_selection, decode_before_settle_reply,
+    decode_compact_summary_reply, decode_input_claim_reply, decode_model_call_decision,
+    decode_tool_call_decision, decode_turn_end_reply, decode_verdict_reply, encode_model_request,
+    encode_tool_loadout, hook_points_for_name, parse_tool_loadout_patch,
+    parse_tool_suspend_payload, primary_hook_point_for_name, validate_boundary_entries,
 };

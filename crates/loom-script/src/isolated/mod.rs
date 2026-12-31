@@ -26,14 +26,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{HookDispatchKind, HookPoint, LoomError};
+use loom_core::{HookPoint, LoomError};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, COMPACTION_REGISTER,
-    CONTEXT_READ, CallLease, CapabilityGrant, ExtensionContribution, ExtensionContributionSet,
-    ExtensionLoadError, ExtensionLoadSpec, ExtensionOrigin, HookContribution, HostCapabilities,
-    HostServiceRouter, LoadGenerationRequest, MiddlewareKind, NamedMiddleware, PROMPT_MODIFY,
-    ProviderContribution, ResourceContribution, RichCommandSpec, RpcMethodContribution,
-    RuntimeAdapter, RuntimeSupportMatrix, ServiceCall, ServiceError, ToolContribution,
+    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, CANONICAL_HOOK_NAMES,
+    COMPACTION_REGISTER, CONTEXT_READ, CallLease, CapabilityGrant, DenyAllPreviewRouter,
+    ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
+    ExtensionOrigin, HookContribution, HostCapabilities, HostServiceRouter, LoadGenerationRequest,
+    MiddlewareKind, NamedMiddleware, PROMPT_MODIFY, ProviderContribution, ResourceContribution,
+    RichCommandSpec, RpcMethodContribution, RuntimeAdapter, RuntimeSupportMatrix, ToolContribution,
+    hook_points_for_name,
 };
 use serde_json::Value as JsonValue;
 
@@ -46,7 +47,7 @@ use crate::isolated::hooks::{IsolatedHook, IsolatedHookEntry};
 use crate::isolated::hooks_extra::{hook_points_for_kind, primary_hook_point};
 use crate::isolated::lua_api::{
     IsolatedLifecycleKind, IsolatedMiddlewarePoint, IsolatedRegistration,
-    IsolatedSessionMutationKind, IsolatedToolSpec,
+    IsolatedSessionMutationKind, IsolatedToolSpec, IsolatedVmConfig,
 };
 use crate::isolated::rpc::IsolatedRpcHandler;
 use crate::isolated::vm::IsolatedVm;
@@ -60,27 +61,6 @@ pub(crate) use lua_api::reg_err;
 
 const RUNTIME_KIND: &str = "lua";
 const DEFAULT_ENTRY: &str = "main.lua";
-
-/// Side-effect-free router used during [`RuntimeAdapter::preview`].
-struct PreviewRouter;
-
-#[async_trait]
-impl HostServiceRouter for PreviewRouter {
-    async fn invoke(&self, call: ServiceCall) -> Result<JsonValue, ServiceError> {
-        Err(ServiceError::ScopeDenied {
-            capability: format!("{}:{}", call.service, call.method),
-            reason: "host service calls are disabled during preview".to_string(),
-        })
-    }
-
-    fn supports_service(&self, _service: &str) -> bool {
-        false
-    }
-
-    fn service_names(&self) -> Vec<String> {
-        Vec::new()
-    }
-}
 
 #[derive(Clone)]
 enum RetainedItem {
@@ -414,13 +394,15 @@ impl LuaRuntimeAdapter {
             .map_err(|msg| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, msg))?;
 
         let vm = IsolatedVm::spawn(
-            spec.id.clone(),
-            generation,
-            spec.root_dir.clone(),
-            spec.config.clone(),
-            grant,
-            self.model_catalog.clone(),
-            self.callback_timeout,
+            IsolatedVmConfig {
+                extension_id: spec.id.clone(),
+                generation,
+                root_dir: spec.root_dir.clone(),
+                config: spec.config.clone(),
+                grant,
+                model_catalog: self.model_catalog.clone(),
+                callback_timeout: self.callback_timeout,
+            },
             router,
             self.runtime_handle.clone(),
         )
@@ -626,32 +608,9 @@ impl LuaRuntimeAdapter {
 }
 
 pub(crate) fn lua_support_matrix() -> RuntimeSupportMatrix {
-    let mut supported_hooks: BTreeSet<HookPoint> = [
-        HookPoint::InputTransform,
-        HookPoint::InputClaim,
-        HookPoint::ContextTransform,
-        HookPoint::ModelConvert,
-        HookPoint::ModelRequest,
-        HookPoint::ModelResponse,
-        HookPoint::ToolBefore,
-        HookPoint::ToolAfter,
-        HookPoint::TurnEnd,
-        HookPoint::RunBeforeSettle,
-        HookPoint::CompactBefore,
-        HookPoint::CompactSummary,
-        HookPoint::PromptAssemble,
-        HookPoint::ContextInject,
-        HookPoint::ToolLoadout,
-        HookPoint::ModelSelect,
-        HookPoint::ModelThinking,
-        HookPoint::ModelHeaders,
-    ]
-    .into_iter()
-    .collect();
-    for point in HookPoint::ALL {
-        if matches!(point.dispatch_kind(), HookDispatchKind::Notify) {
-            supported_hooks.insert(*point);
-        }
+    let mut supported_hooks = BTreeSet::<HookPoint>::new();
+    for name in CANONICAL_HOOK_NAMES {
+        supported_hooks.extend(hook_points_for_name(name, true, true));
     }
     RuntimeSupportMatrix {
         supported_hooks,
@@ -685,7 +644,7 @@ impl RuntimeAdapter for LuaRuntimeAdapter {
         specs: &[ExtensionLoadSpec],
         host_capabilities: &BTreeSet<String>,
     ) -> Result<AdapterPreview, LoomError> {
-        let router: Arc<dyn HostServiceRouter> = Arc::new(PreviewRouter);
+        let router: Arc<dyn HostServiceRouter> = Arc::new(DenyAllPreviewRouter);
         let mut preview = AdapterPreview::default();
         for spec in specs {
             match self

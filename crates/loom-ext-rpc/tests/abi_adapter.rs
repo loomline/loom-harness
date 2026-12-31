@@ -862,6 +862,23 @@ async fn preview_collects_declarations_and_cleans_up_child_process() {
 }
 
 #[tokio::test]
+async fn preview_denies_service_invoke_with_canonical_capability_denied() {
+    let mut all_caps: Vec<&str> = STANDARD_CAPS.to_vec();
+    all_caps.push(loom_ext::abi::PROVIDER_REGISTER);
+    let adapter = RpcRuntimeAdapter::new();
+    let spec = v2_spec("v2-preview-deny", &all_caps, &["--init-mode", "hardening"]);
+    let preview = adapter.preview(&[spec], &caps(&all_caps)).await.unwrap();
+    assert_eq!(preview.load_errors.len(), 1);
+    assert!(
+        preview.load_errors[0]
+            .message
+            .contains("missing capability: preview:custom:init_ping"),
+        "unexpected preview error: {}",
+        preview.load_errors[0].message
+    );
+}
+
+#[tokio::test]
 async fn rpc_nested_tool_service_invoke_strips_depth_and_overwrites_parent_call_id() {
     let scope = AbiExecutionScope::root("sess-rpc-nested");
     let adapter = RpcRuntimeAdapter::new().with_default_scope(scope);

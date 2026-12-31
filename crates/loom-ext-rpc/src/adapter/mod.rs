@@ -23,11 +23,12 @@ use async_trait::async_trait;
 use loom_core::{ErrorKind, ErrorPhase, HookPoint, HookRegistration, LoomError, MiddlewarePoint};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusDispatchRequest,
-    CallLease, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
-    ExtensionLoadSpec, HOOK_REGISTER, HookContribution, HostServiceRouter,
+    CallLease, DenyAllPreviewRouter, ExtensionContribution, ExtensionContributionSet,
+    ExtensionLoadError, ExtensionLoadSpec, HOOK_REGISTER, HookContribution, HostServiceRouter,
     LifecycleDispatchRequest, LoadGenerationRequest, MiddlewareKind, NamedMiddleware,
     ProviderContribution, RpcMethodContribution, RuntimeAdapter, RuntimeSupportMatrix,
-    ScopedContributionsRequest, ServiceCall, ServiceError, ToolContribution,
+    ScopedContributionsRequest, ToolContribution, hook_points_for_name,
+    primary_hook_point_for_name,
 };
 use serde_json::{Value, json};
 
@@ -52,32 +53,20 @@ use contributions::{
 };
 use contributions_custom_points::RpcAbiCustomPointHandler;
 use contributions_extra::{RpcAbiCompactionHandler, RpcAbiProvider, RpcAbiSessionMutationHandler};
-use contributions_hooks_extra::{hook_points_for_name, primary_hook_point_for_name};
 use resources::{RpcResourceDiscoveryHook, check_resource_capability};
 use transport::RpcAsyncTransport;
 
 /// Runtime identifier matched against `AbiManifest::runtime`.
 pub const RPC_RUNTIME_KIND: &str = "rpc";
 
-/// Preview-only router that denies every `service/invoke` call so preview
-/// handshakes remain side-effect-free.
-struct PreviewDenyRouter;
-
-#[async_trait]
-impl HostServiceRouter for PreviewDenyRouter {
-    async fn invoke(&self, call: ServiceCall) -> Result<serde_json::Value, ServiceError> {
-        Err(ServiceError::CapabilityDenied {
-            capability: format!("preview:{}:{}", call.service, call.method),
-        })
-    }
-
-    fn supports_service(&self, _service: &str) -> bool {
-        false
-    }
-
-    fn service_names(&self) -> Vec<String> {
-        Vec::new()
-    }
+struct InitOneRequest<'a> {
+    generation: u64,
+    spec: &'a ExtensionLoadSpec,
+    host_capabilities: &'a BTreeSet<String>,
+    router: Arc<dyn HostServiceRouter>,
+    load_scope: Option<&'a AbiExecutionScope>,
+    setup_lease: Option<CallLease>,
+    preview: bool,
 }
 
 struct LoadedRpcExtension {
@@ -409,17 +398,19 @@ impl RpcRuntimeAdapter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn initialize_one(
         &self,
-        generation: u64,
-        spec: &ExtensionLoadSpec,
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        load_scope: Option<&AbiExecutionScope>,
-        setup_lease: Option<CallLease>,
-        preview: bool,
+        req: InitOneRequest<'_>,
     ) -> Result<LoadedRpcExtension, LoomError> {
+        let InitOneRequest {
+            generation,
+            spec,
+            host_capabilities,
+            router,
+            load_scope,
+            setup_lease,
+            preview,
+        } = req;
         let (launch, granted) = validate_and_negotiate(spec, host_capabilities)?;
         let scope = self.effective_scope(spec, load_scope);
         let workspace = self.workspace_string(spec, &launch);
@@ -738,18 +729,18 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
         host_capabilities: &BTreeSet<String>,
     ) -> Result<AdapterPreview, LoomError> {
         let mut preview = AdapterPreview::default();
-        let deny_router: Arc<dyn HostServiceRouter> = Arc::new(PreviewDenyRouter);
+        let deny_router: Arc<dyn HostServiceRouter> = Arc::new(DenyAllPreviewRouter);
         for spec in specs {
             match self
-                .initialize_one(
-                    0,
+                .initialize_one(InitOneRequest {
+                    generation: 0,
                     spec,
                     host_capabilities,
-                    Arc::clone(&deny_router),
-                    None,
-                    None,
-                    true,
-                )
+                    router: Arc::clone(&deny_router),
+                    load_scope: None,
+                    setup_lease: None,
+                    preview: true,
+                })
                 .await
             {
                 Ok(loaded) => {
@@ -781,15 +772,15 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
         for spec in &request.specs {
             let setup_lease = request.leases.get(&spec.id).cloned();
             match self
-                .initialize_one(
-                    request.generation,
+                .initialize_one(InitOneRequest {
+                    generation: request.generation,
                     spec,
-                    &request.host_capabilities,
-                    Arc::clone(&request.router),
-                    request.scope.as_ref(),
+                    host_capabilities: &request.host_capabilities,
+                    router: Arc::clone(&request.router),
+                    load_scope: request.scope.as_ref(),
                     setup_lease,
-                    false,
-                )
+                    preview: false,
+                })
                 .await
             {
                 Ok(loaded) => {

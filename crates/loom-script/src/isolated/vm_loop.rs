@@ -3,25 +3,69 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use loom_core::{CancellationToken, ToolUpdateSender};
-use loom_ext::abi::{AbiExecutionScope, CallLease, CapabilityGrant, HostServiceRouter};
+use loom_ext::abi::{AbiExecutionScope, CallLease, HostServiceRouter};
 use mlua::{HookTriggers, Lua, Value, VmState};
 use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
 
 use crate::convert::{LuaReply, json_to_lua, reply_from_value};
 use crate::isolated::bridge::build_isolated_ctx;
-use crate::isolated::lua_api::{CALLBACKS_KEY, IsolatedSetupState, setup_isolated_lua};
-use crate::isolated::stream::handle_stream_provider;
+use crate::isolated::lua_api::{
+    CALLBACKS_KEY, IsolatedSetupState, IsolatedVmConfig, setup_isolated_lua,
+};
+use crate::isolated::stream::{StreamVmContext, handle_stream_provider};
 use crate::thread_bridge::{ActiveCancelSlotGuard, create_sandboxed_lua};
 
-use super::{ActiveVmCall, INSTRUCTION_HOOK_INTERVAL, ScriptLoadOutcome, VmCommand};
+use super::{
+    ActiveVmCall, INSTRUCTION_HOOK_INTERVAL, ScriptLoadOutcome, StreamProviderRequest, VmCommand,
+};
+
+pub(super) struct VmLoopParams {
+    pub(super) config: IsolatedVmConfig,
+    pub(super) router: Arc<dyn HostServiceRouter>,
+    pub(super) bridge_handle: tokio::runtime::Handle,
+    pub(super) shutdown: Arc<AtomicBool>,
+    pub(super) vm_cancel: CancellationToken,
+    pub(super) active_call_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    pub(super) runtime_errors: Arc<Mutex<Vec<String>>>,
+    pub(super) receiver: mpsc::UnboundedReceiver<VmCommand>,
+    pub(super) init_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+}
+
+struct VmLoopCtx<'a> {
+    lua: &'a Lua,
+    state: &'a Rc<RefCell<IsolatedSetupState>>,
+    deadline: &'a Rc<Cell<Option<Instant>>>,
+    active_cancel: &'a Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    callback_timeout: Duration,
+    runtime_errors: &'a Arc<Mutex<Vec<String>>>,
+}
+
+struct ExecuteScriptRequest {
+    source: String,
+    script: String,
+    scope: AbiExecutionScope,
+    call_lease: Option<CallLease>,
+    cancel: CancellationToken,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+struct InvokeRequest {
+    callback_key: String,
+    scope: AbiExecutionScope,
+    call_lease: Option<CallLease>,
+    cancel: CancellationToken,
+    cancel_flag: Arc<AtomicBool>,
+    updates: Option<ToolUpdateSender>,
+    call_id: Option<String>,
+    resume: Option<loom_core::ToolResumeContext>,
+}
 
 /// Returns true for commands that may safely execute re-entrantly while the VM
 /// thread is parked inside `router_pump` (which is only entered by re-entrant
@@ -39,20 +83,11 @@ fn is_reentrant_safe(command: &VmCommand) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_vm_command(
-    command: VmCommand,
-    lua: &Lua,
-    state: &Rc<RefCell<IsolatedSetupState>>,
-    deadline: &Rc<Cell<Option<Instant>>>,
-    active_cancel: &Rc<RefCell<Option<Arc<AtomicBool>>>>,
-    callback_timeout: Duration,
-    runtime_errors: &Arc<Mutex<Vec<String>>>,
-) -> bool {
+fn dispatch_vm_command(command: VmCommand, ctx: &VmLoopCtx<'_>) -> bool {
     match command {
         VmCommand::Shutdown => return true,
         VmCommand::ClearEphemeral => {
-            state.borrow_mut().ephemeral.clear();
+            ctx.state.borrow_mut().ephemeral.clear();
         }
         VmCommand::ExecuteScript {
             source,
@@ -64,17 +99,15 @@ fn dispatch_vm_command(
             reply,
         } => {
             let outcome = execute_script_on_vm(
-                lua,
-                state,
-                deadline,
-                active_cancel,
-                callback_timeout,
-                source,
-                script,
-                scope,
-                call_lease,
-                cancel,
-                cancel_flag,
+                ctx,
+                ExecuteScriptRequest {
+                    source,
+                    script,
+                    scope,
+                    call_lease,
+                    cancel,
+                    cancel_flag,
+                },
             );
             let _ = reply.send(outcome);
         }
@@ -88,25 +121,23 @@ fn dispatch_vm_command(
             reply,
         } => {
             let res = invoke_on_vm(
-                lua,
-                state,
-                deadline,
-                active_cancel,
-                callback_timeout,
-                callback_key,
-                scope,
-                call_lease,
-                cancel,
-                cancel_flag,
-                None,
-                None,
-                None,
+                ctx,
+                InvokeRequest {
+                    callback_key,
+                    scope,
+                    call_lease,
+                    cancel,
+                    cancel_flag,
+                    updates: None,
+                    call_id: None,
+                    resume: None,
+                },
                 |lua, state| {
                     let event_val = json_to_lua(lua, &payload)
                         .map_err(|e| format!("failed to convert callback payload: {e}"))?;
-                    let ctx =
+                    let call_ctx =
                         build_isolated_ctx(lua, state, None, None).map_err(|e| e.to_string())?;
-                    Ok(vec![event_val, Value::Table(ctx)])
+                    Ok(vec![event_val, Value::Table(call_ctx)])
                 },
             );
             let _ = reply.send(res);
@@ -125,25 +156,23 @@ fn dispatch_vm_command(
             reply,
         } => {
             let res = invoke_on_vm(
-                lua,
-                state,
-                deadline,
-                active_cancel,
-                callback_timeout,
-                callback_key,
-                scope,
-                call_lease,
-                cancel,
-                cancel_flag,
-                updates,
-                Some(call_id.clone()),
-                resume,
+                ctx,
+                InvokeRequest {
+                    callback_key,
+                    scope,
+                    call_lease,
+                    cancel,
+                    cancel_flag,
+                    updates,
+                    call_id: Some(call_id.clone()),
+                    resume,
+                },
                 |lua, state| {
                     let args_val = json_to_lua(lua, &args)
                         .map_err(|e| format!("failed to convert tool arguments: {e}"))?;
-                    let ctx = build_isolated_ctx(lua, state, Some(&call_id), Some(&tool_name))
+                    let call_ctx = build_isolated_ctx(lua, state, Some(&call_id), Some(&tool_name))
                         .map_err(|e| e.to_string())?;
-                    Ok(vec![args_val, Value::Table(ctx)])
+                    Ok(vec![args_val, Value::Table(call_ctx)])
                 },
             );
             let _ = reply.send(res);
@@ -158,25 +187,23 @@ fn dispatch_vm_command(
             reply,
         } => {
             let res = invoke_on_vm(
-                lua,
-                state,
-                deadline,
-                active_cancel,
-                callback_timeout,
-                callback_key,
-                scope,
-                call_lease,
-                cancel,
-                cancel_flag,
-                None,
-                None,
-                None,
+                ctx,
+                InvokeRequest {
+                    callback_key,
+                    scope,
+                    call_lease,
+                    cancel,
+                    cancel_flag,
+                    updates: None,
+                    call_id: None,
+                    resume: None,
+                },
                 |lua, state| {
                     let args_val =
                         Value::String(lua.create_string(&args).map_err(|e| e.to_string())?);
-                    let ctx =
+                    let call_ctx =
                         build_isolated_ctx(lua, state, None, None).map_err(|e| e.to_string())?;
-                    Ok(vec![args_val, Value::Table(ctx)])
+                    Ok(vec![args_val, Value::Table(call_ctx)])
                 },
             );
             let _ = reply.send(res);
@@ -191,43 +218,42 @@ fn dispatch_vm_command(
             events,
         } => {
             handle_stream_provider(
-                lua,
-                state,
-                deadline,
-                active_cancel,
-                callback_timeout,
-                runtime_errors,
-                callback_key,
-                name,
-                request,
-                scope,
-                call_lease,
-                cancel,
-                events,
+                StreamVmContext {
+                    lua: ctx.lua,
+                    state: ctx.state,
+                    deadline: ctx.deadline,
+                    active_cancel: ctx.active_cancel,
+                    callback_timeout: ctx.callback_timeout,
+                    runtime_errors: ctx.runtime_errors,
+                },
+                StreamProviderRequest {
+                    callback_key,
+                    name,
+                    request,
+                    scope,
+                    call_lease,
+                    cancel,
+                    events,
+                },
             );
         }
     }
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_vm_loop(
-    extension_id: String,
-    generation: u64,
-    root_dir: Option<PathBuf>,
-    config: JsonValue,
-    grant: CapabilityGrant,
-    model_catalog: Option<JsonValue>,
-    callback_timeout: Duration,
-    router: Arc<dyn HostServiceRouter>,
-    bridge_handle: tokio::runtime::Handle,
-    shutdown: Arc<AtomicBool>,
-    vm_cancel: CancellationToken,
-    active_call_cancel: Arc<Mutex<Option<CancellationToken>>>,
-    runtime_errors: Arc<Mutex<Vec<String>>>,
-    receiver: mpsc::UnboundedReceiver<VmCommand>,
-    init_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
-) {
+pub(super) async fn run_vm_loop(params: VmLoopParams) {
+    let VmLoopParams {
+        config,
+        router,
+        bridge_handle,
+        shutdown,
+        vm_cancel,
+        active_call_cancel,
+        runtime_errors,
+        receiver,
+        init_tx,
+    } = params;
+    let callback_timeout = config.callback_timeout;
     let lua = match create_sandboxed_lua() {
         Ok(lua) => lua,
         Err(error) => {
@@ -237,16 +263,7 @@ pub(super) async fn run_vm_loop(
     };
     let deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
     let active_cancel: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
-    let mut initial_state = IsolatedSetupState::new(
-        extension_id,
-        generation,
-        root_dir,
-        config,
-        grant,
-        model_catalog,
-        callback_timeout,
-        router,
-    );
+    let mut initial_state = IsolatedSetupState::new(config, router);
     initial_state.bridge_handle = Some(bridge_handle.clone());
     initial_state.shutdown = Arc::clone(&shutdown);
     initial_state.vm_cancel = vm_cancel;
@@ -322,15 +339,15 @@ pub(super) async fn run_vm_loop(
                             pump_deferred.borrow_mut().push_back(cmd);
                             continue;
                         }
-                        let stop = dispatch_vm_command(
-                            cmd,
-                            &pump_lua,
-                            &pump_state,
-                            &pump_deadline,
-                            &pump_cancel,
-                            timeout,
-                            &pump_errors,
-                        );
+                        let pump_ctx = VmLoopCtx {
+                            lua: &pump_lua,
+                            state: &pump_state,
+                            deadline: &pump_deadline,
+                            active_cancel: &pump_cancel,
+                            callback_timeout: timeout,
+                            runtime_errors: &pump_errors,
+                        };
+                        let stop = dispatch_vm_command(cmd, &pump_ctx);
                         if stop {
                             pump_shutdown.store(true, Ordering::SeqCst);
                             cancel_for_timeout.cancel();
@@ -409,41 +426,44 @@ pub(super) async fn run_vm_loop(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        if dispatch_vm_command(
-            command,
-            &lua,
-            &state,
-            &deadline,
-            &active_cancel,
+        let loop_ctx = VmLoopCtx {
+            lua: &lua,
+            state: &state,
+            deadline: &deadline,
+            active_cancel: &active_cancel,
             callback_timeout,
-            &runtime_errors,
-        ) {
+            runtime_errors: &runtime_errors,
+        };
+        if dispatch_vm_command(command, &loop_ctx) {
             break;
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_script_on_vm(
-    lua: &Lua,
-    state: &Rc<RefCell<IsolatedSetupState>>,
-    deadline: &Rc<Cell<Option<Instant>>>,
-    active_cancel: &Rc<RefCell<Option<Arc<AtomicBool>>>>,
-    callback_timeout: Duration,
-    source: String,
-    script: String,
-    scope: AbiExecutionScope,
-    call_lease: Option<CallLease>,
-    cancel: CancellationToken,
-    cancel_flag: Arc<AtomicBool>,
-) -> ScriptLoadOutcome {
+fn execute_script_on_vm(ctx: &VmLoopCtx<'_>, req: ExecuteScriptRequest) -> ScriptLoadOutcome {
+    let ExecuteScriptRequest {
+        source,
+        script,
+        scope,
+        call_lease,
+        cancel,
+        cancel_flag,
+    } = req;
+    let VmLoopCtx {
+        lua,
+        state,
+        deadline,
+        active_cancel,
+        callback_timeout,
+        ..
+    } = ctx;
     if cancel_flag.load(Ordering::Acquire) || cancel.is_cancelled() {
         return ScriptLoadOutcome {
             error: Some("extension script load cancelled".to_string()),
             registrations: Vec::new(),
         };
     }
-    let at = Instant::now() + callback_timeout;
+    let at = Instant::now() + *callback_timeout;
     let (slot, shutdown) = {
         let st = state.borrow();
         (Arc::clone(&st.active_call_cancel), Arc::clone(&st.shutdown))
@@ -488,30 +508,36 @@ fn execute_script_on_vm(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn invoke_on_vm<F>(
-    lua: &Lua,
-    state: &Rc<RefCell<IsolatedSetupState>>,
-    deadline: &Rc<Cell<Option<Instant>>>,
-    active_cancel: &Rc<RefCell<Option<Arc<AtomicBool>>>>,
-    callback_timeout: Duration,
-    callback_key: String,
-    scope: AbiExecutionScope,
-    call_lease: Option<CallLease>,
-    cancel: CancellationToken,
-    cancel_flag: Arc<AtomicBool>,
-    updates: Option<ToolUpdateSender>,
-    call_id: Option<String>,
-    resume: Option<loom_core::ToolResumeContext>,
+    ctx: &VmLoopCtx<'_>,
+    req: InvokeRequest,
     build_args: F,
 ) -> Result<LuaReply, String>
 where
     F: FnOnce(&Lua, &Rc<RefCell<IsolatedSetupState>>) -> Result<Vec<Value>, String>,
 {
+    let InvokeRequest {
+        callback_key,
+        scope,
+        call_lease,
+        cancel,
+        cancel_flag,
+        updates,
+        call_id,
+        resume,
+    } = req;
+    let VmLoopCtx {
+        lua,
+        state,
+        deadline,
+        active_cancel,
+        callback_timeout,
+        ..
+    } = ctx;
     if cancel_flag.load(Ordering::Acquire) || cancel.is_cancelled() {
         return Err("extension callback cancelled".to_string());
     }
-    let at = Instant::now() + callback_timeout;
+    let at = Instant::now() + *callback_timeout;
     let (slot, shutdown) = {
         let st = state.borrow();
         (Arc::clone(&st.active_call_cancel), Arc::clone(&st.shutdown))
@@ -617,13 +643,15 @@ mod tests {
         .unwrap();
         let handle = tokio::runtime::Handle::current();
         let vm = super::super::IsolatedVm::spawn(
-            "reentrant-test".to_string(),
-            1,
-            None,
-            JsonValue::Null,
-            grant,
-            None,
-            Duration::from_secs(10),
+            IsolatedVmConfig {
+                extension_id: "reentrant-test".to_string(),
+                generation: 1,
+                root_dir: None,
+                config: JsonValue::Null,
+                grant,
+                model_catalog: None,
+                callback_timeout: Duration::from_secs(10),
+            },
             router,
             Some(handle),
         )
@@ -658,17 +686,17 @@ loom.register_tool({
         let vm_call = vm.clone();
         let tool_task = tokio::spawn(async move {
             vm_call
-                .call_tool(
+                .call_tool(super::super::ToolCallRequest {
                     callback_key,
-                    serde_json::json!({}),
-                    "c1".to_string(),
-                    "park".to_string(),
-                    None,
-                    AbiExecutionScope::root("s1"),
-                    None,
-                    CancellationToken::new(),
-                    None,
-                )
+                    args: serde_json::json!({}),
+                    call_id: "c1".to_string(),
+                    tool_name: "park".to_string(),
+                    resume: None,
+                    scope: AbiExecutionScope::root("s1"),
+                    call_lease: None,
+                    cancel: CancellationToken::new(),
+                    updates: None,
+                })
                 .await
         });
 

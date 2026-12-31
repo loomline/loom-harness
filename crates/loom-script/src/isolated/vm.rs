@@ -4,7 +4,6 @@
 //! thread running a current-thread Tokio runtime, a `LocalSet`, and a single
 //! `!Send` `mlua::Lua` state. Nothing mutable is shared across extensions.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -12,24 +11,48 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
 use loom_core::{CancellationToken, ModelEvent, ToolUpdateSender};
-use loom_ext::abi::{AbiExecutionScope, CallLease, CapabilityGrant, HostServiceRouter};
+use loom_ext::abi::{AbiExecutionScope, CallLease, HostServiceRouter};
 use serde_json::Value as JsonValue;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::convert::LuaReply;
-use crate::isolated::lua_api::IsolatedRegistration;
+use crate::isolated::lua_api::{IsolatedRegistration, IsolatedVmConfig};
 use crate::thread_bridge::resolve_bridge_handle;
 
 #[path = "vm_loop.rs"]
 mod vm_loop;
 
-use vm_loop::run_vm_loop;
+use vm_loop::{VmLoopParams, run_vm_loop};
 
 pub(crate) const INSTRUCTION_HOOK_INTERVAL: u32 = 1_024;
 
 pub(crate) struct ScriptLoadOutcome {
     pub(crate) error: Option<String>,
     pub(crate) registrations: Vec<IsolatedRegistration>,
+}
+
+/// Parameters for invoking a registered Lua tool callback.
+pub(crate) struct ToolCallRequest {
+    pub(crate) callback_key: String,
+    pub(crate) args: JsonValue,
+    pub(crate) call_id: String,
+    pub(crate) tool_name: String,
+    pub(crate) resume: Option<loom_core::ToolResumeContext>,
+    pub(crate) scope: AbiExecutionScope,
+    pub(crate) call_lease: Option<CallLease>,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) updates: Option<ToolUpdateSender>,
+}
+
+/// Parameters for starting a Lua provider streaming callback.
+pub(crate) struct StreamProviderRequest {
+    pub(crate) callback_key: String,
+    pub(crate) name: String,
+    pub(crate) request: JsonValue,
+    pub(crate) scope: AbiExecutionScope,
+    pub(crate) call_lease: Option<CallLease>,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) events: UnboundedSender<ModelEvent>,
 }
 
 /// Active call context exposed to host-service bridge closures while a single
@@ -161,15 +184,8 @@ pub(crate) struct IsolatedVm {
 }
 
 impl IsolatedVm {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
-        extension_id: String,
-        generation: u64,
-        root_dir: Option<PathBuf>,
-        config: JsonValue,
-        grant: CapabilityGrant,
-        model_catalog: Option<JsonValue>,
-        callback_timeout: Duration,
+        config: IsolatedVmConfig,
         router: Arc<dyn HostServiceRouter>,
         runtime_handle: Option<tokio::runtime::Handle>,
     ) -> Result<Self, String> {
@@ -180,11 +196,12 @@ impl IsolatedVm {
         let bridge_handle = resolve_bridge_handle(runtime_handle.as_ref());
         let (sender, receiver) = mpsc::unbounded_channel();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let extension_id = config.extension_id.clone();
+        let generation = config.generation;
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_vm_cancel = vm_cancel.clone();
         let thread_active_cancel = Arc::clone(&active_call_cancel);
         let thread_errors = Arc::clone(&runtime_errors);
-        let thread_ext_id = extension_id.clone();
         let thread_router = Arc::clone(&router);
         let thread_name = format!("loom-lua-iso-{extension_id}");
         let join = std::thread::Builder::new()
@@ -199,23 +216,17 @@ impl IsolatedVm {
                 };
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&runtime, async move {
-                    run_vm_loop(
-                        thread_ext_id,
-                        generation,
-                        root_dir,
+                    run_vm_loop(VmLoopParams {
                         config,
-                        grant,
-                        model_catalog,
-                        callback_timeout,
-                        thread_router,
+                        router: thread_router,
                         bridge_handle,
-                        thread_shutdown,
-                        thread_vm_cancel,
-                        thread_active_cancel,
-                        thread_errors,
+                        shutdown: thread_shutdown,
+                        vm_cancel: thread_vm_cancel,
+                        active_call_cancel: thread_active_cancel,
+                        runtime_errors: thread_errors,
                         receiver,
                         init_tx,
-                    )
+                    })
                     .await;
                 });
             })
@@ -378,19 +389,18 @@ impl IsolatedVm {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn call_tool(
-        &self,
-        callback_key: String,
-        args: JsonValue,
-        call_id: String,
-        tool_name: String,
-        resume: Option<loom_core::ToolResumeContext>,
-        scope: AbiExecutionScope,
-        call_lease: Option<CallLease>,
-        cancel: CancellationToken,
-        updates: Option<ToolUpdateSender>,
-    ) -> Result<LuaReply, String> {
+    pub(crate) async fn call_tool(&self, request: ToolCallRequest) -> Result<LuaReply, String> {
+        let ToolCallRequest {
+            callback_key,
+            args,
+            call_id,
+            tool_name,
+            resume,
+            scope,
+            call_lease,
+            cancel,
+            updates,
+        } = request;
         if cancel.is_cancelled() {
             return Err("extension callback cancelled".to_string());
         }
@@ -451,25 +461,15 @@ impl IsolatedVm {
         outcome
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn send_stream(
-        &self,
-        callback_key: String,
-        name: String,
-        request: JsonValue,
-        scope: AbiExecutionScope,
-        call_lease: Option<CallLease>,
-        cancel: CancellationToken,
-        events: UnboundedSender<ModelEvent>,
-    ) -> Result<(), String> {
+    pub(crate) fn send_stream(&self, request: StreamProviderRequest) -> Result<(), String> {
         self.send(VmCommand::StreamProvider {
-            callback_key,
-            name,
-            request,
-            scope,
-            call_lease,
-            cancel,
-            events,
+            callback_key: request.callback_key,
+            name: request.name,
+            request: request.request,
+            scope: request.scope,
+            call_lease: request.call_lease,
+            cancel: request.cancel,
+            events: request.events,
         })
     }
 

@@ -13,8 +13,9 @@ use loom_core::{
 };
 use loom_ext::abi::{
     AbiCommand, AbiExecutionScope, AbiResourceDiscoveryHook, AbiSessionMutationHandler, CallLease,
-    CommandContext, CommandOutcome, ModelCallDecision, ModelRequestPatch, RichCommandSpec,
-    SessionMutation, SessionMutationDecision, ToolCallDecision, WireSessionMutationDecision,
+    CommandContext, CommandOutcome, ModelCallDecision, RichCommandSpec, SessionMutation,
+    SessionMutationDecision, ToolCallDecision, WireSessionMutationDecision,
+    decode_model_call_decision, decode_tool_call_decision, encode_model_request,
 };
 use serde_json::{Map, Value as JsonValue, json};
 
@@ -22,7 +23,7 @@ use crate::convert::{LuaReply, json_type_name};
 use crate::isolated::lua_api::{
     IsolatedMiddlewarePoint, IsolatedSessionMutationKind, IsolatedToolSpec,
 };
-use crate::isolated::vm::IsolatedVm;
+use crate::isolated::vm::{IsolatedVm, StreamProviderRequest, ToolCallRequest};
 use crate::tool::convert_tool_result;
 
 pub(crate) struct IsolatedTool {
@@ -120,17 +121,17 @@ impl Tool for IsolatedTool {
         let attempt = ctx.attempt;
         let reply = self
             .vm
-            .call_tool(
-                self.spec.callback_key.clone(),
+            .call_tool(ToolCallRequest {
+                callback_key: self.spec.callback_key.clone(),
                 args,
-                ctx.call_id.clone(),
-                ctx.tool_name.clone(),
-                ctx.resume.clone(),
-                self.resolve_scope(),
-                self.bound_lease.clone(),
-                ctx.cancel.clone(),
-                ctx.updates.clone(),
-            )
+                call_id: ctx.call_id.clone(),
+                tool_name: ctx.tool_name.clone(),
+                resume: ctx.resume.clone(),
+                scope: self.resolve_scope(),
+                call_lease: self.bound_lease.clone(),
+                cancel: ctx.cancel.clone(),
+                updates: ctx.updates.clone(),
+            })
             .await;
         match reply {
             Ok(LuaReply::Table(JsonValue::Object(map)))
@@ -281,29 +282,12 @@ impl Middleware for IsolatedMiddleware {
                 Err(error) => error_stream(error),
             };
         }
-        let Ok(messages) = serde_json::to_value(&request.messages) else {
-            return error_stream(self.fail(point, "failed to serialize messages"));
+        let payload = match encode_model_request(&request) {
+            Ok(value) => value,
+            Err(_) => return error_stream(self.fail(point, "failed to serialize model request")),
         };
-        let Ok(tools) = serde_json::to_value(&request.tools) else {
-            return error_stream(self.fail(point, "failed to serialize tools"));
-        };
-        let Ok(params) = serde_json::to_value(&request.params) else {
-            return error_stream(self.fail(point, "failed to serialize params"));
-        };
-        let mut payload = Map::new();
-        payload.insert("model".into(), json!(request.model));
-        if let Some(system) = &request.system {
-            payload.insert("system".into(), json!(system));
-        }
-        payload.insert("messages".into(), messages);
-        payload.insert("tools".into(), tools);
-        payload.insert("params".into(), params);
         let reply = match self
-            .call(
-                point,
-                JsonValue::Object(payload),
-                request.attempt.cancel.clone(),
-            )
+            .call(point, payload, request.attempt.cancel.clone())
             .await
         {
             Ok(reply) => reply,
@@ -315,22 +299,23 @@ impl Middleware for IsolatedMiddleware {
                 Err(error) => error_stream(error),
             },
             LuaReply::Table(JsonValue::Object(map)) => {
-                let decision: ModelCallDecision =
-                    match serde_json::from_value(JsonValue::Object(map)) {
-                        Ok(decision) => decision,
-                        Err(e) => {
-                            return error_stream(self.fail_kind(
-                                point,
-                                ErrorKind::InvalidRequest,
-                                format!("invalid ModelCallDecision: {e}"),
-                            ));
-                        }
-                    };
+                let decision = match decode_model_call_decision(JsonValue::Object(map), &self.id) {
+                    Ok(decision) => decision,
+                    Err(error) => {
+                        self.vm.record_error(format!(
+                            "middleware:{}:{}: {}",
+                            self.id,
+                            point.as_str(),
+                            error.message
+                        ));
+                        return error_stream(error);
+                    }
+                };
                 match decision {
                     ModelCallDecision::Proceed { request: patch } => {
                         let mut updated = request;
                         if let Some(patch) = patch {
-                            apply_model_request_patch(&mut updated, patch);
+                            patch.apply_to(&mut updated);
                         }
                         match next.call(updated).await {
                             Ok(stream) => stream,
@@ -344,11 +329,7 @@ impl Middleware for IsolatedMiddleware {
                         error_stream(error.to_loom_error(ErrorPhase::Middleware))
                     }
                     ModelCallDecision::Accept | ModelCallDecision::Replace { .. } => {
-                        error_stream(self.fail_kind(
-                            point,
-                            ErrorKind::InvalidRequest,
-                            "accept/replace decisions are only valid in response phase",
-                        ))
+                        unreachable!("validated by decode_model_call_decision")
                     }
                 }
             }
@@ -391,28 +372,18 @@ impl Middleware for IsolatedMiddleware {
                 Err(error) => ToolResult::with_error(error.clone(), error.message),
             },
             LuaReply::Table(JsonValue::Object(map)) => {
-                // Per contract: wire `tool_call` middleware cannot rewrite
-                // approved tool arguments or tool names (use `tool.before`).
-                if map.contains_key("arguments") || map.contains_key("tool_name") {
-                    let error = self.fail_kind(
-                        point,
-                        ErrorKind::InvalidRequest,
-                        "tool_call middleware cannot rewrite approved tool arguments; use tool.before hook",
-                    );
-                    return ToolResult::with_error(error.clone(), error.message);
-                }
-                let decision: ToolCallDecision =
-                    match serde_json::from_value(JsonValue::Object(map)) {
-                        Ok(decision) => decision,
-                        Err(e) => {
-                            let error = self.fail_kind(
-                                point,
-                                ErrorKind::InvalidRequest,
-                                format!("invalid ToolCallDecision: {e}"),
-                            );
-                            return ToolResult::with_error(error.clone(), error.message);
-                        }
-                    };
+                let decision = match decode_tool_call_decision(JsonValue::Object(map), &self.id) {
+                    Ok(decision) => decision,
+                    Err(error) => {
+                        self.vm.record_error(format!(
+                            "middleware:{}:{}: {}",
+                            self.id,
+                            point.as_str(),
+                            error.message
+                        ));
+                        return ToolResult::with_error(error.clone(), error.message);
+                    }
+                };
                 match decision {
                     ToolCallDecision::Proceed => match next.call(call).await {
                         Ok(result) => result,
@@ -437,24 +408,6 @@ impl Middleware for IsolatedMiddleware {
                 ToolResult::with_error(error.clone(), error.message)
             }
         }
-    }
-}
-
-fn apply_model_request_patch(request: &mut ModelRequest, patch: ModelRequestPatch) {
-    if let Some(model) = patch.model {
-        request.model = model;
-    }
-    if let Some(system) = patch.system {
-        request.system = Some(system);
-    }
-    if let Some(messages) = patch.messages {
-        request.messages = messages;
-    }
-    if let Some(tools) = patch.tools {
-        request.tools = tools;
-    }
-    if let Some(params) = patch.params {
-        request.params = params;
     }
 }
 
@@ -504,34 +457,21 @@ impl ModelProvider for IsolatedProvider {
     }
 
     fn stream(&self, request: ModelRequest) -> ModelStream {
-        let mut payload = Map::new();
-        payload.insert("model".into(), json!(request.model));
-        if let Some(system) = &request.system {
-            payload.insert("system".into(), json!(system));
-        }
-        let Ok(messages) = serde_json::to_value(&request.messages) else {
-            return self.provider_error_stream("failed to serialize messages".to_string());
+        let payload = match encode_model_request(&request) {
+            Ok(value) => value,
+            Err(_) => return self.provider_error_stream("failed to serialize request".to_string()),
         };
-        let Ok(tools) = serde_json::to_value(&request.tools) else {
-            return self.provider_error_stream("failed to serialize tools".to_string());
-        };
-        let Ok(params) = serde_json::to_value(&request.params) else {
-            return self.provider_error_stream("failed to serialize params".to_string());
-        };
-        payload.insert("messages".into(), messages);
-        payload.insert("tools".into(), tools);
-        payload.insert("params".into(), params);
 
         let (events, receiver) = futures::channel::mpsc::unbounded::<ModelEvent>();
-        if let Err(message) = self.vm.send_stream(
-            self.callback_key.clone(),
-            self.name.clone(),
-            JsonValue::Object(payload),
-            self.resolve_scope(),
-            self.bound_lease.clone(),
-            request.attempt.cancel.clone(),
+        if let Err(message) = self.vm.send_stream(StreamProviderRequest {
+            callback_key: self.callback_key.clone(),
+            name: self.name.clone(),
+            request: payload,
+            scope: self.resolve_scope(),
+            call_lease: self.bound_lease.clone(),
+            cancel: request.attempt.cancel.clone(),
             events,
-        ) {
+        }) {
             return self.provider_error_stream(message);
         }
         receiver.boxed()

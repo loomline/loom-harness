@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use loom_core::{
     ContentBlock, ErrorKind, ErrorPhase, ExecutionMode, LoomError, Message, ModelParams,
-    ModelSelectionAction, ToolAnnotations, ToolCallPayload, ToolDefinition, ToolExposure,
-    ToolLoadout, ToolOrigin, ToolResult, ToolSpec,
+    ModelRequest, ModelSelectionAction, ToolAnnotations, ToolCallPayload, ToolDefinition,
+    ToolExposure, ToolLoadout, ToolOrigin, ToolResult, ToolSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +18,14 @@ pub use loom_core::{
     HookMatcher, InputClaimOutcome, MAX_BOUNDARY_ENTRIES_PER_BATCH, MAX_BOUNDARY_ENTRY_BYTES,
     PendingBoundaryEntry, StreamMode, ToolGate, ToolResultAction, TurnControl, TurnEndAction,
     Verdict, validate_boundary_entries,
+};
+
+pub use crate::abi::wire_codec::{
+    CANONICAL_HOOK_NAMES, apply_tool_loadout_value, decode_and_apply_model_selection,
+    decode_before_settle_reply, decode_compact_summary_reply, decode_input_claim_reply,
+    decode_model_call_decision, decode_tool_call_decision, decode_turn_end_reply,
+    decode_verdict_reply, encode_model_request, encode_tool_loadout, hook_points_for_name,
+    parse_tool_loadout_patch, primary_hook_point_for_name,
 };
 
 use crate::abi::contribution::SessionMutationDecision;
@@ -117,6 +125,27 @@ pub struct ModelRequestPatch {
     pub tools: Option<Vec<ToolDefinition>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<ModelParams>,
+}
+
+impl ModelRequestPatch {
+    /// Applies present patch fields onto `request`, leaving omitted fields untouched.
+    pub fn apply_to(self, request: &mut ModelRequest) {
+        if let Some(model) = self.model {
+            request.model = model;
+        }
+        if let Some(system) = self.system {
+            request.system = Some(system);
+        }
+        if let Some(messages) = self.messages {
+            request.messages = messages;
+        }
+        if let Some(tools) = self.tools {
+            request.tools = tools;
+        }
+        if let Some(params) = self.params {
+            request.params = params;
+        }
+    }
 }
 
 /// Unified `model_call` middleware wire decision.

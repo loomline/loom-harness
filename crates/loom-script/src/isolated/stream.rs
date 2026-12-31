@@ -7,14 +7,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
-use loom_core::{CancellationToken, LoomError, ModelEvent};
-use loom_ext::abi::AbiExecutionScope;
+use loom_core::{LoomError, ModelEvent};
 use mlua::{Lua, Value};
 use serde_json::Value as JsonValue;
 
 use crate::convert::{json_to_lua, lua_to_json};
 use crate::isolated::lua_api::{CALLBACKS_KEY, IsolatedSetupState};
-use crate::isolated::vm::ActiveVmCall;
+use crate::isolated::vm::{ActiveVmCall, StreamProviderRequest};
+
+/// Execution handles shared across commands on the isolated VM actor thread.
+pub(crate) struct StreamVmContext<'a> {
+    pub(crate) lua: &'a Lua,
+    pub(crate) state: &'a Rc<RefCell<IsolatedSetupState>>,
+    pub(crate) deadline: &'a Rc<Cell<Option<Instant>>>,
+    pub(crate) active_cancel: &'a Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    pub(crate) callback_timeout: Duration,
+    pub(crate) runtime_errors: &'a Arc<Mutex<Vec<String>>>,
+}
 
 /// Converts one Lua provider event table into a model event. The legacy
 /// `{ type = "error", error = "message" }` shorthand remains accepted.
@@ -45,22 +54,24 @@ fn fail_stream(
     ))));
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn handle_stream_provider(
-    lua: &Lua,
-    state: &Rc<RefCell<IsolatedSetupState>>,
-    deadline: &Rc<Cell<Option<Instant>>>,
-    active_cancel: &Rc<RefCell<Option<Arc<AtomicBool>>>>,
-    callback_timeout: Duration,
-    runtime_errors: &Arc<Mutex<Vec<String>>>,
-    callback_key: String,
-    name: String,
-    request: JsonValue,
-    scope: AbiExecutionScope,
-    call_lease: Option<loom_ext::abi::CallLease>,
-    cancel: CancellationToken,
-    events: UnboundedSender<ModelEvent>,
-) {
+pub(crate) fn handle_stream_provider(ctx: StreamVmContext<'_>, req: StreamProviderRequest) {
+    let StreamVmContext {
+        lua,
+        state,
+        deadline,
+        active_cancel,
+        callback_timeout,
+        runtime_errors,
+    } = ctx;
+    let StreamProviderRequest {
+        callback_key,
+        name,
+        request,
+        scope,
+        call_lease,
+        cancel,
+        events,
+    } = req;
     let callbacks: mlua::Table = match lua.named_registry_value(CALLBACKS_KEY) {
         Ok(table) => table,
         Err(error) => {

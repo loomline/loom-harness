@@ -9,7 +9,10 @@ use loom_core::{
     ModelSelectionContext, PromptSection, ProviderHeaderContext, ReadonlyContext, RequestContext,
     ToolCallPayload, ToolGate, ToolLoadout, ToolResult, ToolResultAction, TurnEndAction, Verdict,
 };
-use loom_ext::abi::{AbiExecutionScope, CallLease, WireToolCallPayload};
+use loom_ext::abi::{
+    AbiExecutionScope, CallLease, WireToolCallPayload, decode_turn_end_reply, encode_model_request,
+    encode_tool_loadout,
+};
 use serde_json::{Value, json};
 
 use crate::adapter::contributions_hooks_extra::{
@@ -363,20 +366,9 @@ impl Hook for RpcAbiHook {
         let value = self
             .call_hook("on_turn_end", payload, Some(ctx.cancel()), None)
             .await?;
-        if value.is_null() {
-            return Ok(TurnEndAction::default());
-        }
-        let action: TurnEndAction = serde_json::from_value(value).map_err(|error| {
-            hook_invalid_request(
-                "on_turn_end",
-                format!("invalid on_turn_end TurnEndAction response: {error}"),
-            )
-        })?;
-        if !action.entries.is_empty() {
-            loom_core::validate_boundary_entries(&action.entries)
-                .map_err(|error| hook_invalid_request("on_turn_end", error))?;
-        }
-        Ok(action)
+        decode_turn_end_reply(value, false)
+            .map(|opt| opt.unwrap_or_default())
+            .map_err(|error| hook_invalid_request("on_turn_end", error))
     }
 
     async fn on_system_prompt(
@@ -444,7 +436,13 @@ impl Hook for RpcAbiHook {
         if !self.supports("before_provider_request") {
             return Ok(Verdict::Continue);
         }
-        let payload = serialize_model_request(request);
+        let payload = encode_model_request(request).map_err(|error| {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize before_provider_request payload: {error}"),
+            )
+            .with_phase(ErrorPhase::Hook)
+        })?;
         let value = self
             .call_hook(
                 "before_provider_request",
@@ -534,47 +532,7 @@ impl Hook for RpcAbiHook {
         if !self.supports("tool_loadout") {
             return Ok(());
         }
-        let descriptors: Vec<Value> = loadout
-            .descriptors()
-            .iter()
-            .map(|d| {
-                json!({
-                    "name": d.name,
-                    "description": d.description,
-                    "namespace": d.namespace,
-                    "exposure": d.exposure,
-                    "origin": d.origin.to_string(),
-                    "groups": d.groups,
-                    "default_active": d.default_active,
-                    "read_only": d.read_only,
-                    "annotations": d.annotations,
-                })
-            })
-            .collect();
-        let groups: Vec<Value> = loadout
-            .groups()
-            .iter()
-            .map(|g| {
-                json!({
-                    "name": g.name,
-                    "description": g.description,
-                    "tools": g.tools,
-                    "default_active": g.default_active,
-                })
-            })
-            .collect();
-        let payload = json!({
-            "descriptors": descriptors,
-            "groups": groups,
-            "active": loadout.active_tools(),
-            "active_tools": loadout.active_tools(),
-            "user_visible": loadout.user_visible_tools(),
-            "ceiling": loadout.ceiling(),
-            "denied": loadout.denied(),
-            "enabled": loadout.enabled(),
-            "hidden_declarations": loadout.hidden_declarations(),
-            "description_overrides": loadout.description_overrides(),
-        });
+        let payload = encode_tool_loadout(loadout);
         let value = self
             .call_hook("tool_loadout", payload, Some(ctx.cancel()), None)
             .await?;
@@ -624,14 +582,4 @@ fn parse_hook_decision(decision: &str, reason: Option<String>) -> Result<Verdict
         )
         .with_phase(ErrorPhase::Hook)),
     }
-}
-
-pub(super) fn serialize_model_request(request: &ModelRequest) -> Value {
-    json!({
-        "model": request.model,
-        "system": request.system,
-        "messages": request.messages,
-        "tools": request.tools,
-        "params": request.params,
-    })
 }

@@ -12,7 +12,7 @@ use crate::decision::{
     Decision, has_key, parse_decision, parse_messages_json, unsupported_decision,
 };
 use crate::isolated::hooks::{IsolatedHook, IsolatedHookEntry};
-use crate::isolated::hooks_extra::{hook_invalid_request, parse_wire_model_selection_action};
+use crate::isolated::hooks_extra::{apply_wire_model_selection_action, hook_invalid_request};
 
 pub(crate) fn parse_content_blocks_json(json: JsonValue) -> Result<Vec<ContentBlock>, String> {
     match json {
@@ -498,38 +498,7 @@ pub(crate) fn apply_model_selection_reply(
         return Err(hook_invalid_request(hook, entry, "expected object table"));
     };
     if map.contains_key("action") {
-        let action = parse_wire_model_selection_action(hook, entry, json)?;
-        if let ModelSelectionAction::Replace {
-            ref provider,
-            ref model,
-            ref params,
-        } = action
-        {
-            if let Some(p) = provider {
-                if p.trim().is_empty() {
-                    return Err(hook_invalid_request(
-                        hook,
-                        entry,
-                        "invalid `provider`: must not be empty",
-                    ));
-                }
-                selection.provider = p.trim().to_string();
-            }
-            if let Some(m) = model {
-                if m.trim().is_empty() {
-                    return Err(hook_invalid_request(
-                        hook,
-                        entry,
-                        "invalid `model`: must not be empty",
-                    ));
-                }
-                selection.model = m.trim().to_string();
-            }
-            if let Some(p) = params {
-                selection.params = p.clone();
-            }
-        }
-        return Ok(action);
+        return apply_wire_model_selection_action(hook, entry, json, selection);
     }
     if let Some(reject) = map.get("reject") {
         let reason = match reject {
@@ -737,50 +706,11 @@ pub(crate) fn typed_tool_event(
 }
 
 pub(crate) fn loadout_event(entry: &IsolatedHookEntry, loadout: &ToolLoadout) -> JsonValue {
-    let descriptors: Vec<JsonValue> = loadout
-        .descriptors()
-        .iter()
-        .map(|d| {
-            let mut map = Map::new();
-            map.insert("name".to_string(), json!(d.name));
-            map.insert("description".to_string(), json!(d.description));
-            if let Some(ns) = &d.namespace {
-                map.insert("namespace".to_string(), json!(ns));
-            }
-            map.insert("exposure".to_string(), json!(exposure_str(d.exposure)));
-            map.insert("origin".to_string(), json!(d.origin.to_string()));
-            map.insert("groups".to_string(), json!(d.groups));
-            map.insert("default_active".to_string(), json!(d.default_active));
-            map.insert("read_only".to_string(), json!(d.read_only));
-            map.insert("annotations".to_string(), annotations_json(&d.annotations));
-            JsonValue::Object(map)
-        })
-        .collect();
-    let groups: Vec<JsonValue> = loadout
-        .groups()
-        .iter()
-        .map(|g| {
-            json!({
-                "name": g.name,
-                "description": g.description,
-                "tools": g.tools,
-                "default_active": g.default_active,
-            })
-        })
-        .collect();
-    json!({
-        "type": entry.event_name,
-        "descriptors": descriptors,
-        "active": loadout.active_tools(),
-        "active_tools": loadout.active_tools(),
-        "user_visible": loadout.user_visible_tools(),
-        "ceiling": loadout.ceiling().iter().cloned().collect::<Vec<_>>(),
-        "denied": loadout.denied().iter().cloned().collect::<Vec<_>>(),
-        "enabled": loadout.enabled().iter().cloned().collect::<Vec<_>>(),
-        "hidden_declarations": loadout.hidden_declarations().iter().cloned().collect::<Vec<_>>(),
-        "description_overrides": loadout.description_overrides(),
-        "groups": groups,
-    })
+    let mut value = loom_ext::abi::encode_tool_loadout(loadout);
+    if let JsonValue::Object(map) = &mut value {
+        map.insert("type".to_string(), json!(entry.event_name));
+    }
+    value
 }
 
 #[cfg(test)]

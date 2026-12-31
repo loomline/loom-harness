@@ -13,11 +13,10 @@ use loom_core::{
 use loom_ext::abi::{
     AbiCompactionHandler, AbiCompactionRequest, AbiCompactionResult, AbiExecutionScope,
     AbiSessionMutationHandler, CallLease, SessionMutation, SessionMutationDecision,
-    WireSessionMutationDecision,
+    WireSessionMutationDecision, encode_model_request,
 };
 use serde_json::{Value, json};
 
-use crate::adapter::contributions_hooks::serialize_model_request;
 use crate::adapter::transport::RpcAsyncTransport;
 
 /// `ModelProvider` implementation forwarding requests over `provider/stream`.
@@ -72,7 +71,19 @@ impl ModelProvider for RpcAbiProvider {
             self.transport.next_call_id()
         );
         let cancel = request.attempt.cancel.clone();
-        let req_json = serialize_model_request(&request);
+        let req_json = match encode_model_request(&request) {
+            Ok(value) => value,
+            Err(error) => {
+                let err = LoomError::new(
+                    ErrorKind::Internal,
+                    format!(
+                        "failed to serialize provider `{}` request: {error}",
+                        self.name
+                    ),
+                );
+                return futures::stream::once(async move { ModelEvent::Error(err) }).boxed();
+            }
+        };
         let (tx, rx) = futures::channel::mpsc::unbounded::<ModelEvent>();
         let emitted = Arc::new(AtomicUsize::new(0));
         let request_fut = async move {
