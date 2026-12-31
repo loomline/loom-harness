@@ -36,6 +36,7 @@ mod session_flow;
 mod session_guards_and_idempotency;
 mod session_history;
 mod session_lifecycle_remediation;
+mod session_name_and_lifecycle_guards;
 mod session_ownership;
 mod session_parent;
 mod session_state;

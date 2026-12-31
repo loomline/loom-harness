@@ -26,7 +26,7 @@ use crate::runtime::{
     apply_context_info, drain_extension_and_ui_updates, emit_diagnostics_if_changed_locked,
     emit_extension_content_updates_locked, emit_extension_state_updates_locked,
     emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, emit_ui_resources_locked,
-    merge_runtime_info_identity,
+    latest_session_name, merge_runtime_info_identity,
 };
 use crate::server::ConnectionState;
 
@@ -369,6 +369,12 @@ pub(super) async fn command_run(
     let (extension_updates, content_updates, ui_updates) =
         drain_extension_and_ui_updates(backend.as_mut());
     drop(backend);
+    let branch_name = runtime
+        .shared
+        .store
+        .load(&session_id)
+        .ok()
+        .map(|session| latest_session_name(&session));
     let value = to_value(result)?;
     {
         let mut runtime_state = runtime.shared.state.lock().await;
@@ -388,6 +394,9 @@ pub(super) async fn command_run(
         if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
             runtime_state.context_window = context_window;
             merge_runtime_info_identity(&mut runtime_state, &mut info);
+            if let Some(name) = branch_name {
+                info.name = name;
+            }
             runtime
                 .shared
                 .update_info_locked(&mut runtime_state, info)
@@ -487,6 +496,12 @@ pub(super) async fn extension_reload(
         Vec::new()
     };
     drop(backend);
+    let branch_name = runtime
+        .shared
+        .store
+        .load(&session_id)
+        .ok()
+        .map(|session| latest_session_name(&session));
     let had_broker_resources = runtime
         .extension_ui
         .as_ref()
@@ -510,6 +525,9 @@ pub(super) async fn extension_reload(
         if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
             runtime_state.context_window = context_window;
             merge_runtime_info_identity(&mut runtime_state, &mut info);
+            if let Some(name) = branch_name {
+                info.name = name;
+            }
             runtime
                 .shared
                 .update_info_locked(&mut runtime_state, info)
@@ -587,6 +605,12 @@ pub(super) async fn resource_reload(
     let mut info = backend.session_info();
     apply_context_info(&mut info, context_window, context_usage);
     drop(backend);
+    let branch_name = runtime
+        .shared
+        .store
+        .load(&session_id)
+        .ok()
+        .map(|session| latest_session_name(&session));
     {
         let mut runtime_state = runtime.shared.state.lock().await;
         runtime_state.commands = commands.ok();
@@ -594,6 +618,9 @@ pub(super) async fn resource_reload(
         if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
             runtime_state.context_window = context_window;
             merge_runtime_info_identity(&mut runtime_state, &mut info);
+            if let Some(name) = branch_name {
+                info.name = name;
+            }
             runtime
                 .shared
                 .update_info_locked(&mut runtime_state, info)

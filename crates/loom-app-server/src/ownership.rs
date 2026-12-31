@@ -22,7 +22,8 @@ pub use crate::ownership_correlation::{
 };
 pub use crate::ownership_idempotency::{DEFAULT_IDEMPOTENCY_CACHE_CAPACITY, IdempotencyCache};
 pub(crate) use crate::ownership_idempotency::{
-    ServerIdempotencyCache, SubsessionClaim, SubsessionIdempotency, SubsessionLookup,
+    ServerIdempotencyCache, ServerIdempotencyClaim, SubsessionClaim, SubsessionIdempotency,
+    SubsessionLookup, wait_server_idempotent,
 };
 
 /// Default maximum time a durable event broadcast waits for a full subscriber
@@ -47,7 +48,8 @@ pub struct SessionOwnershipRegistry {
     /// Weak handles to each session's `ExtensionUiShared` so subscriber
     /// pruning can refresh UI capabilities without acquiring `owners`.
     ui_handles: StdMutex<HashMap<String, Weak<crate::extension_ui::ExtensionUiShared>>>,
-    deleting_sessions: AsyncMutex<HashSet<String>>,
+    deleting_sessions: AsyncMutex<HashMap<String, u64>>,
+    next_delete_token: AtomicU64,
     subscribers: StdMutex<HashMap<String, HashMap<u64, SubscriberHandle>>>,
     next_subscriber_id: AtomicU64,
     send_timeout: Duration,
@@ -80,7 +82,8 @@ impl SessionOwnershipRegistry {
             owners: AsyncMutex::new(HashMap::new()),
             child_shared: StdMutex::new(HashMap::new()),
             ui_handles: StdMutex::new(HashMap::new()),
-            deleting_sessions: AsyncMutex::new(HashSet::new()),
+            deleting_sessions: AsyncMutex::new(HashMap::new()),
+            next_delete_token: AtomicU64::new(1),
             subscribers: StdMutex::new(HashMap::new()),
             next_subscriber_id: AtomicU64::new(1),
             send_timeout: DEFAULT_BROADCAST_SEND_TIMEOUT,
@@ -102,6 +105,18 @@ impl SessionOwnershipRegistry {
         client_request_id: &str,
     ) -> Option<serde_json::Value> {
         self.idempotency.get(method, session_id, client_request_id)
+    }
+
+    /// Atomically claims an idempotent server-scoped request slot, coalescing
+    /// concurrent in-flight duplicates behind the leader's result.
+    pub(crate) fn claim_idempotent(
+        &self,
+        method: &str,
+        session_id: &str,
+        client_request_id: String,
+    ) -> ServerIdempotencyClaim {
+        self.idempotency
+            .claim(method, session_id, client_request_id)
     }
 
     /// Caches a successful reply for `(method, session_id, client_request_id)`.
@@ -343,15 +358,47 @@ impl SessionOwnershipRegistry {
     }
 
     pub async fn is_deleting(&self, session_id: &str) -> bool {
-        self.deleting_sessions.lock().await.contains(session_id)
+        self.deleting_sessions.lock().await.contains_key(session_id)
     }
 
     pub async fn mark_deleting(&self, session_id: String) {
-        self.deleting_sessions.lock().await.insert(session_id);
+        self.deleting_sessions.lock().await.insert(session_id, 0);
+    }
+
+    /// Atomically marks `session_id` as deleting if no other delete owns it,
+    /// returning an ownership token for [`Self::clear_deleting_owned`].
+    pub async fn try_mark_deleting(&self, session_id: String) -> Option<u64> {
+        let mut deleting = self.deleting_sessions.lock().await;
+        if deleting.contains_key(&session_id) {
+            return None;
+        }
+        let token = self.next_delete_token.fetch_add(1, Ordering::SeqCst).max(1);
+        deleting.insert(session_id, token);
+        Some(token)
     }
 
     pub async fn clear_deleting(&self, session_id: &str) {
         self.deleting_sessions.lock().await.remove(session_id);
+    }
+
+    /// Atomically marks `session_id` as deleting if no other delete owns it,
+    /// returning an RAII guard that clears only its own tombstone.
+    pub async fn try_claim_deleting(self: &Arc<Self>, session_id: String) -> Option<DeletingGuard> {
+        let token = self.try_mark_deleting(session_id.clone()).await?;
+        Some(DeletingGuard {
+            registry: Arc::clone(self),
+            session_id,
+            token,
+            cleared: false,
+        })
+    }
+
+    /// Clears the deleting tombstone only when `token` still owns it.
+    pub async fn clear_deleting_owned(&self, session_id: &str, token: u64) {
+        let mut deleting = self.deleting_sessions.lock().await;
+        if deleting.get(session_id) == Some(&token) {
+            deleting.remove(session_id);
+        }
     }
 
     /// Registers a subscriber stream for `session_id` with no extension UI
@@ -739,6 +786,47 @@ impl SessionOwnershipRegistry {
             out
         };
         self.deliver_durable_targets(targets, notification).await;
+    }
+}
+
+/// RAII owner of a `deleting_sessions` tombstone so only the active delete
+/// owner can clear it and aborted deletes never leak the tombstone.
+pub struct DeletingGuard {
+    registry: Arc<SessionOwnershipRegistry>,
+    session_id: String,
+    token: u64,
+    cleared: bool,
+}
+
+impl DeletingGuard {
+    pub async fn clear(mut self) {
+        self.cleared = true;
+        self.registry
+            .clear_deleting_owned(&self.session_id, self.token)
+            .await;
+    }
+}
+
+impl Drop for DeletingGuard {
+    fn drop(&mut self) {
+        if self.cleared {
+            return;
+        }
+        self.cleared = true;
+        if let Ok(mut deleting) = self.registry.deleting_sessions.try_lock() {
+            if deleting.get(&self.session_id) == Some(&self.token) {
+                deleting.remove(&self.session_id);
+            }
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let registry = Arc::clone(&self.registry);
+            let session_id = self.session_id.clone();
+            let token = self.token;
+            handle.spawn(async move {
+                registry.clear_deleting_owned(&session_id, token).await;
+            });
+        }
     }
 }
 

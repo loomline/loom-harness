@@ -27,7 +27,8 @@ use crate::handlers::session::{get_registered, load_or_get};
 use crate::handlers::subsession::{ensure_cold_mutable, ensure_mutable, ensure_mutable_locked};
 use crate::handlers::{parse_params, to_value};
 use crate::runtime::{
-    SessionRuntime, apply_context_info, drain_extension_and_ui_updates, merge_runtime_info_identity,
+    SessionRuntime, apply_context_info, drain_extension_and_ui_updates, latest_session_name,
+    merge_runtime_info_identity,
 };
 use crate::server::ConnectionState;
 
@@ -53,10 +54,14 @@ async fn refresh_state_after_leaf_change(
         .store
         .load(&runtime.shared.session_id)
         .map_err(map_store_error)?;
+    let branch_name = latest_session_name(&session);
     {
         let mut runtime_state = runtime.shared.state.lock().await;
         runtime_state.context_window = context_window;
         merge_runtime_info_identity(&mut runtime_state, &mut info);
+        // Store metadata on the active branch is authoritative after a leaf
+        // change or fork; never keep a stale name across `None`.
+        info.name = branch_name;
         runtime
             .shared
             .update_info_locked(&mut runtime_state, info)

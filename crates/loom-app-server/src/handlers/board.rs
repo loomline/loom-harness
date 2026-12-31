@@ -77,6 +77,11 @@ pub(super) async fn board_post(
     let Some(provider) = state.config.board_provider.as_ref() else {
         return Err(RpcError::method_not_found(methods::BOARD_POST));
     };
+    if let Some(runtime) = super::session::get_registered(state, &params.session_id).await {
+        super::subsession::ensure_mutable(&runtime)?;
+    } else {
+        super::subsession::ensure_cold_mutable(state, &params.session_id).await?;
+    }
     let post = provider
         .post_board(&params)
         .await
@@ -124,6 +129,11 @@ pub(super) async fn board_mark_read(
     let Some(provider) = state.config.board_provider.as_ref() else {
         return Err(RpcError::method_not_found(methods::BOARD_MARK_READ));
     };
+    if let Some(runtime) = super::session::get_registered(state, &params.session_id).await {
+        super::subsession::ensure_mutable(&runtime)?;
+    } else {
+        super::subsession::ensure_cold_mutable(state, &params.session_id).await?;
+    }
     let last_read_seq = provider
         .mark_read(&params)
         .await

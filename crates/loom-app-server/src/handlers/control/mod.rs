@@ -534,6 +534,14 @@ pub(in crate::handlers) async fn session_set_name(
 ) -> Result<Value, RpcError> {
     let params: SessionSetNameParams = parse_params(request)?;
     let name = normalize_session_name(&params.name)?;
+    if let Some(key) = params.client_request_id.as_deref()
+        && let Some(cached) =
+            state
+                .ownership
+                .get_idempotent(methods::SESSION_SET_NAME, &params.session_id, key)
+    {
+        return Ok(cached);
+    }
     if let Some(runtime) = get_registered(state, &params.session_id).await {
         ensure_mutable(&runtime)?;
         if runtime.shared.is_deleting() {
@@ -558,6 +566,22 @@ pub(in crate::handlers) async fn session_set_name(
         ensure_mutable_locked(&runtime, backend.as_ref())?;
         if runtime.shared.is_deleting() {
             return Err(RpcError::session_not_found(&params.session_id));
+        }
+        if let Some(key) = params.client_request_id.as_deref() {
+            if let Some(cached) =
+                state
+                    .ownership
+                    .get_idempotent(methods::SESSION_SET_NAME, &params.session_id, key)
+            {
+                return Ok(cached);
+            }
+            let runtime_state = runtime.shared.state.lock().await;
+            if let Some(cached) = runtime_state
+                .idempotency
+                .get(methods::SESSION_SET_NAME, key)
+            {
+                return Ok(cached);
+            }
         }
         ensure_idle(&runtime, "cannot rename session while a turn is running").await?;
         commit_session_name(
@@ -595,14 +619,6 @@ pub(in crate::handlers) async fn session_set_name(
         return Err(RpcError::session_not_found(&params.session_id));
     }
     ensure_cold_mutable(state, &params.session_id).await?;
-    if let Some(key) = params.client_request_id.as_deref()
-        && let Some(cached) =
-            state
-                .ownership
-                .get_idempotent(methods::SESSION_SET_NAME, &params.session_id, key)
-    {
-        return Ok(cached);
-    }
     let store = resolve_store_for(state, &params.session_id).await?;
     crate::ownership::check_expected_revision(
         store.as_ref(),
@@ -635,131 +651,164 @@ pub(in crate::handlers) async fn session_delete(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionDeleteParams = parse_params(request)?;
-    if let Some(key) = params.client_request_id.as_deref()
-        && let Some(cached) =
-            state
-                .ownership
-                .get_idempotent(methods::SESSION_DELETE, &params.session_id, key)
-    {
-        return Ok(cached);
-    }
-    let (store, runtime, task) = {
-        let mut sessions = state.ownership.lock_owners().await;
-        let store = if let Some(runtime) = sessions.get(&params.session_id) {
-            runtime.shared.store.clone()
-        } else if let Some(store) = &state.config.store {
-            store.clone()
-        } else if let Some(runtime) = sessions.values().next() {
-            runtime.shared.store.clone()
-        } else {
-            return Err(RpcError::invalid_state("no session store configured"));
-        };
-        crate::ownership::check_expected_revision(
-            store.as_ref(),
-            &params.session_id,
-            params.expected_revision,
-        )?;
-        let runtime = sessions.remove(&params.session_id);
-        let task = match &runtime {
-            Some(runtime) => {
-                // Mark deletion under the runtime state lock so a prompt that
-                // checked the flag while holding that lock either finishes
-                // activating its turn or rejects; the flag cannot flip between
-                // the check and activation.
-                let mut runtime_state = runtime.shared.state.lock().await;
-                runtime.shared.mark_deleting();
-                runtime_state.follow_ups.clear();
-                if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
-                    compact_cancel.cancel();
-                }
-                if let Some(command_cancel) = runtime_state.command_cancel.as_ref() {
-                    command_cancel.cancel();
-                }
-                if let Some(branch_op_cancel) = runtime_state.branch_op_cancel.as_ref() {
-                    branch_op_cancel.cancel();
-                }
-                let task = match runtime_state.active.take() {
-                    Some(active) => {
-                        active.cancel.cancel();
-                        active.task
+    loop {
+        let mut idem_guard = None;
+        let (store, runtime, task, delete_guard) = {
+            let mut sessions = state.ownership.lock_owners().await;
+            if let Some(key) = params.client_request_id.clone() {
+                match state.ownership.claim_idempotent(
+                    methods::SESSION_DELETE,
+                    &params.session_id,
+                    key,
+                ) {
+                    crate::ownership::ServerIdempotencyClaim::Cached(cached) => return Ok(cached),
+                    crate::ownership::ServerIdempotencyClaim::Wait(rx) => {
+                        drop(sessions);
+                        match crate::ownership::wait_server_idempotent(rx).await {
+                            Some(result) => return result,
+                            None => continue,
+                        }
                     }
-                    None => None,
-                };
-                runtime.shared.sync_user_input_pending(&runtime_state);
-                task
+                    crate::ownership::ServerIdempotencyClaim::Leader(guard) => {
+                        idem_guard = Some(guard);
+                    }
+                }
             }
-            None => None,
+            let store = if let Some(runtime) = sessions.get(&params.session_id) {
+                runtime.shared.store.clone()
+            } else if let Some(store) = &state.config.store {
+                store.clone()
+            } else if let Some(runtime) = sessions.values().next() {
+                runtime.shared.store.clone()
+            } else {
+                let err = RpcError::invalid_state("no session store configured");
+                if let Some(guard) = idem_guard {
+                    guard.complete_err(err.clone());
+                }
+                return Err(err);
+            };
+            let Some(delete_guard) = state
+                .ownership
+                .try_claim_deleting(params.session_id.clone())
+                .await
+            else {
+                let err = RpcError::session_not_found(&params.session_id);
+                if let Some(guard) = idem_guard {
+                    guard.complete_err(err.clone());
+                }
+                return Err(err);
+            };
+            if let Err(err) = crate::ownership::check_expected_revision(
+                store.as_ref(),
+                &params.session_id,
+                params.expected_revision,
+            ) {
+                delete_guard.clear().await;
+                if let Some(guard) = idem_guard {
+                    guard.complete_err(err.clone());
+                }
+                return Err(err);
+            }
+            let runtime = sessions.remove(&params.session_id);
+            let task = match &runtime {
+                Some(runtime) => {
+                    let mut runtime_state = runtime.shared.state.lock().await;
+                    runtime.shared.mark_deleting();
+                    runtime_state.follow_ups.clear();
+                    if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
+                        compact_cancel.cancel();
+                    }
+                    if let Some(command_cancel) = runtime_state.command_cancel.as_ref() {
+                        command_cancel.cancel();
+                    }
+                    if let Some(branch_op_cancel) = runtime_state.branch_op_cancel.as_ref() {
+                        branch_op_cancel.cancel();
+                    }
+                    let task = match runtime_state.active.take() {
+                        Some(active) => {
+                            active.cancel.cancel();
+                            active.task
+                        }
+                        None => None,
+                    };
+                    runtime.shared.sync_user_input_pending(&runtime_state);
+                    task
+                }
+                None => None,
+            };
+            (store, runtime, task, delete_guard)
         };
-        // Tombstone the id while deletion is in flight so `load_or_get` cannot
-        // recreate a runtime between removing it and deleting its storage.
+        if let Some(ui) = runtime
+            .as_ref()
+            .and_then(|runtime| runtime.extension_ui.as_ref())
+        {
+            ui.close_session(&params.session_id, "session_deleted")
+                .await;
+        }
+        {
+            let mut uploads = state.uploads.lock().await;
+            crate::attachments::remove_session_uploads(&mut uploads, &params.session_id);
+        }
         state
             .ownership
-            .mark_deleting(params.session_id.clone())
-            .await;
-        (store, runtime, task)
-    };
-    if let Some(ui) = runtime
-        .as_ref()
-        .and_then(|runtime| runtime.extension_ui.as_ref())
-    {
-        ui.close_session(&params.session_id, "session_deleted")
-            .await;
-    }
-    {
-        let mut uploads = state.uploads.lock().await;
-        crate::attachments::remove_session_uploads(&mut uploads, &params.session_id);
-    }
-    state
-        .ownership
-        .remove_session_attachments(&params.session_id);
-    if let Some(runtime) = runtime {
-        // Resolve pending interactions while suppression is still off and
-        // subscribers are still attached so `interaction_resolved` reaches
-        // clients and the turn unblocks cleanly.
-        let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
-        // Wait for the turn task (bounded) so no in-flight store append can
-        // recreate the session file after deletion; abort if it does not stop.
-        if let Some(mut task) = task {
-            let timeout = std::time::Duration::from_secs(1);
-            if tokio::time::timeout(timeout, &mut task).await.is_err() {
-                task.abort();
-                let _ = task.await;
+            .remove_session_attachments(&params.session_id);
+        if let Some(runtime) = runtime {
+            let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
+            if let Some(mut task) = task {
+                let timeout = std::time::Duration::from_secs(1);
+                if tokio::time::timeout(timeout, &mut task).await.is_err() {
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
+            runtime.shared.mark_deleted();
+            runtime.shared.close_journal();
+            let mut backend = runtime.backend.lock().await;
+            backend.shutdown().await;
+        }
+        state.ownership.clear_subscribers(&params.session_id);
+        state.subscriptions.lock().await.remove(&params.session_id);
+        let delete_result = store.delete(&params.session_id);
+        if delete_result.is_ok()
+            && let Some(dir) = &state.config.journal_dir
+        {
+            crate::journal::remove_files(dir, &params.session_id);
+        }
+        delete_guard.clear().await;
+        match delete_result {
+            Ok(()) => {}
+            Err(error) if is_session_not_found(&error) => {
+                let err = RpcError::session_not_found(&params.session_id);
+                if let Some(guard) = idem_guard {
+                    guard.complete_err(err.clone());
+                }
+                return Err(err);
+            }
+            Err(error) => {
+                let err = map_store_error(error);
+                if let Some(guard) = idem_guard {
+                    guard.complete_err(err.clone());
+                }
+                return Err(err);
             }
         }
-        runtime.shared.mark_deleted();
-        runtime.shared.close_journal();
-        let mut backend = runtime.backend.lock().await;
-        backend.shutdown().await;
-    }
-    state.ownership.clear_subscribers(&params.session_id);
-    state.subscriptions.lock().await.remove(&params.session_id);
-    let delete_result = store.delete(&params.session_id);
-    if delete_result.is_ok()
-        && let Some(dir) = &state.config.journal_dir
-    {
-        crate::journal::remove_files(dir, &params.session_id);
-    }
-    state.ownership.clear_deleting(&params.session_id).await;
-    match delete_result {
-        Ok(()) => {}
-        Err(error) if is_session_not_found(&error) => {
-            return Err(RpcError::session_not_found(&params.session_id));
+        let value = match to_value(SessionDeleteResult {
+            session_id: params.session_id.clone(),
+            deleted: true,
+        }) {
+            Ok(value) => value,
+            Err(err) => {
+                if let Some(guard) = idem_guard {
+                    guard.complete_err(err.clone());
+                }
+                return Err(err);
+            }
+        };
+        if let Some(guard) = idem_guard {
+            guard.complete_ok(value.clone());
         }
-        Err(error) => return Err(map_store_error(error)),
+        return Ok(value);
     }
-    let value = to_value(SessionDeleteResult {
-        session_id: params.session_id.clone(),
-        deleted: true,
-    })?;
-    if let Some(key) = params.client_request_id {
-        state.ownership.insert_idempotent(
-            methods::SESSION_DELETE,
-            &params.session_id,
-            key,
-            value.clone(),
-        );
-    }
-    Ok(value)
 }
 
 #[cfg(test)]

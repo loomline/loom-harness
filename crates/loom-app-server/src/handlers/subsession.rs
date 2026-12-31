@@ -56,7 +56,7 @@ pub(super) fn ensure_mutable_locked(
     Ok(())
 }
 
-/// Checks live parent descriptors for a cold non-interactive child session.
+/// Checks live parent descriptors for a cold killed or non-interactive child session.
 pub(super) async fn ensure_cold_mutable(
     state: &Arc<ConnectionState>,
     session_id: &str,
@@ -66,13 +66,16 @@ pub(super) async fn ensure_cold_mutable(
         if let Ok(backend) = runtime.backend.try_lock() {
             runtime.shared.sync_from_backend(backend.as_ref());
         }
-        if runtime
-            .shared
-            .child_subsession_descriptors()
-            .iter()
-            .any(|desc| desc.child_session_id == session_id && !desc.interactive)
-        {
-            return Err(session_non_interactive_error(session_id));
+        for desc in runtime.shared.child_subsession_descriptors() {
+            if desc.child_session_id != session_id {
+                continue;
+            }
+            if desc.state.is_killed() {
+                return Err(session_killed_error(session_id));
+            }
+            if !desc.interactive {
+                return Err(session_non_interactive_error(session_id));
+            }
         }
     }
     Ok(())

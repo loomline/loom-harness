@@ -379,6 +379,9 @@ pub(in crate::handlers) async fn continue_work(
     let shared = runtime.shared.clone();
     {
         let runtime_state = shared.state.lock().await;
+        if shared.is_deleted() || shared.is_deleting() || shared.is_unsubscribed() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
         if let Some(key) = params.client_request_id.as_deref()
             && let Some(cached) = runtime_state
                 .idempotency
@@ -386,9 +389,12 @@ pub(in crate::handlers) async fn continue_work(
         {
             return Ok(cached);
         }
-        if runtime_state.active.is_some() {
+        if runtime_state.active.is_some()
+            || runtime_state.compacting
+            || runtime_state.branch_op_cancel.is_some()
+        {
             return Err(RpcError::invalid_state(
-                "cannot continue while an invocation is already active",
+                "cannot continue while an invocation, compaction, or branch operation is already active",
             ));
         }
     }
@@ -399,6 +405,9 @@ pub(in crate::handlers) async fn continue_work(
     let backend = runtime.backend.lock().await;
     super::super::subsession::ensure_mutable_locked(&runtime, backend.as_ref())?;
     let mut runtime_state = shared.state.lock().await;
+    if shared.is_deleted() || shared.is_deleting() || shared.is_unsubscribed() {
+        return Err(RpcError::session_not_found(&params.session_id));
+    }
     if let Some(key) = params.client_request_id.as_deref()
         && let Some(cached) = runtime_state
             .idempotency
@@ -411,9 +420,12 @@ pub(in crate::handlers) async fn continue_work(
         &params.session_id,
         params.expected_revision,
     )?;
-    if runtime_state.active.is_some() {
+    if runtime_state.active.is_some()
+        || runtime_state.compacting
+        || runtime_state.branch_op_cancel.is_some()
+    {
         return Err(RpcError::invalid_state(
-            "cannot continue while an invocation is already active",
+            "cannot continue while an invocation, compaction, or branch operation is already active",
         ));
     }
     let pause_reason = shared.pause_reason();

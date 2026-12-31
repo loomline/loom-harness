@@ -268,6 +268,7 @@ impl SessionRuntime {
             has_abandoned_invocation(&session),
         );
         let mut info = state.info.clone();
+        info.name = super::state::latest_session_name(&session);
         info.last_error = latest_invocation_error(&session);
         state.reconcile_queued_steers();
         let queued_inputs = state.queued_input_items();

@@ -602,20 +602,27 @@ entries and empty ids fail with `-32602`, and an unknown session fails with
 
 ### `session/set_name`
 
-Params: `{"session_id": "<id>", "name": "<name>"}`. Rejects an empty name.
+Params: `{"session_id": "<id>", "name": "<name>", "client_request_id": "<optional id>", "expected_revision": <optional commit_seq>}`.
+Trims surrounding whitespace and rejects blank names or names exceeding 256 characters.
 
 Requires an idle session (`-32003` while a turn is running). Result:
-`{"session_id": "<id>", "name": "<name>"}`. Appends a custom entry in the
-`session` namespace; `session/list` reports the latest one. For a registered
-session the append is serialized with backend turn activity.
+`{"session_id": "<id>", "name": "<name>"}`. Appends an
+`EntryKind::SessionMetadata` entry (`namespace: "session"`, `key: "name"`,
+branch-aware); `session/list` reports the latest value on the active branch.
+Supports optional `client_request_id` (cached across cold/live transitions via
+the server idempotency cache) and `expected_revision` (atomic compare-and-swap
+via `commit_batch`). For a registered session the append is serialized with
+backend turn activity.
 
 ### `session/delete`
 
-Params: `{"session_id": "<id>"}`.
+Params: `{"session_id": "<id>", "client_request_id": "<optional id>", "expected_revision": <optional commit_seq>}`.
 
 Result: `{"session_id": "<id>", "deleted": true}`. Deletes the session from the
 store, cancels any active turn, and resolves pending interactions with
-`"cancelled"` (emitting `interaction_resolved`). The server marks the session
+`"cancelled"` (emitting `interaction_resolved`). Supports optional
+`client_request_id` (cached and coalesced across concurrent in-flight retries)
+and `expected_revision`. The server marks the session
 deleting so concurrent `session/load` and `session/prompt` requests fail with a
 state error until removal finishes, waits briefly for the cancelled turn task
 to stop and aborts it if needed before marking the runtime deleted, deleting

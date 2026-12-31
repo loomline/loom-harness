@@ -64,7 +64,13 @@ pub(super) async fn task_stop(
     let params: TaskStopParams = parse_params(request)?;
     require_non_empty("session_id", &params.session_id)?;
     require_non_empty("task_id", &params.task_id)?;
+    if let Some(runtime) = super::session::get_registered(state, &params.session_id).await {
+        super::subsession::ensure_mutable(&runtime)?;
+    } else {
+        super::subsession::ensure_cold_mutable(state, &params.session_id).await?;
+    }
     let runtime = super::session::load_or_get(state, &params.session_id).await?;
+    super::subsession::ensure_mutable(&runtime)?;
     let Some(control) = runtime.shared.task_control() else {
         return Err(RpcError::method_not_found(methods::TASK_STOP));
     };
@@ -88,7 +94,13 @@ pub(super) async fn task_send_input(
     let params: TaskSendInputParams = parse_params(request)?;
     require_non_empty("session_id", &params.session_id)?;
     require_non_empty("task_id", &params.task_id)?;
+    if let Some(runtime) = super::session::get_registered(state, &params.session_id).await {
+        super::subsession::ensure_mutable(&runtime)?;
+    } else {
+        super::subsession::ensure_cold_mutable(state, &params.session_id).await?;
+    }
     let runtime = super::session::load_or_get(state, &params.session_id).await?;
+    super::subsession::ensure_mutable(&runtime)?;
     let Some(control) = runtime.shared.task_control() else {
         return Err(RpcError::method_not_found(methods::TASK_SEND_INPUT));
     };

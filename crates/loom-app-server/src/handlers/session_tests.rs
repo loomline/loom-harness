@@ -540,3 +540,121 @@ async fn compact_forwards_instructions_and_emits_tokens_and_summary() {
     }
     assert!(saw_end, "expected CompactionEnd notification");
 }
+
+#[tokio::test]
+async fn session_continue_rejects_compacting_branch_op_and_closed_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session = store.create().unwrap();
+    let (outbound, _outbound_rx) = tokio::sync::mpsc::channel(16);
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))))
+        .with_store(store.clone());
+    let factory: crate::backend::BackendFactory = Arc::new(|_request: BackendRequest| {
+        Err(LoomError::new(loom_core::ErrorKind::Internal, "unused"))
+    });
+    let state = Arc::new(ConnectionState::new(config, factory, outbound.clone()));
+    let shared = Arc::new(RuntimeShared::new(
+        session.id.clone(),
+        store.clone(),
+        outbound,
+        16,
+    ));
+    let runtime = Arc::new(SessionRuntime {
+        shared: shared.clone(),
+        backend: AsyncMutex::new(Box::new(MinimalBackend {
+            session_id: session.id.clone(),
+            store: store.clone(),
+        })),
+        extension_ui: None,
+        extensions_enabled: false,
+        background_tasks: StdMutex::new(Vec::new()),
+    });
+    state.ownership.insert(session.id.clone(), runtime).await;
+    let request = Request::new(1, methods::SESSION_CONTINUE).with_params(serde_json::json!({
+        "session_id": session.id
+    }));
+
+    shared.state.lock().await.compacting = true;
+    let err = super::session::continue_work(&state, &request)
+        .await
+        .expect_err("continue during compaction must fail");
+    assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
+    shared.state.lock().await.compacting = false;
+
+    shared.state.lock().await.branch_op_cancel = Some(CancellationToken::new());
+    let err = super::session::continue_work(&state, &request)
+        .await
+        .expect_err("continue during branch operation must fail");
+    assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
+    shared.state.lock().await.branch_op_cancel = None;
+
+    shared.mark_unsubscribed();
+    let err = super::session::continue_work(&state, &request)
+        .await
+        .expect_err("continue after unsubscribe must fail");
+    assert_eq!(err.code, loom_protocol::error_codes::SESSION_NOT_FOUND);
+
+    let deleting_id = store.create().unwrap().id;
+    let (out2, _rx2) = tokio::sync::mpsc::channel(16);
+    let shared_del = Arc::new(RuntimeShared::new(
+        deleting_id.clone(),
+        store.clone(),
+        out2,
+        16,
+    ));
+    shared_del.mark_deleting();
+    state
+        .ownership
+        .insert(
+            deleting_id.clone(),
+            Arc::new(SessionRuntime {
+                shared: shared_del,
+                backend: AsyncMutex::new(Box::new(MinimalBackend {
+                    session_id: deleting_id.clone(),
+                    store: store.clone(),
+                })),
+                extension_ui: None,
+                extensions_enabled: false,
+                background_tasks: StdMutex::new(Vec::new()),
+            }),
+        )
+        .await;
+    let del_req = Request::new(2, methods::SESSION_CONTINUE)
+        .with_params(serde_json::json!({ "session_id": deleting_id }));
+    let err = super::session::continue_work(&state, &del_req)
+        .await
+        .expect_err("continue while deleting must fail");
+    assert_eq!(err.code, loom_protocol::error_codes::SESSION_NOT_FOUND);
+
+    let deleted_id = store.create().unwrap().id;
+    let (out3, _rx3) = tokio::sync::mpsc::channel(16);
+    let shared_gone = Arc::new(RuntimeShared::new(
+        deleted_id.clone(),
+        store.clone(),
+        out3,
+        16,
+    ));
+    shared_gone.mark_deleted();
+    state
+        .ownership
+        .insert(
+            deleted_id.clone(),
+            Arc::new(SessionRuntime {
+                shared: shared_gone,
+                backend: AsyncMutex::new(Box::new(MinimalBackend {
+                    session_id: deleted_id.clone(),
+                    store: store.clone(),
+                })),
+                extension_ui: None,
+                extensions_enabled: false,
+                background_tasks: StdMutex::new(Vec::new()),
+            }),
+        )
+        .await;
+    let gone_req = Request::new(3, methods::SESSION_CONTINUE)
+        .with_params(serde_json::json!({ "session_id": deleted_id }));
+    let err = super::session::continue_work(&state, &gone_req)
+        .await
+        .expect_err("continue after delete must fail");
+    assert_eq!(err.code, loom_protocol::error_codes::SESSION_NOT_FOUND);
+}

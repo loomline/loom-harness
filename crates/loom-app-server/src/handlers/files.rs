@@ -53,6 +53,11 @@ pub(super) async fn attachment_begin(
     if !session_exists(state, &params.session_id).await {
         return Err(RpcError::session_not_found(&params.session_id));
     }
+    if let Some(runtime) = super::session::get_registered(state, &params.session_id).await {
+        super::subsession::ensure_mutable(&runtime)?;
+    } else {
+        super::subsession::ensure_cold_mutable(state, &params.session_id).await?;
+    }
     let mut uploads = state.uploads.lock().await;
     let result = crate::attachments::begin(&mut uploads, &params)?;
     to_value(result)

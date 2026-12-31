@@ -61,11 +61,126 @@ impl IdempotencyCache {
 }
 
 type ServerIdempotencyKey = (String, String, String);
+type ServerIdempotencyResult = Result<Value, RpcError>;
+type ServerWatchTx = tokio::sync::watch::Sender<Option<ServerIdempotencyResult>>;
+pub(crate) type ServerWatchRx = tokio::sync::watch::Receiver<Option<ServerIdempotencyResult>>;
 
 struct ServerIdempotencyInner {
     capacity: usize,
     order: VecDeque<ServerIdempotencyKey>,
     entries: HashMap<ServerIdempotencyKey, Value>,
+    in_flight: HashMap<ServerIdempotencyKey, (u64, ServerWatchTx)>,
+    next_token: u64,
+}
+
+pub(crate) enum ServerIdempotencyClaim {
+    Cached(Value),
+    Wait(ServerWatchRx),
+    Leader(ServerIdempotencyGuard),
+}
+
+pub(crate) struct ServerIdempotencyGuard {
+    inner: Arc<StdMutex<ServerIdempotencyInner>>,
+    key: ServerIdempotencyKey,
+    token: u64,
+    completed: bool,
+}
+
+impl ServerIdempotencyGuard {
+    pub(crate) fn complete_ok(mut self, value: Value) {
+        self.completed = true;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = if inner
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            inner.in_flight.remove(&self.key).map(|(_, tx)| tx)
+        } else {
+            None
+        };
+        insert_server_entry(&mut inner, self.key.clone(), value.clone());
+        if let Some(tx) = tx {
+            let _ = tx.send(Some(Ok(value)));
+        }
+    }
+
+    pub(crate) fn complete_err(mut self, err: RpcError) {
+        self.completed = true;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = if inner
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            inner.in_flight.remove(&self.key).map(|(_, tx)| tx)
+        } else {
+            None
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(Some(Err(err)));
+        }
+    }
+}
+
+impl Drop for ServerIdempotencyGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            inner.in_flight.remove(&self.key);
+        }
+    }
+}
+
+fn insert_server_entry(
+    inner: &mut ServerIdempotencyInner,
+    key: ServerIdempotencyKey,
+    value: Value,
+) {
+    match inner.entries.entry(key) {
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            entry.insert(value);
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let inserted_key = entry.key().clone();
+            entry.insert(value);
+            while inner.order.len() >= inner.capacity {
+                if let Some(evicted) = inner.order.pop_front() {
+                    inner.entries.remove(&evicted);
+                }
+            }
+            inner.order.push_back(inserted_key);
+        }
+    }
+}
+
+pub(crate) async fn wait_server_idempotent(
+    mut rx: ServerWatchRx,
+) -> Option<ServerIdempotencyResult> {
+    loop {
+        if let Some(result) = rx.borrow().clone() {
+            return Some(result);
+        }
+        if rx.changed().await.is_err() {
+            return rx.borrow().clone();
+        }
+    }
 }
 
 /// Bounded server-level FIFO cache for idempotent replies keyed by
@@ -91,6 +206,8 @@ impl ServerIdempotencyCache {
                 capacity: capacity.max(1),
                 order: VecDeque::new(),
                 entries: HashMap::new(),
+                in_flight: HashMap::new(),
+                next_token: 1,
             })),
         }
     }
@@ -131,21 +248,40 @@ impl ServerIdempotencyCache {
             session_id.to_string(),
             client_request_id,
         );
-        match inner.entries.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                entry.insert(value);
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let inserted_key = entry.key().clone();
-                entry.insert(value);
-                while inner.order.len() >= inner.capacity {
-                    if let Some(evicted) = inner.order.pop_front() {
-                        inner.entries.remove(&evicted);
-                    }
-                }
-                inner.order.push_back(inserted_key);
-            }
+        insert_server_entry(&mut inner, key, value);
+    }
+
+    pub(crate) fn claim(
+        &self,
+        method: &str,
+        session_id: &str,
+        client_request_id: String,
+    ) -> ServerIdempotencyClaim {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (
+            method.to_string(),
+            session_id.to_string(),
+            client_request_id,
+        );
+        if let Some(cached) = inner.entries.get(&key) {
+            return ServerIdempotencyClaim::Cached(cached.clone());
         }
+        if let Some((_, tx)) = inner.in_flight.get(&key) {
+            return ServerIdempotencyClaim::Wait(tx.subscribe());
+        }
+        let token = inner.next_token;
+        inner.next_token = inner.next_token.wrapping_add(1).max(1);
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        inner.in_flight.insert(key.clone(), (token, tx));
+        ServerIdempotencyClaim::Leader(ServerIdempotencyGuard {
+            inner: Arc::clone(&self.inner),
+            key,
+            token,
+            completed: false,
+        })
     }
 }
 
