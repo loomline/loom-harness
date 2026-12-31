@@ -167,8 +167,11 @@ async fn lua_command_requests_ui_through_broker_installed_after_session_creation
     let (_dir, workspace) = make_workspace();
     write_script(&workspace, "ui.lua", UI_SCRIPT);
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, project_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(project_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
     let broker = MockUiBroker::new();
     // Installation happens after the extension host and contexts exist.
@@ -241,8 +244,11 @@ async fn lua_ui_without_broker_fails_immediately() {
     let (_dir, workspace) = make_workspace();
     write_script(&workspace, "ui.lua", UI_SCRIPT);
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, project_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(project_config())
+        .provider(provider)
+        .build()
+        .unwrap();
 
     let error = tokio::time::timeout(Duration::from_secs(5), session.run_command("ask", ""))
         .await
@@ -304,8 +310,11 @@ loom.register_tool{{
     };
     write_script(&workspace, "ui.lua", &tool_script("stale_ui"));
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, project_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(project_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     let broker = MockUiBroker::new();
     session.set_extension_ui_broker(Some(broker.clone() as Arc<dyn HostUiBroker>));
     let old_tool = session
@@ -367,8 +376,11 @@ loom.register_command{
     )
     .unwrap();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, project_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(project_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     let broker = MockUiBroker::new();
     session.set_extension_ui_broker(Some(broker.clone() as Arc<dyn HostUiBroker>));
 
@@ -556,7 +568,11 @@ async fn run_repl_ui(inputs: &[&str]) -> String {
     let (_dir, workspace) = make_workspace();
     write_script(&workspace, "ui.lua", UI_SCRIPT);
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(&workspace, project_config(), provider).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(project_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     let out = ReplBuf::new();
     let lines: Vec<String> = inputs.iter().map(|line| (*line).to_string()).collect();
     tokio::time::timeout(

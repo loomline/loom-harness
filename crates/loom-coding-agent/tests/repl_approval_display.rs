@@ -50,7 +50,11 @@ async fn repl_approval_prompt_displays_full_arguments_beyond_200_chars() {
         ]))],
         vec![ModelEvent::Message(Message::assistant_text("cancelled"))],
     ]));
-    let session = CodingSession::new_with_provider(dir.path(), config, provider).unwrap();
+    let session = CodingSession::builder(dir.path())
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     let lines = futures::stream::iter(vec!["run it".to_string(), "n".to_string()]);
     let writer = SharedWriter::default();
 

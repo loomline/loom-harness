@@ -114,8 +114,11 @@ async fn delegate_runs_fresh_child_with_restricted_tools_and_persists_session() 
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let parent_id = session.session_id().to_string();
 
     assert_eq!(
@@ -238,8 +241,11 @@ async fn delegate_child_error_becomes_tool_error_and_parent_continues() {
         ))],
         assistant_text("recovered"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate failing work").await,
@@ -318,8 +324,11 @@ max_turns = 2
         assistant_text("child two"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate twice").await,
@@ -367,8 +376,11 @@ async fn delegate_keeps_last_non_empty_assistant_text() {
         assistant_text(""),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate work").await,
@@ -396,8 +408,11 @@ async fn delegate_model_change_records_logical_provider() {
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate").await,
@@ -430,8 +445,11 @@ async fn empty_delegate_prompt_returns_tool_error_without_child_session() {
         )]),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "empty delegation").await,
@@ -459,7 +477,11 @@ async fn delegate_tool_declares_parallel_mutating_metadata() {
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     let delegate = session
         .toolkit()
         .all_tools()

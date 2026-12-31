@@ -861,16 +861,17 @@ async fn dependencies_skills_cold_resume_uses_persisted_origin_path() {
 
     let provider2 = Arc::new(RoutingProvider::new());
     provider2.push_text("child-model", "cold resumed ok");
-    let session2 = CodingSession::resume_with_provider_and_options(
-        &ws,
-        config,
-        &parent_id,
-        provider2.clone() as Arc<dyn ModelProvider>,
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let session2 = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider2.clone() as Arc<dyn ModelProvider>)
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .resume(&parent_id)
+        .build()
+        .unwrap();
     assert!(
         session2
             .subagent_host()

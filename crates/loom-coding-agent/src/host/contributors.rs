@@ -353,15 +353,15 @@ impl super::CodingHostSession {
             crate::session::resolve_explicit_model_with_env(&config, &catalog, &|key| {
                 env_store.get(key)
             })?;
-        let parts = super::prepare_coding_host(
+        let parts = super::prepare_coding_host(super::PrepareCodingHostParams {
             workspace,
             config,
             catalog,
             resolved,
-            Some(provider),
+            provider: Some(provider),
             options,
-            None,
-        )?;
+            resume: None,
+        })?;
         parts.start_async().await
     }
 
@@ -375,15 +375,15 @@ impl super::CodingHostSession {
         let workspace = workspace.into();
         let options = options.into();
         let catalog = crate::session::services::catalog_for_options(&config, &options.session);
-        let parts = super::prepare_coding_host(
+        let parts = super::prepare_coding_host(super::PrepareCodingHostParams {
             workspace,
             config,
             catalog,
             resolved,
-            Some(provider),
+            provider: Some(provider),
             options,
-            None,
-        )?;
+            resume: None,
+        })?;
         parts.start_async().await
     }
 
@@ -396,36 +396,38 @@ impl super::CodingHostSession {
         let workspace = workspace.into();
         let options = options.into();
         let catalog = crate::session::services::catalog_for_options(&config, &options.session);
-        let parts =
-            super::prepare_coding_host(workspace, config, catalog, resolved, None, options, None)?;
+        let parts = super::prepare_coding_host(super::PrepareCodingHostParams {
+            workspace,
+            config,
+            catalog,
+            resolved,
+            provider: None,
+            options,
+            resume: None,
+        })?;
         parts.start_async().await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn resume_async_with_resolved_and_options(
         workspace: impl Into<std::path::PathBuf>,
         config: crate::config::Config,
-        session_id: &str,
+        resume: super::ResumeSpec,
         resolved: crate::config::ResolvedModel,
         provider: Option<Arc<dyn loom_core::ModelProvider>>,
-        honor_persisted_model: bool,
         options: impl Into<super::CodingHostOptions>,
     ) -> Result<Self, LoomError> {
         let workspace = workspace.into();
         let options = options.into();
         let catalog = crate::session::services::catalog_for_options(&config, &options.session);
-        let parts = super::prepare_coding_host(
+        let parts = super::prepare_coding_host(super::PrepareCodingHostParams {
             workspace,
             config,
             catalog,
             resolved,
             provider,
             options,
-            Some(super::ResumeSpec {
-                session_id: session_id.to_string(),
-                honor_persisted_model,
-            }),
-        )?;
+            resume: Some(resume),
+        })?;
         parts.start_async().await
     }
 

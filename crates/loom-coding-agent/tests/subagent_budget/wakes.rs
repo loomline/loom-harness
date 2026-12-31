@@ -8,12 +8,11 @@ async fn advisory_wake_cap_skips_wake_but_still_appends_entry() {
         vec![ModelEvent::Message(Message::assistant_text("normal reply"))],
         vec![ModelEvent::Message(Message::assistant_text("again"))],
     ]));
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        budget_config(false, 1000, vec![]),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(budget_config(false, 1000, vec![]))
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = wakes.clone();
     session.set_wake_notifier(Arc::new(move || {
@@ -85,12 +84,11 @@ async fn advisory_wake_burst_reserves_slots_and_caps_wake_inputs() {
         })
         .collect();
     let provider = Arc::new(ScriptedProvider::new(responses));
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        budget_config(false, 1000, vec![]),
-        provider as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(budget_config(false, 1000, vec![]))
+        .provider(provider as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = wakes.clone();
     session.set_wake_notifier(Arc::new(move || {
@@ -175,12 +173,11 @@ async fn advisory_wake_burst_steered_into_active_turn_releases_slots_and_later_w
     provider.gate_next("test-model");
     provider.push_text("test-model", "first");
     provider.push_text("test-model", "second");
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        budget_config(false, 1000, vec![]),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(budget_config(false, 1000, vec![]))
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = wakes.clone();
     session.set_wake_notifier(Arc::new(move || {
@@ -298,12 +295,11 @@ async fn advisory_wake_burst_steered_into_active_turn_releases_slots_and_later_w
 async fn enforced_budget_has_no_advisory_wake_cap() {
     let (_dir, ws) = workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(
-        &ws,
-        budget_config(true, 1000, vec![]),
-        provider as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let session = CodingSession::builder(&ws)
+        .config(budget_config(true, 1000, vec![]))
+        .provider(provider as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = wakes.clone();
     session.set_wake_notifier(Arc::new(move || {

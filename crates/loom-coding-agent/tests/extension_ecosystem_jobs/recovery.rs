@@ -76,13 +76,12 @@ async fn resume_cancels_abandoned_jobs_and_hydrates_terminal_history() {
             .any(|entry| entry.id == malformed_entry.id),
         "malformed record stays in the session log"
     );
-    let mut session = CodingSession::resume_with_provider(
-        &workspace,
-        test_config(),
-        &session_id,
-        empty_provider(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(empty_provider())
+        .resume(&session_id)
+        .build()
+        .unwrap();
     let orphan_records = durable_job_records_for_id(&session, "job-orphan");
     assert_eq!(orphan_records.len(), 2, "{orphan_records:?}");
     assert_eq!(orphan_records[0]["status"], "started");
@@ -131,13 +130,12 @@ async fn resume_cancels_abandoned_jobs_and_hydrates_terminal_history() {
     );
 
     drop(session);
-    let mut resumed = CodingSession::resume_with_provider(
-        &workspace,
-        test_config(),
-        &session_id,
-        empty_provider(),
-    )
-    .unwrap();
+    let mut resumed = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(empty_provider())
+        .resume(&session_id)
+        .build()
+        .unwrap();
     assert_eq!(
         durable_job_records_for_id(&resumed, "job-orphan").len(),
         2,

@@ -129,8 +129,11 @@ async fn six_builtin_tools_end_to_end() {
         ]),
         assistant_text("all done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     // Every builtin tool, in order.
     let tool_names: Vec<String> = session

@@ -123,8 +123,11 @@ async fn two_delegate_calls_in_one_message_overlap() {
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         session

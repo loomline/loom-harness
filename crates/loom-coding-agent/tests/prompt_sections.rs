@@ -161,8 +161,11 @@ fn expected_tool_names() -> Vec<String> {
 async fn new_session_records_prompt_snapshot_and_v2_entries() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
 
     let initial = session.load_session().unwrap();
     assert_eq!(initial.entries.len(), 1);
@@ -227,8 +230,11 @@ async fn new_session_records_prompt_snapshot_and_v2_entries() {
 async fn request_system_equals_rendered_sections_for_a_turn() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(run(&mut session, "hello").await, AgentEndReason::Completed);
     let requests = provider.requests();
@@ -252,8 +258,11 @@ async fn unchanged_turn_does_not_append_extra_prompt_snapshot() {
         assistant_text("one"),
         assistant_text("two"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
     assert_eq!(run(&mut session, "second").await, AgentEndReason::Completed);
@@ -299,9 +308,12 @@ async fn resume_legacy_v1_session_reassembles_prompt_at_request_time() {
     std::fs::write(sessions_root.join(format!("{legacy_id}.jsonl")), converted).unwrap();
 
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("resumed")]));
-    let mut resumed =
-        CodingSession::resume_with_provider(&workspace, test_config(), legacy_id, provider.clone())
-            .unwrap();
+    let mut resumed = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .resume(legacy_id)
+        .build()
+        .unwrap();
 
     // The v1 System message migrates to a PromptSnapshot and never projects.
     let loaded = resumed.load_session().unwrap();

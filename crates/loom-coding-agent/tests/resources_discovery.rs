@@ -68,7 +68,12 @@ fn test_config(trust_project: bool, filters: Vec<&str>) -> Config {
 fn session_with(workspace: &Path, config: Config, config_dir: &Path) -> CodingSession {
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let options = SessionOptions::new().with_config_dir(config_dir);
-    CodingSession::new_with_options(workspace, config, provider, options).unwrap()
+    CodingSession::builder(workspace)
+        .config(config)
+        .provider(provider)
+        .options(options)
+        .build()
+        .unwrap()
 }
 
 #[tokio::test]

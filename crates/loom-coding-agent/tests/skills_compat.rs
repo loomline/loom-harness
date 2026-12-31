@@ -59,15 +59,16 @@ async fn config_extra_dirs_agents_skills_and_disable_model_invocation_tool_gatin
     untrusted.provider = Some("anthropic".to_string());
     assert!(untrusted.resources.project_extra_skill_dirs.is_empty());
 
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        untrusted,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(untrusted)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     assert!(session.resources().skill("manual").is_some());
     assert!(session.resources().skill("proj-agent").is_none());
     assert!(session.resources().skill("proj-extra").is_none());
@@ -97,15 +98,16 @@ async fn config_extra_dirs_agents_skills_and_disable_model_invocation_tool_gatin
     trusted.provider = Some("anthropic".to_string());
     assert_eq!(trusted.resolved_skills_metadata_max_bytes(), Some(512));
 
-    let session = CodingSession::new_with_options(
-        &workspace,
-        trusted,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(trusted)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     assert!(session.resources().skill("proj-agent").is_some());
     assert!(session.resources().skill("proj-extra").is_some());
     assert!(session.tools().iter().any(|t| t.name() == "skill"));
@@ -132,15 +134,16 @@ async fn config_extra_dirs_agents_skills_and_disable_model_invocation_tool_gatin
         ..Config::default()
     };
     assert_eq!(disabled_agents.resolved_skills_metadata_max_bytes(), None);
-    let session = CodingSession::new_with_options(
-        &workspace,
-        disabled_agents,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(disabled_agents)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     assert!(session.resources().skill("proj-agent").is_none());
 }
 
@@ -162,15 +165,16 @@ async fn skill_prefix_bypasses_shadowing_and_bare_fallback_stays_intact() {
         provider: Some("anthropic".to_string()),
         ..Config::default()
     };
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
 
     // Bare /mode hits builtin; /skill:mode bypasses builtin and returns the skill.
     let mode_output = session.run_command("mode", "").await.unwrap();
@@ -262,15 +266,16 @@ async fn project_extra_skill_dirs_rejects_tilde_absolute_nul_and_escaping_paths(
         .collect();
     assert_eq!(actual_paths, vec![expected_inside, expected_nested]);
 
-    let session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     assert!(session.resources().skill("inside").is_some());
     assert!(session.resources().skill("nested-ok").is_some());
     assert!(session.resources().skill("escaped").is_none());
@@ -330,15 +335,16 @@ async fn project_extra_skill_dirs_confines_to_git_repo_root_boundary() {
         .collect();
     assert_eq!(actual_paths, vec![expected_shared]);
 
-    let session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     assert!(session.resources().skill("repo-shared").is_some());
     assert!(session.resources().skill("outside-repo").is_none());
 }
@@ -367,15 +373,16 @@ async fn include_agents_skills_merge_is_monotonic_false() {
     assert_eq!(merged.resources.include_agents_skills, Some(false));
     assert!(!merged.include_agents_skills());
 
-    let session = CodingSession::new_with_options(
-        &workspace,
-        merged,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(merged)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     assert!(
         session.resources().skill("proj-agent").is_none(),
         "trusted project must not re-enable include_agents_skills after user disabled it"
@@ -484,15 +491,16 @@ async fn skill_load_cache_survives_model_switch_rebuild_in_coding_session() {
         ..Config::default()
     };
 
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
 
     let first_tool = session
         .tools()
@@ -586,15 +594,16 @@ async fn coding_session_omits_s0_skills_when_skill_tool_disabled_by_builtins_or_
     let disabled_provider = Arc::new(ScriptedProvider::new(vec![vec![
         loom_core::ModelEvent::Message(loom_core::Message::assistant_text("ok")),
     ]]));
-    let mut disabled_session = CodingSession::new_with_options(
-        &workspace,
-        disabled_config,
-        disabled_provider.clone(),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut disabled_session = CodingSession::builder(&workspace)
+        .config(disabled_config)
+        .provider(disabled_provider.clone())
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     assert!(disabled_session.toolkit().origin_of("skill").is_none());
     disabled_session
         .run_turn("hello", loom_core::CancellationToken::new(), &mut |_| {})
@@ -626,15 +635,16 @@ async fn coding_session_omits_s0_skills_when_skill_tool_disabled_by_builtins_or_
             loom_core::Message::assistant_text("ok-allowlist"),
         )],
     ]));
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        normal_config,
-        profile_provider.clone(),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(normal_config)
+        .provider(profile_provider.clone())
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     assert!(session.toolkit().origin_of("skill").is_some());
 
     let mut disallow_profile = SubagentDefinition::named("no-skill");
@@ -702,15 +712,16 @@ async fn coding_session_enforces_disable_slash_command_across_command_infos_run_
         ..Config::default()
     };
 
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
 
     // 1. command_infos omits disable-slash-command skills while keeping normal ones.
     let infos = session.command_infos();

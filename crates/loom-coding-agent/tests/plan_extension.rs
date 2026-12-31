@@ -470,10 +470,9 @@ async fn plan_extension_state_survives_session_resume() {
     let resumed = CodingHostSession::resume_with_resolved_and_options(
         &workspace,
         cfg.clone(),
-        &session_id,
+        loom_coding_agent::host::ResumeSpec::explicit_model(&session_id),
         resolved(&cfg),
         Some(provider),
-        false,
         loom_coding_agent::host::CodingHostOptions::default(),
     )
     .unwrap();
@@ -727,13 +726,12 @@ async fn set_plan_mode_survives_resume_without_plan_extension_and_resets_on_new_
     cfg.extensions
         .insert("plan".to_string(), json!({ "enabled": false }));
     let provider: Arc<dyn loom_core::ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::new_with_provider_and_resolved(
-        &workspace,
-        cfg.clone(),
-        resolved(&cfg),
-        provider.clone(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(cfg.clone())
+        .resolved(resolved(&cfg))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
     session.set_plan_mode(true);
     assert!(session.is_plan_mode());
@@ -746,15 +744,13 @@ async fn set_plan_mode_survives_resume_without_plan_extension_and_resets_on_new_
     );
     drop(session);
 
-    let resumed = CodingSession::resume_with_provider_and_resolved(
-        &workspace,
-        cfg.clone(),
-        &session_id,
-        resolved(&cfg),
-        provider,
-        false,
-    )
-    .unwrap();
+    let resumed = CodingSession::builder(&workspace)
+        .config(cfg.clone())
+        .resolved_explicit(resolved(&cfg))
+        .provider(provider)
+        .resume(&session_id)
+        .build()
+        .unwrap();
     assert!(
         resumed.is_plan_mode(),
         "active plan mode must survive resume even when plan extension is disabled"

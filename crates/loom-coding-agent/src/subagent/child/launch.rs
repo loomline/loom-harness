@@ -166,11 +166,13 @@ impl SubagentHost {
             child_session_id,
             definition,
             spec.depth,
-            worktree_path,
-            provenance,
-            &handle_policy,
-            &scoped_blob_store,
-            contributors.tools_config,
+            super::super::derive::ChildDerivationInputs {
+                worktree_path,
+                provenance,
+                handle_policy: &handle_policy,
+                scoped_blob_store: &scoped_blob_store,
+                child_tools_config: contributors.tools_config,
+            },
         )?;
         let parent_budget = self.parent_context_budget_for(&parent_context.session_id);
         let persisted_budget = persisted_manifest.and_then(|manifest| manifest.context_budget);

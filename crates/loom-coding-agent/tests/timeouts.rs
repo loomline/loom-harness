@@ -137,8 +137,11 @@ async fn configured_default_timeout_turns_hung_tool_into_error_result() {
         ]))],
         vec![ModelEvent::Message(Message::assistant_text("done"))],
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let cancel = CancellationToken::new();
     let mut events = Vec::new();
     let reason = session
@@ -186,8 +189,11 @@ async fn per_tool_timeout_overrides_default_for_that_tool_only() {
         ]))],
         vec![ModelEvent::Message(Message::assistant_text("done"))],
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let cancel = CancellationToken::new();
     let reason = session.run_turn("echo", cancel, &mut |_| {}).await.unwrap();
     assert_eq!(reason, AgentEndReason::Completed);

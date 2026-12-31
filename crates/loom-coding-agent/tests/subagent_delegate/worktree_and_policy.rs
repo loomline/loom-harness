@@ -26,8 +26,11 @@ async fn delegate_worktree_isolates_writes_and_reports_diff() {
         assistant_text("wrote"),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate in worktree").await,
@@ -108,8 +111,11 @@ async fn delegate_worktree_handles_relative_workspace_path() {
         assistant_text("wrote"),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&relative, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&relative)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate in worktree").await,
@@ -198,8 +204,11 @@ async fn delegate_worktree_reports_staging_failure_warning() {
         assistant_text("locked"),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate in worktree").await,
@@ -257,12 +266,16 @@ async fn delegate_child_prompt_respects_parent_session_workspace_trust() {
     // Create the untrusted session first, then the trusted one so the
     // process-global trust record is overwritten with `true`; the untrusted
     // session must still produce an untrusted request and child prompt.
-    let mut untrusted =
-        CodingSession::new_with_provider(&workspace, untrusted_config, untrusted_provider.clone())
-            .unwrap();
-    let mut trusted =
-        CodingSession::new_with_provider(&workspace, trusted_config, trusted_provider.clone())
-            .unwrap();
+    let mut untrusted = CodingSession::builder(&workspace)
+        .config(untrusted_config)
+        .provider(untrusted_provider.clone())
+        .build()
+        .unwrap();
+    let mut trusted = CodingSession::builder(&workspace)
+        .config(trusted_config)
+        .provider(trusted_provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut untrusted, "delegate").await,
@@ -350,8 +363,11 @@ async fn delegate_child_keeps_parent_ask_rule_and_fails_closed_without_broker() 
         reason: Some("confirm shell".to_string()),
         ..PermissionRuleConfig::default()
     }];
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate shell").await,
@@ -406,8 +422,11 @@ async fn delegate_child_inherits_parent_plan_mode_restrictions() {
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "enter plan and delegate").await,
@@ -461,8 +480,11 @@ async fn delegate_child_keeps_parent_deny_rule() {
         reason: Some("no touch".to_string()),
         ..PermissionRuleConfig::default()
     }];
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate shell").await,

@@ -527,12 +527,11 @@ fn background_timeout_setup(
             toml::from_str(&format!("[subagent]\nworktree_cleanup = \"{cleanup}\"\n")).unwrap();
         config.subagent.worktree_cleanup = parsed.subagent.worktree_cleanup;
     }
-    let session = CodingSession::new_with_provider(
-        &workspace,
-        config,
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     (dir, workspace, provider, dropped, session)
 }
 
@@ -605,12 +604,11 @@ async fn foreground_timeout_finalizer_deletes_failed_child_session() {
     config.subagent.timeout_ms = Some(250);
     let parsed: Config = toml::from_str("[subagent]\nworktree_cleanup = \"clean\"\n").unwrap();
     config.subagent.worktree_cleanup = parsed.subagent.worktree_cleanup;
-    let mut session = CodingSession::new_with_provider(
-        &workspace,
-        config,
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(
         subagent_support::run(&mut session, "start").await,
         AgentEndReason::Completed
@@ -674,12 +672,11 @@ async fn delete_on_failure_removes_failed_foreground_child_but_keeps_completed()
             provider.push_text("child-model", "child done");
             provider.push_text("test-model", "done");
         }
-        let mut session = CodingSession::new_with_provider(
-            &workspace,
-            worker_config(cleanup),
-            provider.clone() as Arc<dyn ModelProvider>,
-        )
-        .unwrap();
+        let mut session = CodingSession::builder(&workspace)
+            .config(worker_config(cleanup))
+            .provider(provider.clone() as Arc<dyn ModelProvider>)
+            .build()
+            .unwrap();
         assert_eq!(
             subagent_support::run(&mut session, "start").await,
             AgentEndReason::Completed
@@ -716,12 +713,11 @@ async fn delete_on_failure_keeps_stopped_background_child_session() {
     );
     provider.push_text("test-model", "parent done");
     let dropped = provider.pending_forever("child-model");
-    let mut session = CodingSession::new_with_provider(
-        &_workspace,
-        worker_config("delete_on_failure"),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&_workspace)
+        .config(worker_config("delete_on_failure"))
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(
         subagent_support::run(&mut session, "start").await,
         AgentEndReason::Completed

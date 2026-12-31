@@ -31,8 +31,11 @@ async fn named_definition_applies_prompt_tools_and_max_turns() {
         assistant_text("worker done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate worker").await,
@@ -110,8 +113,11 @@ async fn definition_max_turns_error_surfaces_through_delegate() {
         assistant_calls(vec![("call_read", "read", json!({"path": "README.txt"}))]),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate").await,
@@ -144,8 +150,11 @@ async fn unknown_subagent_name_lists_available_definitions() {
         )]),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate").await,
@@ -199,8 +208,11 @@ async fn definition_with_empty_toolset_fails_cleanly() {
         )]),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate").await,
@@ -240,8 +252,11 @@ async fn child_inherits_parent_skill_tool_and_excludes_framework_tools() {
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert!(session.tools().iter().any(|tool| tool.name() == "skill"));
 
     assert_eq!(
@@ -367,13 +382,15 @@ loom.register_middleware{
             )
         })
         .with_source(Arc::new(LuaDirSource));
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        provider.clone(),
-        loom_coding_agent::session::SessionOptions::default().with_extension_host_spec(host_spec),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .options(
+            loom_coding_agent::session::SessionOptions::default()
+                .with_extension_host_spec(host_spec),
+        )
+        .build()
+        .unwrap();
     assert!(
         session
             .tools()
@@ -439,8 +456,11 @@ async fn nested_delegation_respects_max_depth() {
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "nested delegate").await,
@@ -521,8 +541,11 @@ async fn run_model_override(reference: &str, expected_provider: &str, expected_m
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate alt").await,
@@ -584,8 +607,11 @@ async fn run_permission_case(
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(
         run(&mut session, "delegate write").await,
         AgentEndReason::Completed

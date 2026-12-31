@@ -321,8 +321,11 @@ async fn run_timeout_case(global_ms: Option<u64>, definition_ms: Option<u64>) ->
         ]))],
         vec![ModelEvent::Message(Message::assistant_text("parent done"))],
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let reason = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         session.run_turn("delegate slow", CancellationToken::new(), &mut |_| {}),
@@ -423,7 +426,11 @@ async fn switch_model_rejects_definition_invalid_for_new_parent_provider() {
         },
     );
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     // openai parent keeps the bare gpt-4o definition valid; switching to
     // anthropic must fail before mutating session state.
     session

@@ -353,8 +353,11 @@ async fn system_md_and_append_are_reflected_in_prompt_sections_and_snapshot() {
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
     let mut config = test_config();
     config.trust_project = true;
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert!(
         latest_prompt_snapshot(&session.load_session().unwrap())
             .unwrap()
@@ -407,8 +410,11 @@ async fn untrusted_workspace_system_and_append_files_are_ignored_by_prompt_and_s
     assert!(sections[0].body.contains("agents rules"));
 
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert!(
         latest_prompt_snapshot(&session.load_session().unwrap())
             .unwrap()
@@ -439,8 +445,11 @@ async fn agents_md_is_reread_between_turns_within_one_session() {
         assistant_text("one"),
         assistant_text("two"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
     std::fs::write(workspace.join("AGENTS.md"), "beta rules").unwrap();
@@ -474,8 +483,11 @@ async fn prompt_template_slash_command_expands_and_runs_a_turn() {
     let mut config = test_config();
     config.trust_project = true;
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("greeted")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let action = handle_command(&mut session, "/greet world").await.unwrap();
     let CommandAction::Input(text) = action else {
@@ -504,7 +516,11 @@ async fn builtin_commands_take_precedence_over_prompt_templates() {
     let mut config = test_config();
     config.trust_project = true;
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
 
     let action = handle_command(&mut session, "/model").await.unwrap();
     assert!(matches!(action, CommandAction::Output(_)), "{action:?}");
@@ -526,8 +542,11 @@ async fn init_command_returns_instruct_prompt_and_repl_sends_it() {
     std::fs::create_dir_all(&workspace).unwrap();
     let provider = Arc::new(ScriptedProvider::new(vec![text_response("done")]));
 
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let action = handle_command(&mut session, "/init").await.unwrap();
     assert_eq!(action, CommandAction::Input(INIT_PROMPT.to_string()));
     assert!(INIT_PROMPT.contains("AGENTS.md"), "{INIT_PROMPT}");
@@ -563,8 +582,11 @@ async fn deleting_system_md_restores_default_role_and_guidelines_sections() {
     ]));
     let mut config = test_config();
     config.trust_project = true;
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
     std::fs::remove_file(workspace.join("SYSTEM.md")).unwrap();
@@ -604,16 +626,20 @@ async fn sessions_with_opposite_trust_keep_coherent_snapshots_and_requests() {
     let trusted_provider = Arc::new(ScriptedProvider::new(vec![assistant_text("trusted")]));
     let mut trusted_config = test_config();
     trusted_config.trust_project = true;
-    let mut trusted =
-        CodingSession::new_with_provider(&workspace, trusted_config, trusted_provider.clone())
-            .unwrap();
+    let mut trusted = CodingSession::builder(&workspace)
+        .config(trusted_config)
+        .provider(trusted_provider.clone())
+        .build()
+        .unwrap();
 
     let untrusted_provider = Arc::new(ScriptedProvider::new(vec![assistant_text("untrusted")]));
     let mut untrusted_config = test_config();
     untrusted_config.trust_project = false;
-    let mut untrusted =
-        CodingSession::new_with_provider(&workspace, untrusted_config, untrusted_provider.clone())
-            .unwrap();
+    let mut untrusted = CodingSession::builder(&workspace)
+        .config(untrusted_config)
+        .provider(untrusted_provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut trusted, "trusted turn").await,
@@ -680,8 +706,11 @@ async fn max_turns_config_stops_tool_loop_with_max_turns_reason() {
     ]));
     let mut config = test_config();
     config.max_turns = Some(1);
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(run(&mut session, "go").await, AgentEndReason::MaxTurns);
     assert_eq!(provider.requests().len(), 1);
@@ -701,7 +730,11 @@ async fn trusted_session_does_not_leak_trust_to_other_prompt_builds() {
     let provider = Arc::new(ScriptedProvider::new(Vec::<Vec<ModelEvent>>::new()));
     let mut config = test_config();
     config.trust_project = true;
-    let _trusted = CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let _trusted = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     // Public fail-closed builders and untrusted hooks must not inherit project
     // trust from another session in the same process.
@@ -762,12 +795,11 @@ async fn main_session_profile_suppresses_context_files_and_excluded_defaults() {
             loom_core::Message::assistant_text("ok 2"),
         )],
     ]));
-    let mut session = loom_coding_agent::session::CodingSession::new_with_provider(
-        &workspace,
-        config,
-        provider.clone(),
-    )
-    .unwrap();
+    let mut session = loom_coding_agent::session::CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     // Case 1: inject_context_files = Some(false) suppresses AGENTS.md while keeping SYSTEM.md.
     let mut no_ctx_profile = loom_subagent::SubagentDefinition::named("no_ctx");

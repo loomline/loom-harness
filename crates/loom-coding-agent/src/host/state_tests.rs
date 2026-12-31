@@ -1,4 +1,9 @@
+use std::collections::HashSet;
+
+use super::context::weak_middlewares_from;
 use super::*;
+use crate::permission::CodingPermissionSnapshot;
+use crate::subagent::SubagentContext;
 
 struct StateHoldingMiddleware {
     _state: CodingHostState,

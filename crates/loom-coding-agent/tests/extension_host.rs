@@ -365,8 +365,12 @@ async fn custom_factory_exposes_tool_hook_middleware_and_command_in_session() {
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_config_dir(&config_dir)
         .with_extension_host_spec(spec);
-    let mut session =
-        CodingSession::new_with_options(&workspace, config, provider.clone(), options).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .options(options)
+        .build()
+        .unwrap();
 
     assert!(session.services().extension_host_spec().is_some());
     assert!(tool_names(&session).contains(&"injected_tool".to_string()));
@@ -478,8 +482,12 @@ async fn without_extensions_skips_workspace_extensions_bundled_goal_and_complete
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_config_dir(&config_dir)
         .without_extensions();
-    let mut session =
-        CodingSession::new_with_options(&workspace, config, provider.clone(), options).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .options(options)
+        .build()
+        .unwrap();
 
     assert!(session.services().extension_host_spec().is_none());
     assert!(
@@ -541,8 +549,12 @@ async fn default_host_loads_workspace_extensions_and_bundled_goal() {
         .with_session_store(Arc::new(MemorySessionStore::new()))
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_config_dir(&config_dir);
-    let mut session =
-        CodingSession::new_with_options(&workspace, config, provider.clone(), options).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .options(options)
+        .build()
+        .unwrap();
 
     assert!(session.services().extension_host_spec().is_some());
     let names = tool_names(&session);
@@ -597,8 +609,12 @@ async fn host_wide_disabled_config_skips_workspace_user_and_bundled_extensions()
         .with_session_store(Arc::new(MemorySessionStore::new()))
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_config_dir(&config_dir);
-    let mut session =
-        CodingSession::new_with_options(&workspace, config, provider.clone(), options).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .options(options)
+        .build()
+        .unwrap();
 
     assert!(
         session
@@ -663,7 +679,12 @@ async fn host_wide_disabled_config_skips_injected_custom_host() {
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_config_dir(&config_dir)
         .with_extension_host_spec(spec);
-    let session = CodingSession::new_with_options(&workspace, config, provider, options).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .options(options)
+        .build()
+        .unwrap();
 
     assert!(source.captured().is_empty());
     assert!(
@@ -702,8 +723,12 @@ async fn default_session_has_no_extension_host_without_scripting_feature() {
         .with_session_store(Arc::new(MemorySessionStore::new()))
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_config_dir(&config_dir);
-    let mut session =
-        CodingSession::new_with_options(&workspace, config, provider.clone(), options).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .options(options)
+        .build()
+        .unwrap();
 
     assert!(session.services().extension_host_spec().is_none());
     let names = tool_names(&session);
@@ -737,8 +762,12 @@ async fn committed_reload_updates_delegate_tool_description_for_added_and_remove
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_config_dir(&config_dir)
         .with_extension_host_spec(spec);
-    let mut session =
-        CodingSession::new_with_options(&workspace, test_config(), provider, options).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .options(options)
+        .build()
+        .unwrap();
 
     let delegate_desc = |session: &CodingSession| -> String {
         session

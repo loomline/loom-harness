@@ -127,8 +127,11 @@ async fn lua_tool_is_registered_and_callable_by_model() {
         assistant_tool_call("call_1", "ext_echo", json!({"text": "hi"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert!(
         session.tools().iter().any(|tool| tool.name() == "ext_echo"),
@@ -193,8 +196,11 @@ end)
         assistant_tool_call("call_1", "ext_echo", json!({"text": "hi"})),
         assistant_text("recovered"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, _events) = run(&mut session, "call echo").await;
     assert_eq!(reason, AgentEndReason::Completed);
@@ -237,8 +243,11 @@ end)
         assistant_tool_call("call_1", "ext_echo", json!({"text": "original"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, _events) = run(&mut session, "call echo").await;
     assert_eq!(reason, AgentEndReason::Completed);
@@ -275,8 +284,11 @@ end)
         assistant_tool_call("call_1", "ext_echo", json!({"text": "hi"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, _events) = run(&mut session, "call echo").await;
     assert_eq!(reason, AgentEndReason::Completed);
@@ -313,8 +325,11 @@ async fn hot_reload_swaps_script_behavior_without_restart() {
         assistant_tool_call("call_2", "ext_version", json!({})),
         assistant_text("done2"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, _events) = run(&mut session, "first").await;
     assert_eq!(reason, AgentEndReason::Completed);
@@ -351,8 +366,11 @@ async fn reload_adding_tool_records_prompt_snapshot_and_updates_request_system()
         assistant_text("one"),
         assistant_text("two"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, _events) = run(&mut session, "first").await;
     assert_eq!(reason, AgentEndReason::Completed);
@@ -449,8 +467,11 @@ loom.register_command{
     );
 
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let action = handle_command(&mut session, "/hello bob").await.unwrap();
     match action {
@@ -497,8 +518,11 @@ loom.register_tool{
         assistant_tool_call("call_1", "ext_ok", json!({})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let errors = session.take_extension_errors();
     assert!(
@@ -546,8 +570,11 @@ end)
         assistant_tool_call("call_1", "ext_ok", json!({})),
         assistant_text("final answer"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, _events) = run(&mut session, "call ok").await;
     assert_eq!(reason, AgentEndReason::Completed);
@@ -615,7 +642,11 @@ loom.register_command{
 
     let provider: Arc<dyn ModelProvider> =
         Arc::new(ScriptedProvider::new(vec![assistant_text("unused")]));
-    let session = CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     let out = SharedBuf::new();
     let lines = stream::iter(vec!["/hello bob".to_string(), "/quit".to_string()]);
     run_repl_with_lines(session, lines, out.clone())
@@ -691,8 +722,11 @@ async fn extension_resources_commands_and_metadata_flow_to_protocol() {
     write_script(&workspace, "resources.lua", RESOURCE_SCRIPT);
 
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(
         session
             .resources()
@@ -831,8 +865,11 @@ async fn reload_updates_extension_resources_and_dispatches_lifecycle() {
     );
     write_script(&workspace, "resources.lua", &v1);
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     assert_eq!(
         session
             .resources()
@@ -993,13 +1030,15 @@ loom.register_middleware{
             )
         })
         .with_source(Arc::new(LuaDirSource));
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        provider.clone(),
-        loom_coding_agent::session::SessionOptions::default().with_extension_host_spec(host_spec),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .options(
+            loom_coding_agent::session::SessionOptions::default()
+                .with_extension_host_spec(host_spec),
+        )
+        .build()
+        .unwrap();
 
     let (reason, _events) = run(&mut session, "call echo").await;
     assert_eq!(reason, AgentEndReason::Completed);

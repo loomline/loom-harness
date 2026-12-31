@@ -4,16 +4,22 @@ use super::*;
 async fn resume_restores_persisted_model_change() {
     let (_dir, workspace) = make_workspace();
     let provider1 = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider1).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider1)
+        .build()
+        .unwrap();
     session.switch_model("mock-other").unwrap();
     let id = session.session_id().to_string();
     drop(session);
 
     let provider2 = Arc::new(ScriptedProvider::new(vec![assistant_text("resumed")]));
-    let mut resumed =
-        CodingSession::resume_with_provider(&workspace, test_config(), &id, provider2.clone())
-            .unwrap();
+    let mut resumed = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider2.clone())
+        .resume(&id)
+        .build()
+        .unwrap();
     assert_eq!(resumed.model(), "mock-other");
     assert_eq!(resumed.provider_name(), "openai");
     assert_eq!(resumed.config().model.as_deref(), Some("mock-other"));
@@ -31,7 +37,11 @@ async fn resume_restores_persisted_model_change() {
 async fn resume_invalid_persisted_model_falls_back_to_config() {
     let (_dir, workspace) = make_workspace();
     let provider1 = Arc::new(ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(&workspace, test_config(), provider1).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider1)
+        .build()
+        .unwrap();
     let id = session.session_id().to_string();
     drop(session);
 
@@ -49,8 +59,12 @@ async fn resume_invalid_persisted_model_falls_back_to_config() {
     let mut resume_config = test_config();
     resume_config.provider = None;
     let provider2 = Arc::new(ScriptedProvider::new(vec![]));
-    let resumed =
-        CodingSession::resume_with_provider(&workspace, resume_config, &id, provider2).unwrap();
+    let resumed = CodingSession::builder(&workspace)
+        .config(resume_config)
+        .provider(provider2)
+        .resume(&id)
+        .build()
+        .unwrap();
     assert_eq!(resumed.model(), "test-model");
     assert_eq!(resumed.provider_name(), "openai");
 }
@@ -59,8 +73,11 @@ async fn resume_invalid_persisted_model_falls_back_to_config() {
 async fn resume_explicit_model_overrides_persisted_model_change() {
     let (_dir, workspace) = make_workspace();
     let provider1 = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider1).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider1)
+        .build()
+        .unwrap();
     session.switch_model("mock-other").unwrap();
     let id = session.session_id().to_string();
     drop(session);
@@ -68,13 +85,13 @@ async fn resume_explicit_model_overrides_persisted_model_change() {
     let mut resume_config = test_config();
     resume_config.model = Some("test-model".to_string());
     let provider2 = Arc::new(ScriptedProvider::new(vec![]));
-    let resumed = CodingSession::resume_with_provider_explicit_model(
-        &workspace,
-        resume_config,
-        &id,
-        provider2,
-    )
-    .unwrap();
+    let resumed = CodingSession::builder(&workspace)
+        .config(resume_config)
+        .explicit_model()
+        .provider(provider2)
+        .resume(&id)
+        .build()
+        .unwrap();
     assert_eq!(resumed.model(), "test-model");
     assert_eq!(resumed.config().model.as_deref(), Some("test-model"));
 }
@@ -83,8 +100,11 @@ async fn resume_explicit_model_overrides_persisted_model_change() {
 async fn resume_with_provider_continues_session() {
     let (_dir, workspace) = make_workspace();
     let provider1 = Arc::new(ScriptedProvider::new(vec![assistant_text("first")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider1).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider1)
+        .build()
+        .unwrap();
     assert_eq!(
         run(&mut session, "hello").await.0,
         AgentEndReason::Completed
@@ -94,9 +114,12 @@ async fn resume_with_provider_continues_session() {
     drop(session);
 
     let provider2 = Arc::new(ScriptedProvider::new(vec![assistant_text("second")]));
-    let mut resumed =
-        CodingSession::resume_with_provider(&workspace, test_config(), &id, provider2.clone())
-            .unwrap();
+    let mut resumed = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider2.clone())
+        .resume(&id)
+        .build()
+        .unwrap();
     assert_eq!(resumed.session_id(), id);
     assert_eq!(resumed.project().unwrap(), before);
 
@@ -129,12 +152,12 @@ async fn resume_with_provider_continues_session() {
 async fn resume_missing_session_returns_session_error() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let err = match CodingSession::resume_with_provider(
-        &workspace,
-        test_config(),
-        "does-not-exist",
-        provider,
-    ) {
+    let err = match CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .resume("does-not-exist")
+        .build()
+    {
         Ok(_) => panic!("expected resume to fail"),
         Err(err) => err,
     };

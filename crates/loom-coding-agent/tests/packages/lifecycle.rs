@@ -8,18 +8,20 @@ async fn reload_picks_up_package_install_file_edits_and_remove() {
     let source = dir.path().join("source/reload-pkg");
     write_package_source(
         &source,
-        "reload-pkg",
-        "1.0.0",
-        &["tool:register"],
-        &["skills/reload-skill.md"],
-        &["prompts/reload-prompt.md"],
-        r#"
+        PackageSourceSpec {
+            name: "reload-pkg",
+            version: "1.0.0",
+            requires: &["tool:register"],
+            skills: &["skills/reload-skill.md"],
+            prompts: &["prompts/reload-prompt.md"],
+            main_lua: r#"
 loom.register_tool{
   name = "reload_tool",
   description = "Reload tool",
   execute = function(args, ctx) return "loaded" end,
 }
 "#,
+        },
     );
     write_file(
         &source.join("skills/reload-skill.md"),
@@ -103,12 +105,13 @@ async fn installed_package_discovery_selects_one_active_version() {
     let source = dir.path().join("source/versioned");
     write_package_source(
         &source,
-        "versioned",
-        "0.2.0",
-        &["tool:register"],
-        &["s.md"],
-        &[],
-        r#"
+        PackageSourceSpec {
+            name: "versioned",
+            version: "0.2.0",
+            requires: &["tool:register"],
+            skills: &["s.md"],
+            prompts: &[],
+            main_lua: r#"
 loom.register_tool{
   name = "versioned_tool",
   execute = function(args, ctx) return "old" end,
@@ -118,6 +121,7 @@ loom.register_tool{
   execute = function(args, ctx) return "stale" end,
 }
 "#,
+        },
     );
     write_file(
         &source.join("s.md"),
@@ -127,17 +131,19 @@ loom.register_tool{
 
     write_package_source(
         &source,
-        "versioned",
-        "0.10.0",
-        &["tool:register"],
-        &["s.md"],
-        &[],
-        r#"
+        PackageSourceSpec {
+            name: "versioned",
+            version: "0.10.0",
+            requires: &["tool:register"],
+            skills: &["s.md"],
+            prompts: &[],
+            main_lua: r#"
 loom.register_tool{
   name = "versioned_tool",
   execute = function(args, ctx) return "new" end,
 }
 "#,
+        },
     );
     write_file(
         &source.join("s.md"),
@@ -181,12 +187,14 @@ async fn lockfile_pins_active_installed_package_version() {
     let source = dir.path().join("source/locked");
     write_package_source(
         &source,
-        "locked",
-        "1.0.0",
-        &["tool:register"],
-        &["s.md"],
-        &[],
-        "loom.register_tool{ name = \"locked_tool\", execute = function(args, ctx) return \"1.0.0\" end }\n",
+        PackageSourceSpec {
+            name: "locked",
+            version: "1.0.0",
+            requires: &["tool:register"],
+            skills: &["s.md"],
+            prompts: &[],
+            main_lua: "loom.register_tool{ name = \"locked_tool\", execute = function(args, ctx) return \"1.0.0\" end }\n",
+        },
     );
     write_file(
         &source.join("s.md"),
@@ -199,12 +207,14 @@ async fn lockfile_pins_active_installed_package_version() {
     let newer = workspace.join(".loom/packages/locked/2.0.0");
     write_package_source(
         &newer,
-        "locked",
-        "2.0.0",
-        &["tool:register"],
-        &["s.md"],
-        &[],
-        "loom.register_tool{ name = \"latest_only_tool\", execute = function(args, ctx) return \"2.0.0\" end }\n",
+        PackageSourceSpec {
+            name: "locked",
+            version: "2.0.0",
+            requires: &["tool:register"],
+            skills: &["s.md"],
+            prompts: &[],
+            main_lua: "loom.register_tool{ name = \"latest_only_tool\", execute = function(args, ctx) return \"2.0.0\" end }\n",
+        },
     );
     write_file(
         &newer.join("s.md"),
@@ -240,12 +250,14 @@ async fn tampered_installed_package_is_skipped_with_visible_diagnostic() {
     let source = dir.path().join("source/tamper-pkg");
     write_package_source(
         &source,
-        "tamper-pkg",
-        "1.0.0",
-        &["tool:register"],
-        &["s.md"],
-        &[],
-        "-- tamper package\n",
+        PackageSourceSpec {
+            name: "tamper-pkg",
+            version: "1.0.0",
+            requires: &["tool:register"],
+            skills: &["s.md"],
+            prompts: &[],
+            main_lua: "-- tamper package\n",
+        },
     );
     write_file(
         &source.join("s.md"),

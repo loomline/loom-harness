@@ -180,9 +180,11 @@ async fn child_threshold_compaction_touches_only_child_session() {
     provider.push_text("child-model", "CHILD COMPACTION SUMMARY");
     provider.push_text("child-model", "child done");
 
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let parent_id = session.session_id().to_string();
     assert_eq!(
         run(&mut session, "please delegate").await,
@@ -269,7 +271,11 @@ async fn child_context_hook_rebinds_to_child_workspace() {
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(
         run(&mut session, "delegate write").await,
         AgentEndReason::Completed
@@ -326,7 +332,11 @@ async fn child_output_budget_stores_artifacts_in_child_workspace() {
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(
         run(&mut session, "delegate print").await,
         AgentEndReason::Completed
@@ -414,9 +424,11 @@ async fn child_media_capabilities_come_from_child_model() {
         "child-text",
         vec![("call_read", "read", json!({"path": "pixel.png"}))],
     );
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(
         run(&mut session, "delegate look").await,
         AgentEndReason::Completed

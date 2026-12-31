@@ -1,4 +1,5 @@
 use super::*;
+use loom_app_server::BackendRequest;
 use std::sync::{Arc, Mutex};
 
 use loom_core::{
@@ -39,9 +40,12 @@ fn host_ui_descriptors_show_unconfigured_and_session_info_metadata() {
         .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
         .with_allow_unconfigured_provider(true)
         .without_extensions();
-    let session =
-        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
-            .unwrap();
+    let session = CodingSession::builder(ws)
+        .config(cfg)
+        .resolved(resolved)
+        .options(options)
+        .build()
+        .unwrap();
     let backend = CodingSessionBackend::new(session);
 
     let descriptors = host_ui_descriptors(backend.session());
@@ -87,13 +91,12 @@ fn host_ui_descriptors_show_unconfigured_and_session_info_metadata() {
         .with_api_key_store(keys)
         .with_allow_unconfigured_provider(true)
         .without_extensions();
-    let session2 = CodingSession::new_with_config_and_resolved_and_options(
-        dir.path().join("ws2"),
-        cfg2,
-        resolved2,
-        options2,
-    )
-    .unwrap();
+    let session2 = CodingSession::builder(dir.path().join("ws2"))
+        .config(cfg2)
+        .resolved(resolved2)
+        .options(options2)
+        .build()
+        .unwrap();
     let backend2 = CodingSessionBackend::new(session2);
     let descriptors2 = host_ui_descriptors(backend2.session());
     let model_desc2 = descriptors2
@@ -209,7 +212,11 @@ fn session_applies_pending_approval_rules_once() {
         },
     );
     let provider = Arc::new(loom_testing::ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     let rule = PermissionRule::new("write", PermissionDecision::allow())
         .with_path("src/a.rs")
         .with_source(loom_policy::RuleSource::Grant);
@@ -268,8 +275,12 @@ async fn backend_approval_recorder_drains_before_turns_and_wake_turns() {
         )],
     ]));
     let options = SessionOptions::new().with_config_dir(dir.path().join("config"));
-    let mut session =
-        CodingSession::new_with_options(&workspace, config, provider, options).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .options(options)
+        .build()
+        .unwrap();
     session.set_user_config_path(config_path.clone());
     let mut backend = CodingSessionBackend::new(session);
     let recorder = backend.approval_recorder().expect("recorder");
@@ -364,7 +375,12 @@ async fn backend_propagates_wake_notifier_and_child_event_sinks_to_notifications
     );
     let provider = Arc::new(loom_testing::ScriptedProvider::new(vec![]));
     let options = SessionOptions::new().with_config_dir(dir.path().join("config"));
-    let session = CodingSession::new_with_options(&workspace, config, provider, options).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .options(options)
+        .build()
+        .unwrap();
     let mut backend = CodingSessionBackend::new(session);
 
     let wake_hits = Arc::new(AtomicUsize::new(0));

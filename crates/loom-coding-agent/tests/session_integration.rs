@@ -165,8 +165,11 @@ async fn turn_records_usage_entry_after_assistant_message() {
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_with_usage(
         "hello", usage,
     )]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(run(&mut session, "hi").await, AgentEndReason::Completed);
 
@@ -215,8 +218,11 @@ async fn project_skill_requires_trust_and_loads_when_trusted() {
     ]));
     let mut trusted_config = test_config();
     trusted_config.trust_project = true;
-    let mut session =
-        CodingSession::new_with_provider(&workspace, trusted_config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(trusted_config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert!(session.resources().skill("m1-demo-trust-gate").is_some());
     assert!(session.resource_errors().is_empty());
@@ -267,12 +273,11 @@ async fn project_skill_requires_trust_and_loads_when_trusted() {
         .expect("tool result message");
     assert!(text_of(tool_message).contains("Follow the demo skill body."));
 
-    let mut untrusted = CodingSession::new_with_provider(
-        &workspace,
-        test_config(),
-        Arc::new(ScriptedProvider::new(vec![assistant_text("ok")])),
-    )
-    .unwrap();
+    let mut untrusted = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(Arc::new(ScriptedProvider::new(vec![assistant_text("ok")])))
+        .build()
+        .unwrap();
     assert!(untrusted.resources().skill("m1-demo-trust-gate").is_none());
     assert!(untrusted.resource_errors().is_empty());
     let untrusted_tools: Vec<String> = untrusted
@@ -302,8 +307,11 @@ async fn project_skill_requires_trust_and_loads_when_trusted() {
 async fn toolkit_exposes_builtin_groups_and_tool_search() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let groups = session.toolkit().groups();
     let described: Vec<(String, bool, Vec<String>)> = groups
@@ -443,7 +451,11 @@ async fn output_budget_truncates_tool_output_and_stores_artifact() {
         ),
         assistant_text("done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "print zeros").await,
@@ -608,8 +620,11 @@ async fn usage_above_threshold_triggers_pre_turn_compaction() {
         assistant_text("summary text"),
         assistant_text("final answer"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let store = session.store();
     let id = session.session_id().to_string();
     seed(
@@ -669,8 +684,11 @@ async fn stale_usage_before_last_compaction_is_ignored() {
         assistant_text("summary text"),
         assistant_text("final answer"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let store = session.store();
     let id = session.session_id().to_string();
     seed(
@@ -753,8 +771,11 @@ async fn overflow_error_recovers_by_compacting_and_retrying() {
         assistant_text("overflow summary"),
         assistant_text("recovered answer"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let store = session.store();
     let id = session.session_id().to_string();
     seed(

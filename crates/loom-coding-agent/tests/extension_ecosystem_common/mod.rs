@@ -108,7 +108,11 @@ pub fn session_with_provider(
     config: Config,
     provider: Arc<dyn ModelProvider>,
 ) -> CodingSession {
-    CodingSession::new_with_provider(workspace, config, provider).unwrap()
+    CodingSession::builder(workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap()
 }
 
 pub fn session(workspace: &Path, config: Config, responses: Vec<Vec<ModelEvent>>) -> CodingSession {

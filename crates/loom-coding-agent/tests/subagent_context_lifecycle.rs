@@ -25,7 +25,11 @@ async fn resumed_child_preserves_canonical_transcript_and_duplicate_tool_call_id
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text(
         "resumed child done",
     )]));
-    let session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let host = session.subagent_host();
     let definition = host.resolve_definition("general-purpose").unwrap();
     let spec = ChildSessionSpec::new(session.session_id().to_string(), ChildSessionMode::Fresh)
@@ -264,7 +268,11 @@ async fn subagent_durable_compaction_clears_skill_load_cache() {
         assistant_text("child done"),
     ]));
 
-    let session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let host = session.subagent_host();
     let definition = host.resolve_definition("general-purpose").unwrap();
     let spec = ChildSessionSpec::new(session.session_id().to_string(), ChildSessionMode::Fresh)
@@ -378,7 +386,11 @@ async fn narrowed_return_budget_enforced_across_all_four_return_paths() {
     provider.push_text("worker-model", &huge_output);
     provider.push_text("test-model", "fg handled");
 
-    let mut session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "run fg").await, AgentEndReason::Completed);
     let fg_text = tool_result_text(&session, "delegate");
     assert!(
@@ -542,7 +554,11 @@ async fn child_run_enforces_s3_budget_and_provenance_formatting() {
     let (_dir, ws) = workspace();
     let config = test_config();
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("child ok")]));
-    let session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let host = session.subagent_host();
     let mut ctx = host.snapshot().expect("root subagent context");
     ctx.hooks.add(Arc::new(UntrustedS3ChildHook));
@@ -617,7 +633,11 @@ async fn child_model_switch_clears_epoch_anchor_updates_limits_and_preserves_cac
     big_cfg.max_output_tokens = Some(10_000);
 
     let provider = Arc::new(RoutingProvider::new());
-    let session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let host = session.subagent_host();
     let definition = host.resolve_definition("switchable-worker").unwrap();
     let spec = ChildSessionSpec::new(session.session_id().to_string(), ChildSessionMode::Fresh)

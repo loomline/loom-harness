@@ -737,7 +737,11 @@ mod tests {
         let mut config = test_config();
         config.builtins.disabled = vec!["command:cost".to_string()];
         let provider = Arc::new(ScriptedProvider::new(vec![]));
-        let mut session = CodingSession::new_with_provider(dir.path(), config, provider).unwrap();
+        let mut session = CodingSession::builder(dir.path())
+            .config(config)
+            .provider(provider)
+            .build()
+            .unwrap();
 
         assert!(session.resolve_command_info("cost").is_none());
         let action = handle_command(&mut session, "/cost").await.unwrap();
@@ -772,7 +776,11 @@ loom.register_command{
         let mut config = test_config();
         config.trust_project = true;
         let provider = Arc::new(ScriptedProvider::new(vec![]));
-        let mut session = CodingSession::new_with_provider(dir.path(), config, provider).unwrap();
+        let mut session = CodingSession::builder(dir.path())
+            .config(config)
+            .provider(provider)
+            .build()
+            .unwrap();
 
         let action = handle_command(&mut session, "/cost summary").await.unwrap();
         assert_eq!(
@@ -785,8 +793,11 @@ loom.register_command{
     async fn descriptor_action_commands_and_quit_still_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![]));
-        let mut session =
-            CodingSession::new_with_provider(dir.path(), test_config(), provider).unwrap();
+        let mut session = CodingSession::builder(dir.path())
+            .config(test_config())
+            .provider(provider)
+            .build()
+            .unwrap();
 
         assert_eq!(
             handle_command(&mut session, "/quit").await.unwrap(),

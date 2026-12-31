@@ -68,7 +68,11 @@ fn session_with(
     responses: Vec<Vec<ModelEvent>>,
 ) -> (CodingSession, Arc<ScriptedProvider>) {
     let provider = Arc::new(ScriptedProvider::new(responses));
-    let session = CodingSession::new_with_provider(ws, config, provider.clone()).unwrap();
+    let session = CodingSession::builder(ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     (session, provider)
 }
 
@@ -375,9 +379,12 @@ async fn headless_resumes_existing_session() {
     drop(first_session);
 
     let provider2 = Arc::new(ScriptedProvider::new(vec![assistant_text("two")]));
-    let mut resumed =
-        CodingSession::resume_with_provider(&ws, test_config(None), &session_id, provider2.clone())
-            .unwrap();
+    let mut resumed = CodingSession::builder(&ws)
+        .config(test_config(None))
+        .provider(provider2.clone())
+        .resume(&session_id)
+        .build()
+        .unwrap();
     let mut out = Vec::new();
     let second = run_headless(&mut resumed, "second", OutputFormat::Text, &mut out)
         .await
@@ -399,11 +406,15 @@ async fn headless_resumes_existing_session() {
 async fn resume_unknown_session_returns_session_error() {
     let (_dir, ws) = workspace();
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
-    let error =
-        match CodingSession::resume_with_provider(&ws, test_config(None), "missing", provider) {
-            Ok(_) => panic!("resuming a missing session must fail"),
-            Err(error) => error,
-        };
+    let error = match CodingSession::builder(&ws)
+        .config(test_config(None))
+        .provider(provider)
+        .resume("missing")
+        .build()
+    {
+        Ok(_) => panic!("resuming a missing session must fail"),
+        Err(error) => error,
+    };
     assert!(error.message.contains("session not found"), "{error}");
 }
 

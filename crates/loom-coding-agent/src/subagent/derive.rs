@@ -149,6 +149,14 @@ pub(crate) struct DerivedChildRun {
     pub(crate) skill_load_cache: Arc<dyn SkillLoadCache>,
 }
 
+pub(crate) struct ChildDerivationInputs<'a> {
+    pub(crate) worktree_path: Option<&'a Path>,
+    pub(crate) provenance: &'a DefinitionProvenance,
+    pub(crate) handle_policy: &'a ScopedHandlePolicy,
+    pub(crate) scoped_blob_store: &'a Arc<dyn BlobStore>,
+    pub(crate) child_tools_config: Option<&'a loom_tools::BaseToolsConfig>,
+}
+
 pub(crate) fn derive_child_context_with_provenance(
     host: &SubagentHost,
     parent: &SubagentContext,
@@ -169,28 +177,32 @@ pub(crate) fn derive_child_context_with_provenance(
         child_session_id,
         definition,
         depth,
-        worktree_path,
-        provenance,
-        &handle_policy,
-        &scoped_blob_store,
-        None,
+        ChildDerivationInputs {
+            worktree_path,
+            provenance,
+            handle_policy: &handle_policy,
+            scoped_blob_store: &scoped_blob_store,
+            child_tools_config: None,
+        },
     )?;
     Ok(derived.context)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn derive_child_context_for_run(
     host: &SubagentHost,
     parent: &SubagentContext,
     child_session_id: &str,
     definition: &SubagentDefinition,
     depth: usize,
-    worktree_path: Option<&Path>,
-    provenance: &DefinitionProvenance,
-    handle_policy: &ScopedHandlePolicy,
-    scoped_blob_store: &Arc<dyn BlobStore>,
-    child_tools_config: Option<&loom_tools::BaseToolsConfig>,
+    inputs: ChildDerivationInputs<'_>,
 ) -> Result<DerivedChildRun, LoomError> {
+    let ChildDerivationInputs {
+        worktree_path,
+        provenance,
+        handle_policy,
+        scoped_blob_store,
+        child_tools_config,
+    } = inputs;
     let loaded = host.resolve_loaded_definition(&definition.name);
     validate_child_mcp_servers(loaded.as_ref(), definition, parent)?;
     // Treat `(origin_path, source)` as an atomic pair: only fall back to the

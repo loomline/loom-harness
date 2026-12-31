@@ -19,9 +19,11 @@ async fn send_message_reports_to_parent_and_cannot_be_removed() {
         },
     );
     let provider = Arc::new(RoutingProvider::new());
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let parent_id = session.session_id().to_string();
     provider.push_calls(
         "test-model",
@@ -105,12 +107,11 @@ async fn send_message_steers_running_child() {
     provider.push_text("child-model", "first answer");
     provider.push_text("child-model", "second answer");
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        background_config(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(background_config())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     run(&mut session, "start").await;
     let child_id = child_session_id(&tool_result_text(&session, "delegate"));
     assert!(wait_until(TIMEOUT, || provider.request_count("child-model") == 1).await);
@@ -185,12 +186,11 @@ async fn send_message_resumes_finished_child_without_new_link() {
     provider.push_text("child-model", "first answer");
     provider.push_text("child-model", "resumed answer");
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        background_config(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(background_config())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     run(&mut session, "start").await;
     let child_id = child_session_id(&tool_result_text(&session, "delegate"));
     wait_for_notification(
@@ -279,12 +279,11 @@ async fn send_message_cold_resumes_persisted_child_and_rejects_unowned() {
     provider.push_text("test-model", "parent done");
     provider.push_text("child-model", "first answer");
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        config.clone(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config.clone())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let parent_id = session.session_id().to_string();
     run(&mut session, "start").await;
     let child_id = child_session_id(&tool_result_text(&session, "delegate"));
@@ -316,13 +315,12 @@ async fn send_message_cold_resumes_persisted_child_and_rejects_unowned() {
     );
     provider2.push_text("test-model", "cold done");
     provider2.push_text("child-model", "cold resumed answer");
-    let mut resumed = CodingSession::resume_with_provider(
-        &ws,
-        config.clone(),
-        &parent_id,
-        provider2.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut resumed = CodingSession::builder(&ws)
+        .config(config.clone())
+        .provider(provider2.clone() as Arc<dyn ModelProvider>)
+        .resume(&parent_id)
+        .build()
+        .unwrap();
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let records = recorded.clone();
     resumed.set_child_event_sink(Arc::new(move |id, event| {
@@ -386,9 +384,11 @@ async fn send_message_cold_resumes_persisted_child_and_rejects_unowned() {
         ),
     );
     provider3.push_text("test-model", "done");
-    let mut other =
-        CodingSession::new_with_provider(&ws, config, provider3.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut other = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider3.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     run(&mut other, "try hijack").await;
     let err = tool_result_text(&other, "send_message");
     assert!(err.contains("unknown child session"), "{err}");
@@ -408,12 +408,11 @@ async fn send_message_rejects_empty_text() {
         ),
     );
     provider.push_text("test-model", "done");
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        test_config(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(test_config())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     run(&mut session, "send empty").await;
     let err = tool_result_text(&session, "send_message");
     assert!(err.contains("child input must not be empty"), "{err}");

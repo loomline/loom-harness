@@ -8,12 +8,14 @@ async fn installed_package_loads_extension_and_bundled_resources() {
     let source = dir.path().join("source/demo-pkg");
     write_package_source(
         &source,
-        "demo-pkg",
-        "1.0.0",
-        &["tool:register"],
-        &["skills/pkg-guide", "skills/inline.md"],
-        &["prompts/review.md"],
-        PACKAGE_TOOL,
+        PackageSourceSpec {
+            name: "demo-pkg",
+            version: "1.0.0",
+            requires: &["tool:register"],
+            skills: &["skills/pkg-guide", "skills/inline.md"],
+            prompts: &["prompts/review.md"],
+            main_lua: PACKAGE_TOOL,
+        },
     );
     write_file(
         &source.join("skills/pkg-guide/SKILL.md"),

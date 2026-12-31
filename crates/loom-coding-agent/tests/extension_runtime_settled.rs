@@ -58,7 +58,11 @@ fn write_package(workspace: &Path, name: &str, manifest: &str, source: &str) {
 }
 
 fn session_with_provider(workspace: &Path, provider: Arc<dyn ModelProvider>) -> CodingSession {
-    CodingSession::new_with_provider(workspace, test_config(), provider).unwrap()
+    CodingSession::builder(workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap()
 }
 
 fn empty_provider() -> Arc<dyn ModelProvider> {
@@ -399,7 +403,11 @@ loom.register_tool{
         assistant_tool_call("call-cfg", "get_config", json!({})),
         assistant_text("done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     assert!(session.take_extension_errors().is_empty());
 
     let cancel = CancellationToken::new();

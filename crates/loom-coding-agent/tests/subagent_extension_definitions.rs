@@ -204,8 +204,11 @@ loom.register_subagent{
         assistant_text("worker child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let delegate = session
         .toolkit()
         .all_tools()
@@ -290,8 +293,11 @@ loom.register_subagent{ name = "lint", description = "lint v1" }
     let mut config = test_config();
     config.trust_project = true;
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert!(
         delegate_description(&session)
             .lines()
@@ -336,8 +342,11 @@ loom.register_subagent{ name = "lint", description = "lint v1" }
     let mut config = test_config();
     config.trust_project = true;
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let version = session.run_command("version", "").await.unwrap();
     assert_eq!(version, "v1");
     let description = delegate_description(&session);

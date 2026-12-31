@@ -657,14 +657,13 @@ fn coding_session_builder_and_host_assembly_share_resolved_inputs() {
     let fixture = Fixture::new();
     let config = test_config();
     let resolved = fixture.resolved(&config);
-    let coding = CodingSession::new_with_provider_and_resolved_and_options(
-        &fixture.workspace,
-        config.clone(),
-        fixture.resolved(&config),
-        Arc::new(ScriptedProvider::new(Vec::new())),
-        fixture.options(),
-    )
-    .unwrap();
+    let coding = CodingSession::builder(&fixture.workspace)
+        .config(config.clone())
+        .resolved(fixture.resolved(&config))
+        .provider(Arc::new(ScriptedProvider::new(Vec::new())))
+        .options(fixture.options())
+        .build()
+        .unwrap();
     let host = CodingHostSession::new_with_provider_and_resolved_and_options(
         &fixture.workspace,
         config,

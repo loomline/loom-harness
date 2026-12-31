@@ -145,8 +145,11 @@ async fn session_connects_mcp_before_turn_and_tool_search_exposes_it() {
         assistant_tool_call("call_echo", "mcp__fake__echo", json!({"text": "hi"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&f.workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&f.workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
 
     assert_eq!(
@@ -257,8 +260,11 @@ async fn first_turn_request_includes_activated_mcp_tool_and_call_returns_server_
         assistant_tool_call("call_echo", "mcp__fake__echo", json!({"text": "first"})),
         assistant_text("ok"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&f.workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&f.workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
     let idle = session.mcp_command("list").await.unwrap();
     assert!(idle.contains("fake: idle (on-demand)"), "{idle}");
@@ -303,8 +309,11 @@ async fn first_turn_request_includes_activated_mcp_tool_and_call_returns_server_
 async fn mcp_command_reports_no_servers_hint_and_is_listed_in_usage() {
     let f = fixture();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&f.workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&f.workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
 
     let text = output_of(handle_command(&mut session, "/mcp").await.unwrap());
@@ -325,8 +334,11 @@ async fn mcp_command_reports_status_and_edits_user_config() {
     let f = fixture();
     f.write_fake_config();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&f.workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&f.workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
     let config_path = user_mcp_config_path(&f.user_dir);
 
@@ -489,8 +501,11 @@ async fn session_picks_up_notification_driven_tool_refresh_on_next_turn() {
         assistant_tool_call("call_search2", "tool_search", json!({"query": "dynamic"})),
         assistant_text("second turn done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&f.workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&f.workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
 
     assert_eq!(
@@ -558,7 +573,11 @@ async fn mcp_command_remove_project_only_server_reports_nothing_removed() {
         &json!({"mcpServers": {"proj": {"command": "python3", "args": [f.script]}}}),
     );
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::new_with_provider(&f.workspace, trusted, provider).unwrap();
+    let mut session = CodingSession::builder(&f.workspace)
+        .config(trusted)
+        .provider(provider)
+        .build()
+        .unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
     let status = output_of(handle_command(&mut session, "/mcp").await.unwrap());
     assert!(status.contains("proj: idle (on-demand)"), "{status}");
@@ -590,7 +609,11 @@ async fn mcp_disable_updates_trusted_project_config_entry() {
     let mut config = test_config();
     config.trust_project = true;
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::new_with_provider(&f.workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&f.workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
 
     let disabled = output_of(
@@ -638,7 +661,11 @@ async fn mcp_add_validates_namespace_across_user_and_project_configs() {
     let mut config = test_config();
     config.trust_project = true;
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::new_with_provider(&f.workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&f.workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
     let user_path = user_mcp_config_path(&f.user_dir);
 
@@ -705,7 +732,11 @@ async fn mcp_remove_restores_user_config_when_reload_fails() {
         &json!({"mcpServers": {"proj": {"command": "python3", "args": [f.script]}}}),
     );
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::new_with_provider(&f.workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&f.workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
     let config_path = user_mcp_config_path(&f.user_dir);
     let before = std::fs::read(&config_path).unwrap();
@@ -782,7 +813,11 @@ for raw in sys.stdin:
         ]))],
         vec![ModelEvent::Message(Message::assistant_text("done"))],
     ]));
-    let mut session = CodingSession::new_with_provider(&f.workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&f.workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
     session.set_plan_mode(true);
 
@@ -841,8 +876,11 @@ async fn slow_mcp_server_does_not_block_plain_qa_turn() {
     );
 
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("4")]));
-    let mut session =
-        CodingSession::new_with_provider(&f.workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&f.workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     session.set_user_config_dir(f.user_dir.clone()).unwrap();
 
     let started = std::time::Instant::now();

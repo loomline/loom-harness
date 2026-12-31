@@ -63,8 +63,11 @@ async fn prompt_snapshot_records_effective_request_prompt_after_mid_run_context_
         assistant_tool_call("call_ctx", "bash", json!({ "command": command })),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let cancel = CancellationToken::new();
     let reason = session
@@ -118,8 +121,11 @@ async fn mid_run_plan_file_creation_keeps_s0_unchanged_and_delivers_plan_in_requ
         ),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     session.set_plan_mode(true);
 
     let cancel = CancellationToken::new();

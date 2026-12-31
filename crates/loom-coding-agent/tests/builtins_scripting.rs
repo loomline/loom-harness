@@ -136,8 +136,11 @@ loom.register_tool{
         assistant_tool_call("c3", "tool_search", json!({"query": "shell"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     for name in ["enter_plan_mode", "delegate", "tool_search"] {
         let count = session
@@ -206,8 +209,11 @@ loom.register_command{
 "#,
     );
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let commands: Vec<_> = session
         .command_infos()
@@ -282,8 +288,11 @@ end)
 "#,
     );
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     // Files appear after session construction so static prompt assembly lacks
     // them; ContextPromptHook runs in on_system_prompt before Lua hooks while
@@ -402,13 +411,15 @@ loom.register_middleware{
             )
         })
         .with_source(Arc::new(LuaDirSource));
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        provider.clone(),
-        loom_coding_agent::session::SessionOptions::default().with_extension_host_spec(host_spec),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .options(
+            loom_coding_agent::session::SessionOptions::default()
+                .with_extension_host_spec(host_spec),
+        )
+        .build()
+        .unwrap();
     let store = session.store();
     let id = session.session_id().to_string();
     seed(

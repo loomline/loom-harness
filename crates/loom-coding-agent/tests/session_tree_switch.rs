@@ -87,8 +87,11 @@ async fn runtime_tree_and_switch_leaf_without_summary_projects_target_branch() {
         assistant_text("one"),
         assistant_text("two"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
     assert_eq!(run(&mut session, "second").await, AgentEndReason::Completed);
 
@@ -208,8 +211,11 @@ async fn runtime_switch_leaf_with_summary_rebuilds_projection_and_preserves_fork
         assistant_text("after switch"),
         assistant_text("fork summary"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
     assert_eq!(run(&mut session, "second").await, AgentEndReason::Completed);
     let loaded = session.load_session().unwrap();

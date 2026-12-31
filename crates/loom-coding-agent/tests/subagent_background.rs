@@ -99,12 +99,11 @@ async fn delegate_background_returns_running_and_notifies_next_turn_once() {
     provider.gate_next("child-model");
     provider.push_text("child-model", "child done");
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        background_config(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(background_config())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(
         run(&mut session, "start").await,
         loom_core::AgentEndReason::Completed
@@ -230,12 +229,11 @@ async fn background_failure_emits_failed_notification() {
     provider.push_text("test-model", "parent done");
     provider.push("child-model", provider_error("kid exploded"));
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        background_config(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(background_config())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     run(&mut session, "start").await;
     let notification = wait_for_notification(
         &session.store(),
@@ -283,9 +281,11 @@ async fn background_timeout_emits_failed_notification() {
     provider.push_text("test-model", "parent done");
     let dropped = provider.pending_forever("child-model");
 
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     run(&mut session, "start").await;
     let notification = wait_for_notification(
         &session.store(),
@@ -499,12 +499,11 @@ async fn stop_subagent_cancels_without_notification_and_rejects_errors() {
     provider.push_text("test-model", "parent done");
     let dropped = provider.pending_forever("child-model");
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        background_config(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(background_config())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     run(&mut session, "start").await;
     let child_id = child_session_id(&tool_result_text(&session, "delegate"));
     let started = wait_until(TIMEOUT, || provider.request_count("child-model") == 1).await;
@@ -574,12 +573,11 @@ async fn dropping_session_cancels_running_background_child() {
     provider.push_text("test-model", "parent done");
     let dropped = provider.pending_forever("child-model");
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        background_config(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(background_config())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     run(&mut session, "start").await;
     let started = wait_until(TIMEOUT, || provider.request_count("child-model") == 1).await;
     assert!(started, "child did not start");
@@ -614,12 +612,11 @@ async fn default_background_setting_controls_delegate_mode() {
     provider.gate_next("child-model");
     provider.push_text("child-model", "child done");
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        config.clone(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config.clone())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     run(&mut session, "start").await;
     let text = tool_result_text(&session, "delegate");
     assert!(text.contains("status: running (background)"), "{text}");
@@ -647,9 +644,11 @@ async fn default_background_setting_controls_delegate_mode() {
     );
     provider2.push_text("test-model", "parent done");
     provider2.push_text("child-model", "foreground done");
-    let mut session2 =
-        CodingSession::new_with_provider(&ws, config, provider2.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session2 = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider2.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     run(&mut session2, "start").await;
     let text = tool_result_text(&session2, "delegate");
     assert!(text.contains("foreground done"), "{text}");

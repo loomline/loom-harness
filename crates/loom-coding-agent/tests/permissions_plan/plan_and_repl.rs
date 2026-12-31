@@ -30,8 +30,11 @@ async fn run_repl_lines(
     provider: Arc<dyn ModelProvider>,
     lines: &[&str],
 ) -> (String, String) {
-    let session =
-        CodingSession::new_with_provider(workspace.to_path_buf(), config, provider).unwrap();
+    let session = CodingSession::builder(workspace.to_path_buf())
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
     let out = SharedBuf::new();
     let commands = stream::iter(
@@ -101,9 +104,11 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
         assistant_text("entered"),
         assistant_text("continued"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider.clone())
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("default"))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let broker = RecordingBroker::new(PermissionDecision::allow());
     install_broker(&mut session, &broker);
 
@@ -201,9 +206,11 @@ async fn exit_plan_mode_asks_broker_and_writes_plan() {
         assistant_text("submitted"),
         assistant_text("next turn"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider.clone())
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("default"))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let broker = RecordingBroker::new(PermissionDecision::allow());
     install_broker(&mut session, &broker);
 
@@ -268,8 +275,11 @@ async fn plan_persists_across_compaction_and_resume() {
         assistant_text("summary text"),
         assistant_text("after compact"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let broker = RecordingBroker::new(PermissionDecision::allow());
     install_broker(&mut session, &broker);
 
@@ -322,13 +332,12 @@ async fn plan_persists_across_compaction_and_resume() {
     let session_id = session.session_id().to_string();
     drop(session);
     let resumed_provider = Arc::new(ScriptedProvider::new(vec![assistant_text("resumed")]));
-    let mut resumed = CodingSession::resume_with_provider(
-        &workspace,
-        test_config(),
-        &session_id,
-        resumed_provider.clone(),
-    )
-    .unwrap();
+    let mut resumed = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(resumed_provider.clone())
+        .resume(&session_id)
+        .build()
+        .unwrap();
     assert!(!resumed.is_plan_mode());
     assert_eq!(resumed.plan_contents().as_deref(), Some(plan_text));
 
@@ -367,8 +376,11 @@ async fn repl_mode_and_plan_commands() {
         assistant_call("call_enter", "enter_plan_mode", json!({})),
         assistant_text("entered"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
 
     let CommandAction::Output(mode_out) = handle_command(&mut session, "/mode").await.unwrap()
     else {

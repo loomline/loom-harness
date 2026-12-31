@@ -242,16 +242,17 @@ async fn worktree_cold_resume_reroutes_relative_dependencies_after_parent_agent_
     );
     provider2.push_text("child-model", "cold wt resumed ok");
 
-    let session2 = CodingSession::resume_with_provider_and_options(
-        &repo,
-        config,
-        &parent_id,
-        provider2.clone() as Arc<dyn ModelProvider>,
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let session2 = CodingSession::builder(&repo)
+        .config(config)
+        .provider(provider2.clone() as Arc<dyn ModelProvider>)
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .resume(&parent_id)
+        .build()
+        .unwrap();
     let pinned_def: SubagentDefinition =
         serde_json::from_value(meta["definition_spec"].clone()).unwrap();
     let resumed = session2
@@ -460,16 +461,17 @@ async fn dependencies_skills_rejects_inline_and_file_skill_name_collision() {
     );
     provider.push_text("test-model", "handled");
 
-    let mut session = CodingSession::new_with_options(
-        &ws,
-        config,
-        provider.clone() as Arc<dyn ModelProvider>,
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .with_resource_loader(loader)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .with_resource_loader(loader)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "go").await, AgentEndReason::Completed);
 
     let results = session_tool_results(&session, "delegate");

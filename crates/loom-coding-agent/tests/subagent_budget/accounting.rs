@@ -104,12 +104,11 @@ limit_tokens = 100
 async fn advisory_budget_records_usage_without_failing_turn() {
     let (_dir, ws) = workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![usage_text("ok", 5, 100)]));
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        budget_config(false, 10, vec![]),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(budget_config(false, 10, vec![]))
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let mut events = Vec::new();
     let end = session
         .run_turn("hello", CancellationToken::new(), &mut |event| {
@@ -141,9 +140,11 @@ async fn enforced_budget_ends_turn_with_non_retryable_error_and_no_retry() {
         jitter: Some(false),
     };
     let provider = Arc::new(ScriptedProvider::new(vec![usage_text("over", 0, 100)]));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let mut events = Vec::new();
     let end = session
         .run_turn("hello", CancellationToken::new(), &mut |event| {
@@ -186,12 +187,11 @@ async fn reminder_tracks_remaining_tokens_and_never_persists() {
         usage_text("three", 100, 150),
         usage_text("four", 0, 0),
     ]));
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        budget_config(false, 1000, vec![800, 600, 300]),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(budget_config(false, 1000, vec![800, 600, 300]))
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     for text in ["u1", "u2", "u3", "u4"] {
         assert_eq!(run(&mut session, text).await, AgentEndReason::Completed);
     }
@@ -238,12 +238,11 @@ async fn budget_reminder_activates_in_s3_without_prefix_diverged_epoch_switch() 
         usage_text("two", 100, 300),
         usage_text("three", 50, 50),
     ]));
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        budget_config(false, 1000, vec![800, 400]),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(budget_config(false, 1000, vec![800, 400]))
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let observer = Arc::new(RecordingObserver {
         reports: Mutex::new(Vec::new()),
     });
@@ -284,12 +283,11 @@ async fn provider_budget_units_charge_units_instead_of_weighted_tokens() {
     let provider = Arc::new(ScriptedProvider::new(vec![usage_text_with_units(
         "ok", 100, 100, 12.5,
     )]));
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        budget_config(false, 1000, vec![]),
-        provider as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(budget_config(false, 1000, vec![]))
+        .provider(provider as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "hello").await, AgentEndReason::Completed);
     let budget = session.budget().unwrap();
     assert_eq!(
@@ -314,8 +312,11 @@ async fn summarizer_budget_units_charge_units_instead_of_weighted_tokens() {
         usage_text("two", 100, 50),
         usage_text_with_units("summary text", 100, 200, 42.5),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider as Arc<dyn ModelProvider>).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "u1").await, AgentEndReason::Completed);
     assert_eq!(run(&mut session, "u2").await, AgentEndReason::Completed);
     assert_eq!(session.budget().unwrap().used_weighted_tokens(), 300.0);
@@ -346,9 +347,11 @@ async fn compaction_usage_is_charged_and_reminder_reflects_remaining() {
         usage_text("summary text", 100, 200),
         usage_text("three", 10, 0),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "u1").await, AgentEndReason::Completed);
     assert_eq!(run(&mut session, "u2").await, AgentEndReason::Completed);
     assert_eq!(session.budget().unwrap().used_weighted_tokens(), 300.0);
@@ -390,12 +393,11 @@ async fn foreground_child_exhaustion_ends_child_with_parent_continuing_then_fail
         usage_text("child reply", 10, 200),
         usage_text("parent reply", 0, 1),
     ]));
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        budget_config(true, 100, vec![]),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(budget_config(true, 100, vec![]))
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let mut events = Vec::new();
     let end = session
         .run_turn("delegate", CancellationToken::new(), &mut |event| {
@@ -457,9 +459,11 @@ async fn background_child_exhaustion_emits_failed_notification() {
     );
     provider.push_text("test-model", "parent done");
     provider.push("child-model", usage_text("child reply", 10, 200));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "start").await, AgentEndReason::Completed);
     assert!(
         wait_until(TIMEOUT, || provider.request_count("child-model") == 1).await,
@@ -519,9 +523,11 @@ async fn exhaustion_does_not_cancel_sibling_and_new_delegation_fails_on_own_resp
     provider.push_text("test-model", "parent done");
     provider.push("exhaust-model", usage_text("a reply", 10, 200));
     provider.push("slow-model", usage_text("b reply", 0, 0));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "start").await, AgentEndReason::Completed);
     assert!(
         wait_until(TIMEOUT, || {
@@ -615,9 +621,11 @@ async fn budget_exhaustion_persists_final_message_and_usage_and_skips_tool_calls
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         final_msg,
     )]]));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
 
     let mut events = Vec::new();
     let end = session

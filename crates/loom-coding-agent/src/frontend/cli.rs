@@ -232,30 +232,18 @@ pub async fn run_with(args: Vec<String>, options: SessionOptions) -> i32 {
         Ok(resolved) => resolved,
         Err(error) => return fail(error),
     };
-    let session = match &parsed.resume {
-        Some(id) if parsed.model.is_some() => {
-            CodingSession::resume_async_with_config_and_resolved_explicit_model_and_options(
-                &workspace, config, id, resolved, options,
-            )
-            .await
-        }
-        Some(id) => {
-            Box::pin(
-                CodingSession::resume_async_with_config_and_resolved_and_options(
-                    &workspace, config, id, resolved, options,
-                ),
-            )
-            .await
-        }
-        None => {
-            Box::pin(
-                CodingSession::new_async_with_config_and_resolved_and_options(
-                    &workspace, config, resolved, options,
-                ),
-            )
-            .await
-        }
+    let mut builder = CodingSession::builder(&workspace)
+        .config(config)
+        .options(options);
+    builder = if parsed.model.is_some() {
+        builder.resolved_explicit(resolved)
+    } else {
+        builder.resolved(resolved)
     };
+    if let Some(id) = &parsed.resume {
+        builder = builder.resume(id.as_str());
+    }
+    let session = Box::pin(builder.build_async()).await;
     let session = match session {
         Ok(session) => session,
         Err(error) => return fail_loom(error),
@@ -414,36 +402,17 @@ async fn run_print(
                 }
             };
         let provider: Arc<dyn ModelProvider> = Arc::new(CommandOnlyProvider);
-        let probe = match parsed.session.as_deref() {
-            Some(id) => {
-                Box::pin(
-                    CodingSession::resume_async_with_provider_and_resolved_and_options(
-                        &workspace,
-                        probe_config,
-                        id,
-                        resolved,
-                        provider,
-                        // Preserve the resumed session's model during probing so
-                        // `--model` never swaps the probe onto a placeholder model.
-                        true,
-                        options.clone(),
-                    ),
-                )
-                .await
-            }
-            None => {
-                Box::pin(
-                    CodingSession::new_async_with_provider_and_resolved_and_options(
-                        &workspace,
-                        probe_config,
-                        resolved,
-                        provider,
-                        options.clone(),
-                    ),
-                )
-                .await
-            }
-        };
+        // Preserve the resumed session's model during probing so `--model`
+        // never swaps the probe onto a placeholder model.
+        let mut probe_builder = CodingSession::builder(&workspace)
+            .config(probe_config)
+            .resolved(resolved)
+            .provider(provider)
+            .options(options.clone());
+        if let Some(id) = parsed.session.as_deref() {
+            probe_builder = probe_builder.resume(id);
+        }
+        let probe = Box::pin(probe_builder.build_async()).await;
         match probe {
             Ok(probe_session) => {
                 let requires_model = probe_session
@@ -511,26 +480,18 @@ async fn build_print_real_session(
         parsed.model.as_deref(),
         &|key| env_store.get(key),
     )?;
-    match parsed.session.as_deref() {
-        Some(id) if parsed.model.is_some() => {
-            CodingSession::resume_async_with_config_and_resolved_explicit_model_and_options(
-                workspace, config, id, resolved, options,
-            )
-            .await
-        }
-        Some(id) => {
-            CodingSession::resume_async_with_config_and_resolved_and_options(
-                workspace, config, id, resolved, options,
-            )
-            .await
-        }
-        None => {
-            CodingSession::new_async_with_config_and_resolved_and_options(
-                workspace, config, resolved, options,
-            )
-            .await
-        }
+    let mut builder = CodingSession::builder(workspace)
+        .config(config)
+        .options(options);
+    builder = if parsed.model.is_some() {
+        builder.resolved_explicit(resolved)
+    } else {
+        builder.resolved(resolved)
+    };
+    if let Some(id) = parsed.session.as_deref() {
+        builder = builder.resume(id);
     }
+    builder.build_async().await
 }
 
 #[cfg(test)]

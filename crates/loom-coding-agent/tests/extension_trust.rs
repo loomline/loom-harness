@@ -124,8 +124,11 @@ loom.register_tool{
     );
 
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let untrusted =
-        CodingSession::new_with_provider(&workspace, test_config(false), provider.clone()).unwrap();
+    let untrusted = CodingSession::builder(&workspace)
+        .config(test_config(false))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert!(
         !tool_names(&untrusted)
             .iter()
@@ -135,8 +138,11 @@ loom.register_tool{
     );
 
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let trusted =
-        CodingSession::new_with_provider(&workspace, test_config(true), provider).unwrap();
+    let trusted = CodingSession::builder(&workspace)
+        .config(test_config(true))
+        .provider(provider)
+        .build()
+        .unwrap();
     assert!(
         tool_names(&trusted)
             .iter()
@@ -181,8 +187,11 @@ loom.register_tool{
     std::fs::create_dir_all(&workspace).unwrap();
 
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(false), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config(false))
+        .provider(provider)
+        .build()
+        .unwrap();
     let names = tool_names(&session);
     assert!(names.iter().any(|name| name == "custom_tool"), "{names:?}");
     assert!(!names.iter().any(|name| name == "home_tool"), "{names:?}");
@@ -262,8 +271,11 @@ async fn untrusted_workspace_system_and_append_files_are_ignored() {
     write_file(&config.join("APPEND_SYSTEM.md"), "user append");
 
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(false), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config(false))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let cancel = CancellationToken::new();
     session
         .run_turn("hi", cancel, &mut |_: &AgentEvent| {})
@@ -279,8 +291,11 @@ async fn untrusted_workspace_system_and_append_files_are_ignored() {
     assert!(!system.contains("workspace append"), "{system}");
 
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut trusted =
-        CodingSession::new_with_provider(&workspace, test_config(true), provider.clone()).unwrap();
+    let mut trusted = CodingSession::builder(&workspace)
+        .config(test_config(true))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     trusted
         .run_turn("hi", CancellationToken::new(), &mut |_: &AgentEvent| {})
         .await
@@ -312,8 +327,11 @@ fn missing_user_dirs_never_promote_workspace_loom_resources() {
     assert_ne!(config_dir(&workspace), workspace.join(".loom"));
 
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(false), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config(false))
+        .provider(provider)
+        .build()
+        .unwrap();
     assert!(
         session.resources().skill("leak").is_none(),
         "workspace skill was promoted to a trusted user resource"

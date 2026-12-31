@@ -225,9 +225,12 @@ mod tests {
         let store = Arc::new(FailAfterStore::new(sessions_dir(&workspace)));
         let options = SessionOptions::new().with_session_store(store.clone());
         let provider = Arc::new(ScriptedProvider::new(vec![]));
-        let mut session =
-            CodingSession::new_with_options(&workspace, Config::default(), provider, options)
-                .unwrap();
+        let mut session = CodingSession::builder(&workspace)
+            .config(Config::default())
+            .provider(provider)
+            .options(options)
+            .build()
+            .unwrap();
         let old_id = session.session_id().to_string();
         let old_plan_path = session.plan_path().to_path_buf();
         session.set_plan_mode(true);

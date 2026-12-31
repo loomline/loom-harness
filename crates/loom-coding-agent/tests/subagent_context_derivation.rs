@@ -187,9 +187,11 @@ async fn grandchild_derives_tools_permission_model_and_worktree_from_child() {
     provider.push_text("child-model", "B done");
     provider.push_text("child-model", "A done");
 
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let root_id = session.session_id().to_string();
     assert_eq!(
         run(&mut session, "root task").await,
@@ -325,12 +327,11 @@ async fn cold_resumed_grandchild_rebuilds_pinned_parent_chain_context() {
     provider.push_text("model-a", "A initial done");
     provider.push_text("model-b", "B initial done");
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        config.clone(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config.clone())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let root_id = session.session_id().to_string();
     assert_eq!(run(&mut session, "start").await, AgentEndReason::Completed);
     let delegate_text = tool_result_text(&session, "delegate");
@@ -420,13 +421,12 @@ async fn cold_resumed_grandchild_rebuilds_pinned_parent_chain_context() {
     );
     provider2.push_text("model-b", "B resumed done");
 
-    let mut resumed = CodingSession::resume_with_provider(
-        &ws,
-        changed,
-        &root_id,
-        provider2.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut resumed = CodingSession::builder(&ws)
+        .config(changed)
+        .provider(provider2.clone() as Arc<dyn ModelProvider>)
+        .resume(&root_id)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut resumed, "resume").await, AgentEndReason::Completed);
     assert_eq!(
         tool_result_text(&resumed, "send_message"),
@@ -516,13 +516,12 @@ async fn child_model_override_uses_target_params_instead_of_parent_max_tokens() 
             assistant_text("same child done"),
             assistant_text("parent done"),
         ]));
-        let mut session = CodingSession::new_with_provider_and_resolved(
-            &ws,
-            config,
-            parent_resolved,
-            provider.clone(),
-        )
-        .unwrap();
+        let mut session = CodingSession::builder(&ws)
+            .config(config)
+            .resolved(parent_resolved)
+            .provider(provider.clone())
+            .build()
+            .unwrap();
         assert_eq!(run(&mut session, "params").await, AgentEndReason::Completed);
         let requests = provider.requests();
         assert_eq!(requests.len(), 5, "requests: {}", requests.len());
@@ -581,7 +580,11 @@ loom.register_tool{
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&ws, config, provider).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     assert!(
         session.tools().iter().any(|tool| tool.name() == "write"),
         "extension write override must be registered"
@@ -687,8 +690,11 @@ async fn delegate_definition_model_applies_top_level_thinking_clamped_to_target_
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "go").await, AgentEndReason::Completed);
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);

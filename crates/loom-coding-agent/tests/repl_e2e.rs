@@ -123,8 +123,11 @@ async fn repl_end_to_end_with_mock_model() {
         assistant_tool_call("call_bash", "bash", json!({"command": "echo hi"})),
         vec![ModelEvent::Message(Message::assistant_text("done"))],
     ]));
-    let session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
 
     let out = SharedBuf::new();
@@ -230,8 +233,11 @@ async fn sequential_mode_runs_piped_lines_in_order() {
         },
         ModelEvent::Message(Message::assistant_text("pong")),
     ]]));
-    let session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let out = SharedBuf::new();
     // An eagerly-ready stream would race into steering in concurrent mode; in

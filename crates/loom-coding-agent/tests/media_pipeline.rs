@@ -237,8 +237,11 @@ async fn run_turn_caps_context_images_without_mutating_session_log() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         Message::assistant_text("ok"),
     )]]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let store = session.store();
     let id = session.session_id().to_string();
     seed(
@@ -336,8 +339,11 @@ async fn overflow_compaction_materializes_artifact_media_in_retried_request() {
             "recovered answer",
         ))],
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let store = session.store();
     let id = session.session_id().to_string();
     seed(

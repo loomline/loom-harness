@@ -3,11 +3,10 @@
 //! Builds a fully configured runtime session with the coding agent's builtin
 //! tools, prompt assembly, permission/plan policy, compaction/budget/media
 //! middleware, MCP paths, extension host factory, subagent notifications, and
-//! extension load policy. The existing [`crate::CodingSession`] still owns the
-//! parallel stack; this module is the additive convergence slice the next
-//! change wraps.
+//! extension load policy.
 
 mod approval;
+mod assembly;
 pub(crate) mod commands;
 pub mod contributors;
 mod extension_policy;
@@ -23,53 +22,36 @@ mod state_support;
 mod task_authorizer;
 mod trust_command;
 
-use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use loom_app_server::{ApprovalRecorder, SessionBackend};
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError, ModelProvider,
     PermissionBroker,
 };
-use loom_mcp::OAuthTokenStore;
 use loom_providers::ModelCatalog;
-use loom_runtime::mcp::{FileOAuthTokenStore, McpConfig};
-use loom_runtime::session::RuntimeHooks;
-use loom_runtime::{
-    ResolvedModel, RuntimeConfig, RuntimeSession, RuntimeSessionBackend,
-    SessionOptions as RuntimeSessionOptions, SessionPaths,
-};
-use loom_session::{EntryKind, SessionStore};
-use loom_subagent::{RolloutBudget, SubagentDefinition};
-
-use pinned_store::PinnedSessionStore;
+use loom_runtime::{ResolvedModel, RuntimeSession, RuntimeSessionBackend};
 
 pub use approval::CodingApprovalRecorder;
+pub use assembly::{CodingHostAssembly, PreparedCodingHost};
+pub(crate) use assembly::{PrepareCodingHostParams, prepare_coding_host, start_host_session};
 pub use contributors::{
     ExecutionAttachContext, ExecutionBackends, ExecutionContributor, HostContributor,
 };
 pub use extension_policy::CodingExtensionLoadPolicy;
 pub use hooks::CodingSubagentValidator;
+pub use loom_runtime::services::UserInputSlot;
 pub use rebuild::CodingRebuildHook;
 pub use state::CodingHostState;
+pub(crate) use state_support::persist_plan_state_to_store;
 
 use crate::config::Config;
+use crate::session::SessionOptions as CodingSessionOptions;
 use crate::session::services::{
     catalog_for_options, options_api_key_store as coding_options_api_key_store,
 };
-use crate::session::{
-    ExtensionHostOption, SessionOptions as CodingSessionOptions, SessionServices,
-};
-use crate::subagent::{
-    ADVISORY_WAKE_TURN_LIMIT, SubagentContext, SubagentHost, SubagentNotifications,
-};
-use hooks::build_runtime_hooks;
-use state::{CodingHostStateInit, disabled_runtime_names};
-pub(crate) use state_support::{hydrate_plan_state_from_store, persist_plan_state_to_store};
-
-pub use loom_runtime::services::UserInputSlot;
 
 /// Optional explicit MCP config file paths overriding the coding defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -133,577 +115,32 @@ impl CodingHostOptions {
     }
 }
 
-pub(crate) struct ResumeSpec {
+/// Identifies an existing session to resume and whether a persisted
+/// `ModelChange` entry overrides the configured default model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeSpec {
     pub(crate) session_id: String,
     pub(crate) honor_persisted_model: bool,
 }
 
-/// Prepared runtime session inputs plus the coding host state handle.
-pub struct PreparedCodingHost {
-    pub paths: SessionPaths,
-    pub runtime_config: RuntimeConfig,
-    pub resolved: ResolvedModel,
-    pub provider: Option<Arc<dyn ModelProvider>>,
-    pub options: RuntimeSessionOptions,
-    pub hooks: RuntimeHooks,
-    pub state: CodingHostState,
-    pub session_id: String,
-    pub(crate) resume: bool,
-}
-
-impl PreparedCodingHost {
-    /// Construct the runtime session and bind the coding host state to it.
-    pub fn start(self) -> Result<CodingHostSession, LoomError> {
-        let PreparedCodingHost {
-            paths,
-            runtime_config,
-            resolved,
-            provider,
-            options,
-            hooks,
-            state,
-            session_id,
-            resume,
-        } = self;
-        if resume {
-            let session = RuntimeSession::resume(
-                paths,
-                runtime_config,
-                resolved,
-                session_id,
-                provider,
-                options,
-                hooks,
-            )?;
-            state.bind_runtime_session(&session)?;
-            return Ok(start_host_session(session, state));
-        }
-        match RuntimeSession::new(paths, runtime_config, resolved, provider, options, hooks) {
-            Ok(session) => {
-                if let Err(error) = state.bind_runtime_session(&session) {
-                    let _ = state.store().delete(&session_id);
-                    return Err(error);
-                }
-                Ok(start_host_session(session, state))
-            }
-            Err(error) => {
-                let _ = state.store().delete(&session_id);
-                Err(error)
-            }
-        }
-    }
-}
-
-/// Entry point producing a [`PreparedCodingHost`] from coding config,
-/// resolved model, optional explicit provider, and session options.
-pub struct CodingHostAssembly {
-    workspace: PathBuf,
-    config: Config,
-    catalog: ModelCatalog,
-    resolved: ResolvedModel,
-    provider: Option<Arc<dyn ModelProvider>>,
-    options: CodingHostOptions,
-}
-
-impl CodingHostAssembly {
-    pub fn new(
-        workspace: impl Into<PathBuf>,
-        config: Config,
-        resolved: ResolvedModel,
-        provider: Option<Arc<dyn ModelProvider>>,
-        options: impl Into<CodingHostOptions>,
-    ) -> Self {
-        let options = options.into();
-        let catalog = catalog_for_options(&config, &options.session);
+impl ResumeSpec {
+    pub fn honor_persisted(session_id: impl Into<String>) -> Self {
         Self {
-            workspace: workspace.into(),
-            config,
-            catalog,
-            resolved,
-            provider,
-            options,
+            session_id: session_id.into(),
+            honor_persisted_model: true,
         }
     }
 
-    pub fn prepare(self) -> Result<PreparedCodingHost, LoomError> {
-        prepare_coding_host(
-            self.workspace,
-            self.config,
-            self.catalog,
-            self.resolved,
-            self.provider,
-            self.options,
-            None,
-        )
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_coding_host(
-    workspace: PathBuf,
-    mut config: Config,
-    catalog: ModelCatalog,
-    mut resolved: ResolvedModel,
-    provider: Option<Arc<dyn ModelProvider>>,
-    options: CodingHostOptions,
-    resume: Option<ResumeSpec>,
-) -> Result<PreparedCodingHost, LoomError> {
-    let permission_mode = crate::config::resolved_permission_mode(&config)?;
-    resolved.params.thinking = crate::config::resolved_thinking(&config)?;
-    let services = SessionServices::new(workspace.clone(), options.session.clone());
-    let config_dir = services.config_dir().to_path_buf();
-    let underlying_store = services.session_store();
-    if let Some(spec) = &resume {
-        let loaded = underlying_store.load(&spec.session_id)?;
-        // A persisted model change is session state and wins over the
-        // configured default, unless an environment override selects the model
-        // or the recorded model cannot be resolved any more.
-        let api_key_store = services.api_key_store();
-        let env_model_override = api_key_store
-            .get("LOOM_MODEL")
-            .is_some_and(|value| !value.trim().is_empty());
-        if spec.honor_persisted_model && !env_model_override {
-            let persisted = loaded
-                .current_path()?
-                .into_iter()
-                .rev()
-                .find_map(|entry| match &entry.kind {
-                    EntryKind::ModelChange { model, provider } => {
-                        Some((model.clone(), provider.clone()))
-                    }
-                    _ => None,
-                });
-            if let Some((model, provider)) = persisted
-                && !model.trim().is_empty()
-            {
-                let mut temp_config = config.clone();
-                temp_config.model = Some(model);
-                if let Some(provider) = provider {
-                    temp_config.provider = Some(provider);
-                }
-                if let Ok(persisted_resolved) =
-                    crate::config::resolve_model_with_env(&temp_config, &catalog, &|key| {
-                        api_key_store.get(key)
-                    })
-                {
-                    resolved = persisted_resolved;
-                    config.model = Some(resolved.model.clone());
-                    // Keep the config provider in sync so later model switches
-                    // resolve from the persisted provider rather than a stale one.
-                    config.provider = Some(resolved.provider.clone());
-                    // Preserve top-level thinking overrides and budget clamping
-                    // when the persisted resolved model replaces the pre-resume one.
-                    resolved.params.thinking = crate::config::resolved_thinking(&config)?;
-                }
-            }
+    pub fn explicit_model(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            honor_persisted_model: false,
         }
     }
-    crate::config::validate_subagent_config(&config, &catalog, &resolved.provider)?;
-    let extension_host_spec = services.extension_host_spec_for(&config);
-    let bundled_goal = services.use_bundled_goal_for(&config);
-    let base_resources = services.load_base_resources_for_config(&config);
-    let (permission_rules, user_config_path, default_input_slot) =
-        crate::session_build::resolve_session_settings(&config, &workspace, &services)?;
-    let user_input_slot = options
-        .user_input_slot
-        .clone()
-        .unwrap_or(default_input_slot);
-    let budget_config = config.subagent.resolved_budget();
-    if let Some(spec) = &resume {
-        let _ = loom_subagent::reconcile_orphan_running_children(
-            underlying_store.as_ref(),
-            &spec.session_id,
-        )?;
-        let _ = loom_tasks::reconcile_orphan_running_tasks(
-            underlying_store.as_ref(),
-            &spec.session_id,
-        )?;
-    }
-    let budget: Option<Arc<RolloutBudget>> = match (&budget_config, &resume) {
-        (Some(settings), Some(spec)) => {
-            Some(loom_subagent::reconstruct_rollout_budget_from_sessions(
-                underlying_store.as_ref(),
-                &spec.session_id,
-                settings.clone(),
-            )?)
-        }
-        (Some(settings), None) => Some(RolloutBudget::new(settings.clone())?),
-        (None, _) => None,
-    };
 
-    let created_new = resume.is_none();
-    let (pinned_store, session_id): (Arc<dyn SessionStore>, String) = match resume {
-        Some(spec) => (underlying_store, spec.session_id),
-        None => {
-            let created = underlying_store.create()?;
-            let session_id = created.id.clone();
-            (
-                Arc::new(PinnedSessionStore::new(underlying_store, created)),
-                session_id,
-            )
-        }
-    };
-
-    let built = (|| -> Result<PreparedCodingHost, LoomError> {
-        let notifications = SubagentNotifications::new(Arc::clone(&pinned_store));
-        if budget_config
-            .as_ref()
-            .is_some_and(|settings| !settings.enforce_limit)
-        {
-            notifications.set_wake_turn_limit(Some(ADVISORY_WAKE_TURN_LIMIT));
-        }
-        let plan = crate::permission::PlanModeState::new(&workspace, &session_id);
-        if !created_new {
-            hydrate_plan_state_from_store(pinned_store.as_ref(), &session_id, &plan);
-        }
-        let disabled = config.disabled_builtins();
-        let context_hook = if disabled.is_hook("context") {
-            None
-        } else {
-            Some(Arc::new(
-                crate::context_files::ContextPromptHook::new(&workspace, &config_dir)
-                    .with_trust_project(config.trust_project),
-            ))
-        };
-        let (package_subagents, package_diagnostics): (Vec<SubagentDefinition>, Vec<String>) =
-            if extension_host_spec.is_some() && config.extensions_host_enabled() {
-                let layout =
-                    crate::config::workspace_layout_with_config_dir(&workspace, &config_dir);
-                let layer = crate::packages::discover_package_layer_with_base_and_bundled(
-                    &layout,
-                    &config,
-                    &base_resources,
-                    bundled_goal,
-                );
-                (
-                    layer.subagents,
-                    layer
-                        .resources
-                        .errors
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-        let initial_provider = provider
-            .clone()
-            .unwrap_or_else(|| crate::host::state::deferred_provider());
-        let subagent = SubagentHost::new(SubagentContext {
-            workspace: workspace.clone(),
-            services: Some(services.clone()),
-            store: Arc::clone(&pinned_store),
-            provider: initial_provider,
-            provider_name: resolved.provider.clone(),
-            model: resolved.model.clone(),
-            params: resolved.params.clone(),
-            config: config.clone(),
-            session_id: session_id.clone(),
-            permission_snapshot: crate::permission::CodingPermissionSnapshot::new(
-                permission_mode.clone(),
-                permission_rules.clone(),
-                plan.clone(),
-            )
-            .with_workspace_root(workspace.clone())
-            .with_protected_paths(crate::permission::coding_protected_paths(Some(&config_dir))),
-            resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(
-                Arc::new(base_resources.clone()),
-            ),
-            skills_config: config.skills_runtime_config(),
-            skill_allowlist: None,
-            skill_tool_excluded: false,
-            toolkit: loom_core::Toolkit::new(Vec::new(), Vec::new()),
-            hooks: loom_core::HookRegistry::new(),
-            middlewares: Vec::new(),
-            context_hook,
-            provider_resolver: None,
-            notifications: Some(notifications.clone()),
-            budget: budget.clone(),
-            extension_definitions: package_subagents.clone(),
-            model_info: Some(resolved.info.clone()),
-            builtin_tool_names: HashSet::new(),
-            extension_hooks: loom_core::HookRegistry::new(),
-            extension_set: None,
-            mcp_servers_snapshot: None,
-            user_mcp_servers: None,
-            parent_prompt_sections: None,
-            resolved_rules: Vec::new(),
-        })?;
-        let runtime_config = {
-            let mut runtime = config.runtime_config();
-            // Default coding-agent tool output budgeting to 32 KiB when
-            // omitted; explicit `0` preserves `Some(0)` so budgeting stays
-            // disabled across runtime and subagent derivations.
-            runtime.output_budget_chars = Some(
-                config
-                    .output_budget_chars
-                    .unwrap_or(crate::config::DEFAULT_OUTPUT_BUDGET_CHARS),
-            );
-            let (tools, middlewares) = disabled_runtime_names(&disabled);
-            runtime.disabled_tools = tools;
-            runtime.disabled_middlewares = middlewares;
-            runtime
-        };
-        let media_capabilities = resolved.info.effective_capabilities().clone();
-        let pending_approval_rules = Arc::new(Mutex::new(Vec::new()));
-        let plan_for_ext = plan.clone();
-        let task_notifications = loom_tasks::TaskNotifications::new(Arc::clone(&pinned_store))
-            .with_blob_store(services.blob_store());
-        task_notifications.set_owner(session_id.clone());
-        let initial_task_authorizer =
-            Arc::new(task_authorizer::CodingTaskControlAuthorizer::initial(
-                session_id.clone(),
-                workspace.clone(),
-                crate::permission::coding_protected_paths(Some(&config_dir)),
-                plan.clone(),
-                permission_mode.clone(),
-                permission_rules.clone(),
-            ));
-        let initial_tools_config = services.tools_config().cloned().unwrap_or_else(|| {
-            loom_tools::BaseToolsConfig::new()
-                .with_image_config(crate::tools::image_config_from_media(&config.media))
-        });
-        let initial_task_backend: Arc<dyn loom_tasks::TaskBackend> = services
-            .task_backend()
-            .unwrap_or_else(|| Arc::new(crate::tasks::ShellTaskBackend::new(workspace.clone())));
-        let execution_backends = Arc::new(Mutex::new(ExecutionBackends {
-            tools: initial_tools_config,
-            task_backend: Some(Arc::clone(&initial_task_backend)),
-        }));
-        let task_slot = (!options.session.execution_contributors.is_empty()).then(|| {
-            Arc::new(contributors::LateBoundTaskBackend::new(Some(Arc::clone(
-                &initial_task_backend,
-            ))))
-        });
-        let registry_backend: Arc<dyn loom_tasks::TaskBackend> = match &task_slot {
-            Some(slot) => Arc::clone(slot) as Arc<dyn loom_tasks::TaskBackend>,
-            None => initial_task_backend,
-        };
-        let task_registry = Arc::new(
-            loom_tasks::TaskRegistry::new(registry_backend)
-                .with_notifications(task_notifications)
-                .with_authorizer(initial_task_authorizer),
-        );
-        let state = CodingHostState::new(CodingHostStateInit {
-            workspace: workspace.clone(),
-            config: config.clone(),
-            runtime_config: runtime_config.clone(),
-            catalog: catalog.clone(),
-            resolved: resolved.clone(),
-            provider: provider.clone(),
-            provider_override: provider.clone(),
-            services: services.clone(),
-            store: Arc::clone(&pinned_store),
-            session_id: session_id.clone(),
-            plan,
-            budget: budget.clone(),
-            notifications,
-            subagent,
-            task_registry: Arc::clone(&task_registry),
-            execution_backends: Arc::clone(&execution_backends),
-            pending_approval_rules,
-            user_input_slot: user_input_slot.clone(),
-            user_config_path: user_config_path.clone(),
-            bundled_goal,
-            package_subagents,
-            package_diagnostics,
-            permission_mode,
-            permission_rules,
-            media_capabilities,
-        });
-        let mut hooks = build_runtime_hooks(
-            &state,
-            &config,
-            options.permission_broker.clone(),
-            &base_resources,
-            &options.session,
-        )?;
-        let ordered = options.session.ordered_contributors();
-        contributors::wire_contributors_into_hooks(
-            &ordered,
-            &execution_backends,
-            task_slot.as_ref(),
-            &mut hooks,
-        );
-        state.task_registry().set_hooks(hooks.hooks.clone());
-        let default_mcp_paths = McpConfigPaths {
-            user: Some(crate::mcp::user_mcp_config_path(&config_dir)),
-            project: Some(crate::mcp::project_mcp_config_path(&workspace)),
-        };
-        let mcp_paths = options.mcp_paths.clone().unwrap_or(default_mcp_paths);
-        let oauth_store: Option<Arc<dyn OAuthTokenStore>> =
-            options.session.mcp_oauth_store.clone().or_else(|| {
-                Some(Arc::new(FileOAuthTokenStore::for_config_dir(&config_dir))
-                    as Arc<dyn OAuthTokenStore>)
-            });
-        let extension_features = if cfg!(feature = "scripting") {
-            vec!["scripting".to_string()]
-        } else {
-            Vec::new()
-        };
-        let extensions_disabled = !config.extensions_host_enabled()
-            || matches!(
-                &options.session.extension_host,
-                ExtensionHostOption::Disabled
-            );
-        let plan_ext_enabled = !extensions_disabled
-            && config.extension_enabled(
-                crate::builtins::PLAN_EXTENSION_ID,
-                crate::builtins::PLAN_EXTENSION_ID,
-            );
-        let (builtin_adapter, plan_ext) = crate::builtins::coding_builtin_adapter_with_plan(
-            plan_ext_enabled.then(|| (plan_for_ext, disabled.clone())),
-        );
-        if let Some(ext) = &plan_ext {
-            state.set_plan_ext_shared(Some(ext.shared().clone()));
-        }
-        let extension_host = if extensions_disabled {
-            None
-        } else {
-            let builtin_specs = plan_ext
-                .as_ref()
-                .map(|_| builtin_adapter.extension_specs())
-                .unwrap_or_default();
-            let builtin_ids: std::collections::BTreeSet<String> = builtin_adapter
-                .extension_specs()
-                .into_iter()
-                .map(|s| s.id)
-                .collect();
-            let builtin_adapter: Arc<dyn loom_ext::abi::RuntimeAdapter> = Arc::new(builtin_adapter);
-            extension_host_spec.clone().map(|mut spec| {
-                let native_kind = loom_ext_host::static_adapter::NATIVE_RUNTIME_KIND;
-                let mut existing_native: Option<Arc<dyn loom_ext::abi::RuntimeAdapter>> = None;
-                let mut other_adapters = Vec::with_capacity(spec.adapters.len());
-                for adapter in spec.adapters.drain(..) {
-                    if adapter.runtime_kind() == native_kind {
-                        existing_native = Some(adapter);
-                    } else {
-                        other_adapters.push(adapter);
-                    }
-                }
-                let native_adapter = match existing_native {
-                    Some(existing) => Arc::new(loom_ext_host::PartitionedRuntimeAdapter::new(
-                        builtin_ids,
-                        builtin_adapter,
-                        existing,
-                    ))
-                        as Arc<dyn loom_ext::abi::RuntimeAdapter>,
-                    None => builtin_adapter,
-                };
-                other_adapters.push(native_adapter);
-                spec.adapters = other_adapters;
-                if !builtin_specs.is_empty() {
-                    spec = spec.with_source(Arc::new(PlanBuiltinSource {
-                        specs: builtin_specs,
-                    }));
-                }
-                if plan_ext_enabled {
-                    spec = spec.with_capability("mode:plan");
-                }
-                spec
-            })
-        };
-        let runtime_options = RuntimeSessionOptions {
-            session_store: Some(pinned_store.clone()),
-            blob_store: options.session.blob_store.clone(),
-            summarizer: options.session.summarizer.clone(),
-            api_key_store: Some(services.api_key_store()),
-            mcp_oauth_store: oauth_store,
-            mcp_config: Some(McpConfig::paths(
-                mcp_paths.user.clone(),
-                mcp_paths.project.clone(),
-                config.trust_project,
-            )),
-            mcp_connect_policy: loom_runtime::McpConnectPolicy::OnDemand,
-            config_dir: None,
-            clock: options.session.clock.clone(),
-            provider_factory: options.session.provider_factory.clone(),
-            model_catalog: options.session.model_catalog.clone(),
-            resource_loader: options
-                .session
-                .resource_loader
-                .clone()
-                .or_else(|| Some(services.resource_loader_for_config(&config))),
-            event_sink: options.session.event_sink.clone(),
-            context_report_observer: None,
-            grant_store: Some(crate::permission_modes::project_grant_store(
-                &workspace,
-                &config_dir,
-            )),
-            extension_host,
-            extensions_disabled,
-            extension_features,
-            custom_permission_modes: Vec::new(),
-            package_validator: crate::packages::package_validator(),
-            user_input_slot: Some(user_input_slot.clone()),
-            task_registry: Some(task_registry),
-            allow_unconfigured_provider: options.session.allow_unconfigured_provider,
-            unconfigured_provider_message: options.session.allow_unconfigured_provider.then(|| {
-                "no model provider is configured; run `/setup` or `loom setup`, or set ANTHROPIC_API_KEY / OPENAI_API_KEY".to_string()
-            }),
-            ..Default::default()
-        };
-        let paths = SessionPaths::new(workspace.clone(), crate::config::DEFAULT_STATE_DIR_NAME)
-            .with_config_dir(config_dir.clone())
-            .with_state_dir(crate::config::project_state_dir(&workspace, &config_dir));
-        Ok(PreparedCodingHost {
-            paths,
-            runtime_config,
-            resolved,
-            provider,
-            options: runtime_options,
-            hooks,
-            state,
-            session_id: session_id.clone(),
-            resume: !created_new,
-        })
-    })();
-
-    if built.is_err() && created_new {
-        let _ = pinned_store.delete(&session_id);
-    }
-    built
-}
-
-pub(crate) fn start_host_session(
-    session: RuntimeSession,
-    state: CodingHostState,
-) -> CodingHostSession {
-    state.task_registry().set_authorizer(Some(Arc::new(
-        task_authorizer::CodingTaskControlAuthorizer::from_session(&session, &state),
-    )));
-    let config = state.config();
-    let skills_watcher = if config.resolved_skills_enabled() && config.skills_watcher_enabled() {
-        let options = state.services().resource_load_options_for_config(&config);
-        let roots = skills_watcher::watched_skill_paths(
-            state.services().layout(),
-            &options,
-            config.trust_project,
-        );
-        let cancel = CancellationToken::new();
-        let watcher = skills_watcher::try_spawn_skills_watcher(
-            roots,
-            session.resources_dirty_handle(),
-            cancel.clone(),
-            skills_watcher::DEFAULT_SKILLS_WATCHER_INTERVAL,
-        );
-        if watcher.is_some() {
-            state.set_skills_watcher_cancel(cancel);
-        }
-        watcher
-    } else {
-        None
-    };
-    // Keep the runtime's default live-policy approval recorder: it derives
-    // scoped approval suggestions, updates the shared SessionGrantCache/live
-    // rules immediately, and persists `Persistent` grants through the
-    // project-scoped GrantStore wired in build_runtime_hooks.
-    let backend = RuntimeSessionBackend::new(session);
-    CodingHostSession {
-        backend,
-        state,
-        _skills_watcher: skills_watcher,
+    pub fn with_honor_persisted_model(mut self, honor: bool) -> Self {
+        self.honor_persisted_model = honor;
+        self
     }
 }
 
@@ -826,39 +263,40 @@ impl CodingHostSession {
         options: CodingHostOptions,
         catalog: ModelCatalog,
     ) -> Result<Self, LoomError> {
-        let parts = prepare_coding_host(
-            workspace, config, catalog, resolved, provider, options, None,
-        )?;
-        parts.start()
-    }
-
-    /// Resume an existing persisted session with resolved model inputs and an
-    /// optional explicit provider override.
-    #[allow(clippy::too_many_arguments)]
-    pub fn resume_with_resolved_and_options(
-        workspace: impl Into<PathBuf>,
-        config: Config,
-        session_id: &str,
-        resolved: ResolvedModel,
-        provider: Option<Arc<dyn ModelProvider>>,
-        honor_persisted_model: bool,
-        options: impl Into<CodingHostOptions>,
-    ) -> Result<Self, LoomError> {
-        let workspace = workspace.into();
-        let options = options.into();
-        let catalog = catalog_for_options(&config, &options.session);
-        let parts = prepare_coding_host(
+        let parts = prepare_coding_host(PrepareCodingHostParams {
             workspace,
             config,
             catalog,
             resolved,
             provider,
             options,
-            Some(ResumeSpec {
-                session_id: session_id.to_string(),
-                honor_persisted_model,
-            }),
-        )?;
+            resume: None,
+        })?;
+        parts.start()
+    }
+
+    /// Resume an existing persisted session with resolved model inputs and an
+    /// optional explicit provider override.
+    pub fn resume_with_resolved_and_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        resume: ResumeSpec,
+        resolved: ResolvedModel,
+        provider: Option<Arc<dyn ModelProvider>>,
+        options: impl Into<CodingHostOptions>,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let options = options.into();
+        let catalog = catalog_for_options(&config, &options.session);
+        let parts = prepare_coding_host(PrepareCodingHostParams {
+            workspace,
+            config,
+            catalog,
+            resolved,
+            provider,
+            options,
+            resume: Some(resume),
+        })?;
         parts.start()
     }
 
@@ -1072,25 +510,5 @@ impl Deref for CodingHostSession {
 impl DerefMut for CodingHostSession {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.backend.session_mut()
-    }
-}
-
-struct PlanBuiltinSource {
-    specs: Vec<loom_ext::abi::ExtensionLoadSpec>,
-}
-
-#[async_trait::async_trait]
-impl loom_runtime::RuntimeExtensionSource for PlanBuiltinSource {
-    async fn discover(
-        &self,
-        _ctx: &loom_runtime::ExtensionSourceContext,
-    ) -> Result<loom_runtime::ExtensionSourceOutput, LoomError> {
-        let plan_specs = self
-            .specs
-            .iter()
-            .filter(|spec| spec.manifest.id == crate::builtins::PLAN_EXTENSION_ID)
-            .cloned()
-            .collect();
-        Ok(loom_runtime::ExtensionSourceOutput::new(plan_specs))
     }
 }

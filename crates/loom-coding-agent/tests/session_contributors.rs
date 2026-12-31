@@ -483,7 +483,11 @@ async fn subagent_inherits_contributors_and_fails_closed_on_child_attach_error()
             fail_on_child: false,
         }));
 
-    let parent = CodingSession::new_async_with_options(&ws, test_config(), provider, options)
+    let parent = CodingSession::builder(&ws)
+        .config(test_config())
+        .provider(provider)
+        .options(options)
+        .build_async()
         .await
         .expect("parent session");
     let parent_id = parent.session_id().to_string();
@@ -560,14 +564,13 @@ async fn subagent_inherits_contributors_and_fails_closed_on_child_attach_error()
         .with_session_contributor(Arc::new(FailingSessionContributor {
             fail_on_child: true,
         }));
-    let fail_parent = CodingSession::new_async_with_options(
-        &ws,
-        test_config(),
-        Arc::new(ScriptedProvider::new(vec![])),
-        fail_options,
-    )
-    .await
-    .expect("parent builds");
+    let fail_parent = CodingSession::builder(&ws)
+        .config(test_config())
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(fail_options)
+        .build_async()
+        .await
+        .expect("parent builds");
     let fail_host = fail_parent.subagent_host().clone();
     let fail_handle = fail_host
         .spawn_child_with_worktree(
@@ -677,10 +680,13 @@ async fn external_permission_overlay_chains_after_child_worktree_overlay() {
         .with_blob_store(Arc::new(MemoryBlobStore::default()))
         .without_extensions()
         .with_permission_overlay(Arc::new(PassThroughOverlay));
-    let mut pass_session =
-        CodingSession::new_async_with_options(&ws, cfg.clone(), pass_provider, pass_options)
-            .await
-            .expect("session builds");
+    let mut pass_session = CodingSession::builder(&ws)
+        .config(cfg.clone())
+        .provider(pass_provider)
+        .options(pass_options)
+        .build_async()
+        .await
+        .expect("session builds");
     let mut def = SubagentDefinition::named("wt-worker");
     def.description = "wt worker".to_string();
     // Point LOOM_CONFIG_DIR at cfg_dir so worktree creation and
@@ -779,10 +785,9 @@ async fn external_permission_overlay_chains_after_child_worktree_overlay() {
     assert!(actual_wt_dir.join("note.txt").exists());
     std::fs::remove_file(actual_wt_dir.join("note.txt")).unwrap();
 
-    let mut deny_session = CodingSession::new_async_with_options(
-        &ws,
-        cfg,
-        Arc::new(ScriptedProvider::new(vec![
+    let mut deny_session = CodingSession::builder(&ws)
+        .config(cfg)
+        .provider(Arc::new(ScriptedProvider::new(vec![
             vec![ModelEvent::Message(Message::assistant(vec![
                 ContentBlock::ToolCall {
                     id: "wt-deny".to_string(),
@@ -792,19 +797,21 @@ async fn external_permission_overlay_chains_after_child_worktree_overlay() {
                 },
             ]))],
             vec![ModelEvent::Message(Message::assistant_text("ok"))],
-        ])),
-        SessionOptions::new()
-            .with_config_dir(cfg_dir)
-            .with_session_store(Arc::clone(&store) as Arc<dyn loom_session::SessionStore>)
-            .with_blob_store(Arc::new(MemoryBlobStore::default()))
-            .without_extensions()
-            .with_permission_overlay(Arc::new(DenyToolOverlay {
-                tool_name: "write".to_string(),
-            }))
-            .with_permission_overlay(Arc::new(AllowAllOverlay)),
-    )
-    .await
-    .expect("deny session builds");
+        ])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(cfg_dir)
+                .with_session_store(Arc::clone(&store) as Arc<dyn loom_session::SessionStore>)
+                .with_blob_store(Arc::new(MemoryBlobStore::default()))
+                .without_extensions()
+                .with_permission_overlay(Arc::new(DenyToolOverlay {
+                    tool_name: "write".to_string(),
+                }))
+                .with_permission_overlay(Arc::new(AllowAllOverlay)),
+        )
+        .build_async()
+        .await
+        .expect("deny session builds");
     let mut deny_messages = Vec::new();
     let mut deny_errors = Vec::new();
     let reason = deny_session

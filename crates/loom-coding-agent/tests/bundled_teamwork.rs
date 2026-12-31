@@ -114,7 +114,12 @@ fn session_with(workspace: &Path, config_dir: &Path, config: Config) -> CodingSe
         .with_session_store(Arc::new(MemorySessionStore::new()))
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_config_dir(config_dir);
-    CodingSession::new_with_options(workspace, config, provider, options).unwrap()
+    CodingSession::builder(workspace)
+        .config(config)
+        .provider(provider)
+        .options(options)
+        .build()
+        .unwrap()
 }
 
 fn teamwork_dir(config_dir: &Path) -> PathBuf {

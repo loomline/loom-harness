@@ -124,6 +124,17 @@ fn resolve_model_provider(
     Ok((provider, resolved.params, resolved.provider, resolved.model))
 }
 
+/// Shared store, config, catalog, services, and optional provider override
+/// passed into model-switch handles and child session backends.
+#[derive(Clone)]
+pub(crate) struct ModelSessionContext {
+    pub(crate) store: Arc<dyn SessionStore>,
+    pub(crate) config: Config,
+    pub(crate) catalog: ModelCatalog,
+    pub(crate) services: SessionServices,
+    pub(crate) provider_override: Option<Arc<dyn ModelProvider>>,
+}
+
 /// Lock-free model-switch handle for root `CodingSessionBackend` instances.
 pub struct ParentModelSwitchHandle {
     session_id: String,
@@ -138,26 +149,21 @@ pub struct ParentModelSwitchHandle {
 }
 
 impl ParentModelSwitchHandle {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         session_id: String,
         slot: ModelSwitchSlot,
-        store: Arc<dyn SessionStore>,
-        config: Config,
-        catalog: ModelCatalog,
-        services: SessionServices,
-        provider_override: Option<Arc<dyn ModelProvider>>,
+        ctx: ModelSessionContext,
         running: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
     ) -> Self {
         Self {
             session_id,
             slot,
-            store,
-            config,
-            catalog,
-            services,
-            provider_override,
+            store: ctx.store,
+            config: ctx.config,
+            catalog: ctx.catalog,
+            services: ctx.services,
+            provider_override: ctx.provider_override,
             running,
             paused,
         }
@@ -524,17 +530,12 @@ pub struct ChildCodingSessionBackend {
 }
 
 impl ChildCodingSessionBackend {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         child_session_id: String,
         parent_session_id: String,
         host: Option<SubagentHost>,
         registry: SubagentHostRegistry,
-        store: Arc<dyn SessionStore>,
-        config: Config,
-        catalog: ModelCatalog,
-        services: SessionServices,
-        provider_override: Option<Arc<dyn ModelProvider>>,
+        ctx: ModelSessionContext,
     ) -> Self {
         registry.register_child(child_session_id.clone(), parent_session_id.clone());
         Self {
@@ -542,11 +543,11 @@ impl ChildCodingSessionBackend {
             parent_session_id,
             host,
             registry,
-            store,
-            config,
-            catalog,
-            services,
-            provider_override,
+            store: ctx.store,
+            config: ctx.config,
+            catalog: ctx.catalog,
+            services: ctx.services,
+            provider_override: ctx.provider_override,
         }
     }
 

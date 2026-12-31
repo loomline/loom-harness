@@ -62,8 +62,11 @@ async fn cancelled_turn_persists_results_for_every_pending_tool_call() {
         ]),
         assistant_text("recovered"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let cancel = CancellationToken::new();
     let trigger = {

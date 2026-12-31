@@ -471,14 +471,13 @@ async fn lua_content_visibility_provenance_reads_projection_and_branch_persisten
     assert!(!path_ids.contains(&custom_id), "{path_ids:?}");
     drop(session);
 
-    let resumed = CodingSession::resume_with_provider_and_options(
-        &workspace,
-        test_config(),
-        "session-1",
-        Arc::new(ScriptedProvider::new(vec![])),
-        options,
-    )
-    .unwrap();
+    let resumed = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(options)
+        .resume("session-1")
+        .build()
+        .unwrap();
     assert_eq!(resumed.session_id(), "session-1");
     let resumed_loaded = resumed.load_session().unwrap();
     assert!(

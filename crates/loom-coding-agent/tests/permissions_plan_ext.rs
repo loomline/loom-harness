@@ -111,8 +111,11 @@ async fn plan_prompt_ignores_symlinked_plan_file() {
 
     let (dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let plan_path = session.plan_path().to_path_buf();
     std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
     let secret = dir.path().join("secret.txt");
@@ -150,9 +153,11 @@ async fn inactive_exit_plan_mode_asks_under_default_policy_without_writing() {
         ),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider)
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("default"))
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(
         run_turn(&mut session, "submit plan").await,
@@ -184,9 +189,11 @@ async fn inactive_exit_plan_mode_denied_under_dont_ask_policy_without_writing() 
         ),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("dont-ask"), provider)
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("dont-ask"))
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(
         run_turn(&mut session, "submit plan").await,
@@ -218,8 +225,11 @@ async fn inactive_exit_plan_mode_under_bypass_returns_tool_error_without_writing
         ),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("bypass"), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("bypass"))
+        .provider(provider)
+        .build()
+        .unwrap();
     assert_eq!(session.permission_mode(), &PermissionMode::new("bypass"));
 
     assert_eq!(

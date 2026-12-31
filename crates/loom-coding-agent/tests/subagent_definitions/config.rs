@@ -245,7 +245,10 @@ fn session_creation_rejects_invalid_subagent_config() {
     }
     for (config, needle) in cases {
         let provider = Arc::new(ScriptedProvider::new(vec![]));
-        let error = CodingSession::new_with_provider(&workspace, config, provider)
+        let error = CodingSession::builder(&workspace)
+            .config(config)
+            .provider(provider)
+            .build()
             .err()
             .expect("invalid subagent config must fail session creation");
         assert_eq!(error.kind, ErrorKind::Config);
@@ -272,7 +275,11 @@ fn delegate_description_lists_definitions_and_parallel_guidance() {
         },
     );
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     let delegate = session
         .toolkit()
         .all_tools()

@@ -125,13 +125,12 @@ async fn child_subagent_rejects_unauthorized_model_rewrite_before_provider_strea
         .with_adapter(Arc::new(adapter))
         .with_source(Arc::new(InMemoryRuntimeSource::new(vec![spec])));
 
-    let mut session = CodingSession::new_with_options(
-        root,
-        config,
-        provider.clone(),
-        SessionOptions::default().with_extension_host_spec(host_spec),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(root)
+        .config(config)
+        .provider(provider.clone())
+        .options(SessionOptions::default().with_extension_host_spec(host_spec))
+        .build()
+        .unwrap();
 
     let mut events = Vec::new();
     let reason = session

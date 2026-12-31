@@ -163,12 +163,11 @@ async fn tasks_command_lists_active_and_stops_background_task() {
         provider: Some("anthropic".to_string()),
         ..Config::default()
     };
-    let mut session = CodingSession::new_with_provider(
-        ws.path(),
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(ws.path())
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .build()
+        .unwrap();
 
     let empty = session.run_command("tasks", "").await.unwrap();
     assert!(empty.contains("no background tasks"), "{empty}");
@@ -215,13 +214,12 @@ async fn host_task_notification_spills_oversized_output_to_session_blob_store() 
         ..Config::default()
     };
     let options = loom_coding_agent::SessionOptions::default().with_blob_store(blobs.clone());
-    let session = CodingSession::new_with_options(
-        ws.path(),
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-        options,
-    )
-    .unwrap();
+    let session = CodingSession::builder(ws.path())
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(options)
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
 
     let oversized = "z".repeat(loom_tasks::DEFAULT_NOTIFICATION_MAX_CHARS + 500);
@@ -265,12 +263,11 @@ async fn host_task_authorizer_enforces_live_deny_rules_and_plan_mode() {
         provider: Some("anthropic".to_string()),
         ..Config::default()
     };
-    let mut session = CodingSession::new_with_provider(
-        ws.path(),
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(ws.path())
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
 
     let bash = session
@@ -352,12 +349,11 @@ async fn host_wake_notifier_forwards_to_both_subagents_and_background_tasks() {
         provider: Some("anthropic".to_string()),
         ..Config::default()
     };
-    let session = CodingSession::new_with_provider(
-        ws.path(),
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-    )
-    .unwrap();
+    let session = CodingSession::builder(ws.path())
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
 
     let wake_hits = Arc::new(AtomicUsize::new(0));
@@ -408,13 +404,12 @@ async fn host_resume_reconciles_orphan_running_tasks() {
         ..Config::default()
     };
     let options = loom_coding_agent::SessionOptions::default().with_session_store(store.clone());
-    let session = CodingSession::new_with_options(
-        ws.path(),
-        config.clone(),
-        Arc::new(ScriptedProvider::new(vec![])),
-        options.clone(),
-    )
-    .unwrap();
+    let session = CodingSession::builder(ws.path())
+        .config(config.clone())
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(options.clone())
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
     drop(session);
 
@@ -439,14 +434,13 @@ async fn host_resume_reconciles_orphan_running_tasks() {
     };
     loom_tasks::persist_task_record(store.as_ref(), &session_id, &orphan).unwrap();
 
-    let _resumed = CodingSession::resume_with_provider_and_options(
-        ws.path(),
-        config,
-        &session_id,
-        Arc::new(ScriptedProvider::new(vec![])),
-        options,
-    )
-    .unwrap();
+    let _resumed = CodingSession::builder(ws.path())
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(options)
+        .resume(&session_id)
+        .build()
+        .unwrap();
 
     let loaded = store.load(&session_id).unwrap();
     let reconciled: loom_tasks::TaskRecord = serde_json::from_value(
@@ -471,12 +465,11 @@ async fn host_switch_leaf_cancels_running_background_tasks_with_branch_changed()
         provider: Some("anthropic".to_string()),
         ..Config::default()
     };
-    let mut session = CodingSession::new_with_provider(
-        ws.path(),
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(ws.path())
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
     let root_entry = session
         .store()

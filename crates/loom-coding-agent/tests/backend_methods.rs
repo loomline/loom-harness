@@ -291,12 +291,11 @@ async fn backend_fork_summarizes_abandoned_tail_and_handles_current_leaf() {
 #[tokio::test]
 async fn coding_session_toggles_plan_mode_with_contents() {
     let (_dir, workspace) = make_workspace();
-    let mut session = CodingSession::new_with_provider(
-        &workspace,
-        test_config(None, None),
-        Arc::new(ScriptedProvider::new(vec![])),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config(None, None))
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .build()
+        .unwrap();
     assert!(!session.is_plan_mode());
     session.set_plan_mode(true);
     assert!(session.is_plan_mode());

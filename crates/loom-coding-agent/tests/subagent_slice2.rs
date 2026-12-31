@@ -607,8 +607,11 @@ async fn opt_in_approval_bubbling_binds_child_id_clamps_always_and_cleans_up() {
     }
 
     let provider = Arc::new(RoutingProvider::new());
-    let mut session =
-        CodingSession::new_with_provider(&ws, config.clone(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config.clone())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let host = session.subagent_host().clone();
     let broker = Arc::new(RecordingBroker {
         seen_sessions: Mutex::new(Vec::new()),

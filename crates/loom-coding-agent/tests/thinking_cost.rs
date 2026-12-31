@@ -152,7 +152,11 @@ fn invalid_thinking_level_fails_session_construction() {
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let mut config = test_config();
     config.thinking = Some("extreme".to_string());
-    let error = match CodingSession::new_with_provider(dir.path(), config, provider) {
+    let error = match CodingSession::builder(dir.path())
+        .config(config)
+        .provider(provider)
+        .build()
+    {
         Ok(_) => panic!("expected invalid thinking level to fail"),
         Err(error) => error,
     };
@@ -166,8 +170,11 @@ async fn set_thinking_level_applies_to_next_model_request_and_off_disables() {
         text_response("one"),
         text_response("two"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(dir.path(), test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(dir.path())
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let output = output_of(
         handle_command(&mut session, "/thinking high")
@@ -208,8 +215,11 @@ async fn thinking_level_clamps_to_max_tokens_and_prints_when_unset() {
     let provider = Arc::new(ScriptedProvider::new(vec![text_response("ok")]));
     let mut config = test_config();
     config.params.max_tokens = Some(2048);
-    let mut session =
-        CodingSession::new_with_provider(dir.path(), config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(dir.path())
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let output = output_of(handle_command(&mut session, "/thinking").await.unwrap());
     assert!(output.contains("unset"), "{output}");
@@ -242,8 +252,11 @@ async fn cost_report_prices_known_models_and_sums_cache_tokens() {
         usage_response("first", sample_usage()),
         usage_response("second", sample_usage()),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(dir.path(), priced_config(), provider).unwrap();
+    let mut session = CodingSession::builder(dir.path())
+        .config(priced_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     run_turn(&mut session, "one").await;
     run_turn(&mut session, "two").await;
 
@@ -277,8 +290,11 @@ async fn cost_report_marks_unknown_models_unpriced() {
         "hello",
         sample_usage(),
     )]));
-    let mut session =
-        CodingSession::new_with_provider(dir.path(), test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(dir.path())
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     run_turn(&mut session, "one").await;
 
     let report = session.cost_report().unwrap();
@@ -300,8 +316,11 @@ async fn cost_report_marks_unknown_models_unpriced() {
 async fn cost_command_without_usage_reports_no_usage() {
     let dir = tempdir().unwrap();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(dir.path(), test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(dir.path())
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     let rendered = output_of(handle_command(&mut session, "/cost").await.unwrap());
     assert_eq!(rendered, "no usage recorded");
 

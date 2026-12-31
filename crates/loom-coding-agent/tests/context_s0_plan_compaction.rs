@@ -154,8 +154,11 @@ async fn editing_plan_file_between_turns_keeps_s0_and_epoch_unchanged_while_upda
         assistant_text("turn 2"),
         assistant_text("turn 3"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     session.set_plan_mode(true);
     let observer = RecordingObserver::new();
     session.set_context_report_observer(Some(observer.clone()));
@@ -258,8 +261,11 @@ async fn active_plan_mode_injects_read_only_constraint_into_request_context_befo
     std::fs::create_dir_all(&workspace).unwrap();
 
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("planning")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     session.set_plan_mode(true);
     assert!(session.plan_contents().is_none());
 
@@ -354,8 +360,11 @@ async fn post_compaction_reprojection_omits_excess_artifact_media_with_ref_id_an
         assistant_text("overflow summary"),
         assistant_text("recovered answer"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let store = session.store();
     let id = session.session_id().to_string();
     for message in [

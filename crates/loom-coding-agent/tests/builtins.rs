@@ -46,8 +46,11 @@ fn assistant_tool_call(id: &str, name: &str, arguments: serde_json::Value) -> Ve
 async fn builtin_extensions_metadata_and_mcp_command_are_exposed() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
 
     let (generation, infos) = session.extension_infos();
     assert_eq!(generation, 1);
@@ -184,7 +187,11 @@ async fn new_session_rebuilds_builtin_plan_state() {
     ]));
     let mut cfg = test_config();
     cfg.permission_mode = Some("bypass".to_string());
-    let mut session = CodingSession::new_with_provider(&workspace, cfg, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(cfg)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     session.set_plan_mode(true);
     let old_plan = session.plan_path().to_path_buf();
@@ -234,7 +241,11 @@ async fn reload_rebuilds_builtin_skill_tool_from_refreshed_resources() {
     let mut config = test_config();
     config.trust_project = true;
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert!(!session.resources().skill("review").is_some());
     assert!(!session.tools().iter().any(|tool| tool.name() == "skill"));

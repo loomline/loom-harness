@@ -186,9 +186,11 @@ async fn child_context_read_blocks_unauthorized_parent_blob_and_allows_manifest_
         child_spilled_handle: Mutex::new(None),
     });
 
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "start").await, AgentEndReason::Completed);
 
     let delegate_text = tool_result_text(&session, "delegate");
@@ -277,7 +279,11 @@ async fn child_keeps_unselected_deferred_context_search_inactive_until_searched_
         assistant_text("parent done"),
     ]));
 
-    let mut session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "go").await, AgentEndReason::Completed);
 
     let requests = provider.requests();
@@ -367,7 +373,11 @@ async fn nested_child_cannot_escalate_unauthorized_blob_handle_to_grandchild() {
         assistant_text("root done"),
     ]));
 
-    let mut session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "start").await, AgentEndReason::Completed);
 
     let delegate_text = tool_result_text(&session, "delegate");
@@ -533,9 +543,11 @@ async fn resumed_child_cannot_read_blob_handle_smuggled_through_tool_output() {
         child_spilled_handle: Mutex::new(None),
     });
 
-    let session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let host = session.subagent_host();
     let definition = host.resolve_definition("general-purpose").unwrap();
     let manifest = loom_subagent::ChildContextManifest::new("inspect on turn 1").with_context_ref(
@@ -637,7 +649,11 @@ async fn delegate_renders_manifest_fields_into_child_initial_prompt() {
         assistant_text("parent complete"),
     ]));
 
-    let mut session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "start").await, AgentEndReason::Completed);
 
     let requests = provider.requests();
@@ -699,7 +715,11 @@ async fn manifest_context_budget_narrows_child_compaction_threshold() {
         assistant_text("done after compacting"),
     ]));
 
-    let session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let host = session.subagent_host();
     let definition = host.resolve_definition("general-purpose").unwrap();
     let manifest = loom_subagent::ChildContextManifest::new("read notes and summarize")
@@ -761,7 +781,11 @@ async fn resumed_child_preserves_persisted_context_budget_and_narrows_widening_a
         assistant_text("resumed done"),
     ]));
 
-    let session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let host = session.subagent_host();
     let definition = host.resolve_definition("general-purpose").unwrap();
     let manifest =
@@ -963,9 +987,11 @@ async fn nested_grandchild_oversized_return_spills_original_blob_and_grants_pare
         seen_blob_handle: Mutex::new(None),
     });
 
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "start").await, AgentEndReason::Completed);
 
     let delegate_text = tool_result_text(&session, "delegate");

@@ -72,7 +72,11 @@ fn session(workspace: &Path, config: Config, keys: Arc<MemoryApiKeyStore>) -> Co
     let resolved = resolve_model_with_env(&config, &catalog, &|_| None).unwrap();
     let store: Arc<dyn ApiKeyStore> = keys;
     let options = SessionOptions::new().with_api_key_store(store);
-    CodingSession::new_with_config_and_resolved_and_options(workspace, config, resolved, options)
+    CodingSession::builder(workspace)
+        .config(config)
+        .resolved(resolved)
+        .options(options)
+        .build()
         .unwrap()
 }
 

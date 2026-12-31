@@ -161,12 +161,11 @@ async fn scoped_tools_hooks_and_middlewares_receive_main_and_child_scopes() {
     );
     provider.push_text("child-model", "child done");
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        scope_config(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(scope_config())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert!(session.take_extension_errors().is_empty());
     let parent_id = session.session_id().to_string();
     assert_eq!(

@@ -150,7 +150,11 @@ async fn configured_allow_rule_executes_matching_bash_without_broker() {
         command: Some("mkdir *".to_string()),
         ..PermissionRuleConfig::default()
     }];
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     assert_eq!(
         run_turn(&mut session, "run commands").await,
         AgentEndReason::Completed
@@ -187,7 +191,11 @@ async fn configured_deny_rule_blocks_even_in_bypass_mode() {
         command: Some("rm *".to_string()),
         ..PermissionRuleConfig::default()
     }];
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     assert_eq!(
         run_turn(&mut session, "remove").await,
         AgentEndReason::Completed
@@ -226,7 +234,11 @@ async fn configured_path_rule_allows_matching_write_and_denies_others() {
         path: Some("notes/*.txt".to_string()),
         ..PermissionRuleConfig::default()
     }];
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     assert_eq!(
         run_turn(&mut session, "write files").await,
         AgentEndReason::Completed
@@ -252,9 +264,11 @@ async fn configured_path_rule_allows_matching_write_and_denies_others() {
 async fn session_validates_permission_rules_on_create_and_resume() {
     let (_dir, workspace) = make_workspace();
     let provider: Arc<dyn loom_core::ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
-    let session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider.clone())
-            .unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(config_with_mode("default"))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
     drop(session);
 
@@ -264,11 +278,14 @@ async fn session_validates_permission_rules_on_create_and_resume() {
         tool: "bash".to_string(),
         ..PermissionRuleConfig::default()
     }];
-    let create_error =
-        match CodingSession::new_with_provider(&workspace, invalid.clone(), provider.clone()) {
-            Ok(_) => panic!("invalid rule action must be rejected"),
-            Err(error) => error,
-        };
+    let create_error = match CodingSession::builder(&workspace)
+        .config(invalid.clone())
+        .provider(provider.clone())
+        .build()
+    {
+        Ok(_) => panic!("invalid rule action must be rejected"),
+        Err(error) => error,
+    };
     assert_eq!(create_error.kind, loom_core::ErrorKind::Config);
     assert!(
         create_error
@@ -276,11 +293,15 @@ async fn session_validates_permission_rules_on_create_and_resume() {
             .contains("unknown permission rule action: block"),
         "{create_error}"
     );
-    let resume_error =
-        match CodingSession::resume_with_provider(&workspace, invalid, &session_id, provider) {
-            Ok(_) => panic!("invalid rule action must be rejected on resume"),
-            Err(error) => error,
-        };
+    let resume_error = match CodingSession::builder(&workspace)
+        .config(invalid)
+        .provider(provider)
+        .resume(&session_id)
+        .build()
+    {
+        Ok(_) => panic!("invalid rule action must be rejected on resume"),
+        Err(error) => error,
+    };
     assert_eq!(resume_error.kind, loom_core::ErrorKind::Config);
 }
 
@@ -294,9 +315,11 @@ async fn repl_always_allow_persists_rule_and_skips_second_prompt() {
         assistant_call("call_two", "bash", json!({"command": "touch marker.txt"})),
         assistant_text("second done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider.clone())
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("default"))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
     session.set_user_config_path(user_config.clone());
     let output = run_repl_commands(session, &["run one", "a", "run two", "/quit"]).await;
@@ -354,9 +377,11 @@ async fn repl_always_allow_persist_failure_keeps_call_approved() {
         assistant_call("call_one", "bash", json!({"command": "touch marker.txt"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider)
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("default"))
+        .provider(provider)
+        .build()
+        .unwrap();
     session.set_user_config_path(user_config);
     let output = run_repl_commands(session, &["run one", "a", "/quit"]).await;
 
@@ -381,9 +406,11 @@ async fn repl_always_allow_skips_prompt_for_matching_call_in_same_turn() {
         assistant_call("call_two", "bash", json!({"command": "touch marker.txt"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider.clone())
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("default"))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     session.set_user_config_path(user_config.clone());
     let output = run_repl_commands(session, &["run both", "a", "/quit"]).await;
 

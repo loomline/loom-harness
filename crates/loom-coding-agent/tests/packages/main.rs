@@ -26,16 +26,24 @@ fn toml_list(items: &[&str]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_package_source(
-    dir: &Path,
-    name: &str,
-    version: &str,
-    requires: &[&str],
-    skills: &[&str],
-    prompts: &[&str],
-    main_lua: &str,
-) {
+struct PackageSourceSpec<'a> {
+    name: &'a str,
+    version: &'a str,
+    requires: &'a [&'a str],
+    skills: &'a [&'a str],
+    prompts: &'a [&'a str],
+    main_lua: &'a str,
+}
+
+fn write_package_source(dir: &Path, spec: PackageSourceSpec<'_>) {
+    let PackageSourceSpec {
+        name,
+        version,
+        requires,
+        skills,
+        prompts,
+        main_lua,
+    } = spec;
     let mut manifest = format!("name = \"{name}\"\nversion = \"{version}\"\n");
     manifest.push_str("description = \"Test package\"\n");
     if !requires.is_empty() {
@@ -77,7 +85,11 @@ fn test_config(trust_project: bool) -> Config {
 
 fn session_with(workspace: &Path, config: Config) -> (CodingSession, Arc<ScriptedProvider>) {
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(workspace, config, provider.clone()).unwrap();
+    let session = CodingSession::builder(workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     (session, provider)
 }
 

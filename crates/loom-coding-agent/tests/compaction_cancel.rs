@@ -150,8 +150,11 @@ async fn run_turn_cancels_pretoken_compaction_promptly() {
     let provider = Arc::new(BlockingProvider {
         requests: requests.clone(),
     });
-    let mut session =
-        CodingSession::new_with_provider(&workspace, threshold_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(threshold_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     seed_two_turns(&session, &workspace);
 
     let cancel = CancellationToken::new();
@@ -208,8 +211,11 @@ async fn compact_with_cancel_aborts_blocking_summarizer() {
     let provider = Arc::new(BlockingProvider {
         requests: requests.clone(),
     });
-    let mut session =
-        CodingSession::new_with_provider(&workspace, threshold_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(threshold_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     seed_two_turns(&session, &workspace);
 
     let cancel = CancellationToken::new();
@@ -249,8 +255,11 @@ async fn fork_with_cancel_aborts_blocking_summarizer() {
     let provider = Arc::new(BlockingProvider {
         requests: requests.clone(),
     });
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let first_user_id = seed_two_turns(&session, &workspace);
     let leaf_before = session.load_session().unwrap().leaf;
 

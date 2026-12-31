@@ -35,8 +35,11 @@ fn main_scope_reflects_session_state() {
     let provider = Arc::new(RoutingProvider::new());
     let mut config = test_config();
     config.permission_mode = Some("dont-ask".to_string());
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider as Arc<dyn ModelProvider>).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
 
     let scope = session.main_scope();
     assert_eq!(scope.session_id, session.session_id());
@@ -100,12 +103,11 @@ async fn background_work_summary_tracks_active_children_and_queued_notifications
     provider.gate_next("child-model");
     provider.push_text("child-model", "child done");
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        background_config(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(background_config())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(
         session.background_work_summary(),
         BackgroundWorkSummary::default()
@@ -153,9 +155,11 @@ async fn background_work_summary_tracks_active_children_and_queued_notifications
 async fn dispatch_settled_without_scripting_snapshot_is_noop() {
     let (_dir, ws) = workspace();
     let provider = Arc::new(RoutingProvider::new());
-    let mut session =
-        CodingSession::new_with_provider(&ws, test_config(), provider as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(test_config())
+        .provider(provider as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let pending = Arc::new(AtomicBool::new(false));
     session.set_extension_user_input_pending_flag(pending.clone());
     pending.store(true, std::sync::atomic::Ordering::SeqCst);

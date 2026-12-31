@@ -96,7 +96,11 @@ fn session_with(
     responses: Vec<Vec<ModelEvent>>,
 ) -> (CodingSession, Arc<ScriptedProvider>) {
     let provider = Arc::new(ScriptedProvider::new(responses));
-    let session = CodingSession::new_with_provider(workspace, config, provider.clone()).unwrap();
+    let session = CodingSession::builder(workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     (session, provider)
 }
 

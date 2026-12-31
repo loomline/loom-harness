@@ -120,15 +120,16 @@ pub(crate) fn make_session(
     config: Config,
     provider: Arc<dyn ModelProvider>,
 ) -> CodingSession {
-    CodingSession::new_with_options(
-        ws,
-        config,
-        provider,
-        SessionOptions::new()
-            .with_config_dir(config_dir)
-            .without_extensions(),
-    )
-    .unwrap()
+    CodingSession::builder(ws)
+        .config(config)
+        .provider(provider)
+        .options(
+            SessionOptions::new()
+                .with_config_dir(config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap()
 }
 
 pub(crate) fn resume_spec(

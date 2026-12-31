@@ -279,9 +279,11 @@ async fn nested_child_stop_tool_is_scoped_to_the_child_session() {
         };
         Box::pin(futures::stream::iter(events))
     }));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     run(&mut session, "start sibling").await;
     let live_sibling = child_session_id(&tool_result_text(&session, "delegate"));
     let started = wait_until(TIMEOUT, || provider.request_count("child-model") == 1).await;
@@ -316,7 +318,11 @@ async fn leaf_and_non_leaf_child_tools_follow_max_depth() {
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "nested").await, AgentEndReason::Completed);
     let requests = provider.requests();
     assert_eq!(requests.len(), 5);
@@ -360,7 +366,11 @@ async fn default_leaf_child_excludes_coordination_tools() {
         assistant_text("leaf done"),
         assistant_text("parent done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(
         run(&mut session, "delegate").await,
         AgentEndReason::Completed
@@ -383,9 +393,11 @@ async fn nested_child_report_reaches_real_parent() {
         definition_config("nested worker", None, None, vec![]),
     );
     let provider = Arc::new(RoutingProvider::new());
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let root_id = session.session_id().to_string();
     provider.push(
         "test-model",
@@ -472,12 +484,11 @@ async fn cold_resume_uses_pinned_metadata_after_child_spawned_grandchild() {
     provider.push_text("child-model", "grandchild done");
     provider.push_text("child-model", "child final");
 
-    let mut session = CodingSession::new_with_provider(
-        &ws,
-        config.clone(),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config.clone())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     let parent_id = session.session_id().to_string();
     run(&mut session, "start").await;
     let delegate_text = tool_result_text(&session, "delegate");
@@ -503,13 +514,12 @@ async fn cold_resume_uses_pinned_metadata_after_child_spawned_grandchild() {
     );
     provider2.push_text("test-model", "cold done");
     provider2.push_text("child-model", "cold child answer");
-    let mut resumed = CodingSession::resume_with_provider(
-        &ws,
-        changed,
-        &parent_id,
-        provider2.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut resumed = CodingSession::builder(&ws)
+        .config(changed)
+        .provider(provider2.clone() as Arc<dyn ModelProvider>)
+        .resume(&parent_id)
+        .build()
+        .unwrap();
     run(&mut resumed, "resume child").await;
     let sent = tool_result_text(&resumed, "send_message");
     assert_eq!(sent, format!("resumed {child_id}"));

@@ -277,8 +277,11 @@ async fn failed_worktree_creation_leaves_no_child_session_or_metadata() {
         )]),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate in worktree").await,
@@ -320,8 +323,11 @@ async fn worktree_diff_summary_does_not_mutate_real_index() {
         assistant_text("wrote"),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate in worktree").await,
@@ -372,7 +378,11 @@ async fn clean_on_success_removes_worktree_and_keeps_diff_summary() {
         assistant_text("wrote"),
         assistant_text("done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate in worktree").await,
@@ -420,7 +430,11 @@ async fn clean_on_success_keeps_worktree_on_child_failure() {
         ))],
         assistant_text("recovered"),
     ]));
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "delegate failing work").await,
@@ -478,12 +492,11 @@ async fn background_timeout_outcome(
     );
     provider.push_text("test-model", "parent done");
     let dropped = provider.pending_forever("child-model");
-    let mut session = CodingSession::new_with_provider(
-        &workspace,
-        background_timeout_config(cleanup),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(background_timeout_config(cleanup))
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "start").await, AgentEndReason::Completed);
     let results = delegate_results(&session);
     assert_eq!(results.len(), 1, "{results:?}");
@@ -557,12 +570,11 @@ async fn foreground_timeout_removes_worktree_when_cleanup_is_clean() {
     );
     provider.push_text("test-model", "parent done");
     let dropped = provider.pending_forever("child-model");
-    let mut session = CodingSession::new_with_provider(
-        &workspace,
-        background_timeout_config(WorktreeCleanup::Clean),
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(background_timeout_config(WorktreeCleanup::Clean))
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut session, "start").await, AgentEndReason::Completed);
     let results = delegate_results(&session);
     assert_eq!(results.len(), 1, "{results:?}");

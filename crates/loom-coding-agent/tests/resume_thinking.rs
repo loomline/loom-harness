@@ -30,14 +30,21 @@ async fn resume_keeps_top_level_thinking_level_and_budget_clamp() {
         ..Config::default()
     };
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(&workspace, config.clone(), provider).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(config.clone())
+        .provider(provider)
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
     drop(session);
 
     let provider = Arc::new(ScriptedProvider::new(vec![text_response("ok")]));
-    let mut resumed =
-        CodingSession::resume_with_provider(&workspace, config, &session_id, provider.clone())
-            .unwrap();
+    let mut resumed = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .resume(&session_id)
+        .build()
+        .unwrap();
     let mut expected = ThinkingConfig::from_level("high").unwrap();
     expected.budget_tokens = Some(1023);
     assert_eq!(

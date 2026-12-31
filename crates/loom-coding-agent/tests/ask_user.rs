@@ -125,8 +125,11 @@ async fn repl_ask_user_prints_prompt_and_returns_answer_to_model() {
         ),
         assistant_text("done"),
     ]));
-    let session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
     let out = SharedBuf::new();
     let commands = stream::iter(vec![
@@ -197,8 +200,11 @@ async fn ask_user_without_broker_returns_tool_error_and_loop_continues() {
         assistant_call("call_ask", "ask_user", json!({"question": "Ready?"})),
         assistant_text("after"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let cancel = CancellationToken::new();
     let mut events = Vec::new();
     let reason = session

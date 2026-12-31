@@ -130,8 +130,11 @@ loom.register_tool{
         assistant_tool_call("call_record", "ext_record", json!({"note": "hello"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
 
     let cancel = CancellationToken::new();
     let reason = session
@@ -187,8 +190,11 @@ fn extension_capabilities_satisfy_mode_plan_and_skip_missing_feature() {
     );
 
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
 
     let tool_names: Vec<String> = session
         .tools()

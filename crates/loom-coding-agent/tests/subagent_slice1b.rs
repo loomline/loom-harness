@@ -316,8 +316,11 @@ async fn builtins_exclude_default_components_context_files_rules_and_self_clonin
         assistant_text("self done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(
         session
             .run_turn("go", CancellationToken::new(), &mut |_| {})
@@ -435,8 +438,11 @@ async fn thought_level_validates_against_target_model_and_mcp_metadata_and_valid
         assistant_text("thought ok"),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(
         session
             .run_turn("check", CancellationToken::new(), &mut |_| {})
@@ -627,10 +633,9 @@ async fn define_subagent_and_list_subagents_and_resume_reconciliation() {
     let mut host_session = CodingHostSession::resume_with_resolved_and_options(
         &workspace,
         config,
-        &root.id,
+        loom_coding_agent::host::ResumeSpec::explicit_model(&root.id),
         resolved,
         Some(provider),
-        false,
         options,
     )
     .unwrap();

@@ -28,6 +28,7 @@ pub use crate::host::{
 };
 pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
 pub use crate::session_build::{SESSIONS_SUBDIR, config_dir, sessions_dir};
+pub use construct::CodingSessionBuilder;
 pub use loom_runtime::session::SteerHandle;
 pub use services::{
     Clock, ExtensionHostOption, SessionEventSink, SessionOptions, SessionServices, SystemClock,

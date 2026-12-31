@@ -76,8 +76,11 @@ async fn end_to_end_mock_agent_task_resume_and_reload() {
         ),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider1.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider1.clone())
+        .build()
+        .unwrap();
     let id = session.session_id().to_string();
 
     let (reason, events) = run(&mut session, "write notes.txt").await;
@@ -97,9 +100,12 @@ async fn end_to_end_mock_agent_task_resume_and_reload() {
     drop(session);
 
     let provider2 = Arc::new(ScriptedProvider::new(vec![assistant_text("final answer")]));
-    let mut resumed =
-        CodingSession::resume_with_provider(&workspace, test_config(), &id, provider2.clone())
-            .unwrap();
+    let mut resumed = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider2.clone())
+        .resume(&id)
+        .build()
+        .unwrap();
     let (reason, _events) = run(&mut resumed, "continue").await;
     assert_eq!(reason, AgentEndReason::Completed);
 
@@ -170,8 +176,11 @@ async fn unknown_tool_and_invalid_args_yield_error_results_and_continue() {
         assistant_tool_call("call_bad_args", "write", json!({"path": 123})),
         assistant_text("recovered"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, events) = run(&mut session, "try bad tools").await;
     assert_eq!(reason, AgentEndReason::Completed);

@@ -56,7 +56,11 @@ async fn foreground_delegate_forwards_child_events_with_child_id() {
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&ws, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     let recorded: Arc<Mutex<Vec<(String, AgentEvent)>>> = Arc::new(Mutex::new(Vec::new()));
     let sink_records = recorded.clone();
     session.set_child_event_sink(Arc::new(move |child_id, event| {

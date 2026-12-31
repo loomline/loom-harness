@@ -133,8 +133,11 @@ async fn active_groups_limits_tools_until_tool_search_activates_shell() {
         assistant_call("call_bash", "bash", json!({"command": "echo activated"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let default_active: Vec<(String, bool)> = session
         .toolkit()
@@ -199,11 +202,11 @@ async fn unknown_tool_group_is_rejected_at_session_construction() {
     let (_dir, workspace) = make_workspace();
     let mut config = test_config();
     config.tools.active_groups = Some(vec!["files".to_string(), "bogus".to_string()]);
-    let error = match CodingSession::new_with_provider(
-        &workspace,
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-    ) {
+    let error = match CodingSession::builder(&workspace)
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .build()
+    {
         Ok(_) => panic!("unknown tool group must be rejected"),
         Err(error) => error,
     };
@@ -231,8 +234,11 @@ async fn default_projector_keeps_s2_prefix_immutable_past_soft_limit() {
         assistant_text("second done"),
         assistant_text("third done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
     assert_eq!(run(&mut session, "second").await, AgentEndReason::Completed);
@@ -247,13 +253,12 @@ async fn default_projector_keeps_s2_prefix_immutable_past_soft_limit() {
     let resume_model = resume_config.models.get_mut("test-model").unwrap();
     resume_model.context_window = Some(9_000);
     resume_model.max_output_tokens = Some(1_000);
-    let mut resumed = CodingSession::resume_with_provider(
-        &workspace,
-        resume_config,
-        &session_id,
-        provider.clone(),
-    )
-    .unwrap();
+    let mut resumed = CodingSession::builder(&workspace)
+        .config(resume_config)
+        .provider(provider.clone())
+        .resume(&session_id)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut resumed, "third").await, AgentEndReason::Completed);
 
     let requests = provider.requests();
@@ -285,8 +290,11 @@ async fn coding_agent_defaults_output_budget_to_32k_and_zero_disables_it() {
         assistant_call("call_40k", "read", json!({"path": "big.txt"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(
         run(&mut session, "big output").await,
         AgentEndReason::Completed
@@ -306,8 +314,11 @@ async fn coding_agent_defaults_output_budget_to_32k_and_zero_disables_it() {
         assistant_call("call_40k", "read", json!({"path": "big.txt"})),
         assistant_text("done"),
     ]));
-    let mut session2 =
-        CodingSession::new_with_provider(&workspace, disabled_cfg, provider2.clone()).unwrap();
+    let mut session2 = CodingSession::builder(&workspace)
+        .config(disabled_cfg)
+        .provider(provider2.clone())
+        .build()
+        .unwrap();
     assert_eq!(
         run(&mut session2, "big output").await,
         AgentEndReason::Completed

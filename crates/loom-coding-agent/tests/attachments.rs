@@ -175,8 +175,11 @@ async fn repl_attachment_is_persisted_as_artifact_and_sent_as_base64() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         Message::assistant_text("seen"),
     )]]));
-    let session =
-        CodingSession::new_with_provider(&workspace, vision_config(), provider.clone()).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(vision_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
     let lines = stream::iter(vec!["look @pixel.png".to_string()]);
     run_repl_with_lines(session, lines, Vec::new())
@@ -253,8 +256,11 @@ async fn attachment_to_text_only_model_fails_before_provider_without_retry() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         Message::assistant_text("unreachable"),
     )]]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, text_only_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(text_only_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let store = FileBlobStore::for_layout(&loom_coding_agent::config::workspace_layout(&workspace));
     let input = build_input("look @pixel.png", &workspace, &store).await;
 
@@ -310,8 +316,11 @@ async fn repl_reports_attachment_error_without_sending_turn() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         Message::assistant_text("unreachable"),
     )]]));
-    let session =
-        CodingSession::new_with_provider(&workspace, vision_config(), provider.clone()).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(vision_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let buffer = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let lines = stream::iter(vec!["look @huge.png".to_string()]);
     run_repl_with_lines(session, lines, Capture(buffer.clone()))

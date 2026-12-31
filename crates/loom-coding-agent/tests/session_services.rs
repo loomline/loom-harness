@@ -223,9 +223,12 @@ async fn injected_memory_services_and_explicit_config_dir_isolate_environment() 
         .with_clock(Arc::new(FixedClock(123_456_789)))
         .with_config_dir(&config_dir);
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("first")]));
-    let mut session =
-        CodingSession::new_with_options(&workspace, test_config(), provider, options.clone())
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .options(options.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(session.session_id(), "session-1");
     assert_eq!(store.sessions().len(), 1);
@@ -295,14 +298,13 @@ async fn injected_memory_services_and_explicit_config_dir_isolate_environment() 
     drop(session);
 
     let resumed_provider = Arc::new(ScriptedProvider::new(vec![assistant_text("second")]));
-    let mut resumed = CodingSession::resume_with_provider_and_options(
-        &workspace,
-        test_config(),
-        "session-1",
-        resumed_provider,
-        options,
-    )
-    .unwrap();
+    let mut resumed = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(resumed_provider)
+        .options(options)
+        .resume("session-1")
+        .build()
+        .unwrap();
     assert_eq!(resumed.session_id(), "session-1");
     assert_eq!(store.sessions().len(), 1);
     assert_eq!(resumed.services().config_dir(), config_dir.as_path());
@@ -351,9 +353,12 @@ async fn injected_summarizer_handles_compaction_fork_and_switch_without_provider
         assistant_text("one"),
         assistant_text("two"),
     ]));
-    let mut session =
-        CodingSession::new_with_options(&compact_workspace, config, provider.clone(), options)
-            .unwrap();
+    let mut session = CodingSession::builder(&compact_workspace)
+        .config(config)
+        .provider(provider.clone())
+        .options(options)
+        .build()
+        .unwrap();
     assert_eq!(
         run_turn(&mut session, "u1").await,
         AgentEndReason::Completed
@@ -394,9 +399,12 @@ async fn injected_summarizer_handles_compaction_fork_and_switch_without_provider
             assistant_text("one"),
             assistant_text("two"),
         ]));
-        let mut session =
-            CodingSession::new_with_options(&workspace, test_config(), provider.clone(), options)
-                .unwrap();
+        let mut session = CodingSession::builder(&workspace)
+            .config(test_config())
+            .provider(provider.clone())
+            .options(options)
+            .build()
+            .unwrap();
         assert_eq!(
             run_turn(&mut session, "u1").await,
             AgentEndReason::Completed
@@ -480,10 +488,12 @@ base_url = "{}"
         .with_api_key_store(keys)
         .with_session_store(Arc::new(MemorySessionStore::new()))
         .with_config_dir(&config_dir);
-    let mut session = CodingSession::new_with_config_and_resolved_and_options(
-        &workspace, config, resolved, options,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .resolved(resolved)
+        .options(options)
+        .build()
+        .unwrap();
     assert_eq!(
         run_turn(&mut session, "hello").await,
         AgentEndReason::Completed
@@ -586,8 +596,12 @@ async fn injected_mcp_oauth_store_authenticates_http_server_from_config_dir() {
         .with_mcp_oauth_store(oauth)
         .with_config_dir(&config_dir);
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("done")]));
-    let mut session =
-        CodingSession::new_with_options(&workspace, test_config(), provider, options).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .options(options)
+        .build()
+        .unwrap();
     let connected = session.mcp_command("connect remote").await.unwrap();
     assert!(connected.contains("remote: connected"), "{connected}");
     assert_eq!(

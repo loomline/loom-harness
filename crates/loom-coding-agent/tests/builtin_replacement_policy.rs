@@ -198,9 +198,11 @@ fn static_builtin_policy_matches_registered_builtin_tools_commands_and_hooks() {
     );
     let mut config = test_config();
     config.trust_project = true;
-    let session =
-        CodingSession::new_with_provider(&ws, config, Arc::new(ScriptedProvider::new(vec![])))
-            .unwrap();
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .build()
+        .unwrap();
 
     let policy_tools: BTreeSet<String> = BUILTIN_POLICY
         .iter()
@@ -342,7 +344,11 @@ fn disabled_builtins_remove_tools_groups_commands_resources_and_default_subagent
         "subagent:self".to_string(),
     ];
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(&ws, config, provider).expect("session builds");
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider)
+        .build()
+        .expect("session builds");
 
     let tools = tool_names(&session);
     for removed in ["bash", "tool_search", "enter_plan_mode", "skill"] {
@@ -435,7 +441,11 @@ fn disabled_default_subagent_keeps_config_defined_subagents() {
         },
     );
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(&ws, config, provider).unwrap();
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     let delegate = session
         .tools()
         .iter()
@@ -463,7 +473,11 @@ fn disabled_skill_policy_hides_names_from_commands_and_prompts() {
     config.trust_project = true;
     config.builtins.disabled = vec!["skill:review".to_string(), "template:greet".to_string()];
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::new_with_provider(&ws, config, provider).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     assert!(session.resources().skill("review").is_none());
     assert!(session.resources().template("greet").is_none());
     assert!(
@@ -497,8 +511,11 @@ async fn disabled_retry_middleware_stops_retries() {
         vec![ModelEvent::Error(rate_limit_error())],
         assistant_text("must not be used"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<_>).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<_>)
+        .build()
+        .unwrap();
     let (reason, events) = run_turn(&mut session, "hello").await;
     assert_eq!(reason, AgentEndReason::Error);
     assert_eq!(provider.requests().len(), 1);
@@ -514,8 +531,11 @@ async fn disabled_retry_middleware_stops_retries() {
         vec![ModelEvent::Error(rate_limit_error())],
         assistant_text("retried"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<_>).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<_>)
+        .build()
+        .unwrap();
     let (reason, events) = run_turn(&mut session, "hello").await;
     assert_eq!(reason, AgentEndReason::Completed);
     assert_eq!(provider.requests().len(), 2);
@@ -542,7 +562,11 @@ async fn disabled_output_budget_middleware_keeps_full_tool_output() {
         tool_call.clone(),
         assistant_text("done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&ws, config, provider).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     let (reason, _) = run_turn(&mut session, "print zeros").await;
     assert_eq!(reason, AgentEndReason::Completed);
     let text = tool_message_text(&session);
@@ -555,7 +579,11 @@ async fn disabled_output_budget_middleware_keeps_full_tool_output() {
         tool_call,
         assistant_text("done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&ws, config, provider).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     let (reason, _) = run_turn(&mut session, "print zeros").await;
     assert_eq!(reason, AgentEndReason::Completed);
     let text = tool_message_text(&session);
@@ -570,8 +598,11 @@ async fn disabled_context_and_plan_hooks_skip_prompt_sections() {
     config.trust_project = true;
     config.builtins.disabled = vec!["hook:context".to_string(), "hook:plan".to_string()];
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<_>).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<_>)
+        .build()
+        .unwrap();
     session.set_plan_mode(true);
     // Edit instruction files after the static prompt is captured; only the
     // builtin hooks refresh context and plan sections at model-call time.
@@ -601,8 +632,11 @@ async fn disabled_context_and_plan_hooks_skip_prompt_sections() {
     let mut config = test_config();
     config.trust_project = true;
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<_>).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<_>)
+        .build()
+        .unwrap();
     session.set_plan_mode(true);
     write_file(&ws.join("AGENTS.md"), "AFTER_MARKER");
     let plan_path = session.plan_path().to_path_buf();
@@ -661,8 +695,11 @@ async fn disabled_builtin_tools_and_commands_survive_lua_replacements() {
         assistant_tool_call("c_bash", "bash", json!({"command": "echo hi"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<_>).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone() as Arc<_>)
+        .build()
+        .unwrap();
     assert_eq!(
         session.toolkit().origin_of("bash"),
         Some(ToolOrigin::Extension("override".to_string()))
@@ -708,9 +745,11 @@ async fn non_replaceable_builtin_tool_rejects_external_overlay() {
     write_script(&ws, "reserved.lua", RESERVED_TOOL_SCRIPT);
     let mut config = test_config();
     config.trust_project = true;
-    let mut session =
-        CodingSession::new_with_provider(&ws, config, Arc::new(ScriptedProvider::new(vec![])))
-            .unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .build()
+        .unwrap();
 
     // Non-replaceable builtin keeps its Builtin origin and rejects Lua overlay.
     assert_eq!(
@@ -751,11 +790,14 @@ async fn disabled_builtin_provider_fails_closed_and_lua_provider_replaces_it() {
     let catalog = loom_coding_agent::config::build_catalog(&config);
     let resolved =
         loom_coding_agent::config::resolve_model_with_env(&config, &catalog, &|_| None).unwrap();
-    let error =
-        match CodingSession::new_with_config_and_resolved(&ws, config.clone(), resolved.clone()) {
-            Ok(_) => panic!("disabled builtin provider unexpectedly built a session"),
-            Err(error) => error,
-        };
+    let error = match CodingSession::builder(&ws)
+        .config(config.clone())
+        .resolved(resolved.clone())
+        .build()
+    {
+        Ok(_) => panic!("disabled builtin provider unexpectedly built a session"),
+        Err(error) => error,
+    };
     assert_eq!(error.kind, ErrorKind::Config);
     assert!(
         error
@@ -765,7 +807,11 @@ async fn disabled_builtin_provider_fails_closed_and_lua_provider_replaces_it() {
     );
 
     write_script(&ws, "provider.lua", PROVIDER_SCRIPT);
-    let mut session = CodingSession::new_with_config_and_resolved(&ws, config, resolved).unwrap();
+    let mut session = CodingSession::builder(&ws)
+        .config(config)
+        .resolved(resolved)
+        .build()
+        .unwrap();
     let (reason, _) = run_turn(&mut session, "hello").await;
     assert_eq!(reason, AgentEndReason::Completed);
     let projected = session.project().unwrap();

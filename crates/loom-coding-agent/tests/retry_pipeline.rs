@@ -66,12 +66,11 @@ async fn configured_retry_recovers_from_retryable_model_error() {
         vec![ModelEvent::Error(rate_limit_error())],
         text_response("retried answer"),
     ]));
-    let mut session = CodingSession::new_with_provider(
-        &workspace,
-        test_config(retry_settings(2)),
-        provider.clone(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config(retry_settings(2)))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, events) = run_turn(&mut session, "hello").await;
     assert_eq!(reason, AgentEndReason::Completed);
@@ -117,12 +116,11 @@ async fn retries_are_bounded_and_exhaustion_reports_error() {
         vec![ModelEvent::Error(rate_limit_error())],
         vec![ModelEvent::Error(rate_limit_error())],
     ]));
-    let mut session = CodingSession::new_with_provider(
-        &workspace,
-        test_config(retry_settings(1)),
-        provider.clone(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config(retry_settings(1)))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, events) = run_turn(&mut session, "hello").await;
     assert_eq!(reason, AgentEndReason::Error);
@@ -161,12 +159,11 @@ async fn zero_max_retries_disables_retry() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(
         rate_limit_error(),
     )]]));
-    let mut session = CodingSession::new_with_provider(
-        &workspace,
-        test_config(retry_settings(0)),
-        provider.clone(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config(retry_settings(0)))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, events) = run_turn(&mut session, "hello").await;
     assert_eq!(reason, AgentEndReason::Error);
@@ -188,12 +185,11 @@ async fn non_retryable_error_is_not_retried() {
         vec![ModelEvent::Error(auth_error)],
         text_response("must not be used"),
     ]));
-    let mut session = CodingSession::new_with_provider(
-        &workspace,
-        test_config(retry_settings(3)),
-        provider.clone(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config(retry_settings(3)))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, events) = run_turn(&mut session, "hello").await;
     assert_eq!(reason, AgentEndReason::Error);

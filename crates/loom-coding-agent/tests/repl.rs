@@ -39,7 +39,11 @@ fn text_response(text: &str) -> Vec<ModelEvent> {
 
 fn session_in(dir: &tempfile::TempDir, responses: Vec<Vec<ModelEvent>>) -> CodingSession {
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(responses));
-    CodingSession::new_with_provider(dir.path(), test_config(), provider).unwrap()
+    CodingSession::builder(dir.path())
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap()
 }
 
 fn parse(list: &[&str]) -> Result<CliArgs, String> {
@@ -877,8 +881,11 @@ async fn repl_bare_ext_reports_extensions_and_disabled_ext_rejects_subcommands()
     let mut disabled_config = test_config();
     disabled_config.builtins.disabled = vec!["command:ext".to_string()];
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
-    let session2 =
-        CodingSession::new_with_provider(dir2.path(), disabled_config, provider).unwrap();
+    let session2 = CodingSession::builder(dir2.path())
+        .config(disabled_config)
+        .provider(provider)
+        .build()
+        .unwrap();
     let out2 = SharedBuf::new();
     let lines2 = stream::iter(vec!["/ext list".to_string(), "/quit".to_string()]);
     run_repl_with_lines(session2, lines2, out2.clone())
@@ -939,7 +946,11 @@ loom.register_command{
         },
     );
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::new_with_provider(dir.path(), config, provider).unwrap();
+    let mut session = CodingSession::builder(dir.path())
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
 
     let submit_info = session
         .command_infos()
@@ -1042,7 +1053,11 @@ loom.register_command{
     let mut config = test_config();
     config.trust_project = true;
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(dir.path(), config, provider).unwrap();
+    let session = CodingSession::builder(dir.path())
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     let out = SharedBuf::new();
     let lines = stream::iter(vec!["/quiet".to_string(), "/quit".to_string()]);
     run_repl_with_lines(session, lines, out.clone())

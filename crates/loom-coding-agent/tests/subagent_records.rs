@@ -130,8 +130,11 @@ async fn delegate_records_parent_child_link_and_status_entries() {
         assistant_text("child done"),
         assistant_text("parent done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let parent_id = session.session_id().to_string();
     assert_eq!(
         run(&mut session, "please delegate").await,
@@ -192,8 +195,11 @@ async fn delegate_records_failed_status_when_child_errors() {
         ))],
         assistant_text("recovered"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let parent_id = session.session_id().to_string();
     assert_eq!(
         run(&mut session, "delegate failing work").await,

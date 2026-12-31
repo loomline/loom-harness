@@ -68,12 +68,11 @@ end)
         assistant_text("first"),
         assistant_text("second"),
     ]));
-    let mut session = CodingSession::new_with_provider(
-        &workspace,
-        test_config("claude-sonnet-4-5", "anthropic"),
-        provider.clone(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config("claude-sonnet-4-5", "anthropic"))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(session.model(), "gpt-4o");
     assert_eq!(session.provider_name(), "openai");
@@ -158,14 +157,13 @@ end)
     let store = Arc::new(MemorySessionStore::new());
     let options = SessionOptions::new().with_session_store(store.clone());
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let err = CodingSession::new_with_options(
-        &workspace,
-        test_config("claude-sonnet-4-5", "anthropic"),
-        provider,
-        options,
-    )
-    .err()
-    .expect("hook rejection must fail session creation");
+    let err = CodingSession::builder(&workspace)
+        .config(test_config("claude-sonnet-4-5", "anthropic"))
+        .provider(provider)
+        .options(options)
+        .build()
+        .err()
+        .expect("hook rejection must fail session creation");
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert!(!err.retryable);
     assert_eq!(err.phase, Some(ErrorPhase::Setup));
@@ -192,14 +190,13 @@ end)
     let store = Arc::new(MemorySessionStore::new());
     let options = SessionOptions::new().with_session_store(store.clone());
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let err = CodingSession::new_with_options(
-        &workspace,
-        test_config("claude-sonnet-4-5", "anthropic"),
-        provider,
-        options,
-    )
-    .err()
-    .expect("unknown selected model must fail");
+    let err = CodingSession::builder(&workspace)
+        .config(test_config("claude-sonnet-4-5", "anthropic"))
+        .provider(provider)
+        .options(options)
+        .build()
+        .err()
+        .expect("unknown selected model must fail");
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert!(!err.retryable);
     assert_eq!(err.phase, Some(ErrorPhase::Setup));
@@ -222,12 +219,11 @@ end)
     );
 
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session = CodingSession::new_with_provider(
-        &workspace,
-        test_config("claude-sonnet-4-5", "anthropic"),
-        provider.clone(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config("claude-sonnet-4-5", "anthropic"))
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(session.model(), "claude-sonnet-4-5");
 
     session.switch_model("claude-haiku-4-5").unwrap();
@@ -299,7 +295,11 @@ input_per_million = 0.5
             .is_some_and(|info| info.effective.context_window == 100000)
     );
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(session.model(), "fast-sonnet");
     assert_eq!(session.provider_name(), "anthropic");
@@ -389,27 +389,24 @@ end)
     );
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let store = Arc::new(MemorySessionStore::new());
-    let first = CodingSession::new_with_provider_and_resolved_and_options(
-        &workspace,
-        test_config("claude-sonnet-4-5", "anthropic"),
-        resolved(&test_config("claude-sonnet-4-5", "anthropic")),
-        provider.clone(),
-        SessionOptions::new().with_session_store(store.clone()),
-    )
-    .unwrap();
+    let first = CodingSession::builder(&workspace)
+        .config(test_config("claude-sonnet-4-5", "anthropic"))
+        .resolved(resolved(&test_config("claude-sonnet-4-5", "anthropic")))
+        .provider(provider.clone())
+        .options(SessionOptions::new().with_session_store(store.clone()))
+        .build()
+        .unwrap();
     let session_id = first.session_id().to_string();
     drop(first);
 
-    let resumed = CodingSession::resume_with_provider_and_resolved_and_options(
-        &workspace,
-        test_config("claude-sonnet-4-5", "anthropic"),
-        &session_id,
-        resolved(&test_config("claude-sonnet-4-5", "anthropic")),
-        provider,
-        false,
-        SessionOptions::new().with_session_store(store),
-    )
-    .unwrap();
+    let resumed = CodingSession::builder(&workspace)
+        .config(test_config("claude-sonnet-4-5", "anthropic"))
+        .resolved_explicit(resolved(&test_config("claude-sonnet-4-5", "anthropic")))
+        .provider(provider)
+        .options(SessionOptions::new().with_session_store(store))
+        .resume(&session_id)
+        .build()
+        .unwrap();
     assert_eq!(resumed.model(), "gpt-4o");
     assert_eq!(resumed.provider_name(), "openai");
 }

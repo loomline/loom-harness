@@ -12,10 +12,9 @@ use crate::config::Config;
 use crate::session::CodingSession;
 use crate::subagent::child_metadata;
 
-use super::{
-    ChildCodingSessionBackend, CodingSessionBackend, SubagentHostRegistry, cwd_matches,
-    map_missing_session, profile,
-};
+use super::child_backend::ModelSessionContext;
+use super::factory::{cwd_matches, map_missing_session};
+use super::{ChildCodingSessionBackend, CodingSessionBackend, SubagentHostRegistry, profile};
 
 /// Asynchronous backend factory sharing a server-level
 /// [`SubagentHostRegistry`] and attaching session/execution contributors before
@@ -63,11 +62,13 @@ pub fn app_server_factory_async_with_registry(
                         parent_id,
                         Some(host),
                         registry,
-                        store,
-                        session_config,
-                        catalog,
-                        services,
-                        provider_override,
+                        ModelSessionContext {
+                            store,
+                            config: session_config,
+                            catalog,
+                            services,
+                            provider_override,
+                        },
                     )) as Box<dyn SessionBackend>);
                 }
                 if let Ok(existing) = store.load(session_id)
@@ -80,11 +81,13 @@ pub fn app_server_factory_async_with_registry(
                         parent_id,
                         None,
                         registry,
-                        store,
-                        session_config,
-                        catalog,
-                        services,
-                        provider_override,
+                        ModelSessionContext {
+                            store,
+                            config: session_config,
+                            catalog,
+                            services,
+                            provider_override,
+                        },
                     )) as Box<dyn SessionBackend>);
                 }
             }
@@ -109,8 +112,9 @@ pub fn app_server_factory_async_with_registry(
             } else {
                 None
             };
-            let mut session = if let Some(provider) = &provider_override {
-                let resolved = crate::session::resolve_requested_model_with_env(
+            let explicit_model = request.model.is_some();
+            let resolved = if provider_override.is_some() {
+                crate::session::resolve_requested_model_with_env(
                     &mut session_config,
                     &catalog,
                     request.model.as_deref(),
@@ -121,72 +125,28 @@ pub fn app_server_factory_async_with_registry(
                             env_store.get(key)
                         }
                     },
-                )?;
-                match request.session_id {
-                    Some(session_id) => {
-                        CodingSession::resume_async_with_provider_and_resolved_and_options(
-                            workspace,
-                            session_config,
-                            &session_id,
-                            resolved,
-                            provider.clone(),
-                            request.model.is_none(),
-                            options,
-                        )
-                        .await
-                    }
-                    None => {
-                        CodingSession::new_async_with_provider_and_resolved_and_options(
-                            workspace,
-                            session_config,
-                            resolved,
-                            provider.clone(),
-                            options,
-                        )
-                        .await
-                    }
-                }
-                .map_err(map_missing_session)?
+                )?
             } else {
-                let resolved = crate::session::resolve_requested_model_with_env(
+                crate::session::resolve_requested_model_with_env(
                     &mut session_config,
                     &catalog,
                     request.model.as_deref(),
                     &|key| env_store.get(key),
-                )?;
-                match request.session_id {
-                    Some(session_id) if request.model.is_some() => {
-                        CodingSession::resume_async_with_config_and_resolved_explicit_model_and_options(
-                            workspace,
-                            session_config,
-                            &session_id,
-                            resolved,
-                            options,
-                        )
-                        .await
-                    }
-                    Some(session_id) => {
-                        CodingSession::resume_async_with_config_and_resolved_and_options(
-                            workspace,
-                            session_config,
-                            &session_id,
-                            resolved,
-                            options,
-                        )
-                        .await
-                    }
-                    None => {
-                        CodingSession::new_async_with_config_and_resolved_and_options(
-                            workspace,
-                            session_config,
-                            resolved,
-                            options,
-                        )
-                        .await
-                    }
-                }
-                .map_err(map_missing_session)?
+                )?
             };
+            let mut builder = CodingSession::builder(&workspace)
+                .config(session_config)
+                .provider_override(provider_override)
+                .options(options);
+            builder = if explicit_model {
+                builder.resolved_explicit(resolved)
+            } else {
+                builder.resolved(resolved)
+            };
+            if let Some(session_id) = request.session_id {
+                builder = builder.resume(session_id);
+            }
+            let mut session = builder.build_async().await.map_err(map_missing_session)?;
             if let Some(def) = &resolved_profile {
                 profile::apply_profile_to_session(&mut session, def, false)?;
                 let _ = session.store().append(

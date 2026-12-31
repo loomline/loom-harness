@@ -70,8 +70,11 @@ async fn resume_sees_full_transcript_and_fork_branches_in_same_file() {
         ),
         assistant_text("created"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider1.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider1.clone())
+        .build()
+        .unwrap();
     let session_id = session.session_id().to_string();
     assert_eq!(
         run(&mut session, "create file").await,
@@ -91,13 +94,12 @@ async fn resume_sees_full_transcript_and_fork_branches_in_same_file() {
         assistant_text("resume branch summary"),
         assistant_text("branch answer"),
     ]));
-    let mut resumed = CodingSession::resume_with_provider(
-        &workspace,
-        test_config(),
-        &session_id,
-        provider2.clone(),
-    )
-    .unwrap();
+    let mut resumed = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider2.clone())
+        .resume(&session_id)
+        .build()
+        .unwrap();
     assert_eq!(resumed.session_id(), session_id);
     assert_eq!(resumed.project().unwrap(), prior_transcript);
 

@@ -432,12 +432,11 @@ async fn subagent_child_nested_execute_tool_uses_child_agent_and_scope() {
     );
     provider.push_text("child-model", "child done");
 
-    let mut session = loom_coding_agent::session::CodingSession::new_with_provider(
-        &workspace,
-        config,
-        provider.clone() as Arc<dyn ModelProvider>,
-    )
-    .unwrap();
+    let mut session = loom_coding_agent::session::CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
     assert!(session.take_extension_errors().is_empty());
     let reason = tokio::time::timeout(
         Duration::from_secs(15),

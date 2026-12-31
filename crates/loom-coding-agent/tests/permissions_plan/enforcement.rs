@@ -57,11 +57,14 @@ fn config_permission_mode_parse_merge_default_and_invalid() {
 async fn session_rejects_invalid_permission_mode() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let error =
-        match CodingSession::new_with_provider(&workspace, config_with_mode("bogus"), provider) {
-            Ok(_) => panic!("invalid permission mode must be rejected"),
-            Err(error) => error,
-        };
+    let error = match CodingSession::builder(&workspace)
+        .config(config_with_mode("bogus"))
+        .provider(provider)
+        .build()
+    {
+        Ok(_) => panic!("invalid permission mode must be rejected"),
+        Err(error) => error,
+    };
     assert!(error.kind == loom_core::ErrorKind::Config, "{error:?}");
     assert!(error.to_string().contains("unknown permission mode: bogus"));
 }
@@ -86,9 +89,11 @@ async fn default_mode_asks_for_bash_and_write_and_broker_allow_executes() {
         ),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider)
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("default"))
+        .provider(provider)
+        .build()
+        .unwrap();
     let broker = RecordingBroker::new(PermissionDecision::allow());
     install_broker(&mut session, &broker);
 
@@ -133,9 +138,11 @@ async fn default_mode_broker_deny_returns_denied_tool_result() {
         ),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider)
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("default"))
+        .provider(provider)
+        .build()
+        .unwrap();
     let broker = RecordingBroker::new(PermissionDecision::deny("not allowed by broker"));
     install_broker(&mut session, &broker);
 
@@ -172,9 +179,11 @@ async fn default_mode_without_broker_fails_closed_with_approval_required() {
         assistant_call("call_bash", "bash", json!({"command": "touch nope.txt"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider)
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("default"))
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(
         run_turn(&mut session, "do work").await,
@@ -215,8 +224,11 @@ async fn bypass_mode_allows_tools_without_broker() {
         assistant_call("call_bash", "bash", json!({"command": "echo hi-bypass"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("bypass"), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("bypass"))
+        .provider(provider)
+        .build()
+        .unwrap();
     assert_eq!(session.permission_mode(), &PermissionMode::new("bypass"));
 
     assert_eq!(
@@ -248,9 +260,11 @@ async fn accept_edits_allows_write_without_broker_but_asks_bash() {
         assistant_call("call_bash", "bash", json!({"command": "touch nope.txt"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("accept-edits"), provider)
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("accept-edits"))
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(
         run_turn(&mut session, "do work").await,
@@ -287,8 +301,11 @@ async fn omitted_permission_mode_defaults_to_default_and_allows_workspace_read()
         ),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     assert_eq!(session.permission_mode(), &PermissionMode::new("default"));
 
     assert_eq!(
@@ -321,9 +338,11 @@ async fn dont_ask_denies_bash_without_broker() {
         assistant_call("call_bash", "bash", json!({"command": "touch marker.txt"})),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("dont-ask"), provider)
-            .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("dont-ask"))
+        .provider(provider)
+        .build()
+        .unwrap();
 
     assert_eq!(
         run_turn(&mut session, "do work").await,

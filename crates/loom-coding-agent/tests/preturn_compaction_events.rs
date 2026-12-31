@@ -56,8 +56,11 @@ async fn preturn_threshold_compaction_emits_compacted_events_before_assistant() 
             ContentBlock::text("done"),
         ]))],
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, threshold_config(), provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(threshold_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     seed_two_turns(&session, &workspace);
 
     let mut events: Vec<AgentEvent> = Vec::new();

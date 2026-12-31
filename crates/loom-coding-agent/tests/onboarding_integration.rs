@@ -33,6 +33,20 @@ fn ui_resp(action: ExtensionUiAction, values: BTreeMap<String, Value>) -> Extens
     }
 }
 
+fn build_onboarding_session(
+    ws: &std::path::Path,
+    cfg: Config,
+    resolved: loom_coding_agent::config::ResolvedModel,
+    options: SessionOptions,
+) -> CodingSession {
+    CodingSession::builder(ws)
+        .config(cfg)
+        .resolved(resolved)
+        .options(options)
+        .build()
+        .expect("session starts with unconfigured provider")
+}
+
 struct EnvGuard {
     _lock: MutexGuard<'static, ()>,
     saved: Vec<(&'static str, Option<OsString>)>,
@@ -347,9 +361,7 @@ async fn setup_command_probes_persists_and_hot_applies_custom_provider() {
     let cfg = Config::default();
     let catalog = build_catalog(&cfg);
     let resolved = resolve_model_with_env(&cfg, &catalog, &|_| None).unwrap();
-    let mut session =
-        CodingSession::new_with_config_and_resolved_and_options(ws.clone(), cfg, resolved, options)
-            .expect("session starts with unconfigured provider");
+    let mut session = build_onboarding_session(&ws, cfg, resolved, options);
 
     let step1_values: BTreeMap<String, Value> = [(
         "provider".to_string(),
@@ -441,9 +453,7 @@ async fn init_without_ui_on_unconfigured_session_returns_display_guidance() {
         .with_config_dir(&config_dir)
         .with_allow_unconfigured_provider(true)
         .without_extensions();
-    let mut session =
-        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
-            .expect("session starts unconfigured");
+    let mut session = build_onboarding_session(&ws, cfg, resolved, options);
     assert_eq!(
         session.active_provider_name(),
         loom_runtime::UNCONFIGURED_PROVIDER_NAME
@@ -488,9 +498,7 @@ async fn init_with_ui_on_unconfigured_session_chains_into_setup_on_cancel_and_su
         .with_config_dir(&config_dir)
         .with_allow_unconfigured_provider(true)
         .without_extensions();
-    let mut session =
-        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
-            .expect("session starts unconfigured");
+    let mut session = build_onboarding_session(&ws, cfg, resolved, options);
 
     // 1. Cancelling the chained setup wizard returns Display guidance and leaves provider unconfigured.
     let cancel_broker = Arc::new(ScriptedUiBroker::new(vec![ui_resp(
@@ -577,8 +585,7 @@ async fn setup_status_reports_provider_model_onboarding_and_trust_from_isolated_
             .with_config_dir(&config_dir)
             .with_allow_unconfigured_provider(true)
             .without_extensions();
-        CodingSession::new_with_config_and_resolved_and_options(ws.clone(), cfg, resolved, options)
-            .unwrap()
+        build_onboarding_session(&ws, cfg, resolved, options)
     };
     let mut session = open_session();
 
@@ -794,9 +801,7 @@ async fn setup_command_fails_without_overwriting_malformed_credentials_file() {
         .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
         .with_allow_unconfigured_provider(true)
         .without_extensions();
-    let mut session =
-        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
-            .unwrap();
+    let mut session = build_onboarding_session(&ws, cfg, resolved, options);
     session.set_extension_ui_broker(Some(Arc::new(ScriptedUiBroker::new(vec![]))));
 
     let err = session.run_command_outcome("setup", "").await.unwrap_err();
@@ -824,9 +829,7 @@ async fn setup_command_rejects_invalid_base_url_and_context_window_without_mutat
         .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
         .with_allow_unconfigured_provider(true)
         .without_extensions();
-    let mut session =
-        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
-            .unwrap();
+    let mut session = build_onboarding_session(&ws, cfg, resolved, options);
 
     let step1 = || {
         ui_resp(
@@ -901,9 +904,7 @@ async fn setup_command_blank_key_probes_using_existing_credentials_file_key() {
         .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
         .with_allow_unconfigured_provider(true)
         .without_extensions();
-    let mut session =
-        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
-            .unwrap();
+    let mut session = build_onboarding_session(&ws, cfg, resolved, options);
 
     let broker = Arc::new(ScriptedUiBroker::new(vec![
         ui_resp(
@@ -961,9 +962,7 @@ async fn setup_command_uses_injected_api_key_store_over_ambient_env() {
         .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
         .with_allow_unconfigured_provider(true)
         .without_extensions();
-    let mut session =
-        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
-            .unwrap();
+    let mut session = build_onboarding_session(&ws, cfg, resolved, options);
 
     let status = session.run_command("setup", "status").await.unwrap();
     assert!(
@@ -993,14 +992,13 @@ async fn setup_command_reports_when_provider_override_prevents_live_replacement(
         .with_config_dir(&config_dir)
         .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
         .without_extensions();
-    let mut session = CodingSession::new_with_provider_and_resolved_and_options(
-        ws,
-        cfg,
-        resolved,
-        Arc::new(loom_testing::ScriptedProvider::new(vec![])),
-        options,
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(ws)
+        .config(cfg)
+        .resolved(resolved)
+        .provider(Arc::new(loom_testing::ScriptedProvider::new(vec![])))
+        .options(options)
+        .build()
+        .unwrap();
 
     let broker = Arc::new(ScriptedUiBroker::new(vec![
         ui_resp(
@@ -1071,9 +1069,7 @@ async fn setup_command_default_key_store_exposes_api_key_input_for_stored_creden
         .with_config_dir(&config_dir)
         .with_allow_unconfigured_provider(true)
         .without_extensions();
-    let mut session =
-        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
-            .unwrap();
+    let mut session = build_onboarding_session(&ws, cfg, resolved, options);
 
     let make_broker = |api_key: &str| {
         let step1 = BTreeMap::from([(

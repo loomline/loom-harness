@@ -178,14 +178,13 @@ async fn coding_session_metadata_is_branch_aware_and_persists_across_resume_and_
     drop(session);
 
     let resume_provider = Arc::new(ScriptedProvider::new(vec![assistant_text("fork summary")]));
-    let mut resumed = CodingSession::resume_with_provider_and_options(
-        &workspace,
-        test_config(),
-        "session-1",
-        resume_provider,
-        options,
-    )
-    .unwrap();
+    let mut resumed = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(resume_provider)
+        .options(options)
+        .resume("session-1")
+        .build()
+        .unwrap();
     assert_eq!(resumed.session_id(), "session-1");
     assert_eq!(resumed.session_name().unwrap().as_deref(), Some("Switched"));
     assert_eq!(resumed.session_labels().unwrap(), vec!["alpha"]);

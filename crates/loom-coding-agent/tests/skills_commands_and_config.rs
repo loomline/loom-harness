@@ -264,15 +264,16 @@ async fn skills_enabled_false_disables_discovery_tool_prompt_and_slash_commands(
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         Message::assistant_text("ok"),
     )]]));
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        provider.clone(),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
 
     assert!(session.resources().skills.is_empty());
     assert!(!session.tools().iter().any(|t| t.name() == "skill"));
@@ -370,15 +371,16 @@ SECRET_SKILL_BODY_SENTINEL_NEVER_SHOW_IN_INSPECT
         ..Config::default()
     };
 
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
 
     // Verify descriptor metadata.
     let skills_cmd = session
@@ -434,15 +436,16 @@ SECRET_SKILL_BODY_SENTINEL_NEVER_SHOW_IN_INSPECT
         },
         ..Config::default()
     };
-    let mut omit_session = CodingSession::new_with_options(
-        &workspace,
-        omit_cfg,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut omit_session = CodingSession::builder(&workspace)
+        .config(omit_cfg)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     let omit_list = omit_session.run_command("skills", "list").await.unwrap();
     assert!(
         omit_list.contains("index: omitted]"),
@@ -593,15 +596,16 @@ SECRET_SKILL_BODY_SENTINEL_NEVER_SHOW_IN_INSPECT
         },
         ..Config::default()
     };
-    let mut disabled_session = CodingSession::new_with_options(
-        &workspace,
-        disabled_cfg,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut disabled_session = CodingSession::builder(&workspace)
+        .config(disabled_cfg)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     assert!(
         !disabled_session
             .command_infos()
@@ -750,15 +754,16 @@ async fn coding_session_discovers_ancestor_legacy_versioned_and_manifest_skills_
         ..Config::default()
     };
 
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
 
     // All compatible discovery sources loaded.
     assert!(session.resources().skill("anc-legacy").is_some());
@@ -821,15 +826,16 @@ async fn coding_session_discovers_ancestor_legacy_versioned_and_manifest_skills_
         },
         ..Config::default()
     };
-    let narrow_session = CodingSession::new_with_options(
-        &workspace,
-        narrow_cfg,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let narrow_session = CodingSession::builder(&workspace)
+        .config(narrow_cfg)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     assert!(narrow_session.resources().skill("anc-legacy").is_none());
     assert!(narrow_session.resources().skill("anc-agents").is_none());
     assert!(narrow_session.resources().skill("anc-loom").is_none());
@@ -862,15 +868,16 @@ async fn repl_propagates_skills_show_not_found_and_reports_disabled_skills_comma
         },
         ..Config::default()
     };
-    let mut session = CodingSession::new_with_options(
-        &workspace,
-        config,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
 
     // `/skills show missing` must propagate the handler's NotFound error instead
     // of misreporting `/skills` as an unknown command.
@@ -896,15 +903,16 @@ async fn repl_propagates_skills_show_not_found_and_reports_disabled_skills_comma
         },
         ..Config::default()
     };
-    let mut disabled_session = CodingSession::new_with_options(
-        &workspace,
-        disabled_cfg,
-        Arc::new(ScriptedProvider::new(vec![])),
-        SessionOptions::new()
-            .with_config_dir(&config_dir)
-            .without_extensions(),
-    )
-    .unwrap();
+    let mut disabled_session = CodingSession::builder(&workspace)
+        .config(disabled_cfg)
+        .provider(Arc::new(ScriptedProvider::new(vec![])))
+        .options(
+            SessionOptions::new()
+                .with_config_dir(&config_dir)
+                .without_extensions(),
+        )
+        .build()
+        .unwrap();
     match handle_command(&mut disabled_session, "/skills list")
         .await
         .unwrap()

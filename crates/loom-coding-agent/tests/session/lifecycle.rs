@@ -4,8 +4,11 @@ use super::*;
 async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(session.workspace(), workspace.as_path());
     assert_eq!(session.model(), "test-model");
@@ -63,8 +66,11 @@ async fn run_turn_tool_call_flow_persists_and_projects() {
         ),
         assistant_text("done"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     let (reason, events) = run(&mut session, "write hello").await;
     assert_eq!(reason, AgentEndReason::Completed);
@@ -159,8 +165,11 @@ async fn run_turn_drains_steering_at_turn_end() {
         assistant_text("first"),
         assistant_text("second"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let handle = session.steering_handle();
     handle.steer("steered");
 
@@ -187,8 +196,11 @@ async fn undelivered_steering_is_not_persisted_on_max_turns_exit() {
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("first")]));
     let mut config = test_config();
     config.max_turns = Some(1);
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let handle = session.steering_handle();
     handle.steer("steered");
 
@@ -219,8 +231,11 @@ async fn compact_forced_summarizes_and_projects() {
         assistant_text("summary text"),
         assistant_text("three"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(run(&mut session, "u1").await.0, AgentEndReason::Completed);
     assert_eq!(run(&mut session, "u2").await.0, AgentEndReason::Completed);
@@ -287,7 +302,11 @@ async fn compact_forced_summarizes_and_projects() {
     // now, so a second forced compaction is still possible; a fresh session with one
     // turn returns None.
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("only")]));
-    let mut single = CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let mut single = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
     assert_eq!(run(&mut single, "solo").await.0, AgentEndReason::Completed);
     assert!(single.compact(true).await.unwrap().is_none());
     assert!(single.compact(false).await.unwrap().is_none());
@@ -310,8 +329,11 @@ async fn run_turn_auto_compacts_before_model_request() {
         assistant_text("summary text"),
         assistant_text("final answer"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     // Seed two completed turns through the session's leased store.
     let store = session.store();
@@ -375,8 +397,11 @@ async fn run_turn_auto_compacts_before_model_request() {
 async fn switch_model_updates_state_and_persists_model_change() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     session.switch_model("mock-other").unwrap();
     assert_eq!(session.model(), "mock-other");
@@ -416,8 +441,11 @@ async fn switch_model_failure_leaves_state_unchanged() {
     // cannot be resolved.
     config.provider = None;
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     let before = session.load_session().unwrap().entries.len();
 
     let err = session.switch_model("totally-unknown-model").unwrap_err();
@@ -435,8 +463,11 @@ async fn fork_switches_leaf_and_branches() {
         assistant_text("branch summary"),
         assistant_text("branch"),
     ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
 
     assert_eq!(
         run(&mut session, "first").await.0,
@@ -507,8 +538,11 @@ async fn fork_switches_leaf_and_branches() {
 async fn new_session_creates_fresh_session_and_keeps_old() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("hello")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .build()
+        .unwrap();
     assert_eq!(
         run(&mut session, "first").await.0,
         AgentEndReason::Completed
@@ -551,7 +585,11 @@ async fn tool_search_activated_groups_survive_rebuild_and_reset_on_new_session()
         assistant_tool_call("call_search", "tool_search", json!({"query": "shell"})),
         assistant_text("done"),
     ]));
-    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let mut session = CodingSession::builder(&workspace)
+        .config(config)
+        .provider(provider)
+        .build()
+        .unwrap();
     let active_names = |session: &CodingSession| -> Vec<String> {
         session
             .active_tool_definitions()

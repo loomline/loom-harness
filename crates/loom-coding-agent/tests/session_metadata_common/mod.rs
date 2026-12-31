@@ -31,13 +31,12 @@ pub fn make_session(
         .with_session_store(store.clone())
         .with_config_dir(config_dir_for(workspace));
     let provider = Arc::new(ScriptedProvider::new(responses));
-    let session = CodingSession::new_with_options(
-        workspace,
-        test_config(),
-        provider.clone(),
-        options.clone(),
-    )
-    .unwrap();
+    let session = CodingSession::builder(workspace)
+        .config(test_config())
+        .provider(provider.clone())
+        .options(options.clone())
+        .build()
+        .unwrap();
     (session, provider, store, options)
 }
 
