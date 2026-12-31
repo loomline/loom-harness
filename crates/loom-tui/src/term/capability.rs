@@ -191,12 +191,20 @@ pub struct CapabilityProfile {
     pub focus_reporting: bool,
     /// Kitty keyboard protocol (CSI u) disambiguation support.
     pub kitty_keyboard: bool,
+    /// xterm `modifyOtherKeys` level 2 fallback support.
+    pub modify_other_keys: bool,
     /// OSC 133 semantic prompt zone markers (`A`/`B`/`C`).
     pub osc133_prompt_zones: bool,
     /// OSC 8 terminal hyperlinks.
     pub osc8_hyperlinks: bool,
     /// OSC 7501 program status notifications (`working`/`blocked`/`done`/`error`).
     pub osc7501_status: bool,
+    /// OSC 9;4 indeterminate progress bar reporting.
+    pub osc9_4_progress: bool,
+    /// DEC mode 2031 terminal color-scheme change reporting.
+    pub dec2031_color_scheme: bool,
+    /// OSC 22 mouse pointer cursor shape control.
+    pub osc22_pointer: bool,
     /// Inline raster image protocol supported locally (never claimed over SSH
     /// or unconfirmed multiplexers).
     pub inline_images: InlineImageProtocol,
@@ -281,6 +289,39 @@ impl CapabilityProfile {
         )
     }
 
+    /// Refine env-only capability guesses using active startup probe results.
+    ///
+    /// Non-TTY profiles are never upgraded. Definitive Kitty query responses
+    /// (`Some(true)` / `Some(false)`) override env guesses; tmux options and
+    /// `client_termfeatures` then enable confirmed passthrough, extended keys,
+    /// hyperlinks, and synchronized output.
+    pub fn apply_probe(&mut self, probe: &crate::term::probe::StartupProbeResult) {
+        if !self.is_tty {
+            return;
+        }
+        if let Some(kitty) = probe.kitty_keyboard {
+            self.kitty_keyboard = kitty;
+        }
+        if let Some(tmux) = &probe.tmux {
+            if tmux.allow_passthrough {
+                self.passthrough = true;
+            }
+            if tmux.hyperlinks {
+                self.osc8_hyperlinks = true;
+            }
+            if tmux.sync {
+                self.synchronized_output = true;
+            }
+            if tmux.extended_keys || tmux.extkeys {
+                if tmux.extended_keys_format.as_deref() == Some("csi-u") {
+                    self.kitty_keyboard = true;
+                } else {
+                    self.modify_other_keys = true;
+                }
+            }
+        }
+    }
+
     fn apply_family(&mut self, family: TerminalFamily) {
         let caps = family.capabilities();
         self.synchronized_output = caps.synchronized_output;
@@ -292,9 +333,13 @@ impl CapabilityProfile {
         self.mouse_reporting = caps.mouse_reporting;
         self.focus_reporting = caps.focus_reporting;
         self.kitty_keyboard = caps.kitty_keyboard;
+        self.modify_other_keys = caps.modify_other_keys;
         self.osc133_prompt_zones = caps.osc133_prompt_zones;
         self.osc8_hyperlinks = caps.osc8_hyperlinks;
         self.osc7501_status = caps.osc7501_status;
+        self.osc9_4_progress = caps.osc9_4_progress;
+        self.dec2031_color_scheme = caps.dec2031_color_scheme;
+        self.osc22_pointer = caps.osc22_pointer;
         self.inline_images = caps.inline_images;
     }
 
@@ -397,9 +442,13 @@ struct FamilyCapabilities {
     mouse_reporting: bool,
     focus_reporting: bool,
     kitty_keyboard: bool,
+    modify_other_keys: bool,
     osc133_prompt_zones: bool,
     osc8_hyperlinks: bool,
     osc7501_status: bool,
+    osc9_4_progress: bool,
+    dec2031_color_scheme: bool,
+    osc22_pointer: bool,
     inline_images: InlineImageProtocol,
 }
 
@@ -416,9 +465,13 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                modify_other_keys: true,
                 osc133_prompt_zones: true,
                 osc8_hyperlinks: true,
                 osc7501_status: true,
+                osc9_4_progress: false,
+                dec2031_color_scheme: true,
+                osc22_pointer: false,
                 inline_images: InlineImageProtocol::Iterm2,
             },
             Self::Ghostty => FamilyCapabilities {
@@ -431,9 +484,13 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                modify_other_keys: true,
                 osc133_prompt_zones: true,
                 osc8_hyperlinks: true,
                 osc7501_status: true,
+                osc9_4_progress: true,
+                dec2031_color_scheme: true,
+                osc22_pointer: true,
                 inline_images: InlineImageProtocol::Kitty,
             },
             Self::Kitty => FamilyCapabilities {
@@ -447,9 +504,13 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                modify_other_keys: true,
                 osc133_prompt_zones: true,
                 osc8_hyperlinks: true,
                 osc7501_status: true,
+                osc9_4_progress: false,
+                dec2031_color_scheme: true,
+                osc22_pointer: true,
                 inline_images: InlineImageProtocol::Kitty,
             },
             Self::WezTerm => FamilyCapabilities {
@@ -462,24 +523,32 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                modify_other_keys: true,
                 osc133_prompt_zones: true,
                 osc8_hyperlinks: true,
                 osc7501_status: true,
+                osc9_4_progress: false,
+                dec2031_color_scheme: true,
+                osc22_pointer: true,
                 inline_images: InlineImageProtocol::Kitty,
             },
             Self::Alacritty => FamilyCapabilities {
-                synchronized_output: false,
+                synchronized_output: true,
                 alternate_screen: true,
-                clipboard_osc52: false,
+                clipboard_osc52: true,
                 notify_osc9: false,
                 notify_osc777: false,
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                modify_other_keys: true,
                 osc133_prompt_zones: false,
                 osc8_hyperlinks: true,
                 osc7501_status: false,
+                osc9_4_progress: false,
+                dec2031_color_scheme: true,
+                osc22_pointer: true,
                 inline_images: InlineImageProtocol::None,
             },
             Self::Foot => FamilyCapabilities {
@@ -492,9 +561,13 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                modify_other_keys: true,
                 osc133_prompt_zones: true,
                 osc8_hyperlinks: true,
                 osc7501_status: true,
+                osc9_4_progress: false,
+                dec2031_color_scheme: true,
+                osc22_pointer: true,
                 inline_images: InlineImageProtocol::None,
             },
             Self::WindowsTerminal => FamilyCapabilities {
@@ -506,10 +579,14 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
-                kitty_keyboard: false,
-                osc133_prompt_zones: false,
+                kitty_keyboard: true,
+                modify_other_keys: true,
+                osc133_prompt_zones: true,
                 osc8_hyperlinks: true,
-                osc7501_status: false,
+                osc7501_status: true,
+                osc9_4_progress: true,
+                dec2031_color_scheme: false,
+                osc22_pointer: false,
                 inline_images: InlineImageProtocol::None,
             },
             Self::VSCode => FamilyCapabilities {
@@ -522,9 +599,13 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: false,
+                modify_other_keys: false,
                 osc133_prompt_zones: false,
                 osc8_hyperlinks: true,
                 osc7501_status: false,
+                osc9_4_progress: false,
+                dec2031_color_scheme: false,
+                osc22_pointer: false,
                 inline_images: InlineImageProtocol::None,
             },
             Self::Xterm => FamilyCapabilities {
@@ -537,9 +618,13 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: false,
+                modify_other_keys: true,
                 osc133_prompt_zones: false,
                 osc8_hyperlinks: false,
                 osc7501_status: false,
+                osc9_4_progress: false,
+                dec2031_color_scheme: false,
+                osc22_pointer: false,
                 inline_images: InlineImageProtocol::None,
             },
             Self::AppleTerminal => FamilyCapabilities {
@@ -552,9 +637,13 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: false,
                 kitty_keyboard: false,
+                modify_other_keys: false,
                 osc133_prompt_zones: false,
                 osc8_hyperlinks: false,
                 osc7501_status: false,
+                osc9_4_progress: false,
+                dec2031_color_scheme: false,
+                osc22_pointer: false,
                 inline_images: InlineImageProtocol::None,
             },
         }
@@ -918,5 +1007,97 @@ mod tests {
         assert_eq!(Multiplexer::Tmux.as_str(), "tmux");
         assert_eq!(Multiplexer::Screen.as_str(), "screen");
         assert_eq!(Multiplexer::Zellij.as_str(), "zellij");
+    }
+
+    #[test]
+    fn alacritty_and_windows_terminal_updated_capabilities() {
+        let alacritty = detect(&[("TERM_PROGRAM", "alacritty"), ("TERM", "alacritty")]);
+        assert!(alacritty.synchronized_output);
+        assert!(alacritty.clipboard_osc52);
+        assert!(alacritty.kitty_keyboard);
+        assert!(alacritty.dec2031_color_scheme);
+        assert!(alacritty.osc22_pointer);
+        assert_eq!(alacritty.preferred_mode(None), TerminalMode::Fullscreen);
+
+        let wt = detect(&[("WT_SESSION", "session"), ("TERM", "xterm-256color")]);
+        assert!(wt.kitty_keyboard);
+        assert!(wt.osc133_prompt_zones);
+        assert!(wt.osc7501_status);
+        assert!(wt.osc9_4_progress);
+    }
+
+    #[test]
+    fn apply_probe_overrides_env_guesses_and_handles_tmux() {
+        use crate::term::probe::{StartupProbeResult, TmuxProbeInfo};
+
+        let mut profile = detect(&[("TERM", "xterm-256color")]);
+        assert!(!profile.kitty_keyboard);
+        let probe = StartupProbeResult {
+            kitty_keyboard: Some(true),
+            da1_received: true,
+            ..StartupProbeResult::default()
+        };
+        profile.apply_probe(&probe);
+        assert!(profile.kitty_keyboard);
+
+        // Definitive false overrides an env-only positive guess.
+        let mut kitty = detect(&[("TERM", "xterm-kitty")]);
+        assert!(kitty.kitty_keyboard);
+        kitty.apply_probe(&StartupProbeResult {
+            kitty_keyboard: Some(false),
+            da1_received: true,
+            ..StartupProbeResult::default()
+        });
+        assert!(!kitty.kitty_keyboard);
+
+        // Inconclusive probe leaves env guess intact.
+        let mut ghostty = detect(&[("TERM_PROGRAM", "ghostty"), ("TERM", "xterm-ghostty")]);
+        ghostty.apply_probe(&StartupProbeResult::default());
+        assert!(ghostty.kitty_keyboard);
+
+        // tmux with allow-passthrough, csi-u extended-keys, hyperlinks, sync.
+        let mut tmux = detect(&[
+            ("TMUX", "/tmp/tmux-501/default,1,0"),
+            ("TERM", "tmux-256color"),
+        ]);
+        tmux.apply_probe(&StartupProbeResult {
+            kitty_keyboard: Some(false),
+            da1_received: true,
+            tmux: Some(TmuxProbeInfo {
+                allow_passthrough: true,
+                extended_keys: true,
+                extended_keys_format: Some("csi-u".into()),
+                hyperlinks: true,
+                sync: true,
+                extkeys: true,
+                rgb: true,
+            }),
+            ..StartupProbeResult::default()
+        });
+        assert!(tmux.passthrough);
+        assert!(tmux.kitty_keyboard);
+        assert!(tmux.osc8_hyperlinks);
+        assert!(tmux.synchronized_output);
+
+        // tmux with xterm extended-keys enables modifyOtherKeys fallback.
+        let mut tmux_xterm = detect(&[
+            ("TMUX", "/tmp/tmux-501/default,1,0"),
+            ("TERM", "tmux-256color"),
+        ]);
+        tmux_xterm.apply_probe(&StartupProbeResult {
+            tmux: Some(TmuxProbeInfo {
+                extended_keys: true,
+                extended_keys_format: Some("xterm".into()),
+                ..TmuxProbeInfo::default()
+            }),
+            ..StartupProbeResult::default()
+        });
+        assert!(!tmux_xterm.kitty_keyboard);
+        assert!(tmux_xterm.modify_other_keys);
+
+        // Non-TTY profile is never upgraded by probe data.
+        let mut non_tty = CapabilityProfile::detect_from(&env_with(&[]), false);
+        non_tty.apply_probe(&probe);
+        assert!(!non_tty.kitty_keyboard);
     }
 }

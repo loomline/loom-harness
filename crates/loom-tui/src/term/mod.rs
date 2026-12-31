@@ -1,19 +1,32 @@
 //! Terminal lifecycle management built on ratatui and crossterm.
 
 mod capability;
+pub mod hyperlinks;
 mod image;
 mod inline;
 mod osc;
 mod output;
+pub mod probe;
+pub mod stdin_buffer;
 
 pub use capability::{
     CapabilityProfile, ColorDepth, InlineImageProtocol, InlineReflowMode, Multiplexer,
     NotificationMethod, TerminalMode, preferred_mode,
 };
+pub use hyperlinks::{
+    HyperlinkOverlay, HyperlinkSpan, MAX_HYPERLINK_URL_BYTES, emit_hyperlink_row_overlay,
+    open_external_url, render_buffer_with_hyperlinks, sanitize_hyperlink_url,
+};
 pub use image::{encode_delete_image, encode_inline_image, format_image_placement};
+pub use inline::{
+    ScrollbackStrategy, TerminalFamily, reflow_row_cap_for_family, scrollback_strategy_for_family,
+};
 pub use osc::{
-    Osc11ProbeOutcome, Osc133Marker, ProgramStatus, contains_da1_response, encode_osc7501,
-    format_osc8_hyperlink, osc133_marker, parse_osc11_probe_buffer, program_status_for_state,
+    DEC_2031_DISABLE, DEC_2031_ENABLE, MODIFY_OTHER_KEYS_DISABLE, MODIFY_OTHER_KEYS_ENABLE,
+    Osc11ProbeOutcome, Osc133Marker, OscColorReply, PointerShape, ProgramStatus,
+    classify_background, contains_da1_response, encode_osc9_4_progress, encode_osc22_pointer,
+    encode_osc7501, format_osc8_hyperlink, osc133_marker, parse_osc_color_reply,
+    parse_osc_rgb_spec, parse_osc11_probe_buffer, program_status_for_state,
 };
 pub use output::{
     Capability, ControlOutcome, CursorVisibility, EmittedControl, MAX_CLIPBOARD_BYTES,
@@ -63,6 +76,9 @@ static MOUSE_REPORTING_ENABLED: AtomicBool = AtomicBool::new(false);
 // Kitty keyboard enhancement flag stacks are per screen buffer (main vs alt).
 static KITTY_MAIN_ENABLED: AtomicBool = AtomicBool::new(false);
 static KITTY_ALT_ENABLED: AtomicBool = AtomicBool::new(false);
+static MODIFY_OTHER_KEYS_ENABLED: AtomicBool = AtomicBool::new(false);
+static DEC_2031_ENABLED: AtomicBool = AtomicBool::new(false);
+static OSC9_4_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn kitty_flag_for_screen(alt_screen: bool) -> &'static AtomicBool {
     if alt_screen {
@@ -78,6 +94,14 @@ fn should_enable_mouse(mode: TerminalMode, profile: &CapabilityProfile) -> bool 
 
 fn should_enable_kitty_keyboard(profile: &CapabilityProfile) -> bool {
     profile.is_tty && !profile.ssh && profile.multiplexer.is_none() && profile.kitty_keyboard
+}
+
+fn should_enable_modify_other_keys(profile: &CapabilityProfile) -> bool {
+    profile.is_tty && !profile.kitty_keyboard && profile.modify_other_keys
+}
+
+fn should_enable_dec2031(profile: &CapabilityProfile) -> bool {
+    profile.is_tty && profile.dec2031_color_scheme
 }
 
 fn should_emit_osc133(profile: &CapabilityProfile) -> bool {
@@ -258,6 +282,15 @@ fn enable_input_modes(
         )?;
         kitty_flag_for_screen(mode == TerminalMode::Fullscreen).store(true, Ordering::SeqCst);
     }
+    if should_enable_modify_other_keys(profile) {
+        stdout.write_all(osc::MODIFY_OTHER_KEYS_ENABLE)?;
+        MODIFY_OTHER_KEYS_ENABLED.store(true, Ordering::SeqCst);
+    }
+    if should_enable_dec2031(profile) {
+        stdout.write_all(osc::DEC_2031_ENABLE)?;
+        DEC_2031_ENABLED.store(true, Ordering::SeqCst);
+    }
+    stdout.flush()?;
     Ok(())
 }
 
@@ -337,6 +370,15 @@ fn restore_terminal_io(leave_alternate_screen: bool) -> std::io::Result<()> {
         }
     } else if KITTY_MAIN_ENABLED.swap(false, Ordering::SeqCst) {
         record(execute!(stdout, PopKeyboardEnhancementFlags));
+    }
+    if OSC9_4_ACTIVE.swap(false, Ordering::SeqCst) {
+        record(stdout.write_all(osc::encode_osc9_4_progress(false)));
+    }
+    if DEC_2031_ENABLED.swap(false, Ordering::SeqCst) {
+        record(stdout.write_all(osc::DEC_2031_DISABLE));
+    }
+    if MODIFY_OTHER_KEYS_ENABLED.swap(false, Ordering::SeqCst) {
+        record(stdout.write_all(osc::MODIFY_OTHER_KEYS_DISABLE));
     }
     if FOCUS_REPORTING_ENABLED.swap(false, Ordering::SeqCst) {
         record(execute!(stdout, DisableFocusChange));
@@ -423,6 +465,7 @@ pub struct TerminalSession {
     mode: TerminalMode,
     transcript_pager_active: bool,
     last_program_status: Option<ProgramStatus>,
+    last_progress: bool,
     inline: InlineRenderer,
     last_welcome_image: Option<WelcomeImageKey>,
     width: u16,
@@ -493,6 +536,7 @@ impl TerminalSession {
             mode,
             transcript_pager_active: false,
             last_program_status: None,
+            last_progress: false,
             inline: InlineRenderer::default(),
             last_welcome_image: None,
             width: size.width,
@@ -653,6 +697,42 @@ impl TerminalSession {
         let seq = encode_osc7501(next);
         let _ = self.output.write_control(&seq)?;
         self.last_program_status = Some(next);
+        Ok(())
+    }
+
+    /// Emit an OSC 9;4 indeterminate progress indicator when supported and
+    /// changed since the previous call.
+    pub fn emit_progress(&mut self, active: bool) -> Result<(), TuiError> {
+        if !self.state.is_active() || !self.output.profile().osc9_4_progress {
+            return Ok(());
+        }
+        if self.last_progress == active {
+            return Ok(());
+        }
+        let _ = self
+            .output
+            .write_control(osc::encode_osc9_4_progress(active))?;
+        self.last_progress = active;
+        OSC9_4_ACTIVE.store(active, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Enable or disable DEC mode 2031 color-scheme change reporting when
+    /// supported by the capability profile.
+    pub fn enable_color_scheme_reporting(&mut self, enable: bool) -> Result<(), TuiError> {
+        if !self.state.is_active() || !self.output.profile().dec2031_color_scheme {
+            return Ok(());
+        }
+        if DEC_2031_ENABLED.load(Ordering::SeqCst) == enable {
+            return Ok(());
+        }
+        let seq = if enable {
+            osc::DEC_2031_ENABLE
+        } else {
+            osc::DEC_2031_DISABLE
+        };
+        let _ = self.output.write_control(seq)?;
+        DEC_2031_ENABLED.store(enable, Ordering::SeqCst);
         Ok(())
     }
 
@@ -825,6 +905,7 @@ impl TerminalSession {
             }
         }
         restore_terminal_io(leave_alt)?;
+        self.last_progress = false;
         self.transcript_pager_active = false;
         self.state.deactivate();
         TERMINAL_ACTIVE.store(ACTIVE_INACTIVE, Ordering::SeqCst);
@@ -878,6 +959,7 @@ impl TerminalSession {
         }
         self.last_welcome_image = None;
         self.last_program_status = None;
+        self.last_progress = false;
         self.state.activate();
         TERMINAL_ACTIVE.store(active_code(self.mode), Ordering::SeqCst);
         Ok(())
@@ -926,6 +1008,15 @@ impl TerminalSession {
             )?;
             flag.store(true, Ordering::SeqCst);
         }
+        if should_enable_modify_other_keys(&profile) {
+            stdout.write_all(osc::MODIFY_OTHER_KEYS_ENABLE)?;
+            MODIFY_OTHER_KEYS_ENABLED.store(true, Ordering::SeqCst);
+        }
+        if should_enable_dec2031(&profile) {
+            stdout.write_all(osc::DEC_2031_ENABLE)?;
+            DEC_2031_ENABLED.store(true, Ordering::SeqCst);
+        }
+        stdout.flush()?;
         if alt_screen {
             let fresh = new_terminal(&self.capture)?;
             self.emit_bytes(b"\x1b[2J\x1b[H")?;
@@ -938,6 +1029,8 @@ impl TerminalSession {
         self.height = size.height;
         self.last_welcome_image = None;
         self.last_program_status = None;
+        self.last_progress = false;
+        OSC9_4_ACTIVE.store(false, Ordering::SeqCst);
         Ok(())
     }
 

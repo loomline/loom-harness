@@ -13,11 +13,79 @@ use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 
+use super::capability::Multiplexer;
 use crate::app::AppState;
 use crate::theme::Theme;
 use crate::view::inline::compose_inline_live;
 use crate::view::side_panel::main_transcript_width;
 use crate::width::display_width;
+
+/// Terminal emulator family used to tune inline scrollback and reflow behavior.
+///
+/// Mirrors the private family taxonomy in `term::capability`; the coordinator
+/// should unify both when `capability::TerminalFamily` is made public.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminalFamily {
+    Iterm2,
+    Ghostty,
+    Kitty,
+    WezTerm,
+    Alacritty,
+    Foot,
+    WindowsTerminal,
+    VSCode,
+    Xterm,
+    AppleTerminal,
+    #[default]
+    Unknown,
+}
+
+/// Strategy used to emit committed scrollback rows and clear during reflow.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollbackStrategy {
+    /// Append finalized rows directly into native scrollback.
+    #[default]
+    Standard,
+    /// Full-screen repaint strategy (used on Windows Terminal).
+    FullScreen,
+    /// Reset scroll regions before clearing/emitting (used inside Zellij).
+    ScrollRegionUp,
+}
+
+/// Select the inline scrollback strategy for a terminal family and multiplexer.
+///
+/// Zellij intercepts outer terminal escape sequences so scroll regions must be
+/// reset before reflow clears; Windows Terminal uses `FullScreen`; everything
+/// else uses `Standard`.
+#[allow(dead_code)]
+pub fn scrollback_strategy_for_family(
+    family: TerminalFamily,
+    multiplexer: Option<Multiplexer>,
+) -> ScrollbackStrategy {
+    if multiplexer == Some(Multiplexer::Zellij) {
+        return ScrollbackStrategy::ScrollRegionUp;
+    }
+    match family {
+        TerminalFamily::WindowsTerminal => ScrollbackStrategy::FullScreen,
+        _ => ScrollbackStrategy::Standard,
+    }
+}
+
+/// Maximum number of committed rows re-emitted during an explicit inline reflow.
+///
+/// Caps keep explicit resize reflows bounded on large transcripts across
+/// terminal emulators with different scrollback insertion speeds.
+pub fn reflow_row_cap_for_family(family: TerminalFamily) -> usize {
+    match family {
+        TerminalFamily::VSCode => 1000,
+        TerminalFamily::WezTerm => 3500,
+        TerminalFamily::WindowsTerminal => 9000,
+        TerminalFamily::Alacritty => 10000,
+        _ => 4000,
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct InlineRenderer {
@@ -30,10 +98,27 @@ pub(crate) struct InlineRenderer {
     /// Cursor position relative to the live-region home (row, column).
     cursor_row: u16,
     cursor_col: u16,
+    previous_cursor_visible: bool,
     size: Option<(u16, u16)>,
+    /// Serialized ANSI bytes for each row of the previously rendered live frame.
+    previous_live_rows: Vec<Vec<u8>>,
+    scrollback_strategy: ScrollbackStrategy,
+    reflow_row_cap: Option<usize>,
 }
 
 impl InlineRenderer {
+    /// Configure the scrollback strategy used during reflow and commit emission.
+    #[allow(dead_code)]
+    pub(crate) fn set_scrollback_strategy(&mut self, strategy: ScrollbackStrategy) {
+        self.scrollback_strategy = strategy;
+    }
+
+    /// Override the maximum number of committed rows re-emitted on reflow.
+    #[allow(dead_code)]
+    pub(crate) fn set_reflow_row_cap(&mut self, cap: Option<usize>) {
+        self.reflow_row_cap = cap;
+    }
+
     /// Forget the physical cursor anchor and per-transcript commit watermarks;
     /// the next frame starts a new segment at the current cursor line without
     /// moving up or clearing history.
@@ -46,7 +131,9 @@ impl InlineRenderer {
         self.live_height = 0;
         self.cursor_row = 0;
         self.cursor_col = 0;
+        self.previous_cursor_visible = false;
         self.size = None;
+        self.previous_live_rows.clear();
     }
 
     /// Bytes that clear the live region and park the cursor at its home row.
@@ -67,7 +154,7 @@ impl InlineRenderer {
     }
 
     /// Clear scrollback/visible screen, reset commit watermarks, and re-emit
-    /// all source cells at the new `(width, height)`.
+    /// up to the active reflow row cap of trailing committed rows at `(width, height)`.
     pub(crate) fn reflow(
         &mut self,
         state: &mut AppState,
@@ -76,19 +163,46 @@ impl InlineRenderer {
         theme: &Theme,
         osc133_prompt_zones: bool,
     ) -> Vec<u8> {
+        let cap = self
+            .reflow_row_cap
+            .unwrap_or_else(|| reflow_row_cap_for_family(TerminalFamily::Unknown));
+        self.reflow_with_cap(state, width, height, theme, osc133_prompt_zones, cap)
+    }
+
+    /// Clear scrollback/visible screen, reset commit watermarks, and re-emit
+    /// at most `row_cap` trailing committed rows at `(width, height)`.
+    pub(crate) fn reflow_with_cap(
+        &mut self,
+        state: &mut AppState,
+        width: u16,
+        height: u16,
+        theme: &Theme,
+        osc133_prompt_zones: bool,
+        row_cap: usize,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         if width == 0 || height == 0 {
             return out;
         }
-        out.extend_from_slice(b"\r\x1b[0m\x1b[H\x1b[2J\x1b[3J");
+        match self.scrollback_strategy {
+            ScrollbackStrategy::ScrollRegionUp => {
+                // Reset any active DECSTBM scroll region before clearing so
+                // multiplexers like Zellij do not clamp the clear or reflow.
+                out.extend_from_slice(b"\r\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J");
+            }
+            ScrollbackStrategy::Standard | ScrollbackStrategy::FullScreen => {
+                out.extend_from_slice(b"\r\x1b[0m\x1b[H\x1b[2J\x1b[3J");
+            }
+        }
         self.reset_anchor();
         state.transcript.set_committed_cell_count(0);
-        out.extend_from_slice(&self.build_frame_with_osc(
+        out.extend_from_slice(&self.build_frame_inner(
             state,
             width,
             height,
             theme,
             osc133_prompt_zones,
+            Some(row_cap),
         ));
         out
     }
@@ -115,6 +229,18 @@ impl InlineRenderer {
         theme: &Theme,
         osc133_prompt_zones: bool,
     ) -> Vec<u8> {
+        self.build_frame_inner(state, width, height, theme, osc133_prompt_zones, None)
+    }
+
+    fn build_frame_inner(
+        &mut self,
+        state: &mut AppState,
+        width: u16,
+        height: u16,
+        theme: &Theme,
+        osc133_prompt_zones: bool,
+        commit_row_cap: Option<usize>,
+    ) -> Vec<u8> {
         state.set_viewport(width as usize, height as usize);
         if width == 0 || height == 0 {
             return Vec::new();
@@ -136,7 +262,7 @@ impl InlineRenderer {
         // commit them at the same main-column width the live region uses while
         // the side panel splits the viewport.
         let commit_width = main_transcript_width(width, state.side_panel.is_some());
-        let (committed, next_cell, content) = state.transcript.commit_finalized_lines_marked(
+        let (mut committed, next_cell, content) = state.transcript.commit_finalized_lines_marked(
             self.committed_cells,
             self.committed_content,
             commit_width as usize,
@@ -147,6 +273,15 @@ impl InlineRenderer {
         self.committed_content = content;
         state.transcript.set_committed_cell_count(next_cell);
         self.watermarks.insert(generation, (next_cell, content));
+
+        // On explicit reflow, keep only the newest `cap` committed rows while
+        // still advancing watermarks past skipped cells so they do not reappear.
+        if let Some(cap) = commit_row_cap
+            && committed.len() > cap
+        {
+            let skip = committed.len() - cap;
+            committed.drain(..skip);
+        }
 
         let live = compose_inline_live(
             state,
@@ -161,9 +296,97 @@ impl InlineRenderer {
             return Vec::new();
         }
 
+        let live_width = live.buffer.area.width;
+        let mut new_live_rows: Vec<Vec<u8>> = Vec::with_capacity(live_height as usize);
+        let mut new_live_widths: Vec<u16> = Vec::with_capacity(live_height as usize);
+        for y in 0..live_height {
+            let mut row_bytes = Vec::new();
+            let written = write_buffer_row(&mut row_bytes, &live.buffer, y, live_width);
+            new_live_rows.push(row_bytes);
+            new_live_widths.push(written);
+        }
+
+        let cursor = live
+            .cursor
+            .filter(|pos| pos.x < width && pos.y < live_height);
+        let (target_row, target_col, target_visible) = match cursor {
+            Some(pos) => (pos.y, pos.x, true),
+            None => (0, 0, false),
+        };
+
         let mut out = Vec::with_capacity(1024);
         let previous_size = self.size;
         let size_changed = previous_size != Some((width, height));
+        let can_diff = self.anchor_known
+            && !size_changed
+            && committed.is_empty()
+            && !self.previous_live_rows.is_empty()
+            && self.live_height as usize == self.previous_live_rows.len();
+
+        if can_diff {
+            let old_h = self.previous_live_rows.len();
+            let new_h = new_live_rows.len();
+            let mut cur_row = self.cursor_row as usize;
+            let mut painted_any = false;
+
+            let shared_h = old_h.min(new_h);
+            for y in 0..shared_h {
+                if new_live_rows[y] != self.previous_live_rows[y] {
+                    move_to_row(&mut out, &mut cur_row, y);
+                    out.extend_from_slice(&new_live_rows[y]);
+                    // Only emit EL 0 when the written row did not fill width;
+                    // after writing the last column, VT100 pending-wrap leaves
+                    // the cursor on col width-1 so EL 0 would erase that cell.
+                    if new_live_widths[y] < width {
+                        out.extend_from_slice(b"\x1b[K");
+                    }
+                    painted_any = true;
+                }
+            }
+
+            if new_h > old_h {
+                // Move to the last already-allocated row before emitting \r\n
+                // so terminals at the bottom row scroll instead of clamping CUD.
+                move_to_row(&mut out, &mut cur_row, old_h - 1);
+                for y in old_h..new_h {
+                    out.extend_from_slice(b"\x1b[0m\r\n");
+                    cur_row = y;
+                    out.extend_from_slice(&new_live_rows[y]);
+                    if new_live_widths[y] < width {
+                        out.extend_from_slice(b"\x1b[K");
+                    }
+                }
+                painted_any = true;
+            } else if new_h < old_h {
+                move_to_row(&mut out, &mut cur_row, new_h);
+                out.extend_from_slice(b"\x1b[0m\x1b[J");
+                painted_any = true;
+            }
+
+            let cursor_changed = target_row != self.cursor_row
+                || target_col != self.cursor_col
+                || target_visible != self.previous_cursor_visible;
+
+            if painted_any || cursor_changed {
+                move_to_row(&mut out, &mut cur_row, target_row as usize);
+                if target_col > 0 {
+                    out.extend_from_slice(format!("\x1b[{target_col}C").as_bytes());
+                }
+                out.extend_from_slice(if target_visible {
+                    b"\x1b[?25h"
+                } else {
+                    b"\x1b[?25l"
+                });
+            }
+            self.cursor_row = target_row;
+            self.cursor_col = target_col;
+            self.previous_cursor_visible = target_visible;
+            self.live_height = live_height;
+            self.size = Some((width, height));
+            self.previous_live_rows = new_live_rows;
+            return out;
+        }
+
         let width_changed = previous_size.is_some_and(|(old_width, _)| width != old_width);
         let rows_shrunk = previous_size.is_some_and(|(_, old_height)| height < old_height);
         let safe_relative = if rows_shrunk {
@@ -188,6 +411,7 @@ impl InlineRenderer {
             self.live_height = 0;
             self.cursor_row = 0;
             self.cursor_col = 0;
+            self.previous_live_rows.clear();
         } else if size_changed && (width_changed || (rows_shrunk && !safe_relative)) {
             // Any width change (shrink or widen) or unsafe row shrink can
             // invalidate the pre-resize cursor_row via reflow or clipping;
@@ -199,6 +423,7 @@ impl InlineRenderer {
             self.live_height = 0;
             self.cursor_row = 0;
             self.cursor_col = 0;
+            self.previous_live_rows.clear();
         } else {
             out.extend_from_slice(b"\r\x1b[0m");
             if self.cursor_row > 0 {
@@ -229,7 +454,7 @@ impl InlineRenderer {
                 }
             }
             write_styled_line(&mut out, &line, theme);
-            out.extend_from_slice(b"\x1b[0m\r\n");
+            out.extend_from_slice(b"\x1b]8;;\x07\x1b[0m\r\n");
         }
         if osc133_prompt_zones && in_user_zone {
             out.extend_from_slice(super::osc::osc133_marker(
@@ -238,49 +463,58 @@ impl InlineRenderer {
             ));
         }
 
-        let live_width = live.buffer.area.width;
-        for y in 0..live_height {
-            out.extend_from_slice(b"\x1b[0m");
-            write_buffer_row(&mut out, &live.buffer, y, live_width);
-            if y + 1 < live_height {
-                out.extend_from_slice(b"\x1b[0m\r\n");
+        for (y, row_bytes) in new_live_rows.iter().enumerate() {
+            out.extend_from_slice(row_bytes);
+            if y + 1 < live_height as usize {
+                out.extend_from_slice(b"\r\n");
             }
         }
 
-        out.extend_from_slice(b"\r");
-        let cursor = live
-            .cursor
-            .filter(|pos| pos.x < width && pos.y < live_height);
-        match cursor {
-            Some(pos) => {
-                let up = live_height.saturating_sub(1).saturating_sub(pos.y);
-                if up > 0 {
-                    out.extend_from_slice(format!("\x1b[{up}A").as_bytes());
-                }
-                if pos.x > 0 {
-                    out.extend_from_slice(format!("\x1b[{}C", pos.x).as_bytes());
-                }
-                out.extend_from_slice(b"\x1b[?25h");
-                self.cursor_row = pos.y;
-                self.cursor_col = pos.x;
-            }
-            None => {
-                let up = live_height.saturating_sub(1);
-                if up > 0 {
-                    out.extend_from_slice(format!("\x1b[{up}A").as_bytes());
-                }
-                out.extend_from_slice(b"\x1b[?25l");
-                self.cursor_row = 0;
-                self.cursor_col = 0;
-            }
+        out.push(b'\r');
+        let up = live_height.saturating_sub(1).saturating_sub(target_row);
+        if up > 0 {
+            out.extend_from_slice(format!("\x1b[{up}A").as_bytes());
         }
+        if target_col > 0 {
+            out.extend_from_slice(format!("\x1b[{target_col}C").as_bytes());
+        }
+        out.extend_from_slice(if target_visible {
+            b"\x1b[?25h"
+        } else {
+            b"\x1b[?25l"
+        });
+        self.cursor_row = target_row;
+        self.cursor_col = target_col;
+        self.previous_cursor_visible = target_visible;
         self.live_height = live_height;
         self.size = Some((width, height));
+        self.previous_live_rows = new_live_rows;
         out
     }
 }
 
+/// Move to column 0 of `target_row` from `cur_row` inside the live region.
+///
+/// Always emits `\r` before CUU/CUD to cancel any VT100 pending-wrap state on
+/// the current row before vertical cursor motion.
+fn move_to_row(out: &mut Vec<u8>, cur_row: &mut usize, target_row: usize) {
+    out.push(b'\r');
+    if target_row < *cur_row {
+        let up = *cur_row - target_row;
+        out.extend_from_slice(format!("\x1b[{up}A").as_bytes());
+    } else if target_row > *cur_row {
+        let down = target_row - *cur_row;
+        out.extend_from_slice(format!("\x1b[{down}B").as_bytes());
+    }
+    *cur_row = target_row;
+}
+
 type StyleKey = (Color, Color, Modifier);
+
+#[allow(dead_code)]
+pub(super) fn write_sgr_style(out: &mut Vec<u8>, fg: Color, bg: Color, modifier: Modifier) {
+    write_style(out, (fg, bg, modifier));
+}
 
 fn write_style(out: &mut Vec<u8>, key: StyleKey) {
     let (fg, bg, modifier) = key;
@@ -392,7 +626,7 @@ fn resolved_key(style: Style) -> StyleKey {
     (fg, bg, modifier)
 }
 
-fn write_buffer_row(out: &mut Vec<u8>, buffer: &Buffer, y: u16, width: u16) {
+fn write_buffer_row(out: &mut Vec<u8>, buffer: &Buffer, y: u16, width: u16) -> u16 {
     let mut x = 0u16;
     let mut last: Option<StyleKey> = None;
     while x < width {
@@ -415,569 +649,11 @@ fn write_buffer_row(out: &mut Vec<u8>, buffer: &Buffer, y: u16, width: u16) {
         out.extend_from_slice(symbol.as_bytes());
         x = x.saturating_add(symbol_width);
     }
-    if last.is_some() {
-        out.extend_from_slice(b"\x1b[0m");
-    }
+    // Always close any open OSC 8 hyperlink and reset SGR so styles never bleed.
+    out.extend_from_slice(b"\x1b]8;;\x07\x1b[0m");
+    x
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use loom_app_client::{ContentBlock, Message, Role, ToolResult};
-    use loom_app_client::{SessionInfo, SessionStatus, Snapshot, SnapshotMessage};
-    use loom_protocol::{MessageDelta, SessionEvent};
-    use serde_json::json;
-    use vt100::Parser;
-
-    use crate::app::{AppState, Modal, SidePanelStatus, SubagentSidePanel};
-    use crate::transcript::{RenderOptions, Transcript};
-
-    fn snapshot(messages: Vec<Message>) -> Snapshot {
-        Snapshot {
-            session_id: "session".to_string(),
-            log_epoch: 1,
-            seq: 1,
-            commit_seq: Default::default(),
-            writer_epoch: 0,
-            branch_id: None,
-            head: None,
-            status: SessionStatus::Idle,
-            pause_reason: None,
-            resumable: false,
-            subsession: None,
-            subsessions: Vec::new(),
-            active_turn: None,
-            active_work: None,
-            tasks: Vec::new(),
-            info: SessionInfo::default(),
-            messages: messages
-                .into_iter()
-                .map(|message| SnapshotMessage {
-                    entry_id: None,
-                    message,
-                })
-                .collect(),
-            history_cursor: None,
-            pending_interactions: Vec::new(),
-            pending_ui_prompt_count: 0,
-            pending_extension_ui: Vec::new(),
-            usage: None,
-            extension_states: Vec::new(),
-            ui_descriptors: Vec::new(),
-            ui_render_descriptors: Vec::new(),
-            ui_resources: Vec::new(),
-            themes: Vec::new(),
-            queued_inputs: Vec::new(),
-            diagnostics: Vec::new(),
-        }
-    }
-
-    fn state_from(messages: Vec<Message>) -> AppState {
-        AppState::from_snapshot(&snapshot(messages)).with_workspace("/work")
-    }
-
-    fn frame(renderer: &mut InlineRenderer, state: &mut AppState, w: u16, h: u16) -> String {
-        let bytes = renderer.build_frame(state, w, h, &Theme::dark());
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-
-    fn line_text(line: &Line<'_>) -> String {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
-    }
-
-    fn streaming_delta(index: usize, delta: &str) -> SessionEvent {
-        SessionEvent::MessageDelta {
-            message_id: "a1".to_string(),
-            delta: MessageDelta::TextDelta {
-                index,
-                delta: delta.to_string(),
-            },
-        }
-    }
-
-    fn state_with_panel(parent: Vec<Message>) -> AppState {
-        let mut state = state_from(parent);
-        let mut panel = SubagentSidePanel::loading("child-inline");
-        panel.status = SidePanelStatus::Ready;
-        panel.transcript = Transcript::from_snapshot_messages(&[SnapshotMessage {
-            entry_id: None,
-            message: Message::assistant_text("CHILD_PANEL_OUTPUT"),
-        }]);
-        state.side_panel = Some(panel);
-        state
-    }
-
-    fn screen_rows(screen: &vt100::Screen, width: u16, height: u16) -> Vec<String> {
-        (0..height)
-            .map(|row| {
-                (0..width)
-                    .map(|col| {
-                        screen
-                            .cell(row, col)
-                            .map(|cell| cell.contents())
-                            .unwrap_or_default()
-                    })
-                    .collect::<String>()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn startup_replay_commits_finalized_history_once() {
-        let mut state = state_from(vec![
-            Message::user("STARTUP_PROMPT"),
-            Message::assistant_text("STARTUP_ANSWER"),
-        ]);
-        let mut renderer = InlineRenderer::default();
-
-        let first = frame(&mut renderer, &mut state, 80, 24);
-        assert!(first.contains("STARTUP_PROMPT"), "{first}");
-        assert!(first.contains("STARTUP_ANSWER"), "{first}");
-        assert_eq!(renderer.committed_cells, 2);
-        assert!(renderer.committed_content);
-        assert!(renderer.live_height <= 24);
-
-        let second = frame(&mut renderer, &mut state, 80, 24);
-        assert!(!second.contains("STARTUP_PROMPT"), "{second}");
-        assert!(!second.contains("STARTUP_ANSWER"), "{second}");
-        assert_eq!(renderer.committed_cells, 2);
-        assert!(
-            second.contains("\x1b[J"),
-            "live region redraw clears in place"
-        );
-    }
-
-    #[test]
-    fn streaming_rows_stay_live_until_finalized_then_commit_once() {
-        let mut state = state_from(Vec::new());
-        let mut renderer = InlineRenderer::default();
-        state.transcript.apply_event(&SessionEvent::MessageStart {
-            message_id: "a1".to_string(),
-            role: Role::Assistant,
-            turn_id: "turn-1".to_string(),
-        });
-        state
-            .transcript
-            .set_reveal_mode(crate::transcript::StreamingRevealMode::Instant);
-        state
-            .transcript
-            .apply_event(&streaming_delta(0, "STREAM_OLD"));
-
-        let mut parser = Parser::new(24, 80, 100);
-        let live = frame(&mut renderer, &mut state, 80, 24);
-        assert!(live.contains("STREAM_OLD"), "{live}");
-        assert_eq!(renderer.committed_cells, 0);
-        parser.process(live.as_bytes());
-        assert!(parser.screen().contents().contains("STREAM_OLD"));
-
-        state.transcript.apply_event(&SessionEvent::MessageEnd {
-            message_id: "a1".to_string(),
-            message: Message::assistant_text("FINAL_ANSWER"),
-            context: None,
-        });
-        let committed = frame(&mut renderer, &mut state, 80, 24);
-        assert!(committed.contains("FINAL_ANSWER"), "{committed}");
-        assert_eq!(renderer.committed_cells, 1);
-        parser.process(committed.as_bytes());
-        let screen = parser.screen().contents();
-        assert!(screen.contains("FINAL_ANSWER"), "{screen}");
-        assert!(!screen.contains("STREAM_OLD"), "{screen}");
-
-        let idle = frame(&mut renderer, &mut state, 80, 24);
-        assert!(!idle.contains("FINAL_ANSWER"), "{idle}");
-        assert_eq!(renderer.committed_cells, 1);
-    }
-
-    #[test]
-    fn commit_boundary_stops_at_unfinalized_cell_and_resumes() {
-        let mut sn = snapshot(vec![
-            Message::user("COMMITTED_USER"),
-            Message::assistant(vec![ContentBlock::tool_call(
-                "call-1",
-                "demo_tool",
-                json!({"action": "run"}),
-            )]),
-        ]);
-        sn.status = SessionStatus::Running;
-        let mut transcript = Transcript::from_snapshot(&sn);
-        let theme = Theme::dark();
-        let options = RenderOptions::default();
-        let (rows, next, content) =
-            transcript.commit_finalized_lines(0, false, 80, &theme, options);
-        let text: Vec<String> = rows.iter().map(line_text).collect();
-        assert!(text.iter().any(|line| line.contains("COMMITTED_USER")));
-        assert!(!text.iter().any(|line| line.contains("demo_tool")));
-        // The finalized user cell and empty finalized assistant cell are
-        // consumed; the running tool cell stops the commit.
-        assert_eq!(next, 2);
-        assert!(content);
-
-        let (again, next_again, _) =
-            transcript.commit_finalized_lines(next, content, 80, &theme, options);
-        assert!(again.is_empty());
-        assert_eq!(next_again, next);
-
-        transcript.apply_event(&SessionEvent::ToolEnd {
-            tool_call_id: "call-1".to_string(),
-            tool_name: "demo_tool".to_string(),
-            result: ToolResult::text("DONE_OUTPUT"),
-            is_error: false,
-            error: None,
-            duration_ms: Some(5),
-            truncated: None,
-        });
-        let (rows, next, _) = transcript.commit_finalized_lines(next, content, 80, &theme, options);
-        assert_eq!(next, 3);
-        assert!(!rows.is_empty());
-        assert!(
-            rows[0].spans.is_empty(),
-            "separator is inserted before the resumed cell"
-        );
-        let text: Vec<String> = rows.iter().map(line_text).collect();
-        assert!(
-            text.iter().any(|line| line.contains("DONE_OUTPUT")),
-            "{text:?}"
-        );
-    }
-
-    #[test]
-    fn resize_redraws_live_region_without_rewriting_committed_history() {
-        let mut state = state_from(vec![Message::user("RESIZE_HISTORY")]);
-        let mut renderer = InlineRenderer::default();
-        let mut parser = Parser::new(12, 80, 100);
-        let first = frame(&mut renderer, &mut state, 80, 12);
-        parser.process(first.as_bytes());
-        assert!(parser.screen().contents().contains("RESIZE_HISTORY"));
-        assert_eq!(renderer.committed_cells, 1);
-
-        parser.set_size(8, 60);
-        let resized = frame(&mut renderer, &mut state, 60, 8);
-        assert!(!resized.contains("RESIZE_HISTORY"), "{resized}");
-        assert_eq!(renderer.committed_cells, 1);
-        assert!(renderer.live_height <= 8);
-        parser.process(resized.as_bytes());
-        assert!(parser.screen().contents().contains("RESIZE_HISTORY"));
-        assert!(parser.screen().contents().contains("session"));
-
-        parser.set_size(10, 100);
-        let widened = frame(&mut renderer, &mut state, 100, 10);
-        assert!(!widened.contains("RESIZE_HISTORY"), "{widened}");
-        assert_eq!(renderer.committed_cells, 1);
-        assert!(renderer.live_height <= 10);
-    }
-
-    #[test]
-    fn modal_and_palette_render_inside_bounded_live_region() {
-        let mut state = state_from(vec![Message::user("COMMITTED")]);
-        let mut renderer = InlineRenderer::default();
-        let initial = frame(&mut renderer, &mut state, 60, 20);
-        assert!(initial.contains("COMMITTED"));
-        assert_eq!(renderer.committed_cells, 1);
-
-        state.modals.push(Modal::Info {
-            title: "InlineModalTitle".to_string(),
-            body: "InlineModalBody".to_string(),
-            scroll: 0,
-        });
-        let modal = frame(&mut renderer, &mut state, 60, 20);
-        assert_eq!(renderer.committed_cells, 1);
-        assert!(renderer.live_height <= 20);
-        assert!(modal.contains("InlineModalTitle"), "{modal}");
-        assert!(modal.contains("InlineModalBody"), "{modal}");
-        assert!(
-            modal.contains("\x1b[?25l"),
-            "composer cursor is suppressed while a modal is open"
-        );
-        assert!(!modal.contains("COMMITTED"), "history is not recommitted");
-
-        state.modals.clear();
-        state.composer.set_text("/dis");
-        state.sync_palette();
-        let palette = frame(&mut renderer, &mut state, 60, 20);
-        assert_eq!(renderer.committed_cells, 1);
-        assert!(renderer.live_height <= 20);
-        assert!(palette.contains("Commands"), "{palette}");
-        assert!(palette.contains("/display"), "{palette}");
-        assert!(!palette.contains("COMMITTED"));
-    }
-
-    #[test]
-    fn snapshot_replacement_starts_new_segment_without_erasing_history() {
-        let mut state = state_from(vec![Message::user("OLD_HISTORY")]);
-        let mut renderer = InlineRenderer::default();
-        let mut parser = Parser::new(20, 80, 100);
-        let first = frame(&mut renderer, &mut state, 80, 20);
-        assert!(first.contains("OLD_HISTORY"));
-        assert_eq!(renderer.committed_cells, 1);
-        parser.process(first.as_bytes());
-
-        state
-            .transcript
-            .replace_snapshot(&snapshot(vec![Message::user("NEW_HISTORY")]));
-        let next = frame(&mut renderer, &mut state, 80, 20);
-        assert_eq!(renderer.committed_cells, 1);
-        assert!(next.contains("NEW_HISTORY"), "{next}");
-        assert!(!next.contains("OLD_HISTORY"), "{next}");
-        assert!(!next.contains("\x1b[2J"), "history is never cleared");
-        parser.process(next.as_bytes());
-        let screen = parser.screen().contents();
-        assert!(screen.contains("OLD_HISTORY"), "{screen}");
-        assert!(screen.contains("NEW_HISTORY"), "{screen}");
-    }
-
-    #[test]
-    fn tiny_terminals_and_long_live_content_degrade_safely() {
-        let mut state = state_from(vec![Message::user("SMALL")]);
-        let mut renderer = InlineRenderer::default();
-        assert!(
-            renderer
-                .build_frame(&mut state, 0, 0, &Theme::dark())
-                .is_empty()
-        );
-        assert!(
-            renderer
-                .build_frame(&mut state, 80, 0, &Theme::dark())
-                .is_empty()
-        );
-        assert!(
-            renderer
-                .build_frame(&mut state, 0, 24, &Theme::dark())
-                .is_empty()
-        );
-        let one = renderer.build_frame(&mut state, 1, 1, &Theme::dark());
-        assert!(!one.is_empty());
-        assert!(renderer.live_height <= 1);
-
-        let long = "LIVE_LINE\n".repeat(200);
-        let mut state = state_from(Vec::new());
-        let mut renderer = InlineRenderer::default();
-        state.transcript.apply_event(&SessionEvent::MessageStart {
-            message_id: "a1".to_string(),
-            role: Role::Assistant,
-            turn_id: "turn-1".to_string(),
-        });
-        state.transcript.apply_event(&streaming_delta(0, &long));
-        let output = frame(&mut renderer, &mut state, 40, 10);
-        assert!(renderer.live_height <= 10);
-        assert!(renderer.live_height > 0);
-        assert_eq!(renderer.committed_cells, 0);
-        assert!(output.len() < long.len() * 8, "live output stays bounded");
-        assert!(
-            !output.contains("LIVE_LINE\nLIVE_LINE\nLIVE_LINE"),
-            "bounded rows"
-        );
-    }
-
-    #[test]
-    fn inline_commits_finalized_lines_at_main_width_with_side_panel_open() {
-        let mut state = state_with_panel(vec![Message::user("PARENTWORD ".repeat(12))]);
-        let mut renderer = InlineRenderer::default();
-        let output = renderer.build_frame(&mut state, 100, 20, &Theme::dark());
-        assert_eq!(renderer.committed_cells, 1);
-
-        let mut parser = Parser::new(30, 100, 1000);
-        parser.process(&output);
-        let rows = screen_rows(parser.screen(), 100, 30);
-        let parent_rows: Vec<&String> = rows
-            .iter()
-            .filter(|line| line.contains("PARENTWORD"))
-            .collect();
-        assert!(
-            parent_rows.len() >= 3,
-            "parent should wrap at the main width: {parent_rows:?}"
-        );
-        for line in &parent_rows {
-            assert!(
-                line.chars().skip(60).all(|c| c == ' '),
-                "finalized line crossed main width: {line:?}"
-            );
-        }
-        let joined = rows.join("\n");
-        assert!(joined.contains("CHILD_PANEL_OUTPUT"), "{joined}");
-        assert!(joined.contains("session child-inline"), "{joined}");
-
-        state.transcript.apply_event(&SessionEvent::MessageStart {
-            message_id: "a1".to_string(),
-            role: Role::Assistant,
-            turn_id: "turn-1".to_string(),
-        });
-        state
-            .transcript
-            .set_reveal_mode(crate::transcript::StreamingRevealMode::Instant);
-        state
-            .transcript
-            .apply_event(&streaming_delta(0, &"LIVEWORD ".repeat(10)));
-        let live_output = renderer.build_frame(&mut state, 100, 20, &Theme::dark());
-        assert_eq!(renderer.committed_cells, 1);
-        let mut live_parser = Parser::new(20, 100, 1000);
-        live_parser.process(&live_output);
-        let live_rows = screen_rows(live_parser.screen(), 100, 20);
-        let main_of = |line: &String| -> String { line.chars().take(60).collect() };
-        let live_word_rows = live_rows
-            .iter()
-            .filter(|line| main_of(line).contains("LIVEWORD"))
-            .count();
-        assert!(live_word_rows >= 2, "{live_rows:?}");
-        for line in &live_rows {
-            let main = main_of(line);
-            assert!(
-                !main.contains("CHILD_PANEL_OUTPUT"),
-                "panel output crossed into main width: {line:?}"
-            );
-            if main.contains("LIVEWORD") {
-                assert!(
-                    !main.contains('│'),
-                    "live transcript row crossed into panel columns: {line:?}"
-                );
-            }
-        }
-        let live_word_count: usize = live_rows
-            .iter()
-            .map(|line| main_of(line).matches("LIVEWORD").count())
-            .sum();
-        assert_eq!(live_word_count, 10, "{live_rows:?}");
-        let side_of = |line: &String| -> String { line.chars().skip(60).collect() };
-        let side_joined = live_rows.iter().map(side_of).collect::<Vec<_>>().join("\n");
-        assert!(side_joined.contains("CHILD_PANEL_OUTPUT"), "{live_rows:?}");
-        assert!(
-            side_joined.contains("session child-inline"),
-            "{live_rows:?}"
-        );
-        assert!(
-            live_rows
-                .iter()
-                .any(|line| line.chars().nth(60) == Some('│')),
-            "panel separator missing at column 60: {live_rows:?}"
-        );
-    }
-
-    #[test]
-    fn ansi_serializer_emits_theme_styles_for_vt100() {
-        let mut state = state_from(vec![Message::user("STYLED")]);
-        let mut renderer = InlineRenderer::default();
-        let output = renderer.build_frame(&mut state, 80, 24, &Theme::dark());
-        let mut parser = Parser::new(24, 80, 100);
-        parser.process(&output);
-        let screen = parser.screen();
-        assert!(screen.contents().contains("STYLED"));
-        let cells: Vec<_> = screen.cell(0, 0).into_iter().collect();
-        assert!(!cells.is_empty());
-        assert!(
-            !matches!(cells[0].fgcolor(), vt100::Color::Default),
-            "user marker should carry a resolved foreground color"
-        );
-    }
-
-    #[test]
-    fn switching_tabs_preserves_per_transcript_commit_watermarks() {
-        let mut tab_a = state_from(vec![
-            Message::user("TAB_A_ONE"),
-            Message::assistant_text("TAB_A_TWO"),
-        ]);
-        let mut tab_b = state_from(vec![
-            Message::user("TAB_B_ONE"),
-            Message::assistant_text("TAB_B_TWO"),
-        ]);
-        let mut renderer = InlineRenderer::default();
-
-        let first_a = frame(&mut renderer, &mut tab_a, 80, 24);
-        assert!(first_a.contains("TAB_A_ONE"), "{first_a}");
-        assert!(first_a.contains("TAB_A_TWO"), "{first_a}");
-        assert_eq!(renderer.committed_cells, 2);
-
-        let to_b = frame(&mut renderer, &mut tab_b, 80, 24);
-        assert!(to_b.contains("TAB_B_ONE"), "{to_b}");
-        assert!(to_b.contains("TAB_B_TWO"), "{to_b}");
-        assert_eq!(renderer.committed_cells, 2);
-
-        let back_to_a = frame(&mut renderer, &mut tab_a, 80, 24);
-        assert!(!back_to_a.contains("TAB_A_ONE"), "{back_to_a}");
-        assert!(!back_to_a.contains("TAB_A_TWO"), "{back_to_a}");
-        assert_eq!(renderer.committed_cells, 2);
-
-        // Reloading via a fresh live-only transcript starts at watermark 0.
-        let mut live_a = state_from(Vec::new());
-        live_a.transcript = Transcript::new();
-        live_a
-            .transcript
-            .push_notice("LIVE_A", crate::transcript::NoticeLevel::Dim);
-        let mut live_b = state_from(Vec::new());
-        live_b.transcript = Transcript::new();
-        live_b
-            .transcript
-            .push_notice("LIVE_B", crate::transcript::NoticeLevel::Dim);
-
-        let out_live_a = frame(&mut renderer, &mut live_a, 80, 24);
-        assert!(out_live_a.contains("LIVE_A"), "{out_live_a}");
-        let out_live_b = frame(&mut renderer, &mut live_b, 80, 24);
-        assert!(out_live_b.contains("LIVE_B"), "{out_live_b}");
-    }
-
-    #[test]
-    fn width_shrink_preserves_committed_scrollback_history() {
-        let mut state = state_from(vec![
-            Message::user("COMMITTED_MARKER_ONE"),
-            Message::user("COMMITTED_MARKER_TWO"),
-        ]);
-        let mut renderer = InlineRenderer::default();
-        let mut parser = vt100::Parser::new(24, 80, 0);
-
-        let initial = frame(&mut renderer, &mut state, 80, 24);
-        parser.process(initial.as_bytes());
-        assert!(parser.screen().contents().contains("COMMITTED_MARKER_ONE"));
-        assert!(parser.screen().contents().contains("COMMITTED_MARKER_TWO"));
-
-        // Narrow without shrinking height: committed history must stay intact.
-        let narrowed = frame(&mut renderer, &mut state, 39, 24);
-        parser.set_size(24, 39);
-        parser.process(narrowed.as_bytes());
-        let contents = parser.screen().contents();
-        assert!(
-            contents.contains("COMMITTED_MARKER_ONE") && contents.contains("COMMITTED_MARKER_TWO"),
-            "width shrink erased committed scrollback:\n{contents}"
-        );
-    }
-
-    #[test]
-    fn width_widen_never_climbs_with_stale_cursor_row() {
-        let mut state = state_from(vec![
-            Message::user("COMMITTED_SCROLLBACK_KEEP_A"),
-            Message::user("COMMITTED_SCROLLBACK_KEEP_B"),
-        ]);
-        // Multi-line composer text puts the parked cursor on a row > 0 inside
-        // the live region at the narrow width.
-        state.composer.set_text("line1\nline2\nline3\nline4");
-        let mut renderer = InlineRenderer::default();
-        let mut parser = vt100::Parser::new(24, 40, 100);
-
-        let initial = frame(&mut renderer, &mut state, 40, 24);
-        parser.process(initial.as_bytes());
-        let old_cursor_row = renderer.cursor_row;
-        assert!(
-            old_cursor_row > 0,
-            "expected cursor below live home row, got {old_cursor_row}"
-        );
-
-        let widened = frame(&mut renderer, &mut state, 100, 24);
-        let stale_cuu = format!("\x1b[{old_cursor_row}A");
-        assert!(
-            widened.starts_with("\r\n\x1b[0m\r\x1b[J"),
-            "width widen must move to a fresh line before clearing: {widened:?}"
-        );
-        assert!(
-            !widened.starts_with(&format!("\r\x1b[0m{stale_cuu}")),
-            "width widen must not emit stale CUU into scrollback: {widened:?}"
-        );
-        parser.set_size(24, 100);
-        parser.process(widened.as_bytes());
-        let contents = parser.screen().contents();
-        assert!(
-            contents.contains("COMMITTED_SCROLLBACK_KEEP_A")
-                && contents.contains("COMMITTED_SCROLLBACK_KEEP_B"),
-            "width widen erased committed scrollback:\n{contents}"
-        );
-    }
-}
+#[path = "inline_tests.rs"]
+mod tests;

@@ -202,3 +202,42 @@ fn welcome_image_transition_redraws_on_content_change_in_same_buffer() {
     ));
     assert_eq!(unchanged, b"TEXT");
 }
+
+#[test]
+fn modify_other_keys_fallback_only_when_kitty_disabled() {
+    let mut profile = CapabilityProfile {
+        is_tty: true,
+        kitty_keyboard: false,
+        modify_other_keys: true,
+        ..CapabilityProfile::default()
+    };
+    assert!(should_enable_modify_other_keys(&profile));
+
+    profile.kitty_keyboard = true;
+    assert!(!should_enable_modify_other_keys(&profile));
+
+    profile.kitty_keyboard = false;
+    profile.modify_other_keys = false;
+    assert!(!should_enable_modify_other_keys(&profile));
+
+    profile.modify_other_keys = true;
+    profile.is_tty = false;
+    assert!(!should_enable_modify_other_keys(&profile));
+}
+
+#[test]
+fn dec2031_requires_tty_and_profile_flag() {
+    let mut profile = CapabilityProfile {
+        is_tty: true,
+        dec2031_color_scheme: true,
+        ..CapabilityProfile::default()
+    };
+    assert!(should_enable_dec2031(&profile));
+
+    profile.dec2031_color_scheme = false;
+    assert!(!should_enable_dec2031(&profile));
+
+    profile.dec2031_color_scheme = true;
+    profile.is_tty = false;
+    assert!(!should_enable_dec2031(&profile));
+}
