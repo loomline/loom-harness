@@ -7,7 +7,7 @@ use tokio::io::{BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::time::timeout;
 
 use super::effects::{execute_effect, open_session};
-use crate::app::{Effect, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget};
+use crate::app::{RpcEffect, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget};
 
 struct Peer {
     reader: BufReader<ReadHalf<DuplexStream>>,
@@ -54,7 +54,7 @@ async fn load_subagent_history_effect_reads_child_session_with_bounded_limit() {
         let client = client.clone();
         async move {
             execute_effect(
-                Effect::LoadSubagentHistory {
+                RpcEffect::LoadSubagentHistory {
                     session_id: "child-1".to_string(),
                     load_id: 7,
                 },
@@ -106,7 +106,7 @@ async fn refresh_commands_effect_calls_command_list_for_current_session() {
     let (client, _events, mut peer) = connect_pair().await;
     let task = tokio::spawn({
         let client = client.clone();
-        async move { execute_effect(Effect::RefreshCommands, &client, "parent-session").await }
+        async move { execute_effect(RpcEffect::RefreshCommands, &client, "parent-session").await }
     });
     let request = peer.read_line().await.expect("command/list request");
     assert_eq!(request["method"], "command/list");

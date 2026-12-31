@@ -65,12 +65,14 @@ impl Transcript {
             let cell_options = self.effective_options_for_cell(&self.cells[next], options);
             self.cells[next].ensure_lines(
                 width,
-                theme,
-                cell_options,
-                spinner_tick,
-                renderers,
-                descriptors,
-                markdown_transforms,
+                &super::render::CellRenderContext {
+                    theme,
+                    options: cell_options,
+                    spinner_tick,
+                    renderers,
+                    descriptors,
+                    markdown_transforms,
+                },
             );
             let lines = self.cells[next].cached_lines();
             if !lines.is_empty() {
@@ -117,12 +119,14 @@ impl Transcript {
         for (cell, opts) in self.cells[start..].iter_mut().zip(cell_options) {
             cell.ensure_lines(
                 width,
-                theme,
-                opts,
-                spinner_tick,
-                renderers,
-                descriptors,
-                markdown_transforms,
+                &super::render::CellRenderContext {
+                    theme,
+                    options: opts,
+                    spinner_tick,
+                    renderers,
+                    descriptors,
+                    markdown_transforms,
+                },
             );
             let len = cell.cached_lines().len();
             if len == 0 {
@@ -167,12 +171,14 @@ impl Transcript {
         for (cell, opts) in self.cells[start..].iter_mut().zip(cell_options) {
             cell.ensure_lines(
                 width,
-                theme,
-                opts,
-                spinner_tick,
-                renderers,
-                descriptors,
-                markdown_transforms,
+                &super::render::CellRenderContext {
+                    theme,
+                    options: opts,
+                    spinner_tick,
+                    renderers,
+                    descriptors,
+                    markdown_transforms,
+                },
             );
         }
 

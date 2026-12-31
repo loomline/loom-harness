@@ -5,7 +5,10 @@ use std::path::PathBuf;
 
 use loom_app_client::ClientError;
 
-use crate::app::{CloseTabChoice, Effect, Modal, OpenedSession, RpcOutcome, SessionTarget};
+use crate::app::{
+    ClassifiedEffect, CloseTabChoice, Effect, Modal, OpenedSession, RpcEffect, RpcOutcome,
+    RunnerEffect, SessionTarget,
+};
 use crate::error::TuiError;
 use crate::term::TerminalMode;
 
@@ -315,183 +318,194 @@ impl Runner<'_> {
             let Some(index) = self.shell.tab_index_by_id(tab_id) else {
                 continue;
             };
-            match effect {
-                Effect::Quit => {
-                    self.quit_requested = true;
-                }
-                Effect::OpenSessionInNewTab { target } => {
-                    let connection_id = self.shell.tabs[index].connection_id.clone();
-                    self.request_open_in_new_tab(tab_id, connection_id, target)?;
-                }
-                Effect::CloseTab { choice } => {
-                    self.close_tab(tab_id, Some(choice))?;
-                }
-                Effect::SetTerminalMode(mode) => self.apply_set_terminal_mode(tab_id, mode)?,
-                Effect::SetTranscriptPager(active) => {
-                    if let Err(error) = self.session.set_transcript_pager(active)
-                        && let Some(tab) = self
-                            .shell
-                            .tab_index_by_id(tab_id)
-                            .and_then(|index| self.shell.tabs.get_mut(index))
-                    {
-                        tab.state.transcript_pager_active = false;
-                        tab.state.status_hint =
-                            Some(format!("failed to toggle transcript viewer: {error}"));
+            match effect.into_classified() {
+                ClassifiedEffect::Runner(runner_effect) => match runner_effect {
+                    RunnerEffect::Quit => {
+                        self.quit_requested = true;
                     }
-                    self.coalescer.request_immediate(self.start.elapsed());
-                }
-                Effect::Suspend => {
-                    self.session.suspend()?;
-                    let (width, height) = self.session.size()?;
-                    for tab in &mut self.shell.tabs {
-                        tab.state.set_viewport(width as usize, height as usize);
+                    RunnerEffect::OpenSessionInNewTab { target } => {
+                        let connection_id = self.shell.tabs[index].connection_id.clone();
+                        self.request_open_in_new_tab(tab_id, connection_id, target)?;
                     }
-                    self.coalescer.request_immediate(self.start.elapsed());
-                }
-                Effect::OpenExternalEditor => {
-                    self.open_external_editor(tab_id)?;
-                }
-                Effect::OpenSession { target } => {
-                    let connection_id = self.shell.tabs[index].connection_id.clone();
-                    if let SessionTarget::Resume(session_id) = &target {
-                        if let Some(existing) =
-                            self.shell.tab_for_session(&connection_id, session_id)
-                            && existing != index
+                    RunnerEffect::CloseTab { choice } => {
+                        self.close_tab(tab_id, Some(choice))?;
+                    }
+                    RunnerEffect::SetTerminalMode(mode) => {
+                        self.apply_set_terminal_mode(tab_id, mode)?
+                    }
+                    RunnerEffect::SetTranscriptPager(active) => {
+                        if let Err(error) = self.session.set_transcript_pager(active)
+                            && let Some(tab) = self
+                                .shell
+                                .tab_index_by_id(tab_id)
+                                .and_then(|index| self.shell.tabs.get_mut(index))
                         {
-                            self.shell.drop_watcher(&connection_id, session_id);
-                            self.shell.set_active(existing);
+                            tab.state.transcript_pager_active = false;
+                            tab.state.status_hint =
+                                Some(format!("failed to toggle transcript viewer: {error}"));
+                        }
+                        self.coalescer.request_immediate(self.start.elapsed());
+                    }
+                    RunnerEffect::Suspend => {
+                        self.session.suspend()?;
+                        let (width, height) = self.session.size()?;
+                        for tab in &mut self.shell.tabs {
+                            tab.state.set_viewport(width as usize, height as usize);
+                        }
+                        self.coalescer.request_immediate(self.start.elapsed());
+                    }
+                    RunnerEffect::OpenExternalEditor => {
+                        self.open_external_editor(tab_id)?;
+                    }
+                    RunnerEffect::CopySelection(text) => {
+                        self.shell.tabs[index].copy_requests.push_back(text);
+                        self.coalescer.request_immediate(self.start.elapsed());
+                    }
+                    RunnerEffect::PasteClipboardImage => {
+                        let connection_id = self.shell.tabs[index].connection_id.clone();
+                        let session_id = self.shell.tabs[index].state.session_id.clone();
+                        let Some(provider) = self.options.clipboard_provider.clone() else {
+                            self.shell.tabs[index].state.status_hint =
+                                Some("clipboard image paste is disabled".to_string());
                             self.coalescer.request_immediate(self.start.elapsed());
                             continue;
-                        }
-                        self.shell.drop_watcher(&connection_id, session_id);
-                    }
-                    let session_id = self.shell.tabs[index].state.session_id.clone();
-                    self.shell.tabs[index].pending_switches += 1;
-                    self.send_effect(
-                        tab_id,
-                        connection_id,
-                        session_id,
-                        Effect::OpenSession { target },
-                    )?;
-                }
-                Effect::ReloadTranscript | Effect::ResyncTranscript => {
-                    let connection_id = self.shell.tabs[index].connection_id.clone();
-                    let session_id = self.shell.tabs[index].state.session_id.clone();
-                    self.shell.drop_watcher(&connection_id, &session_id);
-                    self.shell.tabs[index].pending_switches += 1;
-                    self.send_effect(tab_id, connection_id, session_id, effect)?;
-                }
-                Effect::FileSearch { .. }
-                | Effect::FileSearchCancel { .. }
-                | Effect::LoadTriggers { .. }
-                | Effect::CompleteCommand { .. } => {
-                    let connection_id = self.shell.tabs[index].connection_id.clone();
-                    let session_id = self.shell.tabs[index].state.session_id.clone();
-                    if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
-                        let outcome = failure_outcome(effect, &session_id, error);
-                        self.outcome_tx
-                            .send(OutcomeEnvelope {
-                                tab_id,
-                                connection_id,
-                                read_only_open: false,
-                                outcome,
-                            })
-                            .map_err(|_| TuiError::terminal("effect worker stopped"))?;
-                    } else {
-                        self.spawn_search_effect(tab_id, &connection_id, effect);
-                    }
-                }
-                Effect::CopySelection(text) => {
-                    self.shell.tabs[index].copy_requests.push_back(text);
-                    self.coalescer.request_immediate(self.start.elapsed());
-                }
-                Effect::PasteClipboardImage => {
-                    let connection_id = self.shell.tabs[index].connection_id.clone();
-                    let session_id = self.shell.tabs[index].state.session_id.clone();
-                    let Some(provider) = self.options.clipboard_provider.clone() else {
-                        self.shell.tabs[index].state.status_hint =
-                            Some("clipboard image paste is disabled".to_string());
-                        self.coalescer.request_immediate(self.start.elapsed());
-                        continue;
-                    };
-                    if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
-                        let outcome = RpcOutcome::Attachment {
-                            session_id: session_id.clone(),
-                            name: "clipboard.png".to_string(),
-                            result: Err(error),
                         };
-                        self.outcome_tx
-                            .send(OutcomeEnvelope {
-                                tab_id,
-                                connection_id,
-                                read_only_open: false,
-                                outcome,
-                            })
-                            .map_err(|_| TuiError::terminal("effect worker stopped"))?;
-                        continue;
-                    }
-                    let client = self.shell.connection_client(&connection_id);
-                    let tx = self.outcome_tx.clone();
-                    self.search_tasks.spawn(async move {
-                        let outcome = match client {
-                            Some(client) => {
-                                crate::run::clipboard_attach::attach_clipboard_image(
-                                    &client,
-                                    &session_id,
-                                    provider,
-                                )
-                                .await
-                            }
-                            None => RpcOutcome::Attachment {
+                        if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
+                            let outcome = RpcOutcome::Attachment {
                                 session_id: session_id.clone(),
                                 name: "clipboard.png".to_string(),
-                                result: Err(ClientError::Protocol(format!(
-                                    "connection unavailable: {connection_id}"
-                                ))),
-                            },
-                        };
-                        let _ = tx.send(OutcomeEnvelope {
+                                result: Err(error),
+                            };
+                            self.outcome_tx
+                                .send(OutcomeEnvelope {
+                                    tab_id,
+                                    connection_id,
+                                    read_only_open: false,
+                                    outcome,
+                                })
+                                .map_err(|_| TuiError::terminal("effect worker stopped"))?;
+                            continue;
+                        }
+                        let client = self.shell.connection_client(&connection_id);
+                        let tx = self.outcome_tx.clone();
+                        self.search_tasks.spawn(async move {
+                            let outcome = match client {
+                                Some(client) => {
+                                    crate::run::clipboard_attach::attach_clipboard_image(
+                                        &client,
+                                        &session_id,
+                                        provider,
+                                    )
+                                    .await
+                                }
+                                None => RpcOutcome::Attachment {
+                                    session_id: session_id.clone(),
+                                    name: "clipboard.png".to_string(),
+                                    result: Err(ClientError::Protocol(format!(
+                                        "connection unavailable: {connection_id}"
+                                    ))),
+                                },
+                            };
+                            let _ = tx.send(OutcomeEnvelope {
+                                tab_id,
+                                connection_id,
+                                read_only_open: false,
+                                outcome,
+                            });
+                        });
+                    }
+                },
+                ClassifiedEffect::Local(_) => {
+                    self.shell.tabs[index].state.status_hint =
+                        Some("local effect must be handled by AppState".to_string());
+                    self.coalescer.request_immediate(self.start.elapsed());
+                }
+                ClassifiedEffect::Rpc(rpc_effect) => match rpc_effect {
+                    RpcEffect::OpenSession { target } => {
+                        let connection_id = self.shell.tabs[index].connection_id.clone();
+                        if let SessionTarget::Resume(session_id) = &target {
+                            if let Some(existing) =
+                                self.shell.tab_for_session(&connection_id, session_id)
+                                && existing != index
+                            {
+                                self.shell.drop_watcher(&connection_id, session_id);
+                                self.shell.set_active(existing);
+                                self.coalescer.request_immediate(self.start.elapsed());
+                                continue;
+                            }
+                            self.shell.drop_watcher(&connection_id, session_id);
+                        }
+                        let session_id = self.shell.tabs[index].state.session_id.clone();
+                        self.shell.tabs[index].pending_switches += 1;
+                        self.send_effect(
                             tab_id,
                             connection_id,
-                            read_only_open: false,
-                            outcome,
-                        });
-                    });
-                }
-                Effect::Prompt {
-                    prompt_id,
-                    content,
-                    behavior,
-                } => {
-                    if let Some(store) = &self.options.history_store {
-                        let mut text = String::new();
-                        for block in &content {
-                            if let loom_protocol::PromptContent::Text { text: part } = block {
-                                text.push_str(part);
-                            }
-                        }
-                        if !text.trim().is_empty() {
-                            store.append(&text);
+                            session_id,
+                            RpcEffect::OpenSession { target },
+                        )?;
+                    }
+                    RpcEffect::ReloadTranscript | RpcEffect::ResyncTranscript => {
+                        let connection_id = self.shell.tabs[index].connection_id.clone();
+                        let session_id = self.shell.tabs[index].state.session_id.clone();
+                        self.shell.drop_watcher(&connection_id, &session_id);
+                        self.shell.tabs[index].pending_switches += 1;
+                        self.send_effect(tab_id, connection_id, session_id, rpc_effect)?;
+                    }
+                    RpcEffect::FileSearch { .. }
+                    | RpcEffect::FileSearchCancel { .. }
+                    | RpcEffect::LoadTriggers { .. }
+                    | RpcEffect::CompleteCommand { .. } => {
+                        let connection_id = self.shell.tabs[index].connection_id.clone();
+                        let session_id = self.shell.tabs[index].state.session_id.clone();
+                        if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
+                            let outcome = failure_outcome(rpc_effect, &session_id, error);
+                            self.outcome_tx
+                                .send(OutcomeEnvelope {
+                                    tab_id,
+                                    connection_id,
+                                    read_only_open: false,
+                                    outcome,
+                                })
+                                .map_err(|_| TuiError::terminal("effect worker stopped"))?;
+                        } else {
+                            self.spawn_search_effect(tab_id, &connection_id, rpc_effect);
                         }
                     }
-                    let connection_id = self.shell.tabs[index].connection_id.clone();
-                    let session_id = self.shell.tabs[index].state.session_id.clone();
-                    self.send_effect(
-                        tab_id,
-                        connection_id,
-                        session_id,
-                        Effect::Prompt {
-                            prompt_id,
-                            content,
-                            behavior,
-                        },
-                    )?;
-                }
-                other => {
-                    let connection_id = self.shell.tabs[index].connection_id.clone();
-                    let session_id = self.shell.tabs[index].state.session_id.clone();
-                    self.send_effect(tab_id, connection_id, session_id, other)?;
-                }
+                    RpcEffect::Prompt {
+                        prompt_id,
+                        content,
+                        behavior,
+                    } => {
+                        if let Some(store) = &self.options.history_store {
+                            let mut text = String::new();
+                            for block in &content {
+                                if let loom_protocol::PromptContent::Text { text: part } = block {
+                                    text.push_str(part);
+                                }
+                            }
+                            if !text.trim().is_empty() {
+                                store.append(&text);
+                            }
+                        }
+                        let connection_id = self.shell.tabs[index].connection_id.clone();
+                        let session_id = self.shell.tabs[index].state.session_id.clone();
+                        self.send_effect(
+                            tab_id,
+                            connection_id,
+                            session_id,
+                            RpcEffect::Prompt {
+                                prompt_id,
+                                content,
+                                behavior,
+                            },
+                        )?;
+                    }
+                    other => {
+                        let connection_id = self.shell.tabs[index].connection_id.clone();
+                        let session_id = self.shell.tabs[index].state.session_id.clone();
+                        self.send_effect(tab_id, connection_id, session_id, other)?;
+                    }
+                },
             }
         }
         Ok(())
@@ -582,7 +596,7 @@ impl Runner<'_> {
         tab_id: u64,
         connection_id: String,
         session_id: String,
-        effect: Effect,
+        effect: RpcEffect,
     ) -> Result<(), TuiError> {
         if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
             let outcome = failure_outcome(effect, &session_id, error);
@@ -617,12 +631,12 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn spawn_search_effect(&mut self, tab_id: u64, connection_id: &str, effect: Effect) {
+    fn spawn_search_effect(&mut self, tab_id: u64, connection_id: &str, effect: RpcEffect) {
         let connection_id = connection_id.to_string();
         let client = self.shell.connection_client(&connection_id);
         let tx = self.outcome_tx.clone();
         match effect {
-            Effect::FileSearch { search_id, query } => {
+            RpcEffect::FileSearch { search_id, query } => {
                 self.search_tasks.spawn(async move {
                     let result = match client {
                         Some(client) => client.files_search(&search_id, &query, None).await,
@@ -642,7 +656,7 @@ impl Runner<'_> {
                     });
                 });
             }
-            Effect::FileSearchCancel { search_id } => {
+            RpcEffect::FileSearchCancel { search_id } => {
                 self.search_tasks.spawn(async move {
                     let result = match client {
                         Some(client) => client.files_search_cancel(&search_id).await,
@@ -658,7 +672,7 @@ impl Runner<'_> {
                     });
                 });
             }
-            Effect::LoadTriggers { session_id, query } => {
+            RpcEffect::LoadTriggers { session_id, query } => {
                 self.search_tasks.spawn(async move {
                     let result = match client {
                         Some(client) => {
@@ -686,7 +700,7 @@ impl Runner<'_> {
                     });
                 });
             }
-            Effect::CompleteCommand {
+            RpcEffect::CompleteCommand {
                 session_id,
                 command,
                 prefix,

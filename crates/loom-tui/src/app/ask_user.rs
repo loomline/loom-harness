@@ -169,18 +169,29 @@ fn format_multi_select_answer(
     }
 }
 
+/// Mutable single-question or wizard state for an `AskUser` modal.
+pub(crate) struct AskUserKeyState<'a> {
+    pub interaction: &'a PendingInteraction,
+    pub composer: &'a mut Composer,
+    pub selected_option: &'a mut Option<usize>,
+    pub multi_selected: &'a mut BTreeSet<usize>,
+    pub wizard: &'a mut Option<AskUserWizard>,
+}
+
 /// Handle key input for an `AskUser` modal (single question or wizard).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn ask_user_key(
-    interaction: &PendingInteraction,
-    composer: &mut Composer,
-    selected_option: &mut Option<usize>,
-    multi_selected: &mut BTreeSet<usize>,
-    wizard: &mut Option<AskUserWizard>,
+    state: AskUserKeyState<'_>,
     key: KeyStroke,
     action: Option<Action>,
     width: usize,
 ) -> ModalKeyOutcome {
+    let AskUserKeyState {
+        interaction,
+        composer,
+        selected_option,
+        multi_selected,
+        wizard,
+    } = state;
     if action == Some(Action::ModalCancel) {
         return close_resolved(
             interaction,
@@ -197,11 +208,13 @@ pub(crate) fn ask_user_key(
     }
     single_question_key(
         interaction,
-        options,
-        multi_select,
-        composer,
-        selected_option,
-        multi_selected,
+        SingleQuestionInput {
+            options,
+            multi_select,
+            composer,
+            selected_option,
+            multi_selected,
+        },
         key,
         action,
         width,
@@ -209,18 +222,28 @@ pub(crate) fn ask_user_key(
     .unwrap_or(ModalKeyOutcome::None)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SingleQuestionInput<'a> {
+    options: &'a [String],
+    multi_select: bool,
+    composer: &'a mut Composer,
+    selected_option: &'a mut Option<usize>,
+    multi_selected: &'a mut BTreeSet<usize>,
+}
+
 fn single_question_key(
     interaction: &PendingInteraction,
-    options: &[String],
-    multi_select: bool,
-    composer: &mut Composer,
-    selected_option: &mut Option<usize>,
-    multi_selected: &mut BTreeSet<usize>,
+    input: SingleQuestionInput<'_>,
     key: KeyStroke,
     action: Option<Action>,
     width: usize,
 ) -> Option<ModalKeyOutcome> {
+    let SingleQuestionInput {
+        options,
+        multi_select,
+        composer,
+        selected_option,
+        multi_selected,
+    } = input;
     let row_count = if options.is_empty() {
         0
     } else {

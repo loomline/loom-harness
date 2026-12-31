@@ -24,7 +24,7 @@ use super::composer::{
 };
 use super::file_palette::compose_file_palette;
 use super::footer::footer_line_with_composer;
-use super::modal::{compose_floating_modal, compose_modal_with_quick_switch};
+use super::modal::{ModalRenderContext, compose_floating_modal, compose_modal_with_quick_switch};
 use super::palette::compose_palette;
 use super::queued_inputs::{queued_inputs_lines, queued_inputs_row_count};
 use super::side_panel::{compose_side_panel, split_transcript};
@@ -276,22 +276,24 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                 && let Some(ms) = compose_modal_with_quick_switch(
                     dock_bounds,
                     modal,
-                    modal
-                        .interaction()
-                        .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
-                    state.capabilities.approval_recorder,
-                    modal
-                        .interaction()
-                        .and_then(|interaction| {
-                            crate::app::permission_modes::quick_switch_target(
-                                &state.capabilities,
-                                state.info.permission_mode.as_deref(),
-                                interaction,
-                            )
-                        })
-                        .map(|desc| desc.label.as_deref().unwrap_or(desc.id.as_str())),
-                    state.transcript.tool_renderers(),
-                    theme,
+                    ModalRenderContext {
+                        queue_position: modal.interaction().and_then(|interaction| {
+                            state.interaction_queue_position(&interaction.id)
+                        }),
+                        approval_recorder: state.capabilities.approval_recorder,
+                        quick_switch_label: modal
+                            .interaction()
+                            .and_then(|interaction| {
+                                crate::app::permission_modes::quick_switch_target(
+                                    &state.capabilities,
+                                    state.info.permission_mode.as_deref(),
+                                    interaction,
+                                )
+                            })
+                            .map(|desc| desc.label.as_deref().unwrap_or(desc.id.as_str())),
+                        tool_renderers: state.transcript.tool_renderers(),
+                        theme,
+                    },
                 )
             {
                 modal_dock_height = ms.area.height;
@@ -649,12 +651,15 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             modal_scene_opt = compose_floating_modal(
                 float_bounds,
                 modal,
-                modal
-                    .interaction()
-                    .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
-                state.capabilities.approval_recorder,
-                state.transcript.tool_renderers(),
-                theme,
+                ModalRenderContext {
+                    queue_position: modal
+                        .interaction()
+                        .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
+                    approval_recorder: state.capabilities.approval_recorder,
+                    quick_switch_label: None,
+                    tool_renderers: state.transcript.tool_renderers(),
+                    theme,
+                },
             );
         }
     }
@@ -668,36 +673,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             }
         }
         modal_cursor = modal_scene.cursor;
-        if let Some(scroll) = modal_scene.extension_ui_scroll
-            && let Some(crate::app::Modal::ExtensionUi {
-                scroll: state_scroll,
-                ..
-            }) = state.modals.top_mut()
-        {
-            *state_scroll = scroll;
-        }
-        if let Some(scroll) = modal_scene.approval_scroll
-            && let Some(crate::app::Modal::Approval {
-                scroll: state_scroll,
-                ..
-            }) = state.modals.top_mut()
-        {
-            *state_scroll = scroll;
-        }
-        if let Some(cached_args) = modal_scene.approval_cached_args
-            && let Some(crate::app::Modal::Approval {
-                cached_args: state_cached_args,
-                ..
-            }) = state.modals.top_mut()
-        {
-            *state_cached_args = Some(cached_args);
-        }
-        if let Some((scroll, total_lines)) = modal_scene.artifact_preview_sync
-            && let Some(crate::app::Modal::Artifacts(artifacts)) = state.modals.top_mut()
-        {
-            artifacts.preview_scroll = scroll;
-            artifacts.preview_rendered_lines = total_lines;
-        }
+        modal_scene.sync.apply_to(state.modals.top_mut());
         overlays.push(SceneOverlay {
             kind: OverlayKind::Modal,
             area: modal_scene.area,

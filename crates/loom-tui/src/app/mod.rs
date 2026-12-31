@@ -63,20 +63,25 @@ mod commands;
 mod diagnostics;
 mod diagnostics_modal;
 mod dispatch;
+mod effect_domains;
 mod effects;
 mod extension_ui;
 mod extension_ui_keys;
 mod help;
 mod history_search;
 mod input_helpers;
+mod interactions;
 mod metrics;
 mod modal_keys;
 mod modals;
+mod mouse;
 mod pager;
 pub(crate) mod permission_modes;
+mod picker_keys;
 mod picker_sync;
 mod preferences;
 mod queued_inputs;
+mod rpc_outcome;
 mod search;
 mod selection;
 mod shell;
@@ -99,7 +104,8 @@ pub use board_modal::{
 };
 pub use diagnostics_modal::{ClientDiagnostic, DIAGNOSTIC_GROUPS, DiagnosticsModalState};
 pub use effects::{
-    Activity, AttachmentChip, Effect, ForkChoice, OpenedSession, RpcOutcome, SessionTarget,
+    Activity, AttachmentChip, ClassifiedEffect, Effect, ForkChoice, LocalEffect, OpenedSession,
+    RpcEffect, RpcOutcome, RunnerEffect, SessionTarget,
 };
 pub use extension_ui::{
     ExtensionUiControlState, controls_from_document, extension_ui_prompt, extension_ui_values,

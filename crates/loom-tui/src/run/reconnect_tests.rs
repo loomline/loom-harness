@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::app::{AppState, Effect, RpcOutcome, SessionTarget};
+use crate::app::{AppState, RpcOutcome, SessionTarget};
 use crate::theme::Theme;
 
 use super::effects::failure_outcome;
@@ -790,7 +790,7 @@ async fn effects_fail_immediately_while_disconnected_or_resubscribing() {
         ClientError::Protocol(message) if message.contains("connection disconnected")
     ));
     let outcome = failure_outcome(
-        Effect::Prompt {
+        crate::app::RpcEffect::Prompt {
             prompt_id: 1,
             content: vec![PromptContent::Text {
                 text: "never resend".to_string(),
@@ -825,7 +825,7 @@ async fn effects_fail_immediately_while_disconnected_or_resubscribing() {
         ClientError::Protocol(message) if message.contains("connection reconnecting")
     ));
     let outcome = failure_outcome(
-        Effect::OpenSession {
+        crate::app::RpcEffect::OpenSession {
             target: SessionTarget::New { model: None },
         },
         "s1",

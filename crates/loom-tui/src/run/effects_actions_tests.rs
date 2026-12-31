@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use tokio::io::BufReader;
 
 use super::effects::{execute_effect, failure_outcome, open_session};
-use crate::app::{Effect, RpcOutcome, SessionTarget};
+use crate::app::{RpcEffect, RpcOutcome, SessionTarget};
 
 #[tokio::test]
 async fn open_session_preserves_command_diagnostics() {
@@ -119,7 +119,7 @@ async fn reload_resources_and_continue_effects_hit_wire_and_map_failures() {
         .unwrap();
     client.initialize().await.unwrap();
 
-    let reload_outcome = execute_effect(Effect::ReloadResources, &client, "s-1").await;
+    let reload_outcome = execute_effect(RpcEffect::ReloadResources, &client, "s-1").await;
     assert!(matches!(
         reload_outcome,
         RpcOutcome::ResourcesReloaded { session_id, result: Ok(res) }
@@ -130,7 +130,7 @@ async fn reload_resources_and_continue_effects_hit_wire_and_map_failures() {
     assert_eq!(p1["session_id"], "s-1");
 
     let continue_outcome = execute_effect(
-        Effect::ContinueSession {
+        RpcEffect::ContinueSession {
             recovery_note: Some("check state".to_string()),
         },
         &client,
@@ -149,12 +149,12 @@ async fn reload_resources_and_continue_effects_hit_wire_and_map_failures() {
 
     let err = loom_app_client::ClientError::Disconnected;
     assert!(matches!(
-        failure_outcome(Effect::ReloadResources, "s-1", err),
+        failure_outcome(RpcEffect::ReloadResources, "s-1", err),
         RpcOutcome::ResourcesReloaded { session_id, result: Err(_) } if session_id == "s-1"
     ));
     assert!(matches!(
         failure_outcome(
-            Effect::ContinueSession { recovery_note: None },
+            RpcEffect::ContinueSession { recovery_note: None },
             "s-1",
             loom_app_client::ClientError::Disconnected,
         ),
@@ -185,7 +185,7 @@ async fn attach_file_rejects_fifo_without_blocking() {
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(2),
-        execute_effect(Effect::AttachFile { path: fifo }, &client, "s-1"),
+        execute_effect(RpcEffect::AttachFile { path: fifo }, &client, "s-1"),
     )
     .await
     .expect("attach_file blocked on FIFO");
@@ -214,7 +214,7 @@ async fn attach_file_rejects_directory_and_oversized_file() {
         .unwrap();
 
     let dir_outcome = execute_effect(
-        Effect::AttachFile {
+        RpcEffect::AttachFile {
             path: dir.path().to_path_buf(),
         },
         &client,
@@ -230,7 +230,7 @@ async fn attach_file_rejects_directory_and_oversized_file() {
         other => panic!("expected directory rejection, got {other:?}"),
     }
 
-    let huge_outcome = execute_effect(Effect::AttachFile { path: huge }, &client, "s-1").await;
+    let huge_outcome = execute_effect(RpcEffect::AttachFile { path: huge }, &client, "s-1").await;
     match huge_outcome {
         RpcOutcome::Attachment {
             result: Err(err), ..

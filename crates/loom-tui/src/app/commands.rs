@@ -10,7 +10,7 @@ use loom_app_client::{
 };
 
 use crate::editor::Composer;
-use crate::slash::{SlashCommand, parse_slash};
+use crate::slash::{LocalCommandId, SlashCommand, lookup_local_command, parse_slash};
 use crate::term::TerminalMode;
 use crate::transcript::NoticeLevel;
 
@@ -222,23 +222,8 @@ impl AppState {
 
     pub(super) fn dispatch_slash(&mut self, original_name: &str, arguments: &str) -> Vec<Effect> {
         let name = original_name.to_ascii_lowercase();
-        let is_local_name = matches!(
-            name.as_str(),
-            "display"
-                | "transcript"
-                | "keymap"
-                | "vim"
-                | "verbose"
-                | "reveal"
-                | "diff"
-                | "theme"
-                | "dequeue"
-                | "tasks"
-                | "diagnostics"
-                | "warnings"
-                | "help"
-                | "quit"
-        );
+        let local_def = lookup_local_command(&name);
+        let is_local_name = local_def.is_some();
         // Check merged visible commands first so local commands stay protected
         // unless a server descriptor explicitly set `overrides_local: true`.
         if let Some(command) = self
@@ -248,7 +233,12 @@ impl AppState {
             .cloned()
         {
             if command.local {
-                return self.dispatch_local_slash(&name, original_name, arguments);
+                if let Some(def) = local_def {
+                    return self.dispatch_local_slash(def.id, arguments);
+                }
+                self.transcript
+                    .push_error(format!("unknown command: /{original_name}"));
+                return Vec::new();
             }
             return self.dispatch_server_command(command, arguments);
         }
@@ -298,8 +288,8 @@ impl AppState {
         {
             return self.dispatch_server_command(server, arguments);
         }
-        if is_local_name {
-            return self.dispatch_local_slash(&name, original_name, arguments);
+        if let Some(def) = local_def {
+            return self.dispatch_local_slash(def.id, arguments);
         }
         if self.commands.iter().any(|command| {
             command.local
@@ -307,8 +297,9 @@ impl AppState {
                     .aliases
                     .iter()
                     .any(|alias| alias.eq_ignore_ascii_case(&name))
-        }) {
-            return self.dispatch_local_slash(&name, original_name, arguments);
+        }) && let Some(def) = lookup_local_command(&name)
+        {
+            return self.dispatch_local_slash(def.id, arguments);
         }
         if self.method_supported(methods::COMMAND_RUN) {
             return vec![Effect::RunCommand {
@@ -336,14 +327,9 @@ impl AppState {
         }]
     }
 
-    fn dispatch_local_slash(
-        &mut self,
-        name: &str,
-        original_name: &str,
-        arguments: &str,
-    ) -> Vec<Effect> {
-        match name {
-            "display" => {
+    fn dispatch_local_slash(&mut self, id: LocalCommandId, arguments: &str) -> Vec<Effect> {
+        match id {
+            LocalCommandId::Display => {
                 let trimmed = arguments.trim();
                 let mut parts = trimmed.split_whitespace();
                 if parts
@@ -400,15 +386,15 @@ impl AppState {
                     }
                 }
             }
-            "transcript" => self.toggle_transcript_pager(),
-            "keymap" => {
+            LocalCommandId::Transcript => self.toggle_transcript_pager(),
+            LocalCommandId::Keymap => {
                 self.open_info(
                     "Keymap".to_string(),
                     crate::keymap_config::keymap_report(&self.keymap),
                 );
                 Vec::new()
             }
-            "vim" => {
+            LocalCommandId::Vim => {
                 let trimmed = arguments.trim();
                 let enabled = match trimmed.to_ascii_lowercase().as_str() {
                     "" => !self.vim.enabled(),
@@ -426,7 +412,7 @@ impl AppState {
                 self.status_hint = Some(format!("vim: {}", if enabled { "on" } else { "off" }));
                 Vec::new()
             }
-            "verbose" => {
+            LocalCommandId::Verbose => {
                 let trimmed = arguments.trim();
                 let enable_verbose = match trimmed.to_ascii_lowercase().as_str() {
                     "" | "toggle" => {
@@ -450,7 +436,7 @@ impl AppState {
                 });
                 Vec::new()
             }
-            "reveal" => {
+            LocalCommandId::Reveal => {
                 let trimmed = arguments.trim();
                 let mode = if trimmed.is_empty() {
                     match self.transcript.reveal_mode() {
@@ -473,7 +459,7 @@ impl AppState {
                 self.status_hint = Some(format!("streaming reveal: {}", mode.as_str()));
                 Vec::new()
             }
-            "diff" => {
+            LocalCommandId::Diff => {
                 let trimmed = arguments.trim();
                 let layout = if trimmed.is_empty() {
                     match self.options.diff_layout {
@@ -496,7 +482,7 @@ impl AppState {
                 self.status_hint = Some(format!("diff layout: {}", layout.as_str()));
                 Vec::new()
             }
-            "theme" => {
+            LocalCommandId::Theme => {
                 let themes = super::theme_picker::effective_theme_list(&self.themes);
                 let trimmed = arguments.trim();
                 if !trimmed.is_empty() {
@@ -528,21 +514,16 @@ impl AppState {
                 });
                 Vec::new()
             }
-            "dequeue" => self.request_dequeue_last_input(),
-            "tasks" => self.open_tasks_modal(),
-            "diagnostics" | "warnings" => self.open_diagnostics_modal(),
-            "help" => {
+            LocalCommandId::Dequeue => self.request_dequeue_last_input(),
+            LocalCommandId::Tasks => self.open_tasks_modal(),
+            LocalCommandId::Diagnostics => self.open_diagnostics_modal(),
+            LocalCommandId::Help => {
                 self.open_help();
                 Vec::new()
             }
-            "quit" => {
+            LocalCommandId::Quit => {
                 self.quit = true;
                 vec![Effect::Quit]
-            }
-            _ => {
-                self.transcript
-                    .push_error(format!("unknown command: /{original_name}"));
-                Vec::new()
             }
         }
     }

@@ -38,18 +38,22 @@ pub(super) struct ToolFields<'a> {
     pub(super) diff_layout: DiffLayout,
 }
 
+/// Shared rendering context for tool cells and activity-group tool entries.
+pub(super) struct ToolRenderContext<'a> {
+    pub(super) expanded: bool,
+    pub(super) spinner_tick: u64,
+    pub(super) theme: &'a Theme,
+    pub(super) width: usize,
+    pub(super) renderers: &'a ToolRendererRegistry,
+    pub(super) descriptors: &'a RenderDescriptorMap,
+}
+
 /// Shared tool rendering helper used by both standalone tool cells and
 /// expanded activity-group entries.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_tool_cell_lines(
     tool: &ToolCellData,
-    expanded: bool,
     diff_layout: DiffLayout,
-    spinner_tick: u64,
-    theme: &Theme,
-    width: usize,
-    renderers: &ToolRendererRegistry,
-    descriptors: &RenderDescriptorMap,
+    ctx: &ToolRenderContext<'_>,
 ) -> Vec<Line<'static>> {
     let fields = ToolFields {
         name: &tool.name,
@@ -65,29 +69,22 @@ pub(super) fn render_tool_cell_lines(
         structured_output: tool.structured_output.as_ref(),
         diff_layout,
     };
-    render_tool_fields(
-        &fields,
-        tool.render_text.as_deref(),
+    render_tool_fields(&fields, tool.render_text.as_deref(), ctx)
+}
+
+pub(super) fn render_tool_fields(
+    fields: &ToolFields<'_>,
+    render_text: Option<&str>,
+    ctx: &ToolRenderContext<'_>,
+) -> Vec<Line<'static>> {
+    let ToolRenderContext {
         expanded,
         spinner_tick,
         theme,
         width,
         renderers,
         descriptors,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_tool_fields(
-    fields: &ToolFields<'_>,
-    render_text: Option<&str>,
-    expanded: bool,
-    spinner_tick: u64,
-    theme: &Theme,
-    width: usize,
-    renderers: &ToolRendererRegistry,
-    descriptors: &RenderDescriptorMap,
-) -> Vec<Line<'static>> {
+    } = *ctx;
     let renderer = renderers.resolve(fields.name);
     let descriptor = tool_render_descriptor(fields.name, descriptors);
     let slots = descriptor
@@ -96,13 +93,12 @@ pub(super) fn render_tool_fields(
     let mut lines = if let Some(slots) = slots {
         render_tool_lines_with_slots(
             fields,
-            slots,
-            descriptor.and_then(|desc| desc.structured_content.as_ref()),
-            descriptor.and_then(|desc| desc.accent.as_deref()),
-            expanded,
-            spinner_tick,
-            theme,
-            width,
+            SlotToolArgs {
+                slots,
+                structured_content: descriptor.and_then(|desc| desc.structured_content.as_ref()),
+                accent: descriptor.and_then(|desc| desc.accent.as_deref()),
+            },
+            ctx,
             renderer,
         )
     } else {
@@ -194,20 +190,32 @@ pub(super) fn non_blank_slot(slot: Option<&str>) -> Option<&str> {
     slot.map(str::trim).filter(|value| !value.is_empty())
 }
 
+struct SlotToolArgs<'a> {
+    slots: &'a UiRenderSlots,
+    structured_content: Option<&'a serde_json::Value>,
+    accent: Option<&'a str>,
+}
+
 /// Render a tool cell merging populated descriptor slots with default tool
 /// chrome so omitted status marker, header, output, or duration stay intact.
-#[allow(clippy::too_many_arguments)]
 fn render_tool_lines_with_slots(
     fields: &ToolFields<'_>,
-    slots: &UiRenderSlots,
-    structured_content: Option<&serde_json::Value>,
-    accent: Option<&str>,
-    expanded: bool,
-    spinner_tick: u64,
-    theme: &Theme,
-    width: usize,
+    slot_args: SlotToolArgs<'_>,
+    ctx: &ToolRenderContext<'_>,
     renderer: &dyn ToolRenderer,
 ) -> Vec<Line<'static>> {
+    let SlotToolArgs {
+        slots,
+        structured_content,
+        accent,
+    } = slot_args;
+    let ToolRenderContext {
+        expanded,
+        spinner_tick,
+        theme,
+        width,
+        ..
+    } = *ctx;
     let (marker, marker_style) = running_tool_marker(
         fields.status == ToolStatus::Running,
         fields.is_error,

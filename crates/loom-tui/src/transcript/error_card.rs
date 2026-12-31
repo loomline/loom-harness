@@ -134,20 +134,33 @@ pub(crate) fn plain_error_cell(message: String) -> CellKind {
     }
 }
 
+/// Borrowed fields for rendering a structured error callout.
+pub(crate) struct ErrorCard<'a> {
+    pub(crate) message: &'a str,
+    pub(crate) kind: Option<ErrorKind>,
+    pub(crate) http_status: Option<u16>,
+    pub(crate) provider_code: Option<&'a str>,
+    pub(crate) request_id: Option<&'a str>,
+    pub(crate) retryable: bool,
+    pub(crate) remediation: Option<&'a str>,
+}
+
 /// Render a structured error callout with accent bar, badge, metadata, message,
 /// and optional dim remediation line.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_error_card(
-    message: &str,
-    kind: Option<ErrorKind>,
-    http_status: Option<u16>,
-    provider_code: Option<&str>,
-    request_id: Option<&str>,
-    retryable: bool,
-    remediation: Option<&str>,
+    card: ErrorCard<'_>,
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
+    let ErrorCard {
+        message,
+        kind,
+        http_status,
+        provider_code,
+        request_id,
+        retryable,
+        remediation,
+    } = card;
     let mut out = Vec::new();
     let accent = theme.error;
     let is_structured = kind.is_some()

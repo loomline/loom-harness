@@ -34,17 +34,36 @@ fn wrap_text_line(text: &str, width: usize, style: Style) -> Vec<Line<'static>> 
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_options(
-    lines: &mut Vec<Line<'static>>,
-    options: &[String],
-    option_descriptions: &[String],
+pub(super) struct AskUserViewArgs<'a> {
+    pub interaction: &'a PendingInteraction,
+    pub composer: &'a Composer,
+    pub selected_option: Option<usize>,
+    pub multi_selected: &'a BTreeSet<usize>,
+    pub wizard: Option<&'a AskUserWizard>,
+    pub queue_position: Option<(usize, usize)>,
+}
+
+struct OptionListArgs<'a> {
+    options: &'a [String],
+    option_descriptions: &'a [String],
     multi_select: bool,
     selected_option: Option<usize>,
-    multi_selected: &BTreeSet<usize>,
+    multi_selected: &'a BTreeSet<usize>,
+}
+
+fn push_options(
+    lines: &mut Vec<Line<'static>>,
+    args: OptionListArgs<'_>,
     width: usize,
     theme: &Theme,
 ) {
+    let OptionListArgs {
+        options,
+        option_descriptions,
+        multi_select,
+        selected_option,
+        multi_selected,
+    } = args;
     let other_index = options.len();
     for (index, option) in options.iter().enumerate() {
         let selected = selected_option == Some(index);
@@ -168,18 +187,20 @@ fn push_composer_section(
     cursor
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn ask_user_view(
-    interaction: &PendingInteraction,
-    composer: &Composer,
-    selected_option: Option<usize>,
-    multi_selected: &BTreeSet<usize>,
-    wizard: Option<&AskUserWizard>,
-    queue_position: Option<(usize, usize)>,
+    args: AskUserViewArgs<'_>,
     width: usize,
     body_cap: usize,
     theme: &Theme,
 ) -> ModalView {
+    let AskUserViewArgs {
+        interaction,
+        composer,
+        selected_option,
+        multi_selected,
+        wizard,
+        queue_position,
+    } = args;
     let (prompt, options, option_descriptions, multi_select, questions) = match &interaction.kind {
         InteractionKind::UserInput {
             prompt,
@@ -226,11 +247,13 @@ pub(super) fn ask_user_view(
     if !options.is_empty() {
         push_options(
             &mut top,
-            options,
-            option_descriptions,
-            multi_select,
-            selected_option,
-            multi_selected,
+            OptionListArgs {
+                options,
+                option_descriptions,
+                multi_select,
+                selected_option,
+                multi_selected,
+            },
             width,
             theme,
         );
@@ -333,11 +356,13 @@ fn wizard_view(
     if !q.options.is_empty() {
         push_options(
             &mut top,
-            &q.options,
-            &q.option_descriptions,
-            q.multi_select,
-            step.selected_option,
-            &step.multi_selected,
+            OptionListArgs {
+                options: &q.options,
+                option_descriptions: &q.option_descriptions,
+                multi_select: q.multi_select,
+                selected_option: step.selected_option,
+                multi_selected: &step.multi_selected,
+            },
             width,
             theme,
         );

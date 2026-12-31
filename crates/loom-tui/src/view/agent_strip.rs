@@ -46,11 +46,13 @@ pub(crate) fn agent_strip_lines(
         let more_below = idx + 1 == end && end < entries.len();
         lines.push(render_row(
             entry,
-            is_selected,
-            is_current,
-            more_above,
-            more_below,
-            now_ms,
+            StripRowState {
+                is_selected,
+                is_current,
+                more_above,
+                more_below,
+                now_ms,
+            },
             width,
             theme,
         ));
@@ -58,17 +60,27 @@ pub(crate) fn agent_strip_lines(
     lines
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_row(
-    entry: &AgentStripEntry,
+struct StripRowState {
     is_selected: bool,
     is_current: bool,
     more_above: bool,
     more_below: bool,
     now_ms: Option<u64>,
+}
+
+fn render_row(
+    entry: &AgentStripEntry,
+    row: StripRowState,
     width: usize,
     theme: &Theme,
 ) -> Line<'static> {
+    let StripRowState {
+        is_selected,
+        is_current,
+        more_above,
+        more_below,
+        now_ms,
+    } = row;
     let mut spans = Vec::new();
     let prefix = if is_selected { "▸ " } else { "  " };
     let dot_style = if entry.is_main {

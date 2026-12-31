@@ -15,7 +15,7 @@ use super::effects::{execute_effect, mime_for_path};
 use super::{
     RunOptions, apply_run_options, copy_status_hint, drain_copy_requests, model_override_needed,
 };
-use crate::app::{AppState, Effect, RpcOutcome, SessionTarget};
+use crate::app::{AppState, Effect, RpcEffect, RpcOutcome, SessionTarget};
 use crate::frame::FrameCoalescer;
 use crate::input::{KeyStroke, TermInput};
 use crate::keymap::{KeyMap, default_keymap};
@@ -390,7 +390,7 @@ async fn attach_file_rejects_oversized_sparse_file_via_metadata_without_reading(
         .await
         .expect("connect");
 
-    let outcome = execute_effect(Effect::AttachFile { path }, &client, "session-1").await;
+    let outcome = execute_effect(RpcEffect::AttachFile { path }, &client, "session-1").await;
     match outcome {
         RpcOutcome::Attachment { name, result, .. } => {
             assert_eq!(name, "huge.bin");
@@ -437,7 +437,7 @@ async fn attach_file_resolves_relative_path_against_workspace() {
         let workspace = dir.path().to_path_buf();
         async move {
             execute_effect_with_workspace(
-                Effect::AttachFile {
+                RpcEffect::AttachFile {
                     path: Path::new("notes/clip.mp3").to_path_buf(),
                 },
                 &client,
@@ -529,7 +529,7 @@ async fn attach_file_rejects_directory_without_server_call() {
         .expect("connect");
 
     let outcome = execute_effect(
-        Effect::AttachFile {
+        RpcEffect::AttachFile {
             path: dir.path().to_path_buf(),
         },
         &client,
@@ -563,7 +563,7 @@ async fn attach_file_read_failure_reports_transport_error_without_server_call() 
     let _ = std::fs::remove_file(&missing);
 
     let outcome = execute_effect(
-        Effect::AttachFile {
+        RpcEffect::AttachFile {
             path: missing.clone(),
         },
         &client,
@@ -638,7 +638,7 @@ async fn load_tree_effect_calls_session_tree() {
     let (client, _events, mut peer) = connect_pair().await;
     let task = tokio::spawn({
         let client = client.clone();
-        async move { execute_effect(Effect::LoadTree, &client, "s1").await }
+        async move { execute_effect(RpcEffect::LoadTree, &client, "s1").await }
     });
     let request = peer.read_line().await.expect("session/tree request");
     assert_eq!(request["method"], "session/tree");
@@ -698,7 +698,7 @@ async fn switch_leaf_effect_passes_summary_flag_and_decodes_result() {
         let client = client.clone();
         async move {
             execute_effect(
-                Effect::SwitchLeaf {
+                RpcEffect::SwitchLeaf {
                     entry_id: "u2".to_string(),
                     summarize: true,
                 },
@@ -844,7 +844,7 @@ async fn extension_ui_resolve_effect_uses_explicit_session_id_and_values() {
         let client = client.clone();
         async move {
             execute_effect(
-                Effect::ExtensionUiResolve {
+                RpcEffect::ExtensionUiResolve {
                     session_id: "session-old".to_string(),
                     request_id: "req-1".to_string(),
                     action: ExtensionUiAction::Submitted,
@@ -906,7 +906,7 @@ async fn load_history_effect_calls_session_history_with_cursor() {
         let client = client.clone();
         async move {
             execute_effect(
-                Effect::LoadHistory {
+                RpcEffect::LoadHistory {
                     before_entry_id: Some("e2".to_string()),
                 },
                 &client,

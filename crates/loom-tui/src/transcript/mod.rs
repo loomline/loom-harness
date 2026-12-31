@@ -17,7 +17,9 @@ mod render;
 mod render_items;
 mod render_tool;
 mod reveal;
+mod tool_events;
 mod view;
+mod viewport;
 
 pub use cell::{
     ActivityEntry, AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions, ToolCellData,

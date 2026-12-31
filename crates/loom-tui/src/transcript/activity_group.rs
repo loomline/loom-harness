@@ -15,7 +15,7 @@ use crate::width::{sanitize_text, wrap_line};
 
 use super::cell::{ActivityEntry, AssistantPart, Cell, CellId, CellKind, ToolCellData};
 use super::descriptors::{self, RenderDescriptorMap};
-use super::render_tool::render_tool_cell_lines;
+use super::render_tool::{ToolRenderContext, render_tool_cell_lines};
 use super::{RenderOptions, Transcript};
 
 /// Maximum tool summaries displayed directly inside a collapsed activity group.
@@ -449,13 +449,15 @@ pub(super) fn render_activity_group(
             ActivityEntry::Tool { tool, .. } => {
                 let lines = render_tool_cell_lines(
                     tool,
-                    true,
                     diff_layout,
-                    spinner_tick,
-                    theme,
-                    inner,
-                    renderers,
-                    descriptors,
+                    &ToolRenderContext {
+                        expanded: true,
+                        spinner_tick,
+                        theme,
+                        width: inner,
+                        renderers,
+                        descriptors,
+                    },
                 );
                 out.extend(indent_lines(lines));
             }

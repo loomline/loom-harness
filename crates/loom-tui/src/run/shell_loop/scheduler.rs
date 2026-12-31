@@ -34,7 +34,7 @@ use loom_app_client::{AppClient, ClientError};
 use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinSet;
 
-use crate::app::Effect;
+use crate::app::RpcEffect;
 
 use super::super::effects::{execute_effect_with_workspace, failure_outcome};
 use super::{EffectRequest, OutcomeEnvelope};
@@ -149,14 +149,14 @@ impl EffectScheduler {
 }
 
 /// Effects that must never wait behind another request; see the module docs.
-fn is_control_effect(effect: &Effect) -> bool {
+fn is_control_effect(effect: &RpcEffect) -> bool {
     matches!(
         effect,
-        Effect::Cancel
-            | Effect::CancelSession(_)
-            | Effect::TaskStop { .. }
-            | Effect::ResolveInteraction { .. }
-            | Effect::ExtensionUiResolve { .. }
+        RpcEffect::Cancel
+            | RpcEffect::CancelSession(_)
+            | RpcEffect::TaskStop { .. }
+            | RpcEffect::ResolveInteraction { .. }
+            | RpcEffect::ExtensionUiResolve { .. }
     )
 }
 
@@ -173,7 +173,7 @@ async fn run_request(
     let connection_id = request.connection_id.clone();
     let read_only_open = matches!(
         &request.effect,
-        Effect::OpenSession {
+        RpcEffect::OpenSession {
             target: crate::app::SessionTarget::ReadOnly(_)
         }
     );

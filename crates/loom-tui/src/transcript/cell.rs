@@ -9,9 +9,9 @@ use ratatui::text::Line;
 use serde_json::Value;
 
 use crate::diff::{DiffLayout, LineChrome, detect_diff_chrome};
-use crate::markdown::{MarkdownCache, MarkdownTransformPipeline};
+use crate::markdown::MarkdownCache;
 use crate::theme::Theme;
-use crate::tool::{ToolRendererRegistry, ToolStatus};
+use crate::tool::ToolStatus;
 
 /// Data carried by a single tool invocation inside a cell or activity group.
 #[derive(Debug, Clone)]
@@ -456,47 +456,31 @@ impl Cell {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_lines(
         &mut self,
         width: usize,
-        theme: &Theme,
-        options: RenderOptions,
-        spinner_tick: u64,
-        renderers: &ToolRendererRegistry,
-        descriptors: &super::descriptors::RenderDescriptorMap,
-        markdown_transforms: &MarkdownTransformPipeline,
+        ctx: &super::render::CellRenderContext<'_>,
     ) {
         let fresh = self.cache.as_ref().is_some_and(|cached| {
-            cached.width == width && cached.theme == *theme && cached.options == options
+            cached.width == width && cached.theme == *ctx.theme && cached.options == ctx.options
         });
         if fresh {
             return;
         }
-        let lines = super::render::render_cell(
-            &mut self.kind,
-            self.finalized,
-            width,
-            theme,
-            options,
-            spinner_tick,
-            renderers,
-            descriptors,
-            markdown_transforms,
-        );
+        let lines = super::render::render_cell(&mut self.kind, self.finalized, width, ctx);
         let chrome = if matches!(
             &self.kind,
             CellKind::Tool { .. } | CellKind::ActivityGroup { .. }
         ) {
-            detect_diff_chrome(&lines, theme)
+            detect_diff_chrome(&lines, ctx.theme)
         } else {
             None
         };
         self.last_known_height = lines.len();
         self.cache = Some(CachedLines {
             width,
-            theme: *theme,
-            options,
+            theme: *ctx.theme,
+            options: ctx.options,
             lines,
             chrome,
         });

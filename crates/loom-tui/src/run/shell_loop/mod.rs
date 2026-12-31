@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval_at, sleep_until};
 
 use crate::action::Action;
-use crate::app::{Effect, OpenedSession, RpcOutcome, SessionTarget};
+use crate::app::{OpenedSession, RpcEffect, RpcOutcome, SessionTarget};
 use crate::error::TuiError;
 use crate::frame::FrameCoalescer;
 use crate::input::{KeyStroke, TermInput, convert_event};
@@ -105,7 +105,7 @@ pub(super) struct EffectRequest {
     /// lane requests from an older generation are cancelled rather than racing
     /// ahead of resubscribe on the replacement client.
     pub(super) connection_gen: Option<u64>,
-    pub(super) effect: Effect,
+    pub(super) effect: RpcEffect,
 }
 
 pub(super) struct OutcomeEnvelope {

@@ -6,6 +6,7 @@
 //! input, and RPC execution belong to the runner.
 
 mod agent_strip;
+mod approval_modal;
 mod artifact_modal;
 mod ask_user;
 mod board_modal;

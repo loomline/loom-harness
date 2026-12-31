@@ -10,7 +10,7 @@ use tokio::time::timeout;
 
 use super::scheduler::EffectScheduler;
 use super::{EffectRequest, OutcomeEnvelope};
-use crate::app::{Effect, RpcOutcome};
+use crate::app::{RpcEffect, RpcOutcome};
 use crate::run::tests::{Peer, connect_pair};
 
 const CONNECTION: &str = "c1";
@@ -41,7 +41,7 @@ async fn fixture() -> Fixture {
     }
 }
 
-fn request(tab_id: u64, session_id: &str, effect: Effect) -> EffectRequest {
+fn request(tab_id: u64, session_id: &str, effect: RpcEffect) -> EffectRequest {
     EffectRequest {
         tab_id,
         connection_id: CONNECTION.to_string(),
@@ -52,8 +52,8 @@ fn request(tab_id: u64, session_id: &str, effect: Effect) -> EffectRequest {
     }
 }
 
-fn prompt(text: &str) -> Effect {
-    Effect::Prompt {
+fn prompt(text: &str) -> RpcEffect {
+    RpcEffect::Prompt {
         prompt_id: 1,
         content: vec![PromptContent::Text {
             text: text.to_string(),
@@ -93,7 +93,7 @@ async fn extension_ui_resolve_is_sent_while_command_run_awaits_it() {
     fx.scheduler.submit(request(
         1,
         "s1",
-        Effect::RunCommand {
+        RpcEffect::RunCommand {
             name: "pick".to_string(),
             arguments: String::new(),
         },
@@ -106,7 +106,7 @@ async fn extension_ui_resolve_is_sent_while_command_run_awaits_it() {
     fx.scheduler.submit(request(
         1,
         "s1",
-        Effect::ExtensionUiResolve {
+        RpcEffect::ExtensionUiResolve {
             session_id: "s1".to_string(),
             request_id: "ui-1".to_string(),
             action: ExtensionUiAction::Submitted,
@@ -156,11 +156,11 @@ async fn extension_ui_resolve_is_sent_while_command_run_awaits_it() {
 async fn other_tab_effects_are_not_blocked_by_slow_request() {
     let mut fx = fixture().await;
     fx.scheduler
-        .submit(request(1, "s1", Effect::Compact { instructions: None }));
+        .submit(request(1, "s1", RpcEffect::Compact { instructions: None }));
     let compact = next_request(&mut fx.peer).await;
     assert_eq!(compact["method"], "session/compact");
 
-    fx.scheduler.submit(request(2, "s2", Effect::Cancel));
+    fx.scheduler.submit(request(2, "s2", RpcEffect::Cancel));
     let cancel = next_request(&mut fx.peer).await;
     assert_eq!(cancel["method"], "session/cancel");
     assert_eq!(cancel["params"]["session_id"], "s2");
@@ -229,16 +229,16 @@ async fn effects_queued_for_a_removed_client_report_their_own_failure_outcome() 
     fx.scheduler.submit(request(
         1,
         "s1",
-        Effect::OpenSession {
+        RpcEffect::OpenSession {
             target: crate::app::SessionTarget::Resume("s2".to_string()),
         },
     ));
     fx.scheduler
-        .submit(request(1, "s1", Effect::ReloadTranscript));
+        .submit(request(1, "s1", RpcEffect::ReloadTranscript));
     fx.scheduler.submit(request(
         1,
         "s1",
-        Effect::LoadHistory {
+        RpcEffect::LoadHistory {
             before_entry_id: Some("e1".to_string()),
         },
     ));

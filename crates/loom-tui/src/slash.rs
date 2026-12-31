@@ -96,39 +96,153 @@ impl SlashCommand {
     }
 }
 
+/// Identifier for a client-local terminal UI slash command.
+///
+/// Pairing this enum with [`LOCAL_COMMANDS`] keeps palette descriptors,
+/// override protection, and local dispatch handlers in lockstep at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LocalCommandId {
+    Display,
+    Transcript,
+    Keymap,
+    Vim,
+    Verbose,
+    Reveal,
+    Diff,
+    Theme,
+    Dequeue,
+    Tasks,
+    Diagnostics,
+    Help,
+    Quit,
+}
+
+/// Static descriptor entry for a client-local terminal UI slash command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalCommandDef {
+    /// Dispatch identifier matched exhaustively by `AppState`.
+    pub id: LocalCommandId,
+    /// Canonical command name without leading `/`.
+    pub name: &'static str,
+    /// Short English description shown in the palette.
+    pub description: &'static str,
+    /// Non-canonical aliases resolving to this command.
+    pub aliases: &'static [&'static str],
+}
+
+/// Single source of truth for all client-local terminal UI slash commands.
+pub const LOCAL_COMMANDS: &[LocalCommandDef] = &[
+    LocalCommandDef {
+        id: LocalCommandId::Display,
+        name: "display",
+        description: "Show or switch the terminal display mode or inline reflow",
+        aliases: &[],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Transcript,
+        name: "transcript",
+        description: "Open the expanded full transcript viewer",
+        aliases: &[],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Keymap,
+        name: "keymap",
+        description: "Show effective keybindings",
+        aliases: &[],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Vim,
+        name: "vim",
+        description: "Toggle Vim modal editing or set on/off",
+        aliases: &[],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Verbose,
+        name: "verbose",
+        description: "Toggle compact/verbose view (thinking & tools)",
+        aliases: &[],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Reveal,
+        name: "reveal",
+        description: "Set streaming reveal mode (smooth|instant)",
+        aliases: &[],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Diff,
+        name: "diff",
+        description: "Set diff layout mode (auto|unified|split)",
+        aliases: &[],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Theme,
+        name: "theme",
+        description: "Preview and switch the UI theme",
+        aliases: &[],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Dequeue,
+        name: "dequeue",
+        description: "Restore the last queued prompt into the composer",
+        aliases: &[],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Tasks,
+        name: "tasks",
+        description: "Inspect background tasks",
+        aliases: &[],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Diagnostics,
+        name: "diagnostics",
+        description: "Inspect MCP, extension, resource, and runtime diagnostics",
+        aliases: &["warnings"],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Help,
+        name: "help",
+        description: "Show keybindings and help",
+        aliases: &[],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Quit,
+        name: "quit",
+        description: "Exit the application",
+        aliases: &[],
+    },
+];
+
+/// Look up a client-local slash command by canonical name or alias
+/// (ASCII case-insensitive).
+pub fn lookup_local_command(name: &str) -> Option<&'static LocalCommandDef> {
+    LOCAL_COMMANDS.iter().find(|def| {
+        def.name.eq_ignore_ascii_case(name)
+            || def
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(name))
+    })
+}
+
 /// Local terminal UI slash commands in display order.
 ///
 /// Domain commands are supplied by the server through `command/list` and
 /// merged by [`merge_commands`].
 pub fn builtin_commands() -> Vec<SlashCommand> {
-    vec![
-        SlashCommand::builtin(
-            "display",
-            "Show or switch the terminal display mode or inline reflow",
-        ),
-        SlashCommand::builtin("transcript", "Open the expanded full transcript viewer"),
-        SlashCommand::builtin("keymap", "Show effective keybindings"),
-        SlashCommand::builtin("vim", "Toggle Vim modal editing or set on/off"),
-        SlashCommand::builtin("verbose", "Toggle compact/verbose view (thinking & tools)"),
-        SlashCommand::builtin("reveal", "Set streaming reveal mode (smooth|instant)"),
-        SlashCommand::builtin("diff", "Set diff layout mode (auto|unified|split)"),
-        SlashCommand::builtin("theme", "Preview and switch the UI theme"),
-        SlashCommand::builtin(
-            "dequeue",
-            "Restore the last queued prompt into the composer",
-        ),
-        SlashCommand::builtin("tasks", "Inspect background tasks"),
-        {
-            let mut cmd = SlashCommand::builtin(
-                "diagnostics",
-                "Inspect MCP, extension, resource, and runtime diagnostics",
-            );
-            cmd.aliases = vec!["warnings".to_string()];
+    LOCAL_COMMANDS
+        .iter()
+        .map(|def| {
+            let mut cmd = SlashCommand::builtin(def.name, def.description);
+            if !def.aliases.is_empty() {
+                cmd.aliases = def
+                    .aliases
+                    .iter()
+                    .map(|alias| (*alias).to_string())
+                    .collect();
+            }
             cmd
-        },
-        SlashCommand::builtin("help", "Show keybindings and help"),
-        SlashCommand::builtin("quit", "Exit the application"),
-    ]
+        })
+        .collect()
 }
 
 /// Merge server commands into the local UI commands.
@@ -388,4 +502,59 @@ pub fn parse_slash(text: &str) -> Option<SlashInvocation> {
         name: name.to_string(),
         arguments: rest[split..].trim().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn local_command_table_and_builtin_descriptors_stay_in_lockstep() {
+        let builtins = builtin_commands();
+        assert_eq!(builtins.len(), LOCAL_COMMANDS.len());
+        let mut seen_names = HashSet::new();
+        let mut seen_ids = HashSet::new();
+        for (def, cmd) in LOCAL_COMMANDS.iter().zip(builtins.iter()) {
+            assert!(
+                seen_ids.insert(def.id),
+                "duplicate LocalCommandId: {:?}",
+                def.id
+            );
+            assert!(
+                seen_names.insert(def.name.to_ascii_lowercase()),
+                "duplicate local command name: {}",
+                def.name
+            );
+            assert!(cmd.local, "command {} must be marked local", def.name);
+            assert_eq!(cmd.name, def.name);
+            assert_eq!(cmd.description, def.description);
+            let expected_aliases: Vec<String> =
+                def.aliases.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(cmd.aliases, expected_aliases);
+            assert_eq!(
+                lookup_local_command(def.name).map(|found| found.id),
+                Some(def.id)
+            );
+            assert_eq!(
+                lookup_local_command(&def.name.to_ascii_uppercase()).map(|found| found.id),
+                Some(def.id)
+            );
+            for alias in def.aliases {
+                assert!(
+                    seen_names.insert(alias.to_ascii_lowercase()),
+                    "duplicate local command alias: {alias}"
+                );
+                assert_eq!(
+                    lookup_local_command(alias).map(|found| found.id),
+                    Some(def.id)
+                );
+                assert_eq!(
+                    lookup_local_command(&alias.to_ascii_uppercase()).map(|found| found.id),
+                    Some(def.id)
+                );
+            }
+        }
+        assert!(lookup_local_command("nonexistent-command").is_none());
+    }
 }
