@@ -48,27 +48,30 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   mint or bind fresh leases against the *live* `AbiExecutionScope`
   (`scoped_contributions_guarded` / `mint_guarded_leases_with_router`), never
   reusing load-time leases after `new_session` / `switch_session`.
-- **Immutable per-call native lease wrappers (`static_lease_wrappers.rs`) `[hits: 2]`**:
+- **Immutable per-call native lease wrappers (`static_lease_wrappers.rs`) `[hits: 3]`**:
   Never store an active `CallLease` in a shared mutable cell on
   `StaticRustAdapter` (races across concurrent scopes and clobbers sibling
-  calls). Wrap every native contribution kind (`Tool`, `Hook`, `Middleware`,
-  `Command`, `RpcHandler`, `CompactionHandler`, `CustomPointHandler`,
-  `InputAdmissionPredicate`) with an immutable per-call `LeasedNativeRouter`
-  and forward every defaulted trait method.
+  calls). Wrap every native contribution kind with immutable task-local
+  wrappers (`static_lease_wrappers.rs`, forwarding every defaulted trait
+  method including `Middleware::allows_retry_attempt_increment`); always route
+  `dispatch_lifecycle`/`dispatch_bus` through `FixedLeaseNativeRouter` (even
+  when `leases.is_empty()`) so nested dispatch never leaks or clobbers outer
+  task-local leases. Route every active/scoped contribution path through
+  `finalize_accepted_contributions` so `FilteredPointMiddleware` wraps
+  middlewares alongside `wrap_contribution_hooks`.
 - **Atomic reload & shutdown commit before async broker awaits `[hits: 2]`**:
-  In `loom-ext-host` (`reload.rs`, `composite.rs`, `services/ui.rs`), keep
-  `PreparedReload` armed across all pre-commit async quiesce awaits. Run
-  `ScopedUiService::commit_generation_store`, router `sync_generation`,
-  admission predicates, and the `active` generation swap synchronously with
-  zero `.await` points, disarm `PreparedReload`, and run
-  `apply_broker_plan(...).await` strictly post-commit so mid-await cancellation
-  never leaves UI/router split-brain.
-- **Adapter composition & origin-ordered tool overlay `[hits: 1]`**:
+  In `loom-ext-host` (`reload.rs`, `composite/*`, `participant.rs`, `services/ui.rs`),
+  keep `PreparedReload` armed across pre-commit `on_quiesce` awaits. Run
+  `GenerationParticipant::on_commit_sync`, router `sync_generation`, and the
+  `active` generation swap synchronously with zero `.await` points, disarm
+  `PreparedReload`, and run `on_post_commit` strictly post-commit.
+- **Adapter composition & origin-ordered tool overlay `[hits: 2]`**:
   Never overwrite a caller-supplied `"native"` adapter when adding built-in
-  native extensions (`loom-coding-agent/src/host/mod.rs`); compose via
-  `PartitionedRuntimeAdapter`. In `loom-runtime/src/tools.rs::overlay_tools`,
-  apply `ToolOrigin::Builtin` entries before non-`Builtin` entries so user
-  extensions always override built-in extensions regardless of adapter order.
+  native extensions (`loom-coding-agent/src/host/assembly.rs`); compose via
+  `PartitionedRuntimeAdapter` (and shut down `p_gen` if `secondary.load_generation`
+  fails). In `loom-runtime/src/tools.rs::overlay_tools`, apply `ToolOrigin::Builtin`
+  before non-`Builtin` entries; preserve host `extra:*` middleware onion order
+  after extension middlewares in `build.rs`.
 - **3-runtime parity, handle/transport isolation & Lua sandbox `[hits: 3]`**:
   `StaticRustAdapter`, `LuaRuntimeAdapter`, and `RpcRuntimeAdapter` must agree
   on `RuntimeSupportMatrix`, `set_generation_leases`, and conformance. Enforce
@@ -123,15 +126,21 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   `set_mode_atomic` + `SessionInfo` updates, sync `RuntimeSession.permission_mode`
   on rebuild/switch, pass live `state.mode` to overlays, and delegate
   `permission_mode_switch_handle` on wrapper backends (`CodingSessionBackend`).
-- **Branch ops, child steer media & TUI reconnect fencing `[hits: 1]`**:
+- **Branch ops, child steer media & TUI reconnect fencing `[hits: 2]`**:
   Reject `session/compact` and `session/unsubscribe` while `branch_op_cancel`
   is set; avoid eager `emit_user_message_locked` on wake steers; authorize
-  `MediaSource::Artifact` handles in `SubagentHost::steer_child_input`; run
-  `collect_pending_child_interactions` after `ensure_subscribed_for_runtime`
-  (before parent `shared.state` lock); publish `EffectScheduler::set_connection_gen`
-  before inserting replacement clients; buffer `ExtensionUiUpdate`/`Close` in
-  `PendingOpenBuffers`; carry `session_id` on every `RpcOutcome` and preserve
-  approval correlation fields on quick-switch actions.
+  `MediaSource::Artifact` handles against `caller_session_id` via
+  `authorize_context_refs_for` BEFORE granting/steering in
+  `SubagentHost::steer_child_input`; run `collect_pending_child_interactions`
+  after `ensure_subscribed_for_runtime` (before parent `shared.state` lock);
+  publish `EffectScheduler::set_connection_gen` before inserting replacement
+  clients; buffer `ExtensionUiUpdate`/`Close` in `PendingOpenBuffers`; carry
+  `session_id` on every `RpcOutcome` and preserve approval correlation fields
+  on quick-switch actions.
+- **`EmbeddingBuilder` single-store precedence `[hits: 1]`**:
+  Honor `options.extensions_disabled` and pre-populated `options.extension_host`
+  in `EmbeddingBuilder::session_options` and `derived_capabilities` whenever
+  `self.extension_host` is `None`.
 
 ## Trait Wrapper Delegation Parity
 
