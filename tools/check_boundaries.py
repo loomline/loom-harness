@@ -48,6 +48,8 @@ import check_file_size  # noqa: E402
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 CODING_AGENT = "loom-coding-agent"
+ALLOWED_INTEGRATION_TEST_TARGETS = frozenset({"integration", "process_env"})
+TEST_TARGET_NAME_RE = re.compile(r'^\s*name\s*=\s*"([^"]+)"')
 
 # Dependency kinds keyed by Cargo table name.
 DEPENDENCY_KINDS = {
@@ -765,12 +767,74 @@ def _source_errors(root: Path, manifests: list[Manifest]) -> list[str]:
     return errors
 
 
+def _test_layout_errors(root: Path) -> list[str]:
+    """Enforce consolidated integration test layout across all workspace crates.
+
+    Every crate keeps at most two integration test binaries:
+    - ``tests/integration/main.rs`` for normal concurrent integration tests
+    - ``tests/process_env/main.rs`` (optional) for tests mutating process-global
+      env vars or working directory
+
+    Standalone top-level ``tests/*.rs`` files, extra ``tests/*/main.rs``
+    targets, and explicit ``[[test]]`` declarations for other names are
+    rejected so the workspace never regresses back to hundreds of test binaries.
+    """
+    errors: list[str] = []
+    for manifest_path in iter_manifests(root):
+        crate_dir = manifest_path.parent
+        rel_manifest = manifest_path.relative_to(root).as_posix()
+
+        # Check explicit [[test]] blocks in Cargo.toml.
+        in_test_table = False
+        table_line = 0
+        for lineno, raw_line in enumerate(
+            manifest_path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            stripped = raw_line.strip()
+            if stripped.startswith("[[") and stripped.endswith("]]"):
+                in_test_table = stripped == "[[test]]"
+                table_line = lineno
+                continue
+            if stripped.startswith("["):
+                in_test_table = False
+                continue
+            if in_test_table:
+                match = TEST_TARGET_NAME_RE.match(raw_line)
+                if match and match.group(1) not in ALLOWED_INTEGRATION_TEST_TARGETS:
+                    errors.append(
+                        f"{rel_manifest}:{table_line}: explicit [[test]] target "
+                        f"'{match.group(1)}' is forbidden; add a module under "
+                        f"tests/integration/ (or tests/process_env/) instead"
+                    )
+
+        tests_dir = crate_dir / "tests"
+        if not tests_dir.is_dir():
+            continue
+        for entry in sorted(tests_dir.iterdir()):
+            rel_entry = entry.relative_to(root).as_posix()
+            if entry.is_file() and entry.suffix == ".rs":
+                errors.append(
+                    f"{rel_entry}: standalone top-level integration test binary "
+                    f"is forbidden; add a module under tests/integration/ "
+                    f"(or tests/process_env/ for env/cwd mutations)"
+                )
+            elif entry.is_dir() and (entry / "main.rs").is_file():
+                if entry.name not in ALLOWED_INTEGRATION_TEST_TARGETS:
+                    errors.append(
+                        f"{rel_entry}/main.rs: integration test binary "
+                        f"'{entry.name}' is forbidden; only 'integration' and "
+                        f"'process_env' are allowed under tests/"
+                    )
+    return errors
+
+
 def check(root: Path) -> list[str]:
     manifests = [parse_manifest(path) for path in iter_manifests(root)]
     errors: list[str] = []
     for manifest_path in iter_manifests(root):
         errors.extend(_dependency_errors(root, manifest_path))
     errors.extend(_source_errors(root, manifests))
+    errors.extend(_test_layout_errors(root))
     return errors
 
 

@@ -1,0 +1,16 @@
+---
+source: crates/loom-tui/tests/integration/view_render.rs
+expression: model_text
+---
+
+
+
+
+
+  ┌Model─────────────────────────────────────────────────────────────────────┐
+  │ filter: cl                                                               │
+  │ * claude-sonnet (anthropic) · ctx 200k                                   │
+  │   claude-opus (anthropic) · ctx 200k                                     │
+  │ Enter select · PgUp/PgDn page · Esc close                                │
+  └──────────────────────────────────────────────────────────────────────────┘
+demo · claude-sonnet · default · thinking: off                    ctx 100/1k 10%

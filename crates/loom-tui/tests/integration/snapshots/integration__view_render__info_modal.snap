@@ -1,0 +1,24 @@
+---
+source: crates/loom-tui/tests/integration/view_render.rs
+expression: text
+---
+
+      ┌Help──────────────────────────────────────────────────────────────┐
+      │ info line 4                                                      │
+      │ info line 5                                                      │
+      │ info line 6                                                      │
+      │ info line 7                                                      │
+      │ info line 8                                                      │
+      │ info line 9                                                      │
+      │ info line 10                                                     │
+      │ info line 11                                                     │
+      │ info line 12                                                     │
+      │ info line 13                                                     │
+      │ ↑/↓ PgUp/PgDn scroll · Esc/Enter close                           │
+      └──────────────────────────────────────────────────────────────────┘
+
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+demo · claude-sonnet · default · thinking: off                    ctx 100/1k 10%

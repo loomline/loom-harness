@@ -1,0 +1,32 @@
+//! Consolidated integration test binary for `loom-session`.
+
+mod branch_summary;
+mod cancellation;
+mod commit_conformance;
+mod compaction;
+mod compaction_inclusive;
+mod compaction_race;
+mod compaction_spans;
+mod entry_migration;
+mod entry_serde;
+mod extension_content;
+mod extension_entries;
+mod extension_reads;
+mod fork_and_append_rollback;
+mod history;
+mod interaction_race;
+mod interactions;
+mod media;
+mod microcompact;
+mod permission_mode;
+mod projection;
+mod projection_system_free;
+mod prompt_snapshot;
+mod prompt_snapshot_race;
+mod security_erasure;
+mod session_metadata;
+mod session_store;
+mod session_tree;
+mod subagent_notification;
+mod task_notification;
+mod usage;

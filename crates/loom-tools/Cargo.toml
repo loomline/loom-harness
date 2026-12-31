@@ -3,6 +3,9 @@ name = "loom-tools"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 loom-core = { path = "../loom-core" }
 async-trait.workspace = true

@@ -1,0 +1,20 @@
+---
+source: crates/loom-tui/tests/integration/view_render.rs
+expression: text
+---
+
+
+
+
+
+
+
+
+
+  ┌Input requested───────────────────────────────────────────────────────────┐
+  │ Which file should I edit?                                                │
+  │ answer:                                                                  │
+  │ src/lib.rs                                                               │
+  │ ↑/↓ choose · type for free text · Enter submit · Alt+Enter newline · Es… │
+  └──────────────────────────────────────────────────────────────────────────┘
+demo · claude-sonnet · default · thinking: off                    ctx 100/1k 10%

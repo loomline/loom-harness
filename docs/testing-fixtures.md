@@ -65,19 +65,19 @@ show a `SessionEntrySink` over `MemorySessionStore` implementing
 
 ## Conformance suites
 
-- `crates/loom-testing/tests/fixtures.rs` exercises each fixture directly:
+- `crates/loom-testing/tests/integration/fixtures.rs` exercises each fixture directly:
   session branch/fork/error behavior, blob pagination and content addressing,
   UI broker scripting/recorded calls, and scripted provider requests/fallback.
-- `crates/loom-testing/tests/conformance.rs` checks extension host
+- `crates/loom-testing/tests/integration/conformance.rs` checks extension host
   conformance: generation reload and stale handles, session lifecycle and
   scoped child events, UI broker integration, entry sinks, and protocol
   capability parsing.
-- `crates/loom-script/tests/conformance.rs` checks the Lua extension surface:
+- `crates/loom-script/tests/integration/conformance.rs` checks the Lua extension surface:
   stale generations after reload, child scope propagation into tools, hooks,
   middleware, and commands, UI broker calls, session entry/state/input
   persistence, model jobs through `ScriptedProvider`, and protocol UI
   capability negotiation.
-- `crates/loom-script/tests/examples_packages.rs` loads the example packages
+- `crates/loom-script/tests/integration/examples_packages.rs` loads the example packages
   under `extensions/examples/` and checks their manifests, registrations, and
   behavior.
 - `crates/loom-secondary-host/tests/` exercises harness-only secondary-host

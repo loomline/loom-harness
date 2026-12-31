@@ -3,6 +3,9 @@ name = "loom-protocol"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [features]
 default = []
 io = ["dep:tokio"]

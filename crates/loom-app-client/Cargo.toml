@@ -3,6 +3,9 @@ name = "loom-app-client"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 loom-core = { path = "../loom-core" }
 loom-protocol = { path = "../loom-protocol", features = ["io"] }

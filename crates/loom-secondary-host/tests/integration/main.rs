@@ -1,0 +1,55 @@
+//! Consolidated integration test binary for `loom-secondary-host`.
+
+mod support;
+
+mod action_authorizer;
+mod approval_policy;
+mod attachment_processor_seam;
+mod background_tasks;
+mod boundaries;
+#[cfg(feature = "collab")]
+mod collab_and_services;
+mod command_registry;
+mod compaction_and_tasks_seams;
+mod compaction_notification_safety;
+mod context_engineering_e2e;
+mod context_observability;
+mod context_projector;
+mod cross_runtime_conformance;
+mod environment_error_policies;
+mod error_evidence_lifecycle;
+mod execution_persistence;
+mod extension_host;
+mod extension_reload_and_capabilities;
+mod generation_participant;
+mod goal_extension;
+mod hooks_matcher_and_middleware;
+mod hooks_middleware_abi;
+mod mcp_extension_contribution;
+mod mcp_lifecycle;
+mod microkernel_secondary_host;
+mod minimal_session_backend;
+mod model_rewrite_hardening;
+mod model_rewrite_validation;
+mod model_router_extension;
+mod observability_and_server_e2e;
+mod permission_modes_harness;
+mod provider_catalog;
+mod provider_factory;
+mod provider_layer_complete;
+mod resource_reload;
+mod runtime_session;
+mod security_erasure;
+mod session_contributors;
+mod skills_compat;
+mod subagent_definitions_discovery;
+mod subagent_delegation;
+mod subagent_peer_resume;
+mod subagent_runtime_v2;
+mod suspension_resume;
+mod tool_orchestration_control;
+mod tool_search_bm25;
+mod tools_harness;
+mod tools_skills_mcp;
+mod voice_host_custom_points;
+mod workflow_secondary_host;

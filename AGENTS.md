@@ -137,8 +137,8 @@ cargo test -p loom-app-server
 cargo test -p loom-app-client
 cargo test -p loom-tui
 cargo test -p loom-runtime -p loom-embed -p loom-ext-rpc -p loom-acp -p loom-secondary-host --all-features
-cargo test --test agent_loop              # loop behavior
-cargo test --test contract                # type/serde contracts
+cargo test -p loom-core --test integration agent_loop::  # loop behavior
+cargo test -p loom-core --test integration contract::    # type/serde contracts
 cargo test -p loom-coding-agent --features scripting
 cargo run -p loom-coding-agent -- [--workspace DIR]... [--connect CMD]...  # TUI on a TTY; --repl for line REPL
 cargo run -p loom-coding-agent -- --app-server [--workspace DIR]
@@ -172,7 +172,9 @@ running full `--workspace --all-features` tests on every small slice:
 
 - **Per slice / sub-commit**: run `cargo fmt --all -- --check`, targeted
   `cargo clippy -p <affected_crates> --all-targets -- -D warnings`, targeted
-  unit/integration tests for changed crates and direct dependents (skip
+  unit/integration tests (`--lib` or `--test integration <module>::` while
+  subagents run in parallel, staggering full integration test runs to the
+  coordinator) for changed crates and direct dependents (skip
   `--all-features` unless feature-gated code changed), plus
   `python tools/check_file_size.py` and `python tools/check_boundaries.py`.
   During review, reuse the subagent's passing test results when no code was
@@ -180,6 +182,16 @@ running full `--workspace --all-features` tests on every small slice:
 - **Per phase boundary**: run `cargo clippy --workspace --all-targets --all-features -- -D warnings`
   and full tests (with `--all-features` and `loom-secondary-host`) for crates
   touched in that phase.
+
+## Integration test layout
+
+Every crate with integration tests uses a single consolidated binary at
+`tests/integration/main.rs` (plus an optional `tests/process_env/main.rs` when
+tests mutate process-global environment variables or working directory, sharing
+one crate-level lock). Never add standalone top-level `tests/*.rs` files or
+extra `tests/*/main.rs` binaries; register new integration test modules inside
+`tests/integration/main.rs` (with `#[cfg(feature = "...")]` when
+feature-gated). `tools/check_boundaries.py` enforces this layout in CI.
 
 ## CI gates
 
@@ -193,7 +205,8 @@ running full `--workspace --all-features` tests on every small slice:
   (`python -m unittest discover -s tools/tests -p 'test_*.py'`) — the
   1000-line Rust file-size ratchet.
 - `boundaries`: `python tools/check_boundaries.py` — forbidden dependency
-  edges and coding-agent string/default scans in harness crates.
+  edges, coding-agent string/default scans in harness crates, and the
+  consolidated integration test layout gate.
 
 ## File size
 

@@ -25,7 +25,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Protocol schema drift gate
-        run: cargo test -p loom-protocol --test schema
+        run: cargo test -p loom-protocol --test integration schema::
       - name: Tests
         run: cargo test --workspace --all-features
 

@@ -750,7 +750,7 @@ frontends.
   `loom.models.list/get/providers`, session name/label/bookmark/generic
   metadata helpers, and flattened scope fields plus host metadata;
   `stubs/loom.lua` and `docs/lua-api.md` are kept in sync with registration
-  tables by `crates/loom-script/tests/lua_surface_drift.rs`.
+  tables by `crates/loom-script/tests/integration/lua_surface_drift.rs`.
 - Packages live in `loom-packages`: sources are local directories, git
   repositories, sha256-verified `.tar.gz` archives (direct or via a static JSON
   registry index), and `[packages].registry` points at an HTTP(S) URL or a

@@ -1,0 +1,16 @@
+---
+source: crates/loom-tui/tests/integration/view_render.rs
+expression: text
+---
+
+
+  ┌Approve tool call─────────────────┐
+  │ tool: bash                       │
+  │ reason: needs network access     │
+  │ …                                │
+  │                                  │
+  │ [ Approve ]  [ Always allow ]  [ │
+  │ Deny ]                           │
+  │ y approve · a always · n deny ·… │
+  └──────────────────────────────────┘
+claude-sonnet · default … ctx 100/1k 10%

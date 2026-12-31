@@ -1,0 +1,16 @@
+---
+source: crates/loom-tui/tests/integration/view_render.rs
+expression: text
+---
+
+
+
+
+  ┌Thinking──────────────────────────────────────────────────────────────────┐
+  │ * off — Disable extended thinking                                        │
+  │   low — Light reasoning, fast responses                                  │
+  │   medium — Balanced reasoning and latency                                │
+  │   high — Deep reasoning for complex tasks                                │
+  │ ↑/↓ select · PgUp/PgDn page · Enter confirm · Esc close                  │
+  └──────────────────────────────────────────────────────────────────────────┘
+demo · claude-sonnet · default · thinking: off                    ctx 100/1k 10%

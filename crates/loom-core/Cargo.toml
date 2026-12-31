@@ -3,6 +3,9 @@ name = "loom-core"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 async-stream.workspace = true
 async-trait.workspace = true

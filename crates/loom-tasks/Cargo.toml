@@ -3,6 +3,9 @@ name = "loom-tasks"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 loom-artifacts = { path = "../loom-artifacts" }
 loom-core = { path = "../loom-core" }

@@ -12,7 +12,7 @@ and then ``HEAD``. Only the checks whose inputs changed are run:
 - ``Cargo.toml``, ``crates/loom-runtime/``, or ``crates/loom-embed/``: the
   feature-flag compilation matrix for ``loom-runtime`` and ``loom-embed``
 - ``crates/loom-protocol/`` or ``docs/protocol/schema.json``: the protocol
-  schema drift gate (``cargo test -p loom-protocol --test schema``)
+  schema drift gate (``cargo test -p loom-protocol --test integration schema::``)
 - crate/extension changes or ``tools/check_boundaries.py``: the harness
   boundary checks
 - ``.agents/notes`` or note tooling: ``tools/verify_agent_notes.py``
@@ -246,7 +246,15 @@ def plan_steps(
         steps.append(
             Step(
                 "protocol schema",
-                ["cargo", "test", "-p", "loom-protocol", "--test", "schema"],
+                [
+                    "cargo",
+                    "test",
+                    "-p",
+                    "loom-protocol",
+                    "--test",
+                    "integration",
+                    "schema::",
+                ],
             )
         )
 
@@ -311,7 +319,15 @@ def full_plan(*, test_fail_fast: bool = False) -> list[Step]:
         ),
         Step(
             "protocol schema",
-            ["cargo", "test", "-p", "loom-protocol", "--test", "schema"],
+            [
+                "cargo",
+                "test",
+                "-p",
+                "loom-protocol",
+                "--test",
+                "integration",
+                "schema::",
+            ],
         ),
         Step(
             "cargo test",

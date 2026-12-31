@@ -9,7 +9,7 @@ generated from `loom_protocol::protocol_schema()` and
 cargo run -q -p loom-protocol --example protocol_schema > docs/protocol/schema.json
 ```
 
-`crates/loom-protocol/tests/schema.rs` fails when the committed document differs
+`crates/loom-protocol/tests/integration/schema.rs` fails when the committed document differs
 from `protocol_schema_json()`, when `methods` differs from
 `loom_protocol::methods::ALL`, or when sample envelopes/params/snapshots do
 not validate against the definitions.

@@ -42,7 +42,7 @@ class PlanTests(unittest.TestCase):
         steps = checks.plan_steps(
             [
                 "crates/loom-core/src/lib.rs",
-                "crates/loom-mcp/tests/http_sse_streaming.rs",
+                "crates/loom-mcp/tests/integration/http_sse_streaming.rs",
             ],
             ROOT,
         )
@@ -93,7 +93,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(names(steps), ["protocol schema"])
         self.assertEqual(
             command_for(steps, "protocol schema"),
-            ["cargo", "test", "-p", "loom-protocol", "--test", "schema"],
+            [
+                "cargo",
+                "test",
+                "-p",
+                "loom-protocol",
+                "--test",
+                "integration",
+                "schema::",
+            ],
         )
         steps_crate = checks.plan_steps(["crates/loom-protocol/src/lib.rs"], ROOT)
         self.assertIn("protocol schema", names(steps_crate))

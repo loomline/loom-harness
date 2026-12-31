@@ -3,6 +3,9 @@ name = "loom-structured"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 async-trait.workspace = true
 futures.workspace = true

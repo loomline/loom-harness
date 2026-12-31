@@ -1,0 +1,18 @@
+---
+source: crates/loom-tui/tests/integration/view_render.rs
+expression: text
+---
+
+
+
+
+
+  ┌Sessions──────────────────────────────────────────────────────────────────┐
+  │ rename: Second                                                           │
+  │ * Current · session-1 · msgs 4 · claude-sonnet · 2023-11-14 22:13        │
+  │   Second · session-2 · msgs 2 · claude-opus · 2023-11-14 22:15           │
+  │   (unnamed) · session-3 · msgs 9                                         │
+  │   Leap Day · session-4 · msgs 1 · gpt-4o · 2024-02-29 00:00              │
+  │ Enter open · Alt+Enter tab · n/^N new · r/^R ren · d/^D del · Esc        │
+  └──────────────────────────────────────────────────────────────────────────┘
+demo · claude-sonnet · default · thinking: off                    ctx 100/1k 10%

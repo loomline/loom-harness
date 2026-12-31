@@ -1,0 +1,16 @@
+---
+source: crates/loom-tui/tests/integration/view_render.rs
+expression: text
+---
+
+
+
+
+
+  ┌Fork at message───────────────────────────────────────────────────────────┐
+  │ 1. first prompt                                                          │
+  │ 2. second prompt                                                         │
+  │ 3. current leaf                                                          │
+  │ Enter fork · Esc close                                                   │
+  └──────────────────────────────────────────────────────────────────────────┘
+demo · claude-sonnet · default · thinking: off                    ctx 100/1k 10%

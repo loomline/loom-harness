@@ -3,6 +3,9 @@ name = "loom-acp"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "loom-acp"
 path = "src/bin/loom_acp.rs"

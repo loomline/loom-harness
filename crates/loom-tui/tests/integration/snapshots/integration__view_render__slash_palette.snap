@@ -1,0 +1,24 @@
+---
+source: crates/loom-tui/tests/integration/view_render.rs
+expression: text
+---
+
+
+
+
+
+
+
+    ┌Commands──────────────────────────────────────────────────────────────┐
+    │   /display  Show or switch the terminal display mode or inline refl… │
+    │   /transcript  Open the expanded full transcript viewer              │
+    │ › /keymap  Show effective keybindings                                │
+    │   /vim  Toggle Vim modal editing or set on/off                       │
+    │   /verbose  Toggle compact/verbose view (thinking & tools)           │
+    │   /reveal  Set streaming reveal mode (smooth|instant)                │
+    │   /diff  Set diff layout mode (auto|unified|split)                   │
+    └──────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ /                                                                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+demo · claude-sonnet · default · thinking: off                    ctx 100/1k 10%

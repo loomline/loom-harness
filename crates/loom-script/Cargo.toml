@@ -3,6 +3,9 @@ name = "loom-script"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 loom-core = { path = "../loom-core" }
 loom-ext = { path = "../loom-ext" }

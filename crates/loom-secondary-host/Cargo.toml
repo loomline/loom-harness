@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[lib]
+doctest = false
+
 [features]
 default = []
 collab = ["dep:loom-collab", "loom-embed/collab", "loom-runtime/collab"]
@@ -42,8 +45,3 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 toml.workspace = true
 wiremock.workspace = true
-
-[[test]]
-name = "collab_and_services"
-path = "tests/collab_and_services.rs"
-required-features = ["collab"]

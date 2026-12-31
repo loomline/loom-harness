@@ -658,7 +658,7 @@ class SourceScanTests(unittest.TestCase):
 
     def test_state_dir_in_crate_tests_dir_is_ignored(self):
         self.fx.write_source(
-            "crates/loom-ext/tests/fixture.rs",
+            "crates/loom-ext/tests/integration/fixture.rs",
             'const DIR: &str = ".loom";\n',
         )
         self.assertEqual(self.fx.errors(), [])
@@ -995,6 +995,52 @@ class StringLiteralTests(unittest.TestCase):
             literals,
             [(2, "one"), (2, "two"), (3, "three")],
         )
+
+
+class TestLayoutTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.fx = Fixture(self.root)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_allows_integration_and_process_env_and_support_dirs(self):
+        self.fx.write_crate("loom-ext")
+        self.fx.write_source("crates/loom-ext/tests/integration/main.rs", "mod a;\n")
+        self.fx.write_source("crates/loom-ext/tests/integration/a.rs", "#[test] fn ok() {}\n")
+        self.fx.write_source("crates/loom-ext/tests/process_env/main.rs", "mod b;\n")
+        self.fx.write_source("crates/loom-ext/tests/process_env/b.rs", "#[test] fn ok() {}\n")
+        self.fx.write_source("crates/loom-ext/tests/support/mod.rs", "pub fn h() {}\n")
+        self.fx.write_source("crates/loom-ext/tests/fixtures/sample.txt", "hi\n")
+        self.assertEqual(self.fx.errors(), [])
+
+    def test_rejects_standalone_top_level_integration_test_file(self):
+        self.fx.write_crate("loom-ext")
+        self.fx.write_source("crates/loom-ext/tests/standalone.rs", "#[test] fn ok() {}\n")
+        errors = self.fx.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("crates/loom-ext/tests/standalone.rs:", errors[0])
+        self.assertIn("standalone top-level integration test binary", errors[0])
+
+    def test_rejects_non_allowed_subdir_test_main(self):
+        self.fx.write_crate("loom-ext")
+        self.fx.write_source("crates/loom-ext/tests/extra_bin/main.rs", "#[test] fn ok() {}\n")
+        errors = self.fx.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("crates/loom-ext/tests/extra_bin/main.rs:", errors[0])
+        self.assertIn("extra_bin", errors[0])
+
+    def test_rejects_explicit_cargo_test_target_outside_allowlist(self):
+        self.fx.write_crate(
+            "loom-ext",
+            extra_sections='[[test]]\nname = "custom"\npath = "tests/custom/entry.rs"\n',
+        )
+        errors = self.fx.errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("crates/loom-ext/Cargo.toml:", errors[0])
+        self.assertIn("custom", errors[0])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,36 @@
+//! Consolidated integration test binary for `loom-providers`.
+
+mod anthropic_count_tokens_defects;
+mod anthropic_stream_defects;
+mod api_key_constructors;
+mod catalog;
+mod catalog_refresh;
+mod defect_regressions;
+mod error_classification;
+mod error_classification_defects;
+mod factory;
+mod failure_wire_invariance;
+mod handoff;
+mod malformed_tool_args;
+mod media_conformance;
+mod model_discovery;
+mod openai_request_defects;
+mod openai_request_flavor;
+mod openai_responses;
+mod openai_responses_defects;
+mod openai_stream_defects;
+mod params_mapping;
+mod prompt_cache;
+mod provider_auth;
+mod provider_decoupling;
+mod provider_integration;
+mod provider_tokens;
+mod regressions;
+mod request_mapping;
+mod response_observer;
+mod retry_after;
+mod streaming;
+mod truncated_tool_args;
+mod virtual_model_routing;
+mod wire_cache_sim;
+mod wire_provenance;

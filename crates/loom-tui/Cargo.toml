@@ -3,6 +3,9 @@ name = "loom-tui"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 loom-app-client = { path = "../loom-app-client" }
 loom-protocol = { path = "../loom-protocol" }

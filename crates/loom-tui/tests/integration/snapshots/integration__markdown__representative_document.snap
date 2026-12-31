@@ -1,0 +1,26 @@
+---
+source: crates/loom-tui/tests/integration/markdown.rs
+expression: lines_to_text(&lines)
+---
+Release notes
+
+Ship markdown rendering with inline code
+and docs
+(https://example.com/docs).
+
+• first item
+• second item with a longer description
+  that wraps
+  • nested item
+• [x] finished task
+
+│ quoted remark that wraps across the
+│ width
+
+  fn main() {
+      println!("hello");
+  }
+
+Key    Value
+─────  ─────
+alpha  1
