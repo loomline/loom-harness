@@ -4,6 +4,7 @@ use ratatui::text::Line;
 
 use crate::theme::Theme;
 
+use super::math;
 use super::render_markdown;
 
 fn is_list_marker(content: &str) -> bool {
@@ -52,6 +53,7 @@ fn closes_fence(trimmed: &str, ch: char, len: usize) -> bool {
 
 fn commit_boundary(markdown: &str) -> usize {
     let mut fence: Option<(char, usize)> = None;
+    let mut display_math: Option<&'static str> = None;
     let mut pending_blank_end: Option<usize> = None;
     let mut candidate = 0usize;
     let mut offset = 0usize;
@@ -69,6 +71,20 @@ fn commit_boundary(markdown: &str) -> usize {
         }
         if let Some((ch, len)) = fence_marker(trimmed) {
             fence = Some((ch, len));
+            pending_blank_end = None;
+            offset += raw.len();
+            continue;
+        }
+        if let Some(close_delim) = display_math {
+            if trimmed.contains(close_delim) {
+                display_math = None;
+            }
+            pending_blank_end = None;
+            offset += raw.len();
+            continue;
+        }
+        if let Some(open_delim) = unclosed_display_math_delim(trimmed) {
+            display_math = Some(open_delim);
             pending_blank_end = None;
             offset += raw.len();
             continue;
@@ -96,6 +112,128 @@ fn commit_boundary(markdown: &str) -> usize {
         offset += raw.len();
     }
     candidate
+}
+
+fn unclosed_display_math_delim(trimmed: &str) -> Option<&'static str> {
+    if let Some(rest) = trimmed.strip_prefix("$$")
+        && !rest.contains("$$")
+    {
+        return Some("$$");
+    }
+    if let Some(rest) = trimmed.strip_prefix("\\[")
+        && !rest.contains("\\]")
+    {
+        return Some("\\]");
+    }
+    None
+}
+
+/// Strip a trailing incomplete closing backtick/tilde fence line inside an
+/// open fenced code block during streaming.
+///
+/// Leaves complete closing fences, newline-terminated lines, and lines outside
+/// open fences untouched so code blocks do not flicker mid-stream.
+pub fn trim_partial_closing_fences(source: &str) -> &str {
+    let mut fence: Option<(char, usize)> = None;
+    let mut offset = 0usize;
+    let mut last_line_start = 0usize;
+    let mut last_line = "";
+    let mut last_ended_with_nl = false;
+
+    for raw in source.split_inclusive('\n') {
+        last_line_start = offset;
+        last_ended_with_nl = raw.ends_with('\n');
+        let line = raw.trim_end_matches(['\r', '\n']);
+        last_line = line;
+        let spaces = line.bytes().take_while(|b| *b == b' ').count();
+        let trimmed = if spaces <= 3 { &line[spaces..] } else { line };
+        if let Some((ch, len)) = fence {
+            if spaces <= 3 && closes_fence(trimmed, ch, len) {
+                fence = None;
+            }
+        } else if spaces <= 3
+            && let Some((ch, len)) = fence_marker(trimmed)
+        {
+            fence = Some((ch, len));
+        }
+        offset += raw.len();
+    }
+
+    let Some((ch, len)) = fence else {
+        return source;
+    };
+    if last_ended_with_nl || last_line.is_empty() {
+        return source;
+    }
+    let spaces = last_line.bytes().take_while(|b| *b == b' ').count();
+    if spaces > 3 {
+        return source;
+    }
+    let trimmed = &last_line[spaces..];
+    let run = trimmed.chars().take_while(|c| *c == ch).count();
+    if run >= 1 && run < len && trimmed[run..].trim().is_empty() {
+        &source[..last_line_start]
+    } else {
+        source
+    }
+}
+
+fn has_open_fence(source: &str) -> bool {
+    let mut fence: Option<(char, usize)> = None;
+    for raw in source.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let spaces = line.bytes().take_while(|b| *b == b' ').count();
+        if spaces > 3 {
+            continue;
+        }
+        let trimmed = &line[spaces..];
+        if let Some((ch, len)) = fence {
+            if closes_fence(trimmed, ch, len) {
+                fence = None;
+            }
+        } else if let Some((ch, len)) = fence_marker(trimmed) {
+            fence = Some((ch, len));
+        }
+    }
+    fence.is_some()
+}
+
+fn trim_incomplete_table_tail(source: &str) -> &str {
+    if source.is_empty() || source.ends_with('\n') || has_open_fence(source) {
+        return source;
+    }
+    let last_start = source.rfind('\n').map_or(0, |pos| pos + 1);
+    let last_line = source[last_start..].trim_end_matches('\r');
+    let trimmed = last_line.trim_start_matches([' ', '\t']);
+    if !trimmed.starts_with('|') {
+        return source;
+    }
+    let trimmed_end = trimmed.trim_end();
+    let looks_like_separator = trimmed_end
+        .chars()
+        .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'));
+    if looks_like_separator && !trimmed_end.ends_with('|') {
+        return &source[..last_start];
+    }
+    if last_start > 0 && !trimmed_end.ends_with('|') {
+        let prev_chunk = &source[..last_start - 1];
+        let prev_start = prev_chunk.rfind('\n').map_or(0, |pos| pos + 1);
+        let prev_trimmed = prev_chunk[prev_start..].trim_start_matches([' ', '\t']);
+        if prev_trimmed.starts_with('|') {
+            return &source[..last_start];
+        }
+    }
+    source
+}
+
+/// Apply streaming holdback for partial closing fences, unclosed display math
+/// blocks, and incomplete trailing table lines.
+pub(crate) fn streaming_holdback(source: &str) -> &str {
+    let mut view = trim_partial_closing_fences(source);
+    if let Some(pending_start) = math::pending_display_start(view) {
+        view = &view[..pending_start];
+    }
+    trim_incomplete_table_tail(view)
 }
 
 /// Incremental Markdown renderer for streaming assistant output.
@@ -183,6 +321,24 @@ impl MarkdownCache {
         self.rendered = result.clone();
         result
     }
+
+    /// Streaming-aware render that holds back partial closing fences, unclosed
+    /// display math blocks, and incomplete trailing table lines while
+    /// `!finalized`. Once `finalized` is `true`, renders the full `source`.
+    pub fn render_streaming(
+        &mut self,
+        source: &str,
+        finalized: bool,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let effective = if finalized {
+            source
+        } else {
+            streaming_holdback(source)
+        };
+        self.render(effective, width, theme)
+    }
 }
 
 impl Default for MarkdownCache {
@@ -220,5 +376,80 @@ mod tests {
         let theme = Theme::dark();
         assert!(render_markdown("", 40, &theme).is_empty());
         assert!(render_markdown("   \n\n", 40, &theme).is_empty());
+    }
+
+    #[test]
+    fn trim_partial_closing_fences_strips_only_incomplete_open_fence_closers() {
+        assert_eq!(
+            trim_partial_closing_fences("```rust\nlet x = 1;\n`"),
+            "```rust\nlet x = 1;\n"
+        );
+        assert_eq!(
+            trim_partial_closing_fences("```rust\nlet x = 1;\n  ``"),
+            "```rust\nlet x = 1;\n"
+        );
+        assert_eq!(
+            trim_partial_closing_fences("~~~~\ncode\n~~~"),
+            "~~~~\ncode\n"
+        );
+        // Complete closing fence stays intact.
+        assert_eq!(
+            trim_partial_closing_fences("```rust\nlet x = 1;\n```"),
+            "```rust\nlet x = 1;\n```"
+        );
+        // Newline-terminated line inside fence stays intact.
+        assert_eq!(
+            trim_partial_closing_fences("```rust\nlet x = 1;\n`\n"),
+            "```rust\nlet x = 1;\n`\n"
+        );
+        // Not inside a fence stays intact.
+        assert_eq!(
+            trim_partial_closing_fences("plain text\n``"),
+            "plain text\n``"
+        );
+        // Code line starting with backtick stays intact.
+        assert_eq!(
+            trim_partial_closing_fences("```rust\nlet x = 1;\n`foo"),
+            "```rust\nlet x = 1;\n`foo"
+        );
+    }
+
+    #[test]
+    fn render_streaming_holds_back_unclosed_math_and_partial_table_rows() {
+        let theme = Theme::dark();
+        let mut cache = MarkdownCache::new();
+
+        let partial_math = "Intro\n\n$$\n\\frac{1}{2}";
+        let streaming = cache.render_streaming(partial_math, false, 40, &theme);
+        let text: String = streaming
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert_eq!(text, "Intro");
+
+        let partial_table = "| A | B |\n| --- | ---";
+        let streaming_tbl = cache.render_streaming(partial_table, false, 40, &theme);
+        let tbl_text: String = streaming_tbl
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(!tbl_text.contains("---"), "{tbl_text:?}");
+
+        let complete_table = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+        let final_tbl = cache.render_streaming(complete_table, true, 40, &theme);
+        let final_text: String = final_tbl
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(
+            final_text.contains('1') && final_text.contains('2'),
+            "{final_text:?}"
+        );
+    }
+
+    #[test]
+    fn commit_boundary_does_not_split_unclosed_display_math() {
+        assert_eq!(commit_boundary("intro\n\n$$\na\n\nb\n$$\n\ntail"), 19);
+        assert_eq!(commit_boundary("intro\n\n$$\na\n\nb\n"), 0);
     }
 }

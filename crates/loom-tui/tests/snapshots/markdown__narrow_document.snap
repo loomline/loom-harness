@@ -1,5 +1,6 @@
 ---
 source: crates/loom-tui/tests/markdown.rs
+assertion_line: 468
 expression: lines_to_text(&lines)
 ---
 Narrow view
@@ -12,10 +13,10 @@ wraps.
 2. second ordered
    item
 
-Column One | Column
-Two
+Column    | Column  
+One       | Two     
 ────────────────────
-value one | value
-two
+value one | value   
+          | two     
 
 │ quote text here

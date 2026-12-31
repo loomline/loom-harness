@@ -405,7 +405,7 @@ fn render_assistant(
                         markdown_slots.push(MarkdownCache::new());
                     }
                     let transformed = markdown_transforms.apply(text);
-                    markdown_slots[slot].render(&transformed, width, theme)
+                    markdown_slots[slot].render_streaming(&transformed, finalized, width, theme)
                 }
             }
             AssistantPart::Thinking(thinking) => {

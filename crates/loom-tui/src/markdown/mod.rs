@@ -6,9 +6,15 @@
 
 mod blocks;
 mod cache;
+mod math;
+mod mermaid;
 mod transform;
 
-pub use cache::MarkdownCache;
+pub use cache::{MarkdownCache, trim_partial_closing_fences};
+pub use math::{
+    MAX_MATH_SPAN_BYTES, pending_display_start, render_display_math, render_inline_math,
+};
+pub use mermaid::{BuiltinMermaidTransform, DEFAULT_MERMAID_WIDTH, MermaidRenderMode};
 pub use transform::{MAX_MARKDOWN_TRANSFORM_BYTES, MarkdownTransform, MarkdownTransformPipeline};
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -247,6 +253,34 @@ impl<'a> Renderer<'a> {
         self.out.extend(rows);
     }
 
+    fn emit_display_math(&mut self, latex: &str) {
+        if self.table.is_some() {
+            let rendered = math::render_inline_math(latex);
+            self.push_text(&rendered, SpanKind::Normal);
+            return;
+        }
+        let has_inline_content = self
+            .inline
+            .as_ref()
+            .is_some_and(|buf| buf.lines.iter().any(|line| !line.is_empty()));
+        if has_inline_content {
+            self.flush_inline();
+        } else {
+            self.inline = None;
+        }
+        self.maybe_sep();
+        let quote = QUOTE_MARKER.repeat(self.quote_depth);
+        let quote_width = display_width(&quote);
+        let avail = self.width.saturating_sub(quote_width).max(1);
+        let math_lines = math::render_display_math(latex, avail);
+        let style = self.span_style(SpanKind::Normal);
+        for math_line in math_lines {
+            let spans = vec![Span::styled(math_line, style)];
+            let rows = emit_prefixed(spans, &quote, &quote, self.theme.dim, self.width);
+            self.out.extend(rows);
+        }
+    }
+
     fn flush_inline(&mut self) {
         let Some(mut buf) = self.inline.take() else {
             return;
@@ -256,7 +290,13 @@ impl<'a> Renderer<'a> {
         }
         let (first, cont) = self.prefix_parts();
         let prefix_style = self.theme.dim;
-        for (index, spans) in buf.lines.into_iter().enumerate() {
+        for (index, mut spans) in buf.lines.into_iter().enumerate() {
+            let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            if mermaid::is_fallback_notice(&joined) {
+                for span in &mut spans {
+                    span.style = self.theme.dim;
+                }
+            }
             let fp = if index == 0 {
                 first.as_str()
             } else {
@@ -494,11 +534,13 @@ impl<'a> Renderer<'a> {
             }
             Tag::Table(alignments) => {
                 self.flush_inline();
+                let columns = alignments.len();
                 self.table = Some(TableState {
                     rows: Vec::new(),
                     current_row: Vec::new(),
                     in_head: false,
-                    columns: alignments.len(),
+                    columns,
+                    alignments,
                 });
             }
             Tag::TableHead => {
@@ -647,12 +689,13 @@ pub fn render_markdown_with_osc8(
     if cleaned.trim().is_empty() {
         return Vec::new();
     }
+    let masked = math::mask_math(&cleaned);
     let mut renderer = Renderer::new(width, theme, osc8_links);
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES;
-    for event in Parser::new_ext(&cleaned, options) {
+    for event in Parser::new_ext(&masked.text, options) {
         match event {
             Event::Start(tag) => renderer.handle_start(tag),
             Event::End(end) => renderer.handle_end(end),
@@ -660,12 +703,29 @@ pub fn render_markdown_with_osc8(
                 if let Some(code) = renderer.code.as_mut() {
                     code.text.push_str(&text);
                 } else {
-                    renderer.push_text(&text, SpanKind::Normal);
+                    for piece in math::split_math_placeholders(&text, &masked) {
+                        match piece {
+                            math::TextPiece::Literal(lit) => {
+                                renderer.push_text(lit, SpanKind::Normal);
+                            }
+                            math::TextPiece::Math(math::MathKind::Inline, latex) => {
+                                let rendered = math::render_inline_math(latex);
+                                renderer.push_text(&rendered, SpanKind::Normal);
+                            }
+                            math::TextPiece::Math(math::MathKind::Display, latex) => {
+                                renderer.emit_display_math(latex);
+                            }
+                        }
+                    }
                 }
             }
             Event::Code(code) => renderer.push_code(&code),
-            Event::InlineMath(text) | Event::DisplayMath(text) => {
-                renderer.push_code(&text);
+            Event::InlineMath(text) => {
+                let rendered = math::render_inline_math(&text);
+                renderer.push_text(&rendered, SpanKind::Normal);
+            }
+            Event::DisplayMath(text) => {
+                renderer.emit_display_math(&text);
             }
             Event::Html(html) | Event::InlineHtml(html) => {
                 renderer.push_text(&html, SpanKind::Html);
@@ -741,6 +801,61 @@ mod tests {
         assert!(
             joined.contains("supporting detail"),
             "expected footnote definition text in {joined:?}"
+        );
+    }
+
+    #[test]
+    fn renders_inline_and_display_math_and_preserves_shell_vars() {
+        let theme = Theme::dark();
+        let md = "Use $HOME and $100, math $a_1 + b^2$ and $$\\frac{x+1}{y}$$.";
+        let lines = render_markdown(md, 40, &theme);
+        let text: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("$HOME"), "{text}");
+        assert!(text.contains("$100"), "{text}");
+        assert!(text.contains("a₁ + b²"), "{text}");
+        assert!(text.contains("───"), "{text}");
+    }
+
+    #[test]
+    fn renders_mermaid_diagram_and_dims_fallback_notice() {
+        let theme = Theme::dark();
+        let pipeline = MarkdownTransformPipeline::new().with_mermaid(MermaidRenderMode::On);
+
+        let md = "```mermaid\nflowchart TD\n  A[Start] --> B[End]\n```";
+        let transformed = pipeline.apply(md);
+        let lines = render_markdown(&transformed, 40, &theme);
+        let text: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Start") && text.contains("▼") && text.contains("End"),
+            "{text}"
+        );
+
+        let pie = "```mermaid\npie\n  \"A\" : 1\n```";
+        let pie_tx = pipeline.apply(pie);
+        let pie_lines = render_markdown(&pie_tx, 40, &theme);
+        let notice = &pie_lines[0];
+        assert!(
+            notice.spans.iter().all(|s| s.style.fg == theme.dim.fg),
+            "expected dim fallback notice, got {:?}",
+            notice
         );
     }
 }
