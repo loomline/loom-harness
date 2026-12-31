@@ -57,33 +57,38 @@ pub(crate) struct SseTransportConfig {
     pub idle_timeout: Option<Duration>,
 }
 
+/// Inputs used to resolve and layer request headers prior to dispatch.
+pub(crate) struct HeaderRequestSpec<'a> {
+    pub(crate) auth: &'a ProviderAuthSpec,
+    pub(crate) extra_headers: &'a [(String, String)],
+    pub(crate) client: &'a reqwest::Client,
+    pub(crate) style: AuthStyle,
+    pub(crate) defaults: &'a [(&'a str, &'a str)],
+    pub(crate) url: &'a str,
+    pub(crate) body_bytes: &'a [u8],
+}
+
 /// Resolve auth headers (standard or custom request-signing), overlay explicit
 /// `extra_headers` with case-insensitive replacement, and add missing static
 /// defaults, racing auth resolution against `cancel`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_request_headers_for_spec(
-    auth: &ProviderAuthSpec,
-    extra_headers: &[(String, String)],
-    client: &reqwest::Client,
-    style: AuthStyle,
-    defaults: &[(&str, &str)],
-    url: &str,
-    body_bytes: &[u8],
+    spec: HeaderRequestSpec<'_>,
     cancel: &CancellationToken,
 ) -> Result<Vec<(String, String)>, LoomError> {
-    let mut headers = match auth {
+    let mut headers = match spec.auth {
         ProviderAuthSpec::Standard(standard) => {
             if cancel.is_cancelled() {
                 return Err(LoomError::cancel());
             }
-            match race_cancel(standard.resolve_headers(client, style), cancel).await {
+            match race_cancel(standard.resolve_headers(spec.client, spec.style), cancel).await {
                 Ok(Ok(headers)) => headers,
                 Ok(Err(error)) => return Err(error),
                 Err(()) => return Err(LoomError::cancel()),
             }
         }
         ProviderAuthSpec::Custom(signer) => {
-            let mut parts = RequestParts::new("POST", url, Vec::new(), body_bytes.to_vec());
+            let mut parts =
+                RequestParts::new("POST", spec.url, Vec::new(), spec.body_bytes.to_vec());
             match race_cancel(signer.apply_auth(&mut parts), cancel).await {
                 Ok(Ok(())) => parts.headers,
                 Ok(Err(error)) => return Err(error),
@@ -91,10 +96,10 @@ pub(crate) async fn prepare_request_headers_for_spec(
             }
         }
     };
-    for (name, value) in extra_headers {
+    for (name, value) in spec.extra_headers {
         set_header(&mut headers, name, value);
     }
-    for (name, value) in defaults {
+    for (name, value) in spec.defaults {
         ensure_header(&mut headers, name, value);
     }
     Ok(headers)
@@ -327,13 +332,15 @@ where
         let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
         let cancel = request.attempt.cancel.clone();
         let header_fut = prepare_request_headers_for_spec(
-            &config.auth,
-            &config.extra_headers,
-            &config.client,
-            config.auth_style,
-            &config.default_headers,
-            &config.url,
-            body_text.as_bytes(),
+            HeaderRequestSpec {
+                auth: &config.auth,
+                extra_headers: &config.extra_headers,
+                client: &config.client,
+                style: config.auth_style,
+                defaults: &config.default_headers,
+                url: &config.url,
+                body_bytes: body_text.as_bytes(),
+            },
             &cancel,
         );
         let mut headers = match deadline {

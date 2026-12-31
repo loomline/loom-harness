@@ -9,7 +9,7 @@ use crate::errors::{classify_http_error, classify_stream_read_error, classify_tr
 use crate::shared::race_cancel;
 use crate::spec::CacheRetention;
 use crate::tokens::TokenEstimate;
-use crate::transport::prepare_request_headers_for_spec;
+use crate::transport::{HeaderRequestSpec, prepare_request_headers_for_spec};
 
 #[derive(Deserialize)]
 struct CountTokensResponse {
@@ -51,16 +51,18 @@ impl AnthropicMessagesProvider {
         );
         let cancel = &request.attempt.cancel;
         let mut headers = prepare_request_headers_for_spec(
-            self.core.auth(),
-            self.core.extra_headers(),
-            self.core.client(),
-            AuthStyle::XApiKey,
-            &[
-                ("anthropic-version", ANTHROPIC_VERSION),
-                ("content-type", "application/json"),
-            ],
-            &url,
-            body_text.as_bytes(),
+            HeaderRequestSpec {
+                auth: self.core.auth(),
+                extra_headers: self.core.extra_headers(),
+                client: self.core.client(),
+                style: AuthStyle::XApiKey,
+                defaults: &[
+                    ("anthropic-version", ANTHROPIC_VERSION),
+                    ("content-type", "application/json"),
+                ],
+                url: &url,
+                body_bytes: body_text.as_bytes(),
+            },
             cancel,
         )
         .await?;

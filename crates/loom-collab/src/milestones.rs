@@ -234,7 +234,6 @@ impl MilestoneArtifactStore {
         &self.index
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn put_text(
         &self,
         scope_id: &str,
@@ -255,7 +254,6 @@ impl MilestoneArtifactStore {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn put_bytes(
         &self,
         scope_id: &str,

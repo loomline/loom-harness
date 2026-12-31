@@ -1,6 +1,3 @@
-use std::sync::Arc;
-use std::time::Duration;
-
 use loom_core::{ModelProvider, ModelRequest, ModelStream};
 
 use super::request::build_anthropic_messages_request_for_provider;
@@ -8,11 +5,10 @@ use super::stream::AnthropicState;
 use super::{
     ANTHROPIC_EXTENDED_CACHE_TTL_BETA, ANTHROPIC_VERSION, DEFAULT_BASE_URL, DEFAULT_PROVIDER_NAME,
 };
-use crate::auth::{AuthProvider, AuthStyle, ProviderAuth};
-use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi};
-use crate::hooks::{ProviderResponseObserver, RequestHeaderHook};
+use crate::auth::AuthStyle;
+use crate::catalog::WireApi;
 use crate::images::ANTHROPIC_MEDIA_LIMITS;
-use crate::provider_core::ProviderCore;
+use crate::provider_core::{EndpointSpec, ProviderCore, delegate_provider_core};
 use crate::spec::CacheRetention;
 use crate::transport::stream_sse;
 
@@ -21,6 +17,8 @@ pub struct AnthropicMessagesProvider {
     pub(crate) core: ProviderCore,
     pub(crate) cache_retention: CacheRetention,
 }
+
+delegate_provider_core!(AnthropicMessagesProvider);
 
 impl AnthropicMessagesProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
@@ -40,46 +38,6 @@ impl AnthropicMessagesProvider {
             core,
             cache_retention: CacheRetention::None,
         }
-    }
-
-    pub fn with_provider_name(mut self, name: impl Into<String>) -> Self {
-        self.core = self.core.with_provider_name(name);
-        self
-    }
-
-    /// Replace the provider authentication (API key or OAuth). An auth-level
-    /// base URL, when set, overrides the provider base URL.
-    pub fn with_auth(mut self, auth: ProviderAuth) -> Self {
-        self.core = self.core.with_auth(auth);
-        self
-    }
-
-    /// Plug in a custom request-signing [`AuthProvider`] (SigV4, ADC, HMAC).
-    pub fn with_auth_provider(mut self, provider: Arc<dyn AuthProvider>) -> Self {
-        self.core = self.core.with_auth_provider(provider);
-        self
-    }
-
-    /// Add a custom request header; overrides colliding auth/default headers.
-    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.core = self.core.with_header(name, value);
-        self
-    }
-
-    /// Add multiple custom request headers.
-    pub fn with_headers(mut self, headers: impl IntoIterator<Item = (String, String)>) -> Self {
-        self.core = self.core.with_headers(headers);
-        self
-    }
-
-    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.core = self.core.with_base_url(base_url);
-        self
-    }
-
-    pub fn with_client(mut self, client: reqwest::Client) -> Self {
-        self.core = self.core.with_client(client);
-        self
     }
 
     /// Opt into up to three ephemeral prompt caching breakpoints: the last tool
@@ -106,60 +64,6 @@ impl AnthropicMessagesProvider {
     pub fn cache_retention(&self) -> CacheRetention {
         self.cache_retention
     }
-
-    /// Attach effective model capabilities for request-boundary media and
-    /// structured-output gating.
-    pub fn with_model_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
-        self.core = self.core.with_model_capabilities(capabilities);
-        self
-    }
-
-    /// Attach a catalog used to resolve effective model capabilities at
-    /// request time.
-    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
-        self.core = self.core.with_catalog(catalog);
-        self
-    }
-
-    /// Configure an idle timeout enforced while awaiting each SSE chunk.
-    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.core = self.core.with_stream_idle_timeout(timeout);
-        self
-    }
-
-    pub fn stream_idle_timeout(&self) -> Option<Duration> {
-        self.core.stream_idle_timeout()
-    }
-
-    pub fn base_url(&self) -> &str {
-        self.core.base_url()
-    }
-
-    pub fn with_header_hook(mut self, hook: Arc<dyn RequestHeaderHook>) -> Self {
-        self.core = self.core.with_header_hook(hook);
-        self
-    }
-
-    pub fn with_header_hooks(
-        mut self,
-        hooks: impl IntoIterator<Item = Arc<dyn RequestHeaderHook>>,
-    ) -> Self {
-        self.core = self.core.with_header_hooks(hooks);
-        self
-    }
-
-    pub fn with_response_observer(mut self, observer: Arc<dyn ProviderResponseObserver>) -> Self {
-        self.core = self.core.with_response_observer(observer);
-        self
-    }
-
-    pub fn with_response_observers(
-        mut self,
-        observers: impl IntoIterator<Item = Arc<dyn ProviderResponseObserver>>,
-    ) -> Self {
-        self.core = self.core.with_response_observers(observers);
-        self
-    }
 }
 
 impl ModelProvider for AnthropicMessagesProvider {
@@ -168,18 +72,18 @@ impl ModelProvider for AnthropicMessagesProvider {
     }
 
     fn stream(&self, request: ModelRequest) -> ModelStream {
-        let mut config = self.core.transport_config(
-            &WireApi::AnthropicMessages,
-            &request.model,
-            "/v1/messages",
-            DEFAULT_PROVIDER_NAME,
-            AuthStyle::XApiKey,
-            vec![
+        let mut config = self.core.transport_config(EndpointSpec {
+            api: &WireApi::AnthropicMessages,
+            model: &request.model,
+            endpoint_path: "/v1/messages",
+            error_label: DEFAULT_PROVIDER_NAME,
+            auth_style: AuthStyle::XApiKey,
+            default_headers: vec![
                 ("anthropic-version", ANTHROPIC_VERSION),
                 ("content-type", "application/json"),
             ],
-            ANTHROPIC_MEDIA_LIMITS,
-        );
+            media_limits: ANTHROPIC_MEDIA_LIMITS,
+        });
         if self.cache_retention == CacheRetention::Long {
             config
                 .merge_csv_headers
