@@ -3,8 +3,10 @@ mod model_and_mode;
 
 use std::sync::Arc;
 
+use loom_core::CommitSeq;
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
+use loom_protocol::methods;
 use loom_protocol::params::{
     MAX_SESSION_LIST_QUERY_BYTES, ModelListParams, SessionDeleteParams, SessionListParams,
     SessionSetNameParams,
@@ -13,11 +15,13 @@ use loom_protocol::results::{
     ModelListResult, ModelSummary, SessionDeleteResult, SessionListEntry, SessionListResult,
     SessionSetNameResult,
 };
-use loom_session::{EntryKind, SessionStore};
-use serde_json::{Value, json};
+use loom_session::{DurabilityLevel, EntryKind, SESSION_METADATA_NAMESPACE, SessionStore};
+use serde_json::Value;
 
 use super::session::{get_registered, load_or_get};
-use super::subsession::collect_live_subsessions;
+use super::subsession::{
+    collect_live_subsessions, ensure_cold_mutable, ensure_mutable, ensure_mutable_locked,
+};
 use super::{parse_params, parse_params_or_default, to_value};
 use crate::error::{is_session_not_found, map_loom_error, map_store_error};
 use crate::runtime::{
@@ -34,10 +38,47 @@ pub(in crate::handlers) use model_and_mode::{
     session_set_model, session_set_permission_mode, session_set_thinking,
 };
 
-/// Namespace for session metadata entries such as the display name.
-const NAME_NAMESPACE: &str = "session";
+/// Metadata key for the session display name within `SESSION_METADATA_NAMESPACE`.
+const SESSION_NAME_KEY: &str = "name";
+/// Maximum session display name length matching `loom_session::metadata`.
+const MAX_SESSION_NAME_CHARS: usize = 256;
 /// Hard cap on total message text bytes scanned across one `session/list` call.
 const MAX_SESSION_LIST_SCAN_BYTES: usize = 2 * 1024 * 1024;
+
+fn normalize_session_name(raw: &str) -> Result<String, RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_SESSION_NAME_CHARS {
+        return Err(RpcError::invalid_params(format!(
+            "invalid session name: must be 1..={MAX_SESSION_NAME_CHARS} non-blank characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn commit_session_name(
+    store: &dyn SessionStore,
+    session_id: &str,
+    name: &str,
+    expected_revision: Option<CommitSeq>,
+) -> Result<(), RpcError> {
+    store.load(session_id).map_err(map_store_error)?;
+    store
+        .commit_batch(
+            session_id,
+            None,
+            "",
+            vec![EntryKind::SessionMetadata {
+                namespace: SESSION_METADATA_NAMESPACE.to_string(),
+                key: SESSION_NAME_KEY.to_string(),
+                value: Value::String(name.to_string()),
+            }],
+            None,
+            expected_revision,
+            DurabilityLevel::Process,
+        )
+        .map_err(|error| map_loom_error(error, error_codes::STORAGE_ERROR))?;
+    Ok(())
+}
 
 pub(super) fn map_backend_error(error: loom_core::LoomError) -> RpcError {
     map_loom_error(error, error_codes::INTERNAL_ERROR)
@@ -492,26 +533,18 @@ pub(in crate::handlers) async fn session_set_name(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionSetNameParams = parse_params(request)?;
-    if params.name.trim().is_empty() {
-        return Err(RpcError::invalid_params("name must not be empty"));
-    }
-    let append_name = |store: Arc<dyn SessionStore>| -> Result<(), RpcError> {
-        store.load(&params.session_id).map_err(map_store_error)?;
-        store
-            .append(
-                &params.session_id,
-                EntryKind::Custom {
-                    data: json!({"name": params.name}),
-                    namespace: Some(NAME_NAMESPACE.to_string()),
-                },
-            )
-            .map_err(map_store_error)?;
-        Ok(())
-    };
+    let name = normalize_session_name(&params.name)?;
     if let Some(runtime) = get_registered(state, &params.session_id).await {
+        ensure_mutable(&runtime)?;
+        if runtime.shared.is_deleting() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
         if let Some(key) = params.client_request_id.as_deref() {
             let runtime_state = runtime.shared.state.lock().await;
-            if let Some(cached) = runtime_state.idempotency.get(key) {
+            if let Some(cached) = runtime_state
+                .idempotency
+                .get(methods::SESSION_SET_NAME, key)
+            {
                 return Ok(cached);
             }
         }
@@ -521,38 +554,80 @@ pub(in crate::handlers) async fn session_set_name(
             params.expected_revision,
         )?;
         ensure_idle(&runtime, "cannot rename session while a turn is running").await?;
-        let _backend = runtime.backend.lock().await;
+        let backend = runtime.backend.lock().await;
+        ensure_mutable_locked(&runtime, backend.as_ref())?;
+        if runtime.shared.is_deleting() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
         ensure_idle(&runtime, "cannot rename session while a turn is running").await?;
-        append_name(runtime.shared.store.clone())?;
-        drop(_backend);
+        commit_session_name(
+            runtime.shared.store.as_ref(),
+            &params.session_id,
+            &name,
+            params.expected_revision,
+        )?;
+        drop(backend);
         let value = to_value(SessionSetNameResult {
-            session_id: params.session_id,
-            name: params.name.clone(),
+            session_id: params.session_id.clone(),
+            name: name.clone(),
         })?;
         let mut runtime_state = runtime.shared.state.lock().await;
         let mut info = runtime_state.info.clone();
-        info.name = Some(params.name);
+        info.name = Some(name);
         runtime
             .shared
             .update_info_locked(&mut runtime_state, info)
             .await;
         if let Some(key) = params.client_request_id {
-            runtime_state.idempotency.insert(key, value.clone());
+            runtime_state
+                .idempotency
+                .insert(methods::SESSION_SET_NAME, key.clone(), value.clone());
+            state.ownership.insert_idempotent(
+                methods::SESSION_SET_NAME,
+                &params.session_id,
+                key,
+                value.clone(),
+            );
         }
         return Ok(value);
-    } else {
-        let store = resolve_store_for(state, &params.session_id).await?;
-        crate::ownership::check_expected_revision(
-            store.as_ref(),
-            &params.session_id,
-            params.expected_revision,
-        )?;
-        append_name(store)?;
     }
-    to_value(SessionSetNameResult {
-        session_id: params.session_id,
-        name: params.name,
-    })
+    if state.ownership.is_deleting(&params.session_id).await {
+        return Err(RpcError::session_not_found(&params.session_id));
+    }
+    ensure_cold_mutable(state, &params.session_id).await?;
+    if let Some(key) = params.client_request_id.as_deref()
+        && let Some(cached) =
+            state
+                .ownership
+                .get_idempotent(methods::SESSION_SET_NAME, &params.session_id, key)
+    {
+        return Ok(cached);
+    }
+    let store = resolve_store_for(state, &params.session_id).await?;
+    crate::ownership::check_expected_revision(
+        store.as_ref(),
+        &params.session_id,
+        params.expected_revision,
+    )?;
+    commit_session_name(
+        store.as_ref(),
+        &params.session_id,
+        &name,
+        params.expected_revision,
+    )?;
+    let value = to_value(SessionSetNameResult {
+        session_id: params.session_id.clone(),
+        name,
+    })?;
+    if let Some(key) = params.client_request_id {
+        state.ownership.insert_idempotent(
+            methods::SESSION_SET_NAME,
+            &params.session_id,
+            key,
+            value.clone(),
+        );
+    }
+    Ok(value)
 }
 
 pub(in crate::handlers) async fn session_delete(
@@ -560,6 +635,14 @@ pub(in crate::handlers) async fn session_delete(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionDeleteParams = parse_params(request)?;
+    if let Some(key) = params.client_request_id.as_deref()
+        && let Some(cached) =
+            state
+                .ownership
+                .get_idempotent(methods::SESSION_DELETE, &params.session_id, key)
+    {
+        return Ok(cached);
+    }
     let (store, runtime, task) = {
         let mut sessions = state.ownership.lock_owners().await;
         let store = if let Some(runtime) = sessions.get(&params.session_id) {
@@ -664,10 +747,19 @@ pub(in crate::handlers) async fn session_delete(
         }
         Err(error) => return Err(map_store_error(error)),
     }
-    to_value(SessionDeleteResult {
-        session_id: params.session_id,
+    let value = to_value(SessionDeleteResult {
+        session_id: params.session_id.clone(),
         deleted: true,
-    })
+    })?;
+    if let Some(key) = params.client_request_id {
+        state.ownership.insert_idempotent(
+            methods::SESSION_DELETE,
+            &params.session_id,
+            key,
+            value.clone(),
+        );
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -675,8 +767,8 @@ mod tests {
     use super::*;
     use loom_artifacts::FileBlobStore;
     use loom_core::{ErrorKind, LoomError, Message};
-    use loom_protocol::methods;
     use loom_session::FileSessionStore;
+    use serde_json::json;
 
     #[tokio::test]
     async fn session_list_applies_named_only_query_and_sort() {
@@ -684,15 +776,7 @@ mod tests {
         let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
 
         let s_zeta = store.create().unwrap().id;
-        store
-            .append(
-                &s_zeta,
-                EntryKind::Custom {
-                    data: json!({"name": "Zeta"}),
-                    namespace: Some(NAME_NAMESPACE.to_string()),
-                },
-            )
-            .unwrap();
+        loom_session::set_session_name(store.as_ref(), &s_zeta, "Zeta").unwrap();
         store
             .append(
                 &s_zeta,
@@ -703,15 +787,7 @@ mod tests {
             .unwrap();
 
         let s_alpha = store.create().unwrap().id;
-        store
-            .append(
-                &s_alpha,
-                EntryKind::Custom {
-                    data: json!({"name": "Alpha"}),
-                    namespace: Some(NAME_NAMESPACE.to_string()),
-                },
-            )
-            .unwrap();
+        loom_session::set_session_name(store.as_ref(), &s_alpha, "Alpha").unwrap();
 
         let s_unnamed = store.create().unwrap().id;
         store

@@ -22,7 +22,7 @@ pub use crate::ownership_correlation::{
 };
 pub use crate::ownership_idempotency::{DEFAULT_IDEMPOTENCY_CACHE_CAPACITY, IdempotencyCache};
 pub(crate) use crate::ownership_idempotency::{
-    SubsessionClaim, SubsessionIdempotency, SubsessionLookup,
+    ServerIdempotencyCache, SubsessionClaim, SubsessionIdempotency, SubsessionLookup,
 };
 
 /// Default maximum time a durable event broadcast waits for a full subscriber
@@ -63,6 +63,9 @@ pub struct SessionOwnershipRegistry {
     timers: Arc<crate::ownership_timers::SessionTimers>,
     /// Committed `(artifact_id, sha256) -> owner session_id` sets.
     attachment_owners: StdMutex<crate::attachment_processor::AttachmentOwnership>,
+    /// Bounded server-wide idempotency cache keyed by
+    /// `(method, session_id, client_request_id)`.
+    idempotency: ServerIdempotencyCache,
 }
 
 impl Default for SessionOwnershipRegistry {
@@ -87,7 +90,30 @@ impl SessionOwnershipRegistry {
             attachment_owners: StdMutex::new(
                 crate::attachment_processor::AttachmentOwnership::default(),
             ),
+            idempotency: ServerIdempotencyCache::default(),
         }
+    }
+
+    /// Looks up a cached reply for `(method, session_id, client_request_id)`.
+    pub fn get_idempotent(
+        &self,
+        method: &str,
+        session_id: &str,
+        client_request_id: &str,
+    ) -> Option<serde_json::Value> {
+        self.idempotency.get(method, session_id, client_request_id)
+    }
+
+    /// Caches a successful reply for `(method, session_id, client_request_id)`.
+    pub fn insert_idempotent(
+        &self,
+        method: &str,
+        session_id: &str,
+        client_request_id: String,
+        value: serde_json::Value,
+    ) {
+        self.idempotency
+            .insert(method, session_id, client_request_id, value);
     }
 
     /// Records `owner_session_id` as an authorized owner of a committed attachment.

@@ -12,32 +12,68 @@ use serde_json::Value;
 
 use super::session::load_or_get;
 use super::{parse_params, to_value};
-use crate::error::session_killed_error;
+use crate::error::{session_killed_error, session_non_interactive_error};
 use crate::runtime::SessionRuntime;
 use crate::server::ConnectionState;
 
-/// Rejects mutating RPCs targeting a permanently killed session with
-/// `-32003 INVALID_STATE` and `details.reason = "session_killed"`.
+/// True when `runtime` represents a non-interactive child session.
+pub(super) fn is_non_interactive_child(runtime: &SessionRuntime) -> bool {
+    runtime
+        .shared
+        .subsession_descriptor()
+        .is_some_and(|desc| !desc.interactive)
+}
+
+/// Rejects mutating RPCs targeting a permanently killed or non-interactive
+/// child session with `-32003 INVALID_STATE`.
 /// Uses `try_lock` so it never deadlocks while a turn holds the backend lock.
-pub(super) fn ensure_not_killed(runtime: &Arc<SessionRuntime>) -> Result<(), RpcError> {
+pub(super) fn ensure_mutable(runtime: &Arc<SessionRuntime>) -> Result<(), RpcError> {
     if let Ok(backend) = runtime.backend.try_lock() {
         runtime.shared.sync_from_backend(backend.as_ref());
     }
     if runtime.shared.is_killed() {
         return Err(session_killed_error(&runtime.shared.session_id));
     }
+    if is_non_interactive_child(runtime) {
+        return Err(session_non_interactive_error(&runtime.shared.session_id));
+    }
     Ok(())
 }
 
 /// Refreshes lifecycle state from an already-locked backend and rejects
-/// mutations on permanently killed sessions.
-pub(super) fn ensure_not_killed_locked(
+/// mutations on permanently killed or non-interactive child sessions.
+pub(super) fn ensure_mutable_locked(
     runtime: &Arc<SessionRuntime>,
     backend: &dyn crate::backend::SessionBackend,
 ) -> Result<(), RpcError> {
     runtime.shared.sync_from_backend(backend);
     if runtime.shared.is_killed() {
         return Err(session_killed_error(&runtime.shared.session_id));
+    }
+    if is_non_interactive_child(runtime) {
+        return Err(session_non_interactive_error(&runtime.shared.session_id));
+    }
+    Ok(())
+}
+
+/// Checks live parent descriptors for a cold non-interactive child session.
+pub(super) async fn ensure_cold_mutable(
+    state: &Arc<ConnectionState>,
+    session_id: &str,
+) -> Result<(), RpcError> {
+    let runtimes = state.ownership.all_runtimes().await;
+    for runtime in runtimes {
+        if let Ok(backend) = runtime.backend.try_lock() {
+            runtime.shared.sync_from_backend(backend.as_ref());
+        }
+        if runtime
+            .shared
+            .child_subsession_descriptors()
+            .iter()
+            .any(|desc| desc.child_session_id == session_id && !desc.interactive)
+        {
+            return Err(session_non_interactive_error(session_id));
+        }
     }
     Ok(())
 }

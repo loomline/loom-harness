@@ -170,8 +170,8 @@ async fn create_runtime_with_shared(
     let sink_shared = shared.clone();
     {
         let mut runtime_state = shared.state.lock().await;
-        runtime_state.commands = Some(commands);
-        runtime_state.extensions = Some(extensions);
+        runtime_state.commands = commands.ok();
+        runtime_state.extensions = extensions.ok();
         runtime_state.models = Some(models);
         runtime_state.provider = info.provider.clone();
         runtime_state.info = info;
@@ -329,6 +329,16 @@ pub(in crate::handlers) async fn load_or_get(
     state: &Arc<ConnectionState>,
     session_id: &str,
 ) -> Result<Arc<SessionRuntime>, RpcError> {
+    load_or_get_with_cwd(state, session_id, None).await
+}
+
+/// Same as [`load_or_get`], forwarding `cwd` to `BackendRequest` only on cold
+/// load; live attach ignores `cwd`.
+pub(in crate::handlers) async fn load_or_get_with_cwd(
+    state: &Arc<ConnectionState>,
+    session_id: &str,
+    cwd: Option<String>,
+) -> Result<Arc<SessionRuntime>, RpcError> {
     let mut sessions = state.ownership.lock_owners().await;
     if let Some(runtime) = sessions.get(session_id) {
         if runtime.shared.is_deleting() {
@@ -348,7 +358,7 @@ pub(in crate::handlers) async fn load_or_get(
         .create_backend(BackendRequest {
             session_id: Some(session_id.to_string()),
             model: None,
-            cwd: None,
+            cwd,
             profile: None,
             capabilities: state.config.capabilities.clone(),
         })

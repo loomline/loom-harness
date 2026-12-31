@@ -101,23 +101,9 @@ pub fn reconcile_pending_user_messages(
     remaining
 }
 
-const SESSION_NAME_NAMESPACE: &str = "session";
-
-/// Latest display name recorded on the session's custom metadata entries.
+/// Latest display name recorded on the session's active branch metadata.
 pub(crate) fn latest_session_name(session: &Session) -> Option<String> {
-    let mut name = None;
-    for entry in &session.entries {
-        if let EntryKind::Custom {
-            namespace: Some(namespace),
-            data,
-        } = &entry.kind
-            && namespace == SESSION_NAME_NAMESPACE
-            && let Some(value) = data.get("name").and_then(serde_json::Value::as_str)
-        {
-            name = Some(value.to_string());
-        }
-    }
-    name
+    loom_session::session_name(session)
 }
 
 /// Maximum number of extension content entry IDs remembered for snapshot-boundary
@@ -408,9 +394,9 @@ pub struct RuntimeState {
     pub command_cancel: Option<CancellationToken>,
     /// Cancellation token for an in-flight `session/fork` or `session/switch_leaf`.
     pub branch_op_cancel: Option<CancellationToken>,
-    pub commands: Option<Result<Vec<CommandInfo>, LoomError>>,
+    pub commands: Option<Vec<CommandInfo>>,
     pub resource_diagnostics: Option<Vec<ResourceDiagnosticInfo>>,
-    pub extensions: Option<Result<(u64, Vec<ExtensionInfo>), LoomError>>,
+    pub extensions: Option<(u64, Vec<ExtensionInfo>)>,
     pub models: Option<Vec<ModelSummary>>,
     pub info: SessionInfo,
     pub remembered_approvals: Vec<Arc<dyn RememberedApproval>>,

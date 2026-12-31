@@ -1,4 +1,4 @@
-//! Bounded FIFO idempotency caches for session and subsession requests.
+//! Bounded FIFO idempotency caches for session, server, and subsession requests.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -6,15 +6,17 @@ use std::sync::{Arc, Mutex as StdMutex};
 use loom_protocol::jsonrpc::RpcError;
 use serde_json::Value;
 
-/// Default maximum number of `client_request_id` entries cached per session.
+/// Default maximum number of `client_request_id` entries cached per scope.
 pub const DEFAULT_IDEMPOTENCY_CACHE_CAPACITY: usize = 256;
 
-/// Bounded per-session FIFO cache for idempotent `client_request_id` replies.
+type MethodRequestKey = (String, String);
+
+/// Bounded per-session FIFO cache for idempotent `(method, client_request_id)` replies.
 #[derive(Debug, Clone)]
 pub struct IdempotencyCache {
     capacity: usize,
-    order: VecDeque<String>,
-    entries: HashMap<String, Value>,
+    order: VecDeque<MethodRequestKey>,
+    entries: HashMap<MethodRequestKey, Value>,
 }
 
 impl Default for IdempotencyCache {
@@ -32,11 +34,14 @@ impl IdempotencyCache {
         }
     }
 
-    pub fn get(&self, key: &str) -> Option<Value> {
-        self.entries.get(key).cloned()
+    pub fn get(&self, method: &str, client_request_id: &str) -> Option<Value> {
+        self.entries
+            .get(&(method.to_string(), client_request_id.to_string()))
+            .cloned()
     }
 
-    pub fn insert(&mut self, key: String, value: Value) {
+    pub fn insert(&mut self, method: &str, client_request_id: String, value: Value) {
+        let key = (method.to_string(), client_request_id);
         match self.entries.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 entry.insert(value);
@@ -50,6 +55,95 @@ impl IdempotencyCache {
                     }
                 }
                 self.order.push_back(inserted_key);
+            }
+        }
+    }
+}
+
+type ServerIdempotencyKey = (String, String, String);
+
+struct ServerIdempotencyInner {
+    capacity: usize,
+    order: VecDeque<ServerIdempotencyKey>,
+    entries: HashMap<ServerIdempotencyKey, Value>,
+}
+
+/// Bounded server-level FIFO cache for idempotent replies keyed by
+/// `(method, session_id, client_request_id)`.
+///
+/// Covers RPCs that run without a live runtime (`session/delete` and cold
+/// `session/set_name`).
+#[derive(Clone)]
+pub(crate) struct ServerIdempotencyCache {
+    inner: Arc<StdMutex<ServerIdempotencyInner>>,
+}
+
+impl Default for ServerIdempotencyCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_IDEMPOTENCY_CACHE_CAPACITY)
+    }
+}
+
+impl ServerIdempotencyCache {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(ServerIdempotencyInner {
+                capacity: capacity.max(1),
+                order: VecDeque::new(),
+                entries: HashMap::new(),
+            })),
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        method: &str,
+        session_id: &str,
+        client_request_id: &str,
+    ) -> Option<Value> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .entries
+            .get(&(
+                method.to_string(),
+                session_id.to_string(),
+                client_request_id.to_string(),
+            ))
+            .cloned()
+    }
+
+    pub(crate) fn insert(
+        &self,
+        method: &str,
+        session_id: &str,
+        client_request_id: String,
+        value: Value,
+    ) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (
+            method.to_string(),
+            session_id.to_string(),
+            client_request_id,
+        );
+        match inner.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.insert(value);
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let inserted_key = entry.key().clone();
+                entry.insert(value);
+                while inner.order.len() >= inner.capacity {
+                    if let Some(evicted) = inner.order.pop_front() {
+                        inner.entries.remove(&evicted);
+                    }
+                }
+                inner.order.push_back(inserted_key);
             }
         }
     }

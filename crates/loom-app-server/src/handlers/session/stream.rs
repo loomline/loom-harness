@@ -14,8 +14,8 @@ use loom_protocol::results::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::load_or_get;
-use crate::error::{internal_error, map_session_error};
+use super::{load_or_get, load_or_get_with_cwd};
+use crate::error::{internal_error, map_session_error, map_store_error};
 use crate::handlers::{parse_params, to_value};
 use crate::ownership::check_expected_revision;
 use crate::runtime::{ActiveTurnState, RuntimeState};
@@ -83,7 +83,7 @@ async fn try_load(
     request_id: &RequestId,
 ) -> Result<(), RpcError> {
     let params: SessionLoadParams = parse_params(request)?;
-    let runtime = load_or_get(state, &params.session_id).await?;
+    let runtime = load_or_get_with_cwd(state, &params.session_id, params.cwd).await?;
     let pause = runtime.pause_active_turn().await;
     if runtime.shared.is_unsubscribed() {
         return Err(RpcError::session_not_found(&params.session_id));
@@ -375,12 +375,14 @@ pub(in crate::handlers) async fn continue_work(
 ) -> Result<Value, RpcError> {
     let params: SessionContinueParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
-    super::super::subsession::ensure_not_killed(&runtime)?;
+    super::super::subsession::ensure_mutable(&runtime)?;
     let shared = runtime.shared.clone();
     {
         let runtime_state = shared.state.lock().await;
         if let Some(key) = params.client_request_id.as_deref()
-            && let Some(cached) = runtime_state.idempotency.get(key)
+            && let Some(cached) = runtime_state
+                .idempotency
+                .get(methods::SESSION_CONTINUE, key)
         {
             return Ok(cached);
         }
@@ -392,13 +394,15 @@ pub(in crate::handlers) async fn continue_work(
     }
     state.ensure_subscribed(&params.session_id).await;
     // Acquire the backend lock before state to preserve lock ordering and
-    // recheck killed state under contention before clearing `pause_reason` or
-    // activating a continuation turn.
+    // recheck killed/non-interactive state under contention before clearing
+    // `pause_reason` or activating a continuation turn.
     let backend = runtime.backend.lock().await;
-    super::super::subsession::ensure_not_killed_locked(&runtime, backend.as_ref())?;
+    super::super::subsession::ensure_mutable_locked(&runtime, backend.as_ref())?;
     let mut runtime_state = shared.state.lock().await;
     if let Some(key) = params.client_request_id.as_deref()
-        && let Some(cached) = runtime_state.idempotency.get(key)
+        && let Some(cached) = runtime_state
+            .idempotency
+            .get(methods::SESSION_CONTINUE, key)
     {
         return Ok(cached);
     }
@@ -411,6 +415,25 @@ pub(in crate::handlers) async fn continue_work(
         return Err(RpcError::invalid_state(
             "cannot continue while an invocation is already active",
         ));
+    }
+    let pause_reason = shared.pause_reason();
+    let subsession = shared.subsession_descriptor();
+    let status = if pause_reason.is_some() {
+        loom_protocol::SessionStatus::Paused
+    } else {
+        loom_protocol::SessionStatus::Idle
+    };
+    let session = shared
+        .store
+        .load(&params.session_id)
+        .map_err(map_store_error)?;
+    let abandoned = crate::runtime::has_abandoned_invocation(&session);
+    let resumable = crate::runtime::is_resumable_state(status, subsession.as_ref(), abandoned);
+    if !resumable && pause_reason.is_none() {
+        return Err(RpcError::invalid_state(format!(
+            "session {} is not resumable",
+            params.session_id
+        )));
     }
     let parent_invocation_id = runtime_state
         .journal
@@ -436,7 +459,9 @@ pub(in crate::handlers) async fn continue_work(
         parent_invocation_id,
     })?;
     if let Some(key) = params.client_request_id {
-        runtime_state.idempotency.insert(key, result_value.clone());
+        runtime_state
+            .idempotency
+            .insert(methods::SESSION_CONTINUE, key, result_value.clone());
     }
     activate_turn_locked(
         &runtime,

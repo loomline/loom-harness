@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::{emit_control_updates, ensure_idle, map_backend_error};
 use crate::facets::unsupported_facet_error;
 use crate::handlers::session::load_or_get;
-use crate::handlers::subsession::{ensure_not_killed, ensure_not_killed_locked};
+use crate::handlers::subsession::{ensure_mutable, ensure_mutable_locked};
 use crate::handlers::{parse_params, to_value};
 use crate::runtime::{apply_context_info, drain_extension_and_ui_updates};
 use crate::server::ConnectionState;
@@ -41,7 +41,7 @@ pub(in crate::handlers) async fn session_set_model(
         ));
     }
     let runtime = load_or_get(state, &params.session_id).await?;
-    ensure_not_killed(&runtime)?;
+    ensure_mutable(&runtime)?;
     let (is_running, is_paused) = {
         let state = runtime.shared.state.lock().await;
         (
@@ -123,7 +123,7 @@ pub(in crate::handlers) async fn session_set_model(
     }
     ensure_idle(&runtime, "cannot change model while a turn is running").await?;
     let mut backend = runtime.backend.lock().await;
-    ensure_not_killed_locked(&runtime, backend.as_ref())?;
+    ensure_mutable_locked(&runtime, backend.as_ref())?;
     ensure_idle(&runtime, "cannot change model while a turn is running").await?;
     let control = backend.control_facet_mut().ok_or_else(|| {
         map_backend_error(unsupported_facet_error(
@@ -210,7 +210,7 @@ pub(in crate::handlers) async fn session_set_permission_mode(
         )));
     };
     let runtime = load_or_get(state, &params.session_id).await?;
-    ensure_not_killed(&runtime)?;
+    ensure_mutable(&runtime)?;
     // Prefer the lock-free mid-turn handle so mode switches succeed while a
     // turn or approval holds the backend lock.
     let effective_mode = if let Some(handle) = runtime.shared.permission_mode_switch_handle() {
@@ -228,7 +228,7 @@ pub(in crate::handlers) async fn session_set_permission_mode(
         effective
     } else {
         let mut backend = runtime.backend.lock().await;
-        ensure_not_killed_locked(&runtime, backend.as_ref())?;
+        ensure_mutable_locked(&runtime, backend.as_ref())?;
         let control = backend.control_facet_mut().ok_or_else(|| {
             map_backend_error(unsupported_facet_error(
                 "control",
@@ -277,14 +277,14 @@ pub(in crate::handlers) async fn session_set_thinking(
         return Err(RpcError::invalid_params("thinking level must not be empty"));
     }
     let runtime = load_or_get(state, &params.session_id).await?;
-    ensure_not_killed(&runtime)?;
+    ensure_mutable(&runtime)?;
     ensure_idle(
         &runtime,
         "cannot change thinking level while a turn is running",
     )
     .await?;
     let mut backend = runtime.backend.lock().await;
-    ensure_not_killed_locked(&runtime, backend.as_ref())?;
+    ensure_mutable_locked(&runtime, backend.as_ref())?;
     ensure_idle(
         &runtime,
         "cannot change thinking level while a turn is running",

@@ -33,6 +33,7 @@ mod prompt_delete_race;
 mod resilience_and_reconnect;
 mod search_loader;
 mod session_flow;
+mod session_guards_and_idempotency;
 mod session_history;
 mod session_lifecycle_remediation;
 mod session_ownership;

@@ -986,11 +986,10 @@ Params:
 }
 ```
 
-`session_id`, `interaction_id`, and `resolution` are required. Optional
-authoritative correlation fields (`invocation_id`, `operation_id`, `attempt`,
-`argument_digest`) are verified against the pending interaction when supplied;
-mismatches fail closed without resolving. Cross-runtime broadcast scanning is
-not performed.
+All fields (`session_id`, `interaction_id`, `resolution`, `invocation_id`,
+`operation_id`, `attempt`, and `argument_digest`) are required and verified
+against the pending interaction; missing or mismatched correlation fields fail
+closed without resolving. Cross-runtime broadcast scanning is not performed.
 
 `resolution` is one of:
 

@@ -62,15 +62,7 @@ async fn snapshot_seeds_info_with_store_name_and_backend_context() {
     }));
     let store = env.store();
     let session = store.create().expect("create session");
-    store
-        .append(
-            &session.id,
-            EntryKind::Custom {
-                data: json!({"name": "stored-name"}),
-                namespace: Some("session".to_string()),
-            },
-        )
-        .expect("append name");
+    loom_session::set_session_name(&store, &session.id, "stored-name").expect("append name");
     let entry = store
         .append(
             &session.id,

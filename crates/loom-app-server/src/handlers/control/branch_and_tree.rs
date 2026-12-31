@@ -3,6 +3,7 @@ use std::sync::Arc;
 use loom_core::{CommitSeq, ErrorKind, LoomError};
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
+use loom_protocol::methods;
 use loom_protocol::params::{
     DEFAULT_SESSION_HISTORY_LIMIT, MAX_SESSION_HISTORY_LIMIT, SessionForkParams,
     SessionHistoryParams, SessionSetLabelParams, SessionSwitchLeafParams, SessionTreeParams,
@@ -23,7 +24,7 @@ use super::{
 use crate::error::{map_loom_error, map_session_error, map_store_error};
 use crate::facets::unsupported_facet_error;
 use crate::handlers::session::{get_registered, load_or_get};
-use crate::handlers::subsession::{ensure_not_killed, ensure_not_killed_locked};
+use crate::handlers::subsession::{ensure_cold_mutable, ensure_mutable, ensure_mutable_locked};
 use crate::handlers::{parse_params, to_value};
 use crate::runtime::{
     SessionRuntime, apply_context_info, drain_extension_and_ui_updates, merge_runtime_info_identity,
@@ -172,7 +173,7 @@ pub(in crate::handlers) async fn session_set_label(
     let label = normalize_entry_label(params.label.as_deref())?;
     let expected_revision = params.expected_revision.map(CommitSeq::new);
     let revision = if let Some(runtime) = get_registered(state, &params.session_id).await {
-        ensure_not_killed(&runtime)?;
+        ensure_mutable(&runtime)?;
         if runtime.shared.is_deleting() {
             return Err(RpcError::session_not_found(&params.session_id));
         }
@@ -183,7 +184,7 @@ pub(in crate::handlers) async fn session_set_label(
         )?;
         ensure_idle(&runtime, "cannot label entry while a turn is running").await?;
         let backend = runtime.backend.lock().await;
-        ensure_not_killed_locked(&runtime, backend.as_ref())?;
+        ensure_mutable_locked(&runtime, backend.as_ref())?;
         if runtime.shared.is_deleting() {
             return Err(RpcError::session_not_found(&params.session_id));
         }
@@ -206,6 +207,7 @@ pub(in crate::handlers) async fn session_set_label(
         if state.ownership.is_deleting(&params.session_id).await {
             return Err(RpcError::session_not_found(&params.session_id));
         }
+        ensure_cold_mutable(state, &params.session_id).await?;
         let store = resolve_store_for(state, &params.session_id).await?;
         crate::ownership::check_expected_revision(
             store.as_ref(),
@@ -302,10 +304,13 @@ pub(in crate::handlers) async fn session_switch_leaf(
         return Err(RpcError::invalid_params("entry_id must not be empty"));
     }
     let runtime = load_or_get(state, &params.session_id).await?;
-    ensure_not_killed(&runtime)?;
+    ensure_mutable(&runtime)?;
     if let Some(key) = params.client_request_id.as_deref() {
         let runtime_state = runtime.shared.state.lock().await;
-        if let Some(cached) = runtime_state.idempotency.get(key) {
+        if let Some(cached) = runtime_state
+            .idempotency
+            .get(methods::SESSION_SWITCH_LEAF, key)
+        {
             return Ok(cached);
         }
     }
@@ -319,7 +324,7 @@ pub(in crate::handlers) async fn session_switch_leaf(
     let cancel = guard.token.clone();
     let result = async {
         let mut backend = runtime.backend.lock().await;
-        ensure_not_killed_locked(&runtime, backend.as_ref())?;
+        ensure_mutable_locked(&runtime, backend.as_ref())?;
         let control = backend.control_facet_mut().ok_or_else(|| {
             map_backend_error(unsupported_facet_error(
                 "control",
@@ -357,13 +362,11 @@ pub(in crate::handlers) async fn session_switch_leaf(
             summary,
         })?;
         if let Some(key) = params.client_request_id {
-            runtime
-                .shared
-                .state
-                .lock()
-                .await
-                .idempotency
-                .insert(key, value.clone());
+            runtime.shared.state.lock().await.idempotency.insert(
+                methods::SESSION_SWITCH_LEAF,
+                key,
+                value.clone(),
+            );
         }
         Ok(value)
     }
@@ -378,9 +381,13 @@ pub(in crate::handlers) async fn session_fork(
 ) -> Result<Value, RpcError> {
     let params: SessionForkParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_mutable(&runtime)?;
+    if runtime.shared.is_deleting() {
+        return Err(RpcError::session_not_found(&params.session_id));
+    }
     if let Some(key) = params.client_request_id.as_deref() {
         let runtime_state = runtime.shared.state.lock().await;
-        if let Some(cached) = runtime_state.idempotency.get(key) {
+        if let Some(cached) = runtime_state.idempotency.get(methods::SESSION_FORK, key) {
             return Ok(cached);
         }
     }
@@ -394,6 +401,10 @@ pub(in crate::handlers) async fn session_fork(
     let cancel = guard.token.clone();
     let result = async {
         let mut backend = runtime.backend.lock().await;
+        ensure_mutable_locked(&runtime, backend.as_ref())?;
+        if runtime.shared.is_deleting() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
         let control = backend.control_facet_mut().ok_or_else(|| {
             map_backend_error(unsupported_facet_error(
                 "control",
@@ -430,13 +441,11 @@ pub(in crate::handlers) async fn session_fork(
             leaf: session.leaf,
         })?;
         if let Some(key) = params.client_request_id {
-            runtime
-                .shared
-                .state
-                .lock()
-                .await
-                .idempotency
-                .insert(key, value.clone());
+            runtime.shared.state.lock().await.idempotency.insert(
+                methods::SESSION_FORK,
+                key,
+                value.clone(),
+            );
         }
         Ok(value)
     }

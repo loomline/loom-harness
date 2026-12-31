@@ -231,8 +231,8 @@ fn transient_events_apply_without_advancing_durable_cursor() {
     assert!(!CursorAdvance::Transient.needs_snapshot());
     assert_eq!(cursor.seq, 2);
 
-    // A transient event carrying a future durable seq signals missing durable
-    // events rather than applying out of order.
+    // A transient event carrying a higher seq in the same epoch passes through
+    // without triggering a snapshot gap or advancing the durable cursor.
     let future_transient = event_with_epoch(
         "sess-1",
         1,
@@ -245,7 +245,8 @@ fn transient_events_apply_without_advancing_durable_cursor() {
             },
         },
     );
-    assert!(cursor.advance(&future_transient).needs_snapshot());
+    assert_eq!(cursor.advance(&future_transient), CursorAdvance::Transient);
+    assert!(!CursorAdvance::Transient.needs_snapshot());
     assert_eq!(cursor.seq, 2);
 
     let next = event("sess-1", 3);

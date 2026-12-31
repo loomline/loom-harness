@@ -135,12 +135,6 @@ impl SessionCursor {
             };
         }
         if params.event.is_transient() {
-            if params.seq > self.seq {
-                return CursorAdvance::Gap {
-                    expected: self.seq.saturating_add(1),
-                    got: params.seq,
-                };
-            }
             if params.seq < self.seq {
                 return CursorAdvance::Duplicate;
             }

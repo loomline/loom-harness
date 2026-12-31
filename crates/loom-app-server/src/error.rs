@@ -68,3 +68,14 @@ pub fn session_killed_error(session_id: &str) -> RpcError {
     .with_details(serde_json::json!({ "reason": "session_killed" }));
     RpcError::with_error_info(error_codes::INVALID_STATE, error)
 }
+
+/// Returns the canonical read-only rejection error for mutating RPCs targeting
+/// a non-interactive child session (`-32003 INVALID_STATE`, `reason = "session_read_only"`).
+pub fn session_non_interactive_error(session_id: &str) -> RpcError {
+    let error = LoomError::new(
+        ErrorKind::InvalidRequest,
+        format!("session {session_id} is non-interactive and read-only"),
+    )
+    .with_details(serde_json::json!({ "reason": "session_read_only" }));
+    RpcError::with_error_info(error_codes::INVALID_STATE, error)
+}

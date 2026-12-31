@@ -82,32 +82,33 @@ pub(super) async fn board_post(
         .await
         .map_err(|err| map_loom_error(err, error_codes::INTERNAL_ERROR))?;
     // Broadcast as a transient session event stamped with the session's current
-    // durable cursor so live subscribers update without creating journal gaps.
-    let (log_epoch, seq) = match state.ownership.get(&params.session_id).await {
-        Some(runtime) => {
-            let rt_state = runtime.shared.state.lock().await;
-            (rt_state.log_epoch, rt_state.seq)
+    // durable cursor while holding the runtime state lock so the event cannot
+    // race ahead of durable sequence updates. `broadcast_transient` only locks
+    // `subscribers`/`ui_handles`, never `ownership.owners`. Skip unregistered
+    // or closed sessions instead of stamping a bogus `(log_epoch: 0, seq: 0)`.
+    if let Some(runtime) = state.ownership.get(&params.session_id).await {
+        let rt_state = runtime.shared.state.lock().await;
+        if !runtime.shared.is_deleted() && !runtime.shared.is_unsubscribed() {
+            let event_params = SessionEventParams {
+                session_id: params.session_id.clone(),
+                log_epoch: rt_state.log_epoch,
+                seq: rt_state.seq,
+                event_id: format!("board-{}", Uuid::new_v4().simple()),
+                timestamp: now_ms(),
+                execution: None,
+                frame: None,
+                event: SessionEvent::BoardPosted {
+                    board_id: post.board_id.clone(),
+                    post: post.clone(),
+                },
+            };
+            if let Ok(value) = serde_json::to_value(event_params) {
+                state.ownership.broadcast_transient(
+                    &params.session_id,
+                    Notification::new(methods::SESSION_EVENT).with_params(value),
+                );
+            }
         }
-        None => (0, 0),
-    };
-    let event_params = SessionEventParams {
-        session_id: params.session_id.clone(),
-        log_epoch,
-        seq,
-        event_id: format!("board-{}", Uuid::new_v4().simple()),
-        timestamp: now_ms(),
-        execution: None,
-        frame: None,
-        event: SessionEvent::BoardPosted {
-            board_id: post.board_id.clone(),
-            post: post.clone(),
-        },
-    };
-    if let Ok(value) = serde_json::to_value(event_params) {
-        state.ownership.broadcast_transient(
-            &params.session_id,
-            Notification::new(methods::SESSION_EVENT).with_params(value),
-        );
     }
     to_value(BoardPostResult { post })
 }

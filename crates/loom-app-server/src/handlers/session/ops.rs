@@ -7,6 +7,7 @@ use loom_core::{
 use loom_protocol::SessionEvent;
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RequestId, RpcError};
+use loom_protocol::methods;
 use loom_protocol::params::{
     PromptContent, SessionCancelParams, SessionCompactParams, SessionDequeueInputParams,
     SessionPromptParams, StreamingBehavior,
@@ -248,6 +249,18 @@ async fn prompt_via_subsession_control_with_input(
         }
         return Err(err);
     }
+    if parent_runtime
+        .shared
+        .child_subsession_descriptors()
+        .iter()
+        .any(|desc| desc.child_session_id == params.session_id && !desc.interactive)
+    {
+        let err = crate::error::session_non_interactive_error(&params.session_id);
+        if let Some(guard) = guard {
+            guard.complete_err(err.clone());
+        }
+        return Err(err);
+    }
     if params.expected_revision.is_some()
         && let Err(err) = check_expected_revision(
             parent_runtime.shared.store.as_ref(),
@@ -339,7 +352,7 @@ async fn try_prompt(
             .await;
     };
     let subsession_control = find_subsession_control(state, &params.session_id).await;
-    super::super::subsession::ensure_not_killed(&runtime)?;
+    super::super::subsession::ensure_mutable(&runtime)?;
     let input = build_prompt_input(
         state,
         &params.session_id,
@@ -359,8 +372,13 @@ async fn try_prompt(
         if shared.is_killed() {
             return Err(crate::error::session_killed_error(&params.session_id));
         }
+        if super::super::subsession::is_non_interactive_child(&runtime) {
+            return Err(crate::error::session_non_interactive_error(
+                &params.session_id,
+            ));
+        }
         if let Some(key) = params.client_request_id.as_deref() {
-            if let Some(cached) = runtime_state.idempotency.get(key) {
+            if let Some(cached) = runtime_state.idempotency.get(methods::SESSION_PROMPT, key) {
                 state.send_result(request_id.clone(), cached).await;
                 return Ok(());
             }
@@ -371,9 +389,11 @@ async fn try_prompt(
                     .lookup(&params.session_id, key)
                 {
                     SubsessionLookup::Cached(cached) => {
-                        runtime_state
-                            .idempotency
-                            .insert(key.to_string(), cached.clone());
+                        runtime_state.idempotency.insert(
+                            methods::SESSION_PROMPT,
+                            key.to_string(),
+                            cached.clone(),
+                        );
                         state.send_result(request_id.clone(), cached).await;
                         return Ok(());
                     }
@@ -387,7 +407,11 @@ async fn try_prompt(
                             Some(Ok(value)) => {
                                 {
                                     let mut runtime_state = shared.state.lock().await;
-                                    runtime_state.idempotency.insert(key, value.clone());
+                                    runtime_state.idempotency.insert(
+                                        methods::SESSION_PROMPT,
+                                        key,
+                                        value.clone(),
+                                    );
                                 }
                                 drop(route_guard);
                                 state.send_result(request_id.clone(), value).await;
@@ -433,7 +457,9 @@ async fn try_prompt(
                 .await?;
                 if let Some(key) = client_request_id {
                     let mut runtime_state = shared.state.lock().await;
-                    runtime_state.idempotency.insert(key, value.clone());
+                    runtime_state
+                        .idempotency
+                        .insert(methods::SESSION_PROMPT, key, value.clone());
                 }
                 drop(route_guard);
                 state.send_result(request_id.clone(), value).await;
@@ -466,7 +492,9 @@ async fn try_prompt(
         })
         .expect("session prompt result serializes");
         if let Some(key) = params.client_request_id {
-            runtime_state.idempotency.insert(key, value.clone());
+            runtime_state
+                .idempotency
+                .insert(methods::SESSION_PROMPT, key, value.clone());
         }
         state.send_result(request_id.clone(), value).await;
         activate_turn_locked(
@@ -525,7 +553,9 @@ async fn try_prompt(
             })
             .expect("session prompt result serializes");
             if let Some(key) = params.client_request_id {
-                runtime_state.idempotency.insert(key, value.clone());
+                runtime_state
+                    .idempotency
+                    .insert(methods::SESSION_PROMPT, key, value.clone());
             }
             state.send_result(request_id.clone(), value).await;
             shared.emit_queued_inputs_locked(&mut runtime_state).await;
@@ -548,7 +578,9 @@ async fn try_prompt(
             })
             .expect("session prompt result serializes");
             if let Some(key) = params.client_request_id {
-                runtime_state.idempotency.insert(key, value.clone());
+                runtime_state
+                    .idempotency
+                    .insert(methods::SESSION_PROMPT, key, value.clone());
             }
             state.send_result(request_id.clone(), value).await;
             shared.emit_queued_inputs_locked(&mut runtime_state).await;
@@ -571,7 +603,9 @@ async fn try_prompt(
         })
         .expect("session prompt result serializes");
         if let Some(key) = params.client_request_id {
-            runtime_state.idempotency.insert(key, value.clone());
+            runtime_state
+                .idempotency
+                .insert(methods::SESSION_PROMPT, key, value.clone());
         }
         state.send_result(request_id.clone(), value).await;
         shared.emit_queued_inputs_locked(&mut runtime_state).await;
@@ -588,10 +622,19 @@ pub(in crate::handlers) async fn dequeue_input(
     let runtime = get_registered(state, &params.session_id)
         .await
         .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
+    super::super::subsession::ensure_mutable(&runtime)?;
     let shared = runtime.shared.clone();
     let mut runtime_state = shared.state.lock().await;
     if shared.is_deleted() || shared.is_deleting() || shared.is_unsubscribed() {
         return Err(RpcError::session_not_found(&params.session_id));
+    }
+    if shared.is_killed() {
+        return Err(crate::error::session_killed_error(&params.session_id));
+    }
+    if super::super::subsession::is_non_interactive_child(&runtime) {
+        return Err(crate::error::session_non_interactive_error(
+            &params.session_id,
+        ));
     }
     let (removed, changed) = runtime_state.dequeue_input(&params.input_id);
     if changed {
@@ -728,13 +771,13 @@ pub(in crate::handlers) async fn compact(
     let runtime = get_registered(state, &params.session_id)
         .await
         .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
-    super::super::subsession::ensure_not_killed(&runtime)?;
+    super::super::subsession::ensure_mutable(&runtime)?;
     let shared = runtime.shared.clone();
     let cancel = CancellationToken::new();
     {
         let mut runtime_state = shared.state.lock().await;
         if let Some(key) = params.client_request_id.as_deref()
-            && let Some(cached) = runtime_state.idempotency.get(key)
+            && let Some(cached) = runtime_state.idempotency.get(methods::SESSION_COMPACT, key)
         {
             return Ok(cached);
         }
@@ -764,7 +807,7 @@ pub(in crate::handlers) async fn compact(
     }
     let outcome: Result<CompactStatus, RpcError> = async {
         let mut backend = runtime.backend.lock().await;
-        super::super::subsession::ensure_not_killed_locked(&runtime, backend.as_ref())?;
+        super::super::subsession::ensure_mutable_locked(&runtime, backend.as_ref())?;
         if cancel.is_cancelled() {
             return Err(map_loom_error(
                 LoomError::cancel(),
@@ -855,7 +898,7 @@ pub(in crate::handlers) async fn compact(
             .lock()
             .await
             .idempotency
-            .insert(key, value.clone());
+            .insert(methods::SESSION_COMPACT, key, value.clone());
     }
     Ok(value)
 }
