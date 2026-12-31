@@ -358,19 +358,19 @@ fn erasing_assistant_tool_call_scrubs_companion_pending_interaction_and_suspensi
             EntryKind::SuspensionRecord {
                 execution: ExecutionRef::default(),
                 request: SuspensionRequest::ConfirmationRequired {
-                    interaction_id: "susp-1".to_string(),
-                    tool_call_id: "call-secret-arg".to_string(),
-                    operation_id: "op-1".to_string(),
-                    attempt: 1,
+                    header: loom_core::SuspensionHeader {
+                        interaction_id: "susp-1".to_string(),
+                        tool_call_id: "call-secret-arg".to_string(),
+                        operation_id: "op-1".to_string(),
+                        attempt: 1,
+                        argument_digest: Some("sha256:abc".to_string()),
+                        checkpoint: Some(json!({"api_key": "SECRET_CHECKPOINT_666"})),
+                        ..loom_core::SuspensionHeader::default()
+                    },
                     tool_name: "deploy".to_string(),
-                    argument_digest: "sha256:abc".to_string(),
                     reason: "SECRET_SUSP_REASON_444".to_string(),
                     suggestions: vec!["SECRET_SUSP_SUGG_555".to_string()],
                     scope_options: vec!["Bash(deploy *SECRET_SUSP_SCOPE_999*)".to_string()],
-                    remaining_timeout_ms: None,
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: Some(json!({"api_key": "SECRET_CHECKPOINT_666"})),
                 },
             },
         )
@@ -453,17 +453,9 @@ fn erasing_resolved_interaction_and_suspension_redacts_secrets_without_resurrect
             EntryKind::SuspensionRecord {
                 execution: ExecutionRef::default(),
                 request: SuspensionRequest::UserInput {
-                    interaction_id: "susp-user-1".to_string(),
-                    tool_call_id: "call-u1".to_string(),
-                    operation_id: "op-u1".to_string(),
-                    attempt: 1,
+                    header: loom_core::SuspensionHeader::new("susp-user-1", "call-u1", "op-u1", 1),
                     prompt: "Enter MFA token".to_string(),
                     options: Vec::new(),
-                    remaining_timeout_ms: None,
-                    argument_digest: None,
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: None,
                 },
             },
         )
@@ -553,19 +545,19 @@ fn direct_erasure_of_intent_or_suspension_scrubs_all_companion_attempts_and_dige
                 EntryKind::SuspensionRecord {
                     execution: exec.clone(),
                     request: SuspensionRequest::ConfirmationRequired {
-                        interaction_id: "susp-1".to_string(),
-                        tool_call_id: "call-multi".to_string(),
-                        operation_id: "op-multi".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "susp-1".to_string(),
+                            tool_call_id: "call-multi".to_string(),
+                            operation_id: "op-multi".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(digest1.clone()),
+                            checkpoint: Some(json!({"k": "SECRET_SUSP1_CP"})),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         tool_name: "deploy".to_string(),
-                        argument_digest: digest1.clone(),
                         reason: "SECRET_SUSP1_REASON".to_string(),
                         suggestions: vec![],
                         scope_options: vec![],
-                        remaining_timeout_ms: None,
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: Some(json!({"k": "SECRET_SUSP1_CP"})),
                     },
                 },
             )
@@ -605,17 +597,17 @@ fn direct_erasure_of_intent_or_suspension_scrubs_all_companion_attempts_and_dige
                         error_kind: None,
                         artifacts: Vec::new(),
                         suspension: Some(SuspensionRequest::UserInput {
-                            interaction_id: "susp-2".to_string(),
-                            tool_call_id: "call-multi".to_string(),
-                            operation_id: "op-multi".to_string(),
-                            attempt: 2,
+                            header: loom_core::SuspensionHeader {
+                                interaction_id: "susp-2".to_string(),
+                                tool_call_id: "call-multi".to_string(),
+                                operation_id: "op-multi".to_string(),
+                                attempt: 2,
+                                argument_digest: Some(digest2.clone()),
+                                checkpoint: Some(json!({"k": "SECRET_OUTCOME_CP"})),
+                                ..loom_core::SuspensionHeader::default()
+                            },
                             prompt: "SECRET_OUTCOME_SUSP_PROMPT".to_string(),
                             options: vec![],
-                            remaining_timeout_ms: None,
-                            argument_digest: Some(digest2.clone()),
-                            extension_id: None,
-                            extension_generation: None,
-                            checkpoint: Some(json!({"k": "SECRET_OUTCOME_CP"})),
                         }),
                     },
                 },
@@ -627,19 +619,19 @@ fn direct_erasure_of_intent_or_suspension_scrubs_all_companion_attempts_and_dige
                 EntryKind::SuspensionRecord {
                     execution: exec,
                     request: SuspensionRequest::ConfirmationRequired {
-                        interaction_id: "susp-2".to_string(),
-                        tool_call_id: "call-multi".to_string(),
-                        operation_id: "op-multi".to_string(),
-                        attempt: 2,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "susp-2".to_string(),
+                            tool_call_id: "call-multi".to_string(),
+                            operation_id: "op-multi".to_string(),
+                            attempt: 2,
+                            argument_digest: Some(digest2.clone()),
+                            checkpoint: Some(json!({"k": "SECRET_SUSP2_CP"})),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         tool_name: "deploy".to_string(),
-                        argument_digest: digest2.clone(),
                         reason: "SECRET_SUSP2_REASON".to_string(),
                         suggestions: vec![],
                         scope_options: vec![],
-                        remaining_timeout_ms: None,
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: Some(json!({"k": "SECRET_SUSP2_CP"})),
                     },
                 },
             )
@@ -769,19 +761,18 @@ fn pending_interactions_does_not_resurface_prior_attempt_or_digest_mismatched_ar
             EntryKind::SuspensionRecord {
                 execution: exec.clone(),
                 request: SuspensionRequest::ConfirmationRequired {
-                    interaction_id: "ix-attempt-2-erased".to_string(),
-                    tool_call_id: "call-1".to_string(),
-                    operation_id: "op-1".to_string(),
-                    attempt: 2,
+                    header: loom_core::SuspensionHeader {
+                        interaction_id: "ix-attempt-2-erased".to_string(),
+                        tool_call_id: "call-1".to_string(),
+                        operation_id: "op-1".to_string(),
+                        attempt: 2,
+                        argument_digest: Some(String::new()),
+                        ..loom_core::SuspensionHeader::default()
+                    },
                     tool_name: "deploy".to_string(),
-                    argument_digest: String::new(),
                     reason: "confirm".to_string(),
                     suggestions: vec![],
                     scope_options: vec![],
-                    remaining_timeout_ms: None,
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: None,
                 },
             },
         )
@@ -793,19 +784,18 @@ fn pending_interactions_does_not_resurface_prior_attempt_or_digest_mismatched_ar
             EntryKind::SuspensionRecord {
                 execution: ExecutionRef::new(id, "runtime", "inv-1").for_operation("op-mismatch"),
                 request: SuspensionRequest::ConfirmationRequired {
-                    interaction_id: "ix-digest-mismatch".to_string(),
-                    tool_call_id: "call-mismatch".to_string(),
-                    operation_id: "op-mismatch".to_string(),
-                    attempt: 1,
+                    header: loom_core::SuspensionHeader {
+                        interaction_id: "ix-digest-mismatch".to_string(),
+                        tool_call_id: "call-mismatch".to_string(),
+                        operation_id: "op-mismatch".to_string(),
+                        attempt: 1,
+                        argument_digest: Some(expected_digest),
+                        ..loom_core::SuspensionHeader::default()
+                    },
                     tool_name: "deploy".to_string(),
-                    argument_digest: expected_digest,
                     reason: "confirm".to_string(),
                     suggestions: vec![],
                     scope_options: vec![],
-                    remaining_timeout_ms: None,
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: None,
                 },
             },
         )
@@ -858,19 +848,18 @@ fn pending_interactions_suppresses_raw_tool_call_args_after_suspension_erasure_w
             EntryKind::SuspensionRecord {
                 execution: exec,
                 request: SuspensionRequest::ConfirmationRequired {
-                    interaction_id: "ix-erased-no-intent".to_string(),
-                    tool_call_id: "call-no-intent".to_string(),
-                    operation_id: "op-1".to_string(),
-                    attempt: 1,
+                    header: loom_core::SuspensionHeader {
+                        interaction_id: "ix-erased-no-intent".to_string(),
+                        tool_call_id: "call-no-intent".to_string(),
+                        operation_id: "op-1".to_string(),
+                        attempt: 1,
+                        argument_digest: Some(digest),
+                        ..loom_core::SuspensionHeader::default()
+                    },
                     tool_name: "deploy".to_string(),
-                    argument_digest: digest,
                     reason: "confirm deploy".to_string(),
                     suggestions: vec![],
                     scope_options: vec![],
-                    remaining_timeout_ms: None,
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: None,
                 },
             },
         )

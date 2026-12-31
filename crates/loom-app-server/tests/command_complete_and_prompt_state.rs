@@ -468,17 +468,9 @@ async fn rejected_suspension_prepare_leaves_sibling_pending_interactions_intact(
             EntryKind::SuspensionRecord {
                 execution: exec,
                 request: SuspensionRequest::UserInput {
-                    interaction_id: "ix-bad".to_string(),
-                    tool_call_id: "call-1".to_string(),
-                    operation_id: "op-1".to_string(),
-                    attempt: 1,
+                    header: loom_core::SuspensionHeader::new("ix-bad", "call-1", "op-1", 1),
                     prompt: "Proceed?".to_string(),
                     options: vec!["yes".to_string()],
-                    remaining_timeout_ms: None,
-                    argument_digest: None,
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: None,
                 },
             },
         )
@@ -597,17 +589,9 @@ async fn cold_loaded_suspension_abandoned_by_new_prompt_clears_ui_prompt_count()
             EntryKind::SuspensionRecord {
                 execution: exec.clone(),
                 request: SuspensionRequest::UserInput {
-                    interaction_id: "ix-cold".to_string(),
-                    tool_call_id: "call-cold".to_string(),
-                    operation_id: "op-cold".to_string(),
-                    attempt: 1,
+                    header: loom_core::SuspensionHeader::new("ix-cold", "call-cold", "op-cold", 1),
                     prompt: "Continue?".to_string(),
                     options: vec!["yes".to_string()],
-                    remaining_timeout_ms: None,
-                    argument_digest: None,
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: None,
                 },
             },
         )
@@ -918,17 +902,14 @@ async fn queued_steer_during_failing_suspension_prepare_is_preserved_as_follow_u
             EntryKind::SuspensionRecord {
                 execution: exec,
                 request: SuspensionRequest::UserInput {
-                    interaction_id: "ix-fail-steer".to_string(),
-                    tool_call_id: "call-1".to_string(),
-                    operation_id: "op-steer".to_string(),
-                    attempt: 1,
+                    header: loom_core::SuspensionHeader::new(
+                        "ix-fail-steer",
+                        "call-1",
+                        "op-steer",
+                        1,
+                    ),
                     prompt: "Proceed?".to_string(),
                     options: vec!["yes".to_string()],
-                    remaining_timeout_ms: None,
-                    argument_digest: None,
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: None,
                 },
             },
         )

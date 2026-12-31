@@ -11,7 +11,9 @@ use crate::agent::AgentConfig;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::error_records::{FailureOrigin, SideEffectState};
-use crate::execution::{ExecutionFrame, ExecutionRef, OperationKind, SuspensionRequest};
+use crate::execution::{
+    ExecutionFrame, ExecutionRef, OperationKind, SuspensionHeader, SuspensionRequest,
+};
 use crate::guard::{guard_hook, guard_sync, guarded};
 use crate::hooks::{HookRegistry, ToolCallContext, ToolCallPayload, ToolGate};
 use crate::message::ToolResult;
@@ -221,19 +223,21 @@ fn confirmation_suspension(
         None
     };
     SuspensionRequest::ConfirmationRequired {
-        interaction_id: format!("confirm-{}-{attempt}", request.operation_id),
-        tool_call_id: request.call_id.clone(),
-        operation_id: request.operation_id.clone(),
-        attempt,
+        header: SuspensionHeader {
+            interaction_id: format!("confirm-{}-{attempt}", request.operation_id),
+            tool_call_id: request.call_id.clone(),
+            operation_id: request.operation_id.clone(),
+            attempt,
+            argument_digest: Some(request.argument_digest.clone()),
+            extension_id,
+            extension_generation: request.extension_generation,
+            checkpoint,
+            ..SuspensionHeader::default()
+        },
         tool_name: request.tool_name.clone(),
-        argument_digest: request.argument_digest.clone(),
         reason: redact_text(reason_text),
         suggestions: request.suggestions.clone(),
         scope_options,
-        remaining_timeout_ms: None,
-        extension_id,
-        extension_generation: request.extension_generation,
-        checkpoint,
     }
 }
 
@@ -428,11 +432,11 @@ pub(crate) async fn preflight_tool_call(
         .invocation
         .readonly_with_cancel(op_frame.clone(), tool_cancel.clone())
         .with_execution(operation_execution.clone(), op_frame);
-    let hook_result = guard_hook(hooks.before_tool_call_with_ctx(
-        &hook_ctx,
-        &mut payload,
-        |payload| refresh_payload(payload, tools, origins),
-    ))
+    let hook_result = guard_hook(
+        hooks.before_tool_call_with(&hook_ctx, &mut payload, |payload| {
+            refresh_payload(payload, tools, origins)
+        }),
+    )
     .await;
     ctx.tool_name = payload.tool_name;
     *ctx.arguments_mut() = payload.arguments;

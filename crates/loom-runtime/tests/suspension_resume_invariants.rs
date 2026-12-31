@@ -89,19 +89,18 @@ fn tampered_operation_id_attempt_and_tool_name_fail_closed() {
                 EntryKind::SuspensionRecord {
                     execution: mk_exec("inv-1", "op-fake"),
                     request: SuspensionRequest::ConfirmationRequired {
-                        interaction_id: "ix-spoof-op".to_string(),
-                        tool_call_id: "c-spoof-op".to_string(),
-                        operation_id: "op-fake".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-spoof-op".to_string(),
+                            tool_call_id: "c-spoof-op".to_string(),
+                            operation_id: "op-fake".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(raw_digest.clone()),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         tool_name: "work".to_string(),
-                        argument_digest: raw_digest.clone(),
                         reason: "confirm".to_string(),
                         suggestions: vec![],
                         scope_options: vec![],
-                        remaining_timeout_ms: None,
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: None,
                     },
                 },
                 // 1b. Committed OperationIntent with execution.operation_id = None; must not fall back to raw args.
@@ -123,19 +122,18 @@ fn tampered_operation_id_attempt_and_tool_name_fail_closed() {
                 EntryKind::SuspensionRecord {
                     execution: mk_exec("inv-1", "op-any"),
                     request: SuspensionRequest::ConfirmationRequired {
-                        interaction_id: "ix-null-op".to_string(),
-                        tool_call_id: "c-null-op".to_string(),
-                        operation_id: "op-any".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-null-op".to_string(),
+                            tool_call_id: "c-null-op".to_string(),
+                            operation_id: "op-any".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(raw_digest.clone()),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         tool_name: "work".to_string(),
-                        argument_digest: raw_digest.clone(),
                         reason: "confirm".to_string(),
                         suggestions: vec![],
                         scope_options: vec![],
-                        remaining_timeout_ms: None,
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: None,
                     },
                 },
                 // 2. Attempt mismatch: OperationIntent is attempt 1, SuspensionRecord claims attempt 2.
@@ -156,19 +154,18 @@ fn tampered_operation_id_attempt_and_tool_name_fail_closed() {
                 EntryKind::SuspensionRecord {
                     execution: mk_exec("inv-2", "op-attempt"),
                     request: SuspensionRequest::ConfirmationRequired {
-                        interaction_id: "ix-bad-attempt".to_string(),
-                        tool_call_id: "c-bad-attempt".to_string(),
-                        operation_id: "op-attempt".to_string(),
-                        attempt: 2,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-bad-attempt".to_string(),
+                            tool_call_id: "c-bad-attempt".to_string(),
+                            operation_id: "op-attempt".to_string(),
+                            attempt: 2,
+                            argument_digest: Some(eff_digest.clone()),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         tool_name: "work".to_string(),
-                        argument_digest: eff_digest.clone(),
                         reason: "confirm".to_string(),
                         suggestions: vec![],
                         scope_options: vec![],
-                        remaining_timeout_ms: None,
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: None,
                     },
                 },
                 // 2b. Invocation mismatch between OperationIntent and SuspensionRecord.
@@ -189,38 +186,36 @@ fn tampered_operation_id_attempt_and_tool_name_fail_closed() {
                 EntryKind::SuspensionRecord {
                     execution: mk_exec("inv-b", "op-inv"),
                     request: SuspensionRequest::ConfirmationRequired {
-                        interaction_id: "ix-bad-inv".to_string(),
-                        tool_call_id: "c-bad-inv".to_string(),
-                        operation_id: "op-inv".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-bad-inv".to_string(),
+                            tool_call_id: "c-bad-inv".to_string(),
+                            operation_id: "op-inv".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(eff_digest),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         tool_name: "work".to_string(),
-                        argument_digest: eff_digest,
                         reason: "confirm".to_string(),
                         suggestions: vec![],
                         scope_options: vec![],
-                        remaining_timeout_ms: None,
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: None,
                     },
                 },
                 // 3. No OperationIntent exists, but ConfirmationRequired spoofs tool_name.
                 EntryKind::SuspensionRecord {
                     execution: mk_exec("inv-3", "op-no-intent"),
                     request: SuspensionRequest::ConfirmationRequired {
-                        interaction_id: "ix-spoof-tool-no-intent".to_string(),
-                        tool_call_id: "c-no-intent-rename".to_string(),
-                        operation_id: "op-no-intent".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-spoof-tool-no-intent".to_string(),
+                            tool_call_id: "c-no-intent-rename".to_string(),
+                            operation_id: "op-no-intent".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(raw_digest),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         tool_name: "dangerous_tool".to_string(),
-                        argument_digest: raw_digest,
                         reason: "confirm".to_string(),
                         suggestions: vec![],
                         scope_options: vec![],
-                        remaining_timeout_ms: None,
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: None,
                     },
                 },
             ],
@@ -265,16 +260,14 @@ impl Tool for EmptyArgsSuspendTool {
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
         if ctx.resume.is_none() {
-            ctx.request_confirmation_with_checkpoint(
-                "ix-empty",
-                canonical_arguments_digest(&args),
-                "confirm empty call",
-                vec![],
-                vec![],
-                Some(30_000),
-                None,
-                None,
-                Some(json!({"secret": "TOP_SECRET_CHECKPOINT"})),
+            ctx.request_confirmation(
+                loom_core::ConfirmationPrompt::new(
+                    "ix-empty",
+                    canonical_arguments_digest(&args),
+                    "confirm empty call",
+                )
+                .with_remaining_timeout_ms(30_000)
+                .with_checkpoint(json!({"secret": "TOP_SECRET_CHECKPOINT"})),
             )
             .unwrap();
             return ToolResult::text("suspended");
@@ -400,20 +393,21 @@ impl Tool for TwoStepIntTool {
         self.seen.lock().unwrap().push((ctx.attempt, args.clone()));
         match ctx.resume.as_ref() {
             None => {
-                ctx.request_user_input("ix-count-1", "step 1", vec![], Some(30_000))
-                    .unwrap();
+                ctx.request_user_input(
+                    loom_core::UserInputPrompt::new("ix-count-1", "step 1")
+                        .with_remaining_timeout_ms(30_000),
+                )
+                .unwrap();
                 ToolResult::text("step 1")
             }
             Some(r) if r.suspension_id == "ix-count-1" => {
                 ctx.request_confirmation(
-                    "ix-count-2",
-                    canonical_arguments_digest(&args),
-                    "step 2",
-                    vec![],
-                    vec![],
-                    Some(30_000),
-                    None,
-                    None,
+                    loom_core::ConfirmationPrompt::new(
+                        "ix-count-2",
+                        canonical_arguments_digest(&args),
+                        "step 2",
+                    )
+                    .with_remaining_timeout_ms(30_000),
                 )
                 .unwrap();
                 ToolResult::text("step 2")
@@ -522,8 +516,11 @@ impl Tool for ReadOnlyMethodToolkitTool {
 
     async fn execute(&self, _args: Value, ctx: ToolContext) -> ToolResult {
         if ctx.resume.is_none() {
-            ctx.request_user_input("ix-ro", "input?", vec![], Some(30_000))
-                .unwrap();
+            ctx.request_user_input(
+                loom_core::UserInputPrompt::new("ix-ro", "input?")
+                    .with_remaining_timeout_ms(30_000),
+            )
+            .unwrap();
             return ToolResult::text("suspended");
         }
         ToolResult::text("ro-done")

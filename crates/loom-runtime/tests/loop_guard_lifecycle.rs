@@ -401,17 +401,16 @@ async fn expired_suspension_returns_suspension_expired_and_denial_returns_user_r
             vec![EntryKind::SuspensionRecord {
                 execution: exec,
                 request: SuspensionRequest::UserInput {
-                    interaction_id: "ix-exp".to_string(),
-                    tool_call_id: "call-exp".to_string(),
-                    operation_id: "op-exp".to_string(),
-                    attempt: 1,
+                    header: loom_core::SuspensionHeader {
+                        interaction_id: "ix-exp".to_string(),
+                        tool_call_id: "call-exp".to_string(),
+                        operation_id: "op-exp".to_string(),
+                        attempt: 1,
+                        remaining_timeout_ms: Some(0),
+                        ..loom_core::SuspensionHeader::default()
+                    },
                     prompt: "Proceed?".to_string(),
                     options: vec!["yes".to_string()],
-                    remaining_timeout_ms: Some(0),
-                    argument_digest: None,
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: None,
                 },
             }],
             DurabilityLevel::PowerLoss,

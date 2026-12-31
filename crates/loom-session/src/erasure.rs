@@ -311,77 +311,34 @@ fn redact_interaction_resolution(resolution: InteractionResolution) -> Interacti
     }
 }
 
-fn redact_suspension_request(request: SuspensionRequest) -> SuspensionRequest {
+fn redact_suspension_request(mut request: SuspensionRequest) -> SuspensionRequest {
+    {
+        let header = request.header_mut();
+        header.argument_digest = None;
+        header.checkpoint = None;
+    }
     match request {
         SuspensionRequest::ConfirmationRequired {
-            interaction_id,
-            tool_call_id,
-            operation_id,
-            attempt,
-            tool_name,
-            remaining_timeout_ms,
-            extension_id,
-            extension_generation,
-            ..
+            header, tool_name, ..
         } => SuspensionRequest::ConfirmationRequired {
-            interaction_id,
-            tool_call_id,
-            operation_id,
-            attempt,
+            header,
             tool_name,
-            argument_digest: String::new(),
             reason: REDACTED_CONTENT_PLACEHOLDER.to_string(),
             suggestions: Vec::new(),
             scope_options: Vec::new(),
-            remaining_timeout_ms,
-            extension_id,
-            extension_generation,
-            checkpoint: None,
         },
-        SuspensionRequest::CredentialRequired {
-            interaction_id,
-            tool_call_id,
-            operation_id,
-            attempt,
-            remaining_timeout_ms,
-            extension_id,
-            extension_generation,
-            ..
-        } => SuspensionRequest::CredentialRequired {
-            interaction_id,
-            tool_call_id,
-            operation_id,
-            attempt,
-            audience: REDACTED_CONTENT_PLACEHOLDER.to_string(),
-            scopes: Vec::new(),
-            reason: REDACTED_CONTENT_PLACEHOLDER.to_string(),
-            remaining_timeout_ms,
-            argument_digest: None,
-            extension_id,
-            extension_generation,
-            checkpoint: None,
-        },
-        SuspensionRequest::UserInput {
-            interaction_id,
-            tool_call_id,
-            operation_id,
-            attempt,
-            remaining_timeout_ms,
-            extension_id,
-            extension_generation,
-            ..
-        } => SuspensionRequest::UserInput {
-            interaction_id,
-            tool_call_id,
-            operation_id,
-            attempt,
+        SuspensionRequest::CredentialRequired { header, .. } => {
+            SuspensionRequest::CredentialRequired {
+                header,
+                audience: REDACTED_CONTENT_PLACEHOLDER.to_string(),
+                scopes: Vec::new(),
+                reason: REDACTED_CONTENT_PLACEHOLDER.to_string(),
+            }
+        }
+        SuspensionRequest::UserInput { header, .. } => SuspensionRequest::UserInput {
+            header,
             prompt: REDACTED_CONTENT_PLACEHOLDER.to_string(),
             options: Vec::new(),
-            remaining_timeout_ms,
-            argument_digest: None,
-            extension_id,
-            extension_generation,
-            checkpoint: None,
         },
     }
 }
@@ -770,17 +727,9 @@ pub fn apply_erasure_in_memory(
                     let old = std::mem::replace(
                         request,
                         SuspensionRequest::UserInput {
-                            interaction_id: String::new(),
-                            tool_call_id: String::new(),
-                            operation_id: String::new(),
-                            attempt: 0,
+                            header: loom_core::SuspensionHeader::default(),
                             prompt: String::new(),
                             options: Vec::new(),
-                            remaining_timeout_ms: None,
-                            argument_digest: None,
-                            extension_id: None,
-                            extension_generation: None,
-                            checkpoint: None,
                         },
                     );
                     *request = redact_suspension_request(old);

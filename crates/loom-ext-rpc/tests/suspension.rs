@@ -167,29 +167,28 @@ async fn rpc_tool_returns_structured_suspend_and_forwards_resume_context() {
         .expect("expected suspension");
     match req {
         SuspensionRequest::CredentialRequired {
-            interaction_id,
-            tool_call_id,
-            operation_id,
-            attempt,
+            header,
             audience,
             scopes,
-            argument_digest,
-            extension_id,
-            extension_generation,
-            checkpoint,
             ..
         } => {
-            assert_eq!(interaction_id, "suspend:rpc-suspend-ext:op-rpc:1:call-rpc");
-            assert_eq!(tool_call_id, "call-rpc");
-            assert_eq!(operation_id, "op-rpc");
-            assert_eq!(attempt, 1);
+            assert_eq!(
+                header.interaction_id,
+                "suspend:rpc-suspend-ext:op-rpc:1:call-rpc"
+            );
+            assert_eq!(header.tool_call_id, "call-rpc");
+            assert_eq!(header.operation_id, "op-rpc");
+            assert_eq!(header.attempt, 1);
             assert_eq!(audience, "https://vault.example");
             assert_eq!(scopes, vec!["read".to_string()]);
-            assert_eq!(argument_digest.as_deref(), Some(expected_digest.as_str()));
-            assert_eq!(extension_id.as_deref(), Some("rpc-suspend-ext"));
-            assert_eq!(extension_generation, Some(9));
             assert_eq!(
-                checkpoint,
+                header.argument_digest.as_deref(),
+                Some(expected_digest.as_str())
+            );
+            assert_eq!(header.extension_id.as_deref(), Some("rpc-suspend-ext"));
+            assert_eq!(header.extension_generation, Some(9));
+            assert_eq!(
+                header.checkpoint,
                 Some(json!({"phase": "auth", "target": "alpha"}))
             );
         }

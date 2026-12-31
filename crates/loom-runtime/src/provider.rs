@@ -133,10 +133,14 @@ impl RequestHeaderHook for RequestHeaderBridge {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        futures::executor::block_on(registry.provider_headers(&ProviderHeaderContext {
-            provider: context.provider.clone(),
-            model: context.model.clone(),
-        }))
+        let hook_ctx = loom_core::ReadonlyContext::default();
+        futures::executor::block_on(registry.provider_headers(
+            &hook_ctx,
+            &ProviderHeaderContext {
+                provider: context.provider.clone(),
+                model: context.model.clone(),
+            },
+        ))
         .map_err(|error| {
             // Header hooks run during request setup; extension failures
             // must never be retried or treated as upstream errors.

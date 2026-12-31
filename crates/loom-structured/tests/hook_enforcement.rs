@@ -800,7 +800,7 @@ fn final_answer_followed_by_sibling_suspension_returns_error() {
         }
 
         async fn execute(&self, _args: Value, ctx: ToolContext) -> ToolResult {
-            ctx.request_user_input("susp-1", "confirm?", vec![], None)
+            ctx.request_user_input(loom_core::UserInputPrompt::new("susp-1", "confirm?"))
                 .expect("suspension recorded");
             ToolResult::text("suspended")
         }

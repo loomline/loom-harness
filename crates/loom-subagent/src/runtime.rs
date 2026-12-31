@@ -602,15 +602,17 @@ impl RuntimeInner {
         };
         // Notify hook errors/timeouts are recorded and swallowed by HookRegistry;
         // discarding any panic/cancel return guarantees observers never break runs.
-        let _ = hooks.emit(&event).await;
+        let ctx = loom_core::ReadonlyContext::default();
+        let _ = hooks.emit(&ctx, &event).await;
     }
 
     pub(super) fn emit_hook_sync(&self, event: HookEvent) {
         let Some(hooks) = self.hooks() else {
             return;
         };
+        let ctx = loom_core::ReadonlyContext::default();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = futures::executor::block_on(hooks.emit(&event));
+            let _ = futures::executor::block_on(hooks.emit(&ctx, &event));
         }));
     }
 

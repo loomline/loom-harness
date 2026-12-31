@@ -507,9 +507,12 @@ impl RuntimeSession {
             let error = LoomError::cancel();
             let _ = self
                 .hooks
-                .emit(&HookEvent::CompactFailed {
-                    error: error.message.clone(),
-                })
+                .emit(
+                    &loom_core::ReadonlyContext::default(),
+                    &HookEvent::CompactFailed {
+                        error: error.message.clone(),
+                    },
+                )
                 .await;
             return Err(error);
         }
@@ -561,9 +564,12 @@ impl RuntimeSession {
             Err(error) => {
                 let _ = self
                     .hooks
-                    .emit(&HookEvent::CompactFailed {
-                        error: error.message.clone(),
-                    })
+                    .emit(
+                        &loom_core::ReadonlyContext::default(),
+                        &HookEvent::CompactFailed {
+                            error: error.message.clone(),
+                        },
+                    )
                     .await;
                 return Err(error);
             }
@@ -574,9 +580,12 @@ impl RuntimeSession {
             Err(error) => {
                 let _ = self
                     .hooks
-                    .emit(&HookEvent::CompactFailed {
-                        error: error.message.clone(),
-                    })
+                    .emit(
+                        &loom_core::ReadonlyContext::default(),
+                        &HookEvent::CompactFailed {
+                            error: error.message.clone(),
+                        },
+                    )
                     .await;
                 return Err(error);
             }
@@ -664,9 +673,12 @@ impl RuntimeSession {
                 self.error_evidence.record_compaction_error(&error.message);
                 let _ = self
                     .hooks
-                    .emit(&HookEvent::CompactFailed {
-                        error: error.message.clone(),
-                    })
+                    .emit(
+                        &loom_core::ReadonlyContext::default(),
+                        &HookEvent::CompactFailed {
+                            error: error.message.clone(),
+                        },
+                    )
                     .await;
                 return Err(error);
             }
@@ -692,7 +704,10 @@ impl RuntimeSession {
             .sum();
         let _ = self
             .hooks
-            .emit(&HookEvent::CompactAfter { summary_len })
+            .emit(
+                &loom_core::ReadonlyContext::default(),
+                &HookEvent::CompactAfter { summary_len },
+            )
             .await;
         let latest = self.load_session()?;
         let entry = latest

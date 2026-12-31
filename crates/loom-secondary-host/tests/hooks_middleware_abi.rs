@@ -447,8 +447,9 @@ async fn fail_open_quarantines_after_three_strikes_while_gate_never_quarantines(
     );
     let cancel = CancellationToken::new();
 
+    let ctx = loom_core::ReadonlyContext::from_cancel(cancel.clone());
     for _ in 0..DEFAULT_HOOK_QUARANTINE_STRIKES {
-        let _ = registry.on_turn_end_with_cancel(1, false, &cancel).await;
+        let _ = registry.on_turn_end(&ctx, 1, false).await;
         let mut payload = ToolCallPayload {
             call_id: "c1".to_string(),
             tool_name: "t1".to_string(),
@@ -472,7 +473,7 @@ async fn fail_open_quarantines_after_three_strikes_while_gate_never_quarantines(
             annotations: loom_core::ToolAnnotations::default(),
             read_only: false,
         };
-        let _ = registry.before_tool_call(&mut payload).await;
+        let _ = registry.before_tool_call(&ctx, &mut payload).await;
     }
 
     assert!(registry.is_quarantined(&sub, HookPoint::TurnEnd));

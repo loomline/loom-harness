@@ -56,14 +56,14 @@ fn suspension_to_pending_interaction_with_args(
     let interaction_id = request.interaction_id().to_string();
     let kind = match request {
         SuspensionRequest::ConfirmationRequired {
-            tool_call_id,
+            header,
             tool_name,
             reason,
             ..
         } => {
             let arguments = effective_args.unwrap_or_else(|| serde_json::json!({}));
             InteractionKind::ToolApproval {
-                call_id: tool_call_id.clone(),
+                call_id: header.tool_call_id.clone(),
                 tool_name: tool_name.clone(),
                 arguments,
                 reason: Some(reason.clone()),
@@ -139,29 +139,13 @@ fn suspension_to_pending_interaction_with_args(
             pending = pending.with_argument_digest(canonical_arguments_digest(&payload));
         }
     }
-    if let SuspensionRequest::ConfirmationRequired {
-        suggestions,
-        remaining_timeout_ms,
-        ..
-    } = request
+    if let SuspensionRequest::ConfirmationRequired { suggestions, .. } = request
+        && !suggestions.is_empty()
     {
-        if !suggestions.is_empty() {
-            pending = pending.with_suggestions(suggestions.clone());
-        }
-        if let Some(ms) = remaining_timeout_ms {
-            pending = pending.with_remaining_timeout_ms(*ms);
-        }
-    } else if let SuspensionRequest::CredentialRequired {
-        remaining_timeout_ms,
-        ..
+        pending = pending.with_suggestions(suggestions.clone());
     }
-    | SuspensionRequest::UserInput {
-        remaining_timeout_ms,
-        ..
-    } = request
-        && let Some(ms) = remaining_timeout_ms
-    {
-        pending = pending.with_remaining_timeout_ms(*ms);
+    if let Some(ms) = request.remaining_timeout_ms() {
+        pending = pending.with_remaining_timeout_ms(ms);
     }
     pending
 }

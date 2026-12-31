@@ -854,7 +854,10 @@ async fn hook_contribution_for_point_and_for_points_have_no_single_point_notify_
         for h in &contrib.hooks {
             registry.add_with_registration(Arc::clone(&h.hook), h.registration.clone());
         }
-        registry.emit(&event).await.unwrap();
+        registry
+            .emit(&loom_core::ReadonlyContext::default(), &event)
+            .await
+            .unwrap();
 
         let count = |obs: &Arc<DualObserver>| match point {
             HookPoint::TurnEnd => obs.turn_end_events.load(Ordering::SeqCst),
@@ -900,27 +903,37 @@ async fn hook_contribution_for_point_and_for_points_have_no_single_point_notify_
     }
 
     // Typed calls must neither run nor burn `once` on notify-only contributions.
-    registry.on_turn_end(1, false).await.unwrap();
+    let ctx = loom_core::ReadonlyContext::default();
+    registry.on_turn_end(&ctx, 1, false).await.unwrap();
     let mut sections = Vec::new();
-    registry.on_system_prompt(&mut sections).await.unwrap();
+    registry
+        .on_system_prompt(&ctx, &mut sections)
+        .await
+        .unwrap();
     assert_eq!(notify_turn_end.turn_end_actions.load(Ordering::SeqCst), 0);
     assert_eq!(notify_prompt.prompt_actions.load(Ordering::SeqCst), 0);
 
     // Notify events deliver once each.
     registry
-        .emit(&HookEvent::TurnEnd { turn: 1 })
+        .emit(&ctx, &HookEvent::TurnEnd { turn: 1 })
         .await
         .unwrap();
     registry
-        .emit(&HookEvent::TurnEnd { turn: 2 })
+        .emit(&ctx, &HookEvent::TurnEnd { turn: 2 })
         .await
         .unwrap();
     registry
-        .emit(&HookEvent::SystemPromptAssembled { prompt: "p".into() })
+        .emit(
+            &ctx,
+            &HookEvent::SystemPromptAssembled { prompt: "p".into() },
+        )
         .await
         .unwrap();
     registry
-        .emit(&HookEvent::SystemPromptAssembled { prompt: "p".into() })
+        .emit(
+            &ctx,
+            &HookEvent::SystemPromptAssembled { prompt: "p".into() },
+        )
         .await
         .unwrap();
     assert_eq!(notify_turn_end.turn_end_events.load(Ordering::SeqCst), 1);

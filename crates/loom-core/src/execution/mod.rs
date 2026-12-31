@@ -29,6 +29,6 @@ pub use services::{ExecutionServices, NoopExecutionServices};
 pub(crate) use state::PostDeliveryCallbacks;
 pub use state::{
     EffectCollector, ExecutionEffects, MemoryStateAccessor, MergedBatchEffects, NoopStateAccessor,
-    StateAccessor, StateDelta, StateKey, StateOperation, StateScope, SuspensionRequest,
-    SuspensionResolutionEntry, ToolResumeContext, merge_batch_effects,
+    StateAccessor, StateDelta, StateKey, StateOperation, StateScope, SuspensionHeader,
+    SuspensionRequest, SuspensionResolutionEntry, ToolResumeContext, merge_batch_effects,
 };

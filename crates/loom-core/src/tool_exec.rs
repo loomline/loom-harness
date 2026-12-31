@@ -331,7 +331,7 @@ async fn execute_tool_call_inner(
         };
         let after_hook_ctx = op_ctx.readonly();
         let hook_outcome = {
-            let hook = Box::pin(guard_hook(hooks.after_tool_call_with_ctx(
+            let hook = Box::pin(guard_hook(hooks.after_tool_call(
                 &after_hook_ctx,
                 &after_payload,
                 &mut result,

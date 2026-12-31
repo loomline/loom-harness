@@ -267,12 +267,13 @@ fn notify_and_fail_open_boundaries_quarantine_after_three_strikes_but_gates_neve
         HookRegistration::new("flaky"),
     );
 
+    let ctx = loom_core::ReadonlyContext::default();
     for _ in 0..5 {
-        assert!(block_on(registry.emit(&HookEvent::TurnStart { turn: 1 })).is_ok());
-        assert!(block_on(registry.on_turn_end(1, false)).is_ok());
-        assert!(block_on(registry.before_settle(false)).is_ok());
-        assert_eq!(block_on(registry.compact_summary(&[])).unwrap(), None);
-        assert!(block_on(registry.compact_before(&[])).is_err());
+        assert!(block_on(registry.emit(&ctx, &HookEvent::TurnStart { turn: 1 })).is_ok());
+        assert!(block_on(registry.on_turn_end(&ctx, 1, false)).is_ok());
+        assert!(block_on(registry.before_settle(&ctx, false)).is_ok());
+        assert_eq!(block_on(registry.compact_summary(&ctx, &[])).unwrap(), None);
+        assert!(block_on(registry.compact_before(&ctx, &[])).is_err());
     }
 
     let strikes = DEFAULT_HOOK_QUARANTINE_STRIKES as usize;
@@ -595,7 +596,8 @@ fn hung_hook_aborts_promptly_on_cancellation() {
     );
     let cancel = CancellationToken::new();
     let cancel_trigger = cancel.clone();
-    let emit_fut = hooks.emit_with_cancel(&HookEvent::TurnStart { turn: 1 }, &cancel);
+    let emit_ctx = loom_core::ReadonlyContext::from_cancel(cancel.clone());
+    let emit_fut = hooks.emit(&emit_ctx, &HookEvent::TurnStart { turn: 1 });
     let timer = futures_timer::Delay::new(Duration::from_millis(20));
     let cancelled_early = block_on(async move {
         futures::pin_mut!(emit_fut, timer);
@@ -921,11 +923,12 @@ fn registry_stage_ordering_once_and_scope_revocation() {
         HookRegistration::new("scoped").with_scope("gen-1"),
     );
 
-    block_on(registry.emit(&HookEvent::AgentStart)).unwrap();
+    let ctx = loom_core::ReadonlyContext::default();
+    block_on(registry.emit(&ctx, &HookEvent::AgentStart)).unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["early-once", "scoped", "late"]);
 
     log.lock().unwrap().clear();
-    block_on(registry.emit(&HookEvent::AgentStart)).unwrap();
+    block_on(registry.emit(&ctx, &HookEvent::AgentStart)).unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["scoped", "late"]);
 
     assert_eq!(registry.revoke_scope("gen-1"), 1);
@@ -934,7 +937,7 @@ fn registry_stage_ordering_once_and_scope_revocation() {
     assert!(!once_sub.revoke());
 
     log.lock().unwrap().clear();
-    block_on(registry.emit(&HookEvent::AgentStart)).unwrap();
+    block_on(registry.emit(&ctx, &HookEvent::AgentStart)).unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["late"]);
     let _ = AtomicBool::new(false);
 }

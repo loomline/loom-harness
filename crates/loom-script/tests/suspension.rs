@@ -162,28 +162,26 @@ loom.register_tool({
     let req = effects.suspension.expect("must record suspension");
     match req {
         SuspensionRequest::UserInput {
-            interaction_id,
-            tool_call_id,
-            operation_id,
-            attempt,
+            header,
             prompt,
             options,
-            argument_digest,
-            extension_id,
-            extension_generation,
-            checkpoint,
-            ..
         } => {
-            assert_eq!(interaction_id, "suspend:wizard-ext:op-1:1:call-lua");
-            assert_eq!(tool_call_id, "call-lua");
-            assert_eq!(operation_id, "op-1");
-            assert_eq!(attempt, 1);
+            assert_eq!(header.interaction_id, "suspend:wizard-ext:op-1:1:call-lua");
+            assert_eq!(header.tool_call_id, "call-lua");
+            assert_eq!(header.operation_id, "op-1");
+            assert_eq!(header.attempt, 1);
             assert_eq!(prompt, "Confirm environment?");
             assert_eq!(options, vec!["staging".to_string(), "prod".to_string()]);
-            assert_eq!(argument_digest.as_deref(), Some(expected_digest.as_str()));
-            assert_eq!(extension_id.as_deref(), Some("wizard-ext"));
-            assert_eq!(extension_generation, Some(42));
-            assert_eq!(checkpoint, Some(json!({"step": 1, "env": "staging"})));
+            assert_eq!(
+                header.argument_digest.as_deref(),
+                Some(expected_digest.as_str())
+            );
+            assert_eq!(header.extension_id.as_deref(), Some("wizard-ext"));
+            assert_eq!(header.extension_generation, Some(42));
+            assert_eq!(
+                header.checkpoint,
+                Some(json!({"step": 1, "env": "staging"}))
+            );
         }
         other => panic!("unexpected suspension variant: {other:?}"),
     }

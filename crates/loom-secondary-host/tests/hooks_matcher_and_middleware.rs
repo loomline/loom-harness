@@ -57,11 +57,15 @@ async fn secondary_host_hook_matcher_gates_tool_before_without_coding_agent() {
         ToolCallPayload::from_context(&call, spec, None, false)
     };
 
+    let ctx = loom_core::ReadonlyContext::default();
     let mut safe = make_payload("update_note", false);
-    registry.before_tool_call(&mut safe).await.unwrap();
+    registry.before_tool_call(&ctx, &mut safe).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     let mut destructive = make_payload("delete_note", true);
-    registry.before_tool_call(&mut destructive).await.unwrap();
+    registry
+        .before_tool_call(&ctx, &mut destructive)
+        .await
+        .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

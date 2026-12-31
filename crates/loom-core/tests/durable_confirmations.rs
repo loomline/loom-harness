@@ -198,17 +198,18 @@ fn parallel_batch_aggregates_all_preflight_confirmation_suspensions_atomically()
         assert_eq!(suspensions.len(), 2);
         match &suspensions[0] {
             SuspensionRequest::ConfirmationRequired {
-                tool_call_id,
+                header,
                 tool_name,
-                argument_digest,
                 reason,
-                attempt,
                 ..
             } => {
-                assert_eq!(tool_call_id, "c1");
+                assert_eq!(header.tool_call_id, "c1");
                 assert_eq!(tool_name, "ask_a");
-                assert_eq!(attempt, &1);
-                assert_eq!(argument_digest, &canonical_arguments_digest(&args_1));
+                assert_eq!(header.attempt, 1);
+                assert_eq!(
+                    header.argument_digest.as_deref(),
+                    Some(canonical_arguments_digest(&args_1).as_str())
+                );
                 assert!(
                     !reason.contains(secret),
                     "secret leaked in reason: {reason}"
@@ -218,17 +219,18 @@ fn parallel_batch_aggregates_all_preflight_confirmation_suspensions_atomically()
         }
         match &suspensions[1] {
             SuspensionRequest::ConfirmationRequired {
-                tool_call_id,
+                header,
                 tool_name,
-                argument_digest,
                 reason,
-                attempt,
                 ..
             } => {
-                assert_eq!(tool_call_id, "c3");
+                assert_eq!(header.tool_call_id, "c3");
                 assert_eq!(tool_name, "ask_c");
-                assert_eq!(attempt, &1);
-                assert_eq!(argument_digest, &canonical_arguments_digest(&args_3));
+                assert_eq!(header.attempt, 1);
+                assert_eq!(
+                    header.argument_digest.as_deref(),
+                    Some(canonical_arguments_digest(&args_3).as_str())
+                );
                 assert!(
                     !reason.contains(secret),
                     "secret leaked in reason: {reason}"
@@ -275,13 +277,18 @@ fn model_request_ask_suspends_when_durable_and_fails_closed_otherwise() {
             assert_eq!(effects[0].1.suspensions.len(), 1);
             match &effects[0].1.suspensions[0] {
                 SuspensionRequest::ConfirmationRequired {
+                    header,
                     tool_name,
-                    argument_digest,
                     reason,
                     ..
                 } => {
                     assert_eq!(tool_name, "model.request");
-                    assert!(!argument_digest.is_empty());
+                    assert!(
+                        header
+                            .argument_digest
+                            .as_deref()
+                            .is_some_and(|d| !d.is_empty())
+                    );
                     assert!(
                         !reason.contains(secret),
                         "secret leaked in reason: {reason}"

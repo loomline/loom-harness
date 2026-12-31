@@ -52,15 +52,11 @@ impl Tool for MultiStepSuspendTool {
             .push((ctx.attempt, ctx.resume.clone()));
         match ctx.resume.as_ref() {
             None => {
-                ctx.request_user_input_with_metadata(
-                    "ix-step-1",
-                    "Pick mode",
-                    vec!["alpha".to_string(), "beta".to_string()],
-                    Some(30_000),
-                    None,
-                    None,
-                    None,
-                    Some(json!({"step": 1, "target": args["target"]})),
+                ctx.request_user_input(
+                    loom_core::UserInputPrompt::new("ix-step-1", "Pick mode")
+                        .with_options(vec!["alpha".to_string(), "beta".to_string()])
+                        .with_remaining_timeout_ms(30_000)
+                        .with_checkpoint(json!({"step": 1, "target": args["target"]})),
                 )
                 .unwrap();
                 ToolResult::text("suspended step 1")
@@ -72,16 +68,15 @@ impl Tool for MultiStepSuspendTool {
                     Some(InteractionResolution::Answered { answer }) => answer.clone(),
                     other => panic!("unexpected step 1 resolution: {other:?}"),
                 };
-                ctx.request_confirmation_with_checkpoint(
-                    "ix-step-2",
-                    canonical_arguments_digest(&args),
-                    format!("confirm {answer}"),
-                    vec![],
-                    vec!["once".to_string()],
-                    Some(30_000),
-                    None,
-                    None,
-                    Some(json!({"step": 2, "mode": answer})),
+                ctx.request_confirmation(
+                    loom_core::ConfirmationPrompt::new(
+                        "ix-step-2",
+                        canonical_arguments_digest(&args),
+                        format!("confirm {answer}"),
+                    )
+                    .with_scope_options(vec!["once".to_string()])
+                    .with_remaining_timeout_ms(30_000)
+                    .with_checkpoint(json!({"step": 2, "mode": answer})),
                 )
                 .unwrap();
                 ToolResult::text("suspended step 2")
@@ -359,96 +354,90 @@ async fn all_three_suspension_kinds_recheck_digest_policy_and_unbrokered_ask() {
         (
             "confirmation",
             SuspensionRequest::ConfirmationRequired {
-                interaction_id: "ix-bad".to_string(),
-                tool_call_id: "c1".to_string(),
-                operation_id: "op1".to_string(),
-                attempt: 1,
+                header: loom_core::SuspensionHeader {
+                    interaction_id: "ix-bad".to_string(),
+                    tool_call_id: "c1".to_string(),
+                    operation_id: "op1".to_string(),
+                    attempt: 1,
+                    argument_digest: Some("sha256:wrong".to_string()),
+                    ..loom_core::SuspensionHeader::default()
+                },
                 tool_name: "sensitive".to_string(),
-                argument_digest: "sha256:wrong".to_string(),
                 reason: "confirm".to_string(),
                 suggestions: vec![],
                 scope_options: vec![],
-                remaining_timeout_ms: None,
-                extension_id: None,
-                extension_generation: None,
-                checkpoint: None,
             },
             SuspensionRequest::ConfirmationRequired {
-                interaction_id: "ix-good".to_string(),
-                tool_call_id: "c1".to_string(),
-                operation_id: "op1".to_string(),
-                attempt: 1,
+                header: loom_core::SuspensionHeader {
+                    interaction_id: "ix-good".to_string(),
+                    tool_call_id: "c1".to_string(),
+                    operation_id: "op1".to_string(),
+                    attempt: 1,
+                    argument_digest: Some(good_digest.clone()),
+                    ..loom_core::SuspensionHeader::default()
+                },
                 tool_name: "sensitive".to_string(),
-                argument_digest: good_digest.clone(),
                 reason: "confirm".to_string(),
                 suggestions: vec![],
                 scope_options: vec![],
-                remaining_timeout_ms: None,
-                extension_id: None,
-                extension_generation: None,
-                checkpoint: None,
             },
             InteractionResolution::approved(),
         ),
         (
             "credential",
             SuspensionRequest::CredentialRequired {
-                interaction_id: "ix-bad".to_string(),
-                tool_call_id: "c1".to_string(),
-                operation_id: "op1".to_string(),
-                attempt: 1,
+                header: loom_core::SuspensionHeader {
+                    interaction_id: "ix-bad".to_string(),
+                    tool_call_id: "c1".to_string(),
+                    operation_id: "op1".to_string(),
+                    attempt: 1,
+                    argument_digest: Some("sha256:wrong".to_string()),
+                    ..loom_core::SuspensionHeader::default()
+                },
                 audience: "https://api.example".to_string(),
                 scopes: vec!["read".to_string()],
                 reason: "auth".to_string(),
-                remaining_timeout_ms: None,
-                argument_digest: Some("sha256:wrong".to_string()),
-                extension_id: None,
-                extension_generation: None,
-                checkpoint: None,
             },
             SuspensionRequest::CredentialRequired {
-                interaction_id: "ix-good".to_string(),
-                tool_call_id: "c1".to_string(),
-                operation_id: "op1".to_string(),
-                attempt: 1,
+                header: loom_core::SuspensionHeader {
+                    interaction_id: "ix-good".to_string(),
+                    tool_call_id: "c1".to_string(),
+                    operation_id: "op1".to_string(),
+                    attempt: 1,
+                    argument_digest: Some(good_digest.clone()),
+                    ..loom_core::SuspensionHeader::default()
+                },
                 audience: "https://api.example".to_string(),
                 scopes: vec!["read".to_string()],
                 reason: "auth".to_string(),
-                remaining_timeout_ms: None,
-                argument_digest: Some(good_digest.clone()),
-                extension_id: None,
-                extension_generation: None,
-                checkpoint: None,
             },
             InteractionResolution::answered("token"),
         ),
         (
             "user_input",
             SuspensionRequest::UserInput {
-                interaction_id: "ix-bad".to_string(),
-                tool_call_id: "c1".to_string(),
-                operation_id: "op1".to_string(),
-                attempt: 1,
+                header: loom_core::SuspensionHeader {
+                    interaction_id: "ix-bad".to_string(),
+                    tool_call_id: "c1".to_string(),
+                    operation_id: "op1".to_string(),
+                    attempt: 1,
+                    argument_digest: Some("sha256:wrong".to_string()),
+                    ..loom_core::SuspensionHeader::default()
+                },
                 prompt: "input?".to_string(),
                 options: vec![],
-                remaining_timeout_ms: None,
-                argument_digest: Some("sha256:wrong".to_string()),
-                extension_id: None,
-                extension_generation: None,
-                checkpoint: None,
             },
             SuspensionRequest::UserInput {
-                interaction_id: "ix-good".to_string(),
-                tool_call_id: "c1".to_string(),
-                operation_id: "op1".to_string(),
-                attempt: 1,
+                header: loom_core::SuspensionHeader {
+                    interaction_id: "ix-good".to_string(),
+                    tool_call_id: "c1".to_string(),
+                    operation_id: "op1".to_string(),
+                    attempt: 1,
+                    argument_digest: Some(good_digest.clone()),
+                    ..loom_core::SuspensionHeader::default()
+                },
                 prompt: "input?".to_string(),
                 options: vec![],
-                remaining_timeout_ms: None,
-                argument_digest: Some(good_digest.clone()),
-                extension_id: None,
-                extension_generation: None,
-                checkpoint: None,
             },
             InteractionResolution::answered("yes"),
         ),
@@ -817,17 +806,17 @@ fn prepare_suspension_resume_verifies_digest_when_tool_call_entry_missing() {
             vec![EntryKind::SuspensionRecord {
                 execution: exec,
                 request: SuspensionRequest::UserInput {
-                    interaction_id: "ix-missing-call".to_string(),
-                    tool_call_id: "call-absent".to_string(),
-                    operation_id: "op-missing-call".to_string(),
-                    attempt: 1,
+                    header: loom_core::SuspensionHeader {
+                        interaction_id: "ix-missing-call".to_string(),
+                        tool_call_id: "call-absent".to_string(),
+                        operation_id: "op-missing-call".to_string(),
+                        attempt: 1,
+                        remaining_timeout_ms: Some(30_000),
+                        argument_digest: Some(wrong_digest),
+                        ..loom_core::SuspensionHeader::default()
+                    },
                     prompt: "Proceed?".to_string(),
                     options: vec!["yes".to_string()],
-                    remaining_timeout_ms: Some(30_000),
-                    argument_digest: Some(wrong_digest),
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: None,
                 },
             }],
             DurabilityLevel::PowerLoss,

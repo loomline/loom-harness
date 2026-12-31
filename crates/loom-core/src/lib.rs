@@ -63,8 +63,9 @@ pub use execution::{
     ModelAttemptContext, NoopExecutionServices, NoopOperationCommitPort, NoopStateAccessor,
     OperationCommitPort, OperationIntentRecord, OperationKind, OperationOutcomeRecord,
     OperationOutcomeStatus, ReadonlyContext, ReplaySafety, StateAccessor, StateDelta, StateKey,
-    StateOperation, StateScope, SuspensionRequest, SuspensionResolutionEntry, ToolResumeContext,
-    TraceContext, canonical_arguments_digest, canonical_json, merge_batch_effects, sha256_hex,
+    StateOperation, StateScope, SuspensionHeader, SuspensionRequest, SuspensionResolutionEntry,
+    ToolResumeContext, TraceContext, canonical_arguments_digest, canonical_json,
+    merge_batch_effects, sha256_hex,
 };
 pub use hooks::{
     ContextItem, ContextTransform, DEFAULT_HOOK_QUARANTINE_STRIKES, DEFAULT_MAX_CONTINUATIONS,
@@ -122,8 +123,9 @@ pub use retry::{RetryConfig, RetryMiddleware, backoff_delay, retry_with_backoff}
 pub use run::{RunHandle, SteerHandle};
 pub use streaming_json::{StreamingJsonParser, parse_partial_json};
 pub use tool::{
-    ExecutionMode, ResultCompactability, Tool, ToolAnnotations, ToolContext, ToolDefinition,
-    ToolExposure, ToolOrigin, ToolScope, ToolSpec, ToolUpdateSender, parse_tool_args, schema_for,
+    ConfirmationPrompt, CredentialPrompt, ExecutionMode, ResultCompactability, SuspensionOptions,
+    Tool, ToolAnnotations, ToolContext, ToolDefinition, ToolExposure, ToolOrigin, ToolScope,
+    ToolSpec, ToolUpdateSender, UserInputPrompt, parse_tool_args, schema_for,
 };
 pub use tool_validate::{coerce_tool_arguments, validate_tool_arguments};
 pub use toolkit::{SearchOutcome, ToolGroup, Toolkit};

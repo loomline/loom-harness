@@ -918,19 +918,19 @@ async fn suspension_resume_preserves_invocation_and_operation_identity() {
                 EntryKind::SuspensionRecord {
                     execution: op_exec.clone(),
                     request: SuspensionRequest::ConfirmationRequired {
-                        interaction_id: "ix-1".to_string(),
-                        tool_call_id: "call-1".to_string(),
-                        operation_id: "op-confirm".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-1".to_string(),
+                            tool_call_id: "call-1".to_string(),
+                            operation_id: "op-confirm".to_string(),
+                            attempt: 1,
+                            remaining_timeout_ms: Some(5000),
+                            argument_digest: Some(digest.clone()),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         tool_name: "dangerous".to_string(),
-                        argument_digest: digest.clone(),
                         reason: "needs approval".to_string(),
                         suggestions: Vec::new(),
                         scope_options: Vec::new(),
-                        remaining_timeout_ms: Some(5000),
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: None,
                     },
                 },
             ],

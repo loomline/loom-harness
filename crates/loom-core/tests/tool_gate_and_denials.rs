@@ -270,7 +270,10 @@ fn earlier_ask_gate_does_not_mask_later_deny_unavailable_or_abort() {
                 annotations: loom_core::ToolAnnotations::default(),
                 read_only: false,
             };
-            let decided = hooks.before_tool_call(&mut payload).await.unwrap();
+            let decided = hooks
+                .before_tool_call(&loom_core::ReadonlyContext::default(), &mut payload)
+                .await
+                .unwrap();
             assert_eq!(decided, stronger);
             assert_eq!(*order.lock().unwrap(), vec!["ask", "stronger"]);
         }

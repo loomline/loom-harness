@@ -219,25 +219,29 @@ end, {
         ToolCallPayload::from_context(&call, spec, None, ro)
     };
 
+    let ctx = loom_core::ReadonlyContext::default();
     // Unmatched tool calls must NEVER enter the Lua VM (so `count` stays 0).
     let mut unmatched_name = make_payload("net_get", "fs", false);
     assert_eq!(
         registry
-            .before_tool_call(&mut unmatched_name)
+            .before_tool_call(&ctx, &mut unmatched_name)
             .await
             .unwrap(),
         ToolGate::Allow
     );
     let mut unmatched_ro = make_payload("fs_read", "fs", true);
     assert_eq!(
-        registry.before_tool_call(&mut unmatched_ro).await.unwrap(),
+        registry
+            .before_tool_call(&ctx, &mut unmatched_ro)
+            .await
+            .unwrap(),
         ToolGate::Allow
     );
 
     // First matched call must see count == 1, proving zero prior Lua wakeups.
     let mut matched = make_payload("fs_write", "fs", false);
     assert_eq!(
-        registry.before_tool_call(&mut matched).await.unwrap(),
+        registry.before_tool_call(&ctx, &mut matched).await.unwrap(),
         ToolGate::DenyToModel {
             reason: "matched:1:fs_write".to_string(),
         }

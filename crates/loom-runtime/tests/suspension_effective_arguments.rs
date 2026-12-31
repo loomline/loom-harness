@@ -55,22 +55,20 @@ impl Tool for CoercedSuspendTool {
         if ctx.resume.is_none() {
             if self.use_confirmation {
                 ctx.request_confirmation(
-                    "ix-coerced",
-                    canonical_arguments_digest(&args),
-                    "confirm coerced action",
-                    vec![],
-                    vec!["once".to_string()],
-                    Some(30_000),
-                    None,
-                    None,
+                    loom_core::ConfirmationPrompt::new(
+                        "ix-coerced",
+                        canonical_arguments_digest(&args),
+                        "confirm coerced action",
+                    )
+                    .with_scope_options(vec!["once".to_string()])
+                    .with_remaining_timeout_ms(30_000),
                 )
                 .unwrap();
             } else {
                 ctx.request_user_input(
-                    "ix-coerced",
-                    "proceed?",
-                    vec!["yes".to_string()],
-                    Some(30_000),
+                    loom_core::UserInputPrompt::new("ix-coerced", "proceed?")
+                        .with_options(vec!["yes".to_string()])
+                        .with_remaining_timeout_ms(30_000),
                 )
                 .unwrap();
             }
@@ -112,20 +110,23 @@ impl Tool for MultiStepRewrittenTool {
             .push((ctx.attempt, args.clone()));
         match ctx.resume.as_ref() {
             None => {
-                ctx.request_user_input("ix-rw-1", "step 1?", vec!["go".to_string()], Some(30_000))
-                    .unwrap();
+                ctx.request_user_input(
+                    loom_core::UserInputPrompt::new("ix-rw-1", "step 1?")
+                        .with_options(vec!["go".to_string()])
+                        .with_remaining_timeout_ms(30_000),
+                )
+                .unwrap();
                 ToolResult::text("suspended step 1")
             }
             Some(resume) if resume.suspension_id == "ix-rw-1" => {
                 ctx.request_confirmation(
-                    "ix-rw-2",
-                    canonical_arguments_digest(&args),
-                    "confirm rewritten call",
-                    vec![],
-                    vec!["once".to_string()],
-                    Some(30_000),
-                    None,
-                    None,
+                    loom_core::ConfirmationPrompt::new(
+                        "ix-rw-2",
+                        canonical_arguments_digest(&args),
+                        "confirm rewritten call",
+                    )
+                    .with_scope_options(vec!["once".to_string()])
+                    .with_remaining_timeout_ms(30_000),
                 )
                 .unwrap();
                 ToolResult::text("suspended step 2")
@@ -689,19 +690,18 @@ fn tampered_suspension_digest_and_intent_payload_fail_closed() {
                 EntryKind::SuspensionRecord {
                     execution: mk_exec("op-a"),
                     request: SuspensionRequest::ConfirmationRequired {
-                        interaction_id: "ix-tamper-susp-digest".to_string(),
-                        tool_call_id: "c-a".to_string(),
-                        operation_id: "op-a".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-tamper-susp-digest".to_string(),
+                            tool_call_id: "c-a".to_string(),
+                            operation_id: "op-a".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(raw_digest.clone()),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         tool_name: "count_tool".to_string(),
-                        argument_digest: raw_digest.clone(),
                         reason: "confirm".to_string(),
                         suggestions: vec![],
                         scope_options: vec![],
-                        remaining_timeout_ms: None,
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: None,
                     },
                 },
                 // Case B: OperationIntent.arguments payload tampered after digest was recorded.
@@ -722,19 +722,18 @@ fn tampered_suspension_digest_and_intent_payload_fail_closed() {
                 EntryKind::SuspensionRecord {
                     execution: mk_exec("op-b"),
                     request: SuspensionRequest::ConfirmationRequired {
-                        interaction_id: "ix-tamper-intent-args".to_string(),
-                        tool_call_id: "c-b".to_string(),
-                        operation_id: "op-b".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-tamper-intent-args".to_string(),
+                            tool_call_id: "c-b".to_string(),
+                            operation_id: "op-b".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(effective_digest.clone()),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         tool_name: "count_tool".to_string(),
-                        argument_digest: effective_digest.clone(),
                         reason: "confirm".to_string(),
                         suggestions: vec![],
                         scope_options: vec![],
-                        remaining_timeout_ms: None,
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: None,
                     },
                 },
                 // Case C: OperationIntent.argument_digest tampered to disagree with SuspensionRecord.
@@ -755,17 +754,16 @@ fn tampered_suspension_digest_and_intent_payload_fail_closed() {
                 EntryKind::SuspensionRecord {
                     execution: mk_exec("op-c"),
                     request: SuspensionRequest::UserInput {
-                        interaction_id: "ix-tamper-intent-digest".to_string(),
-                        tool_call_id: "c-c".to_string(),
-                        operation_id: "op-c".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-tamper-intent-digest".to_string(),
+                            tool_call_id: "c-c".to_string(),
+                            operation_id: "op-c".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(effective_digest.clone()),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         prompt: "ok?".to_string(),
                         options: vec![],
-                        remaining_timeout_ms: None,
-                        argument_digest: Some(effective_digest.clone()),
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: None,
                     },
                 },
                 // Case D: OperationIntent.arguments missing/erased and raw ToolCall args mismatch digest.
@@ -786,17 +784,16 @@ fn tampered_suspension_digest_and_intent_payload_fail_closed() {
                 EntryKind::SuspensionRecord {
                     execution: mk_exec("op-d"),
                     request: SuspensionRequest::UserInput {
-                        interaction_id: "ix-missing-intent-args".to_string(),
-                        tool_call_id: "c-d".to_string(),
-                        operation_id: "op-d".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-missing-intent-args".to_string(),
+                            tool_call_id: "c-d".to_string(),
+                            operation_id: "op-d".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(effective_digest.clone()),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         prompt: "ok?".to_string(),
                         options: vec![],
-                        remaining_timeout_ms: None,
-                        argument_digest: Some(effective_digest.clone()),
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: None,
                     },
                 },
                 // Case E: ConfirmationRequired.tool_name tampered to disagree with OperationIntent.
@@ -817,19 +814,18 @@ fn tampered_suspension_digest_and_intent_payload_fail_closed() {
                 EntryKind::SuspensionRecord {
                     execution: mk_exec("op-e"),
                     request: SuspensionRequest::ConfirmationRequired {
-                        interaction_id: "ix-tamper-tool-name".to_string(),
-                        tool_call_id: "c-e".to_string(),
-                        operation_id: "op-e".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-tamper-tool-name".to_string(),
+                            tool_call_id: "c-e".to_string(),
+                            operation_id: "op-e".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(effective_digest),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         tool_name: "other_tool".to_string(),
-                        argument_digest: effective_digest,
                         reason: "confirm".to_string(),
                         suggestions: vec![],
                         scope_options: vec![],
-                        remaining_timeout_ms: None,
-                        extension_id: None,
-                        extension_generation: None,
-                        checkpoint: None,
                     },
                 },
             ],

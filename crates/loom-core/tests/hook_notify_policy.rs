@@ -227,13 +227,17 @@ fn system_prompt_assembled_notify_quarantines_without_affecting_prompt_assemble_
         HookRegistration::new("dual-prompt"),
     );
 
+    let ctx = loom_core::ReadonlyContext::default();
     for _ in 0..5 {
         let mut sections = Vec::new();
-        block_on(registry.on_system_prompt(&mut sections)).unwrap();
+        block_on(registry.on_system_prompt(&ctx, &mut sections)).unwrap();
         assert_eq!(sections.len(), 1);
-        block_on(registry.emit(&HookEvent::SystemPromptAssembled {
-            prompt: "rendered".into(),
-        }))
+        block_on(registry.emit(
+            &ctx,
+            &HookEvent::SystemPromptAssembled {
+                prompt: "rendered".into(),
+            },
+        ))
         .unwrap();
     }
 
@@ -331,9 +335,10 @@ fn turn_end_notify_and_transform_quarantine_channels_are_isolated() {
         }),
         HookRegistration::new("notify-flaky"),
     );
+    let ctx = loom_core::ReadonlyContext::default();
     for turn in 1..=5 {
-        block_on(registry.on_turn_end(turn, false)).unwrap();
-        block_on(registry.emit(&HookEvent::TurnEnd { turn })).unwrap();
+        block_on(registry.on_turn_end(&ctx, turn, false)).unwrap();
+        block_on(registry.emit(&ctx, &HookEvent::TurnEnd { turn })).unwrap();
     }
     assert_eq!(notify_calls.load(Ordering::SeqCst), strikes);
     assert_eq!(transform_calls.load(Ordering::SeqCst), 5);
@@ -361,9 +366,10 @@ fn turn_end_notify_and_transform_quarantine_channels_are_isolated() {
         }),
         HookRegistration::new("transform-flaky"),
     );
+    let ctx = loom_core::ReadonlyContext::default();
     for turn in 1..=5 {
-        block_on(registry.on_turn_end(turn, false)).unwrap();
-        block_on(registry.emit(&HookEvent::TurnEnd { turn })).unwrap();
+        block_on(registry.on_turn_end(&ctx, turn, false)).unwrap();
+        block_on(registry.emit(&ctx, &HookEvent::TurnEnd { turn })).unwrap();
     }
     assert_eq!(transform_calls.load(Ordering::SeqCst), strikes);
     assert_eq!(notify_calls.load(Ordering::SeqCst), 5);
@@ -454,18 +460,23 @@ fn actionable_once_hooks_are_not_consumed_by_notify_dispatch_and_vice_versa() {
 
     // Notification dispatch on overlapping catalog points must never invoke or
     // consume actionable `once` hooks.
-    block_on(registry.emit(&HookEvent::TurnEnd { turn: 1 })).unwrap();
-    block_on(registry.emit(&HookEvent::SystemPromptAssembled { prompt: "p".into() })).unwrap();
+    let ctx = loom_core::ReadonlyContext::default();
+    block_on(registry.emit(&ctx, &HookEvent::TurnEnd { turn: 1 })).unwrap();
+    block_on(registry.emit(
+        &ctx,
+        &HookEvent::SystemPromptAssembled { prompt: "p".into() },
+    ))
+    .unwrap();
     assert_eq!(turn_end_once.event_calls.load(Ordering::SeqCst), 0);
     assert_eq!(prompt_once.event_calls.load(Ordering::SeqCst), 0);
     assert_eq!(notify_once.event_calls.load(Ordering::SeqCst), 0);
 
     // Actionable hooks run exactly once and must not consume the notify `once` hook.
-    block_on(registry.on_turn_end(1, false)).unwrap();
-    block_on(registry.on_turn_end(2, false)).unwrap();
+    block_on(registry.on_turn_end(&ctx, 1, false)).unwrap();
+    block_on(registry.on_turn_end(&ctx, 2, false)).unwrap();
     let mut sections = Vec::new();
-    block_on(registry.on_system_prompt(&mut sections)).unwrap();
-    block_on(registry.on_system_prompt(&mut sections)).unwrap();
+    block_on(registry.on_system_prompt(&ctx, &mut sections)).unwrap();
+    block_on(registry.on_system_prompt(&ctx, &mut sections)).unwrap();
 
     assert_eq!(
         turn_end_once.turn_end_action_calls.load(Ordering::SeqCst),
@@ -477,8 +488,8 @@ fn actionable_once_hooks_are_not_consumed_by_notify_dispatch_and_vice_versa() {
     assert_eq!(notify_once.event_calls.load(Ordering::SeqCst), 0);
 
     // Notify `once` hook still fires exactly once on its matching notify event.
-    block_on(registry.emit(&HookEvent::TurnStart { turn: 1 })).unwrap();
-    block_on(registry.emit(&HookEvent::TurnStart { turn: 2 })).unwrap();
+    block_on(registry.emit(&ctx, &HookEvent::TurnStart { turn: 1 })).unwrap();
+    block_on(registry.emit(&ctx, &HookEvent::TurnStart { turn: 2 })).unwrap();
     assert_eq!(notify_once.event_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -765,9 +776,10 @@ fn pinned_notify_once_observers_on_overlapping_points_and_unscoped_notify_once()
     registry.register(unscoped_notify.clone(), unscoped_reg);
 
     // Typed transform calls must never invoke or consume NotifyOnly `once` hooks.
+    let ctx = loom_core::ReadonlyContext::default();
     let mut sections = Vec::new();
-    block_on(registry.on_system_prompt(&mut sections)).unwrap();
-    block_on(registry.on_turn_end(1, false)).unwrap();
+    block_on(registry.on_system_prompt(&ctx, &mut sections)).unwrap();
+    block_on(registry.on_turn_end(&ctx, 1, false)).unwrap();
     for h in [&prompt_notify, &turn_end_notify, &unscoped_notify] {
         assert_eq!(h.prompt_action_calls.load(Ordering::SeqCst), 0);
         assert_eq!(h.turn_end_action_calls.load(Ordering::SeqCst), 0);
@@ -775,10 +787,18 @@ fn pinned_notify_once_observers_on_overlapping_points_and_unscoped_notify_once()
 
     // Matching notify events invoke each pinned observer exactly once; unscoped
     // notify-only hook consumes on the first notify event and skips subsequent ones.
-    block_on(registry.emit(&HookEvent::SystemPromptAssembled { prompt: "p".into() })).unwrap();
-    block_on(registry.emit(&HookEvent::SystemPromptAssembled { prompt: "p".into() })).unwrap();
-    block_on(registry.emit(&HookEvent::TurnEnd { turn: 1 })).unwrap();
-    block_on(registry.emit(&HookEvent::TurnEnd { turn: 2 })).unwrap();
+    block_on(registry.emit(
+        &ctx,
+        &HookEvent::SystemPromptAssembled { prompt: "p".into() },
+    ))
+    .unwrap();
+    block_on(registry.emit(
+        &ctx,
+        &HookEvent::SystemPromptAssembled { prompt: "p".into() },
+    ))
+    .unwrap();
+    block_on(registry.emit(&ctx, &HookEvent::TurnEnd { turn: 1 })).unwrap();
+    block_on(registry.emit(&ctx, &HookEvent::TurnEnd { turn: 2 })).unwrap();
 
     assert_eq!(prompt_notify.prompt_event_calls.load(Ordering::SeqCst), 1);
     assert_eq!(prompt_notify.turn_end_event_calls.load(Ordering::SeqCst), 0);

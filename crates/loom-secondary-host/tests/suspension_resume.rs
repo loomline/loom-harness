@@ -141,16 +141,15 @@ impl Tool for CheckpointedTool {
         self.seen_resumes.lock().unwrap().push(ctx.resume.clone());
         match ctx.resume {
             None => {
-                ctx.request_credential_with_metadata(
-                    "sec-ix-1",
-                    "https://host.example",
-                    vec!["write".to_string()],
-                    "need api token",
-                    Some(15_000),
-                    None,
-                    None,
-                    None,
-                    Some(json!({"id": args["id"], "stage": "await_token"})),
+                ctx.request_credential(
+                    loom_core::CredentialPrompt::new(
+                        "sec-ix-1",
+                        "https://host.example",
+                        "need api token",
+                    )
+                    .with_scopes(vec!["write".to_string()])
+                    .with_remaining_timeout_ms(15_000)
+                    .with_checkpoint(json!({"id": args["id"], "stage": "await_token"})),
                 )
                 .unwrap();
                 ToolResult::text("suspended")
@@ -312,34 +311,36 @@ async fn all_suspension_kinds_reject_stale_generation_and_missing_extension() {
                 EntryKind::SuspensionRecord {
                     execution: exec.clone(),
                     request: SuspensionRequest::CredentialRequired {
-                        interaction_id: "ix-cred-gen".to_string(),
-                        tool_call_id: "call-1".to_string(),
-                        operation_id: "op-1".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-cred-gen".to_string(),
+                            tool_call_id: "call-1".to_string(),
+                            operation_id: "op-1".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(digest.clone()),
+                            extension_id: Some("ext-live".to_string()),
+                            extension_generation: Some(gen1),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         audience: "https://svc".to_string(),
                         scopes: vec![],
                         reason: "auth".to_string(),
-                        remaining_timeout_ms: None,
-                        argument_digest: Some(digest.clone()),
-                        extension_id: Some("ext-live".to_string()),
-                        extension_generation: Some(gen1),
-                        checkpoint: None,
                     },
                 },
                 EntryKind::SuspensionRecord {
                     execution: exec,
                     request: SuspensionRequest::UserInput {
-                        interaction_id: "ix-input-missing".to_string(),
-                        tool_call_id: "call-1".to_string(),
-                        operation_id: "op-1".to_string(),
-                        attempt: 1,
+                        header: loom_core::SuspensionHeader {
+                            interaction_id: "ix-input-missing".to_string(),
+                            tool_call_id: "call-1".to_string(),
+                            operation_id: "op-1".to_string(),
+                            attempt: 1,
+                            argument_digest: Some(digest),
+                            extension_id: Some("ext-gone".to_string()),
+                            extension_generation: Some(gen1),
+                            ..loom_core::SuspensionHeader::default()
+                        },
                         prompt: "which?".to_string(),
                         options: vec![],
-                        remaining_timeout_ms: None,
-                        argument_digest: Some(digest),
-                        extension_id: Some("ext-gone".to_string()),
-                        extension_generation: Some(gen1),
-                        checkpoint: None,
                     },
                 },
             ],
@@ -410,14 +411,12 @@ impl Tool for CoercedSecondaryTool {
             .push((ctx.attempt, args.clone()));
         if ctx.resume.is_none() {
             ctx.request_confirmation(
-                "sec-coerced-ix",
-                canonical_arguments_digest(&args),
-                "confirm secondary action",
-                vec![],
-                vec![],
-                Some(15_000),
-                None,
-                None,
+                loom_core::ConfirmationPrompt::new(
+                    "sec-coerced-ix",
+                    canonical_arguments_digest(&args),
+                    "confirm secondary action",
+                )
+                .with_remaining_timeout_ms(15_000),
             )
             .unwrap();
             return ToolResult::text("suspended");

@@ -123,16 +123,20 @@ async fn rpc_hook_descriptor_matcher_prevents_unmatched_dispatches() {
         ToolCallPayload::from_context(&call, spec, None, ro)
     };
 
+    let ctx = loom_core::ReadonlyContext::default();
     let mut unmatched = make_payload("http_get", "net", true);
     assert_eq!(
-        registry.before_tool_call(&mut unmatched).await.unwrap(),
+        registry
+            .before_tool_call(&ctx, &mut unmatched)
+            .await
+            .unwrap(),
         ToolGate::Allow
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     let mut matched = make_payload("fs_write", "fs", false);
     assert_eq!(
-        registry.before_tool_call(&mut matched).await.unwrap(),
+        registry.before_tool_call(&ctx, &mut matched).await.unwrap(),
         ToolGate::DenyToModel {
             reason: "matched".to_string(),
         }

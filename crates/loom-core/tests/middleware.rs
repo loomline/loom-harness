@@ -869,8 +869,9 @@ fn hook_emit_and_on_system_prompt_propagate_errors_and_stop_the_chain() {
             events: captured.clone(),
         }));
 
+    let ctx = loom_core::ReadonlyContext::default();
     let mut sections = vec![PromptSection::new("base", "Base", "body")];
-    let err = block_on(registry.on_system_prompt(&mut sections)).unwrap_err();
+    let err = block_on(registry.on_system_prompt(&ctx, &mut sections)).unwrap_err();
     assert_eq!(err, LoomError::config("bad prompt"));
     assert_eq!(sections.len(), 1);
     assert_eq!(log.lock().unwrap().as_slice(), &["failing:prompt"]);
@@ -880,11 +881,11 @@ fn hook_emit_and_on_system_prompt_propagate_errors_and_stop_the_chain() {
         payload: json!({"x": 1}),
     };
     // Notify hooks fail open: errors are recorded and swallowed so later hooks still run.
-    block_on(registry.emit(&custom)).unwrap();
+    block_on(registry.emit(&ctx, &custom)).unwrap();
     assert_eq!(captured.lock().unwrap().as_slice(), &[custom]);
 
     // A non-failing event also reaches the second hook.
-    block_on(registry.emit(&HookEvent::AgentStart)).unwrap();
+    block_on(registry.emit(&ctx, &HookEvent::AgentStart)).unwrap();
     assert_eq!(captured.lock().unwrap().len(), 2);
 }
 

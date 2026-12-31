@@ -538,11 +538,9 @@ fn parallel_suspension_commits_completed_sibling_and_discards_suspended_overlay(
                 })
                 .unwrap();
                 ctx.request_credential(
-                    "int-1",
-                    "https://api.example",
-                    vec!["read".to_string()],
-                    "need token",
-                    Some(30_000),
+                    loom_core::CredentialPrompt::new("int-1", "https://api.example", "need token")
+                        .with_scopes(vec!["read".to_string()])
+                        .with_remaining_timeout_ms(30_000),
                 )
                 .unwrap();
                 ToolResult::text("suspended")
@@ -711,16 +709,11 @@ fn suspension_without_state_or_artifacts_still_invokes_effect_commit_port() {
         let suspend_only = Arc::new(FnTool {
             name: "confirm",
             run: Arc::new(|_, ctx| {
-                ctx.request_confirmation(
+                ctx.request_confirmation(loom_core::ConfirmationPrompt::new(
                     "int-only",
                     "sha256:abc",
                     "needs approval",
-                    vec![],
-                    vec![],
-                    None,
-                    None,
-                    None,
-                )
+                ))
                 .unwrap();
                 ToolResult::text("waiting")
             }),
@@ -781,16 +774,16 @@ fn tool_resume_context_roundtrips_and_stamps_missing_digest_on_suspend() {
         let suspend_no_digest = Arc::new(FnTool {
             name: "cred_step",
             run: Arc::new(|_, ctx| {
-                ctx.request_credential_with_metadata(
-                    "ix-cred",
-                    "https://api.example",
-                    vec!["read".to_string()],
-                    "need credential",
-                    Some(10_000),
-                    None,
-                    Some("my-ext".to_string()),
-                    Some(7),
-                    Some(json!({"phase": "token"})),
+                ctx.request_credential(
+                    loom_core::CredentialPrompt::new(
+                        "ix-cred",
+                        "https://api.example",
+                        "need credential",
+                    )
+                    .with_scopes(vec!["read".to_string()])
+                    .with_remaining_timeout_ms(10_000)
+                    .with_extension_metadata(Some("my-ext".to_string()), Some(7))
+                    .with_checkpoint(json!({"phase": "token"})),
                 )
                 .unwrap();
                 ToolResult::text("waiting")

@@ -944,9 +944,12 @@ impl RuntimeCompactionHandler {
                     && let Some(hooks) = &self.hooks
                 {
                     let _ = hooks
-                        .emit(&HookEvent::CompactFailed {
-                            error: thrash_err.message.clone(),
-                        })
+                        .emit(
+                            &loom_core::ReadonlyContext::default(),
+                            &HookEvent::CompactFailed {
+                                error: thrash_err.message.clone(),
+                            },
+                        )
                         .await;
                 }
                 return Err(thrash_err);
@@ -973,9 +976,12 @@ impl RuntimeCompactionHandler {
                 Err(error) => {
                     self.record_compaction_error(&error);
                     let _ = hooks
-                        .emit(&HookEvent::CompactFailed {
-                            error: error.message.clone(),
-                        })
+                        .emit(
+                            &loom_core::ReadonlyContext::default(),
+                            &HookEvent::CompactFailed {
+                                error: error.message.clone(),
+                            },
+                        )
                         .await;
                     return Err(error);
                 }
@@ -1008,9 +1014,12 @@ impl RuntimeCompactionHandler {
                     && let Some(hooks) = &self.hooks
                 {
                     let _ = hooks
-                        .emit(&HookEvent::CompactFailed {
-                            error: error.message.clone(),
-                        })
+                        .emit(
+                            &loom_core::ReadonlyContext::default(),
+                            &HookEvent::CompactFailed {
+                                error: error.message.clone(),
+                            },
+                        )
                         .await;
                 }
                 return Err(error);
@@ -1033,9 +1042,12 @@ impl RuntimeCompactionHandler {
                     && let Some(hooks) = &self.hooks
                 {
                     let _ = hooks
-                        .emit(&HookEvent::CompactFailed {
-                            error: error.message.clone(),
-                        })
+                        .emit(
+                            &loom_core::ReadonlyContext::default(),
+                            &HookEvent::CompactFailed {
+                                error: error.message.clone(),
+                            },
+                        )
                         .await;
                 }
                 return Err(error);
@@ -1058,7 +1070,12 @@ impl RuntimeCompactionHandler {
                 EntryKind::Compaction { summary, .. } => summary.len(),
                 _ => 0,
             };
-            let _ = hooks.emit(&HookEvent::CompactAfter { summary_len }).await;
+            let _ = hooks
+                .emit(
+                    &loom_core::ReadonlyContext::default(),
+                    &HookEvent::CompactAfter { summary_len },
+                )
+                .await;
         }
         Ok(Some(projected))
     }

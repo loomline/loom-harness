@@ -321,30 +321,33 @@ impl Agent {
         &self.config.params
     }
 
-    /// Clone this agent with replacement model parameters.
-    pub fn with_params(&self, params: ModelParams) -> Agent {
+    /// Clone this agent with fresh per-run state so derived agents do not
+    /// share `in_flight` or `active_turn_toolkit` guards with the parent.
+    fn derive(&self) -> Agent {
         let mut derived = self.clone();
-        derived.config.params = params;
         derived.in_flight = Arc::new(AtomicBool::new(false));
         derived.active_turn_toolkit = Arc::new(RwLock::new(None));
+        derived
+    }
+
+    /// Clone this agent with replacement model parameters.
+    pub fn with_params(&self, params: ModelParams) -> Agent {
+        let mut derived = self.derive();
+        derived.config.params = params;
         derived
     }
 
     /// Clone this agent with durable confirmation suspensions enabled or disabled.
     pub fn with_durable_confirmations(&self, enabled: bool) -> Agent {
-        let mut derived = self.clone();
+        let mut derived = self.derive();
         derived.config.durable_confirmations = enabled;
-        derived.in_flight = Arc::new(AtomicBool::new(false));
-        derived.active_turn_toolkit = Arc::new(RwLock::new(None));
         derived
     }
 
     /// Clone this agent wired to a turn-boundary [`ModelSwitchSlot`].
     pub fn with_model_switch(&self, slot: ModelSwitchSlot) -> Agent {
-        let mut derived = self.clone();
+        let mut derived = self.derive();
         derived.model_switch = Some(slot);
-        derived.in_flight = Arc::new(AtomicBool::new(false));
-        derived.active_turn_toolkit = Arc::new(RwLock::new(None));
         derived
     }
 
@@ -367,21 +370,17 @@ impl Agent {
         operation_commit: Option<Arc<dyn OperationCommitPort>>,
         effect_commit: Option<Arc<dyn EffectCommitPort>>,
     ) -> Agent {
-        let mut derived = self.clone();
+        let mut derived = self.derive();
         derived.invocation_context = Some(invocation);
         derived.operation_commit = operation_commit;
         derived.effect_commit = effect_commit;
-        derived.in_flight = Arc::new(AtomicBool::new(false));
-        derived.active_turn_toolkit = Arc::new(RwLock::new(None));
         derived
     }
 
     /// Clone this agent with one additional tool registered either in its
     /// toolkit (preserving group activation state) or its plain tool list.
     pub fn with_additional_tool(&self, tool: Arc<dyn Tool>) -> Agent {
-        let mut derived = self.clone();
-        derived.in_flight = Arc::new(AtomicBool::new(false));
-        derived.active_turn_toolkit = Arc::new(RwLock::new(None));
+        let mut derived = self.derive();
         match &mut derived.toolkit {
             Some(toolkit) => derived.toolkit = Some(toolkit.with_tool(tool)),
             None => derived.tools.push(tool),
@@ -393,9 +392,7 @@ impl Agent {
     /// with the same name (or appended when the name is unused), whether the
     /// agent uses a toolkit or a plain tool list.
     pub fn with_replaced_tool(&self, tool: Arc<dyn Tool>) -> Agent {
-        let mut derived = self.clone();
-        derived.in_flight = Arc::new(AtomicBool::new(false));
-        derived.active_turn_toolkit = Arc::new(RwLock::new(None));
+        let mut derived = self.derive();
         match &mut derived.toolkit {
             Some(toolkit) => derived.toolkit = Some(toolkit.with_replaced_tool(tool)),
             None => {
@@ -815,5 +812,93 @@ impl Agent {
             RunHandle::new(stream, control, steering.clone(), in_flight),
             steering,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::ModelEvent;
+    use crate::provider::{ModelRequest, ModelStream};
+    use async_trait::async_trait;
+
+    struct DummyProvider;
+
+    impl ModelProvider for DummyProvider {
+        fn name(&self) -> &str {
+            "dummy"
+        }
+
+        fn stream(&self, _request: ModelRequest) -> ModelStream {
+            Box::pin(futures::stream::iter(vec![ModelEvent::Message(
+                Message::assistant_text("ok"),
+            )]))
+        }
+    }
+
+    struct DummyTool(&'static str);
+
+    #[async_trait]
+    impl Tool for DummyTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn description(&self) -> &str {
+            "dummy"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: crate::tool::ToolContext,
+        ) -> ToolResult {
+            ToolResult::text("ok")
+        }
+    }
+
+    #[test]
+    fn all_with_derivations_isolate_per_run_guards() {
+        let base = Agent::builder(Arc::new(DummyProvider), "model")
+            .tool(Arc::new(DummyTool("t")))
+            .build();
+        base.in_flight.store(true, Ordering::Release);
+        *base.active_turn_toolkit.write().unwrap() = Some(Toolkit::new(vec![], vec![]));
+
+        let derived_agents = [
+            base.with_params(ModelParams::default()),
+            base.with_durable_confirmations(true),
+            base.with_model_switch(ModelSwitchSlot::new()),
+            base.with_execution_context(
+                InvocationContext::minimal(CancellationToken::new()),
+                None,
+                None,
+            ),
+            base.with_additional_tool(Arc::new(DummyTool("extra"))),
+            base.with_replaced_tool(Arc::new(DummyTool("t"))),
+        ];
+
+        for (idx, derived) in derived_agents.iter().enumerate() {
+            assert!(
+                !Arc::ptr_eq(&derived.in_flight, &base.in_flight),
+                "derivation {idx} shared in_flight guard"
+            );
+            assert!(
+                !derived.in_flight.load(Ordering::Acquire),
+                "derivation {idx} inherited active in_flight flag"
+            );
+            assert!(
+                !Arc::ptr_eq(&derived.active_turn_toolkit, &base.active_turn_toolkit),
+                "derivation {idx} shared active_turn_toolkit"
+            );
+            assert!(
+                derived.active_turn_toolkit.read().unwrap().is_none(),
+                "derivation {idx} inherited active_turn_toolkit"
+            );
+        }
     }
 }

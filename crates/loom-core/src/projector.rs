@@ -12,7 +12,8 @@ use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::ModelEvent;
 use crate::execution::{
-    InvocationContext, ModelAttemptContext, ReadonlyContext, SuspensionRequest, sha256_hex,
+    InvocationContext, ModelAttemptContext, ReadonlyContext, SuspensionHeader, SuspensionRequest,
+    sha256_hex,
 };
 use crate::guard::{guard_hook, guard_sync, guarded, panic_error};
 use crate::hooks::{ContextTransform, HookEvent, HookRegistry, RequestContext, Verdict};
@@ -138,15 +139,12 @@ pub(crate) async fn assemble_model_request(
         params: args.params,
     };
     let cancel = args.ctx.cancel();
-    guard_hook(
-        args.hooks
-            .transform_context_with_ctx(args.ctx, &mut context),
-    )
-    .instrument(args.turn_span.clone())
-    .await?;
+    guard_hook(args.hooks.transform_context(args.ctx, &mut context))
+        .instrument(args.turn_span.clone())
+        .await?;
 
     if args.emit_system_prompt_assembled {
-        guard_hook(args.hooks.emit_with_ctx(
+        guard_hook(args.hooks.emit(
             args.ctx,
             &HookEvent::SystemPromptAssembled {
                 prompt: args.rendered_system.to_string(),
@@ -162,12 +160,9 @@ pub(crate) async fn assemble_model_request(
         tools: args.tool_definitions,
         params: args.params,
     };
-    let context_items = guard_hook(
-        args.hooks
-            .request_context_with_ctx(args.ctx, &request_context),
-    )
-    .instrument(args.turn_span.clone())
-    .await?;
+    let context_items = guard_hook(args.hooks.request_context(args.ctx, &request_context))
+        .instrument(args.turn_span.clone())
+        .await?;
     // Materialize S3 request_context items into `ephemeral_tail` so they stay
     // structurally separate from S1+S2 (`request.messages`) and never interfere
     // with S2 tool-call pairing or provider history cache breakpoints. Preserve
@@ -192,12 +187,9 @@ pub(crate) async fn assemble_model_request(
             .push(Message::new(Role::User, item.content).with_provenance(item.provenance));
     }
 
-    guard_hook(
-        args.hooks
-            .convert_to_llm_with_ctx(args.ctx, &mut request_messages),
-    )
-    .instrument(args.turn_span.clone())
-    .await?;
+    guard_hook(args.hooks.convert_to_llm(args.ctx, &mut request_messages))
+        .instrument(args.turn_span.clone())
+        .await?;
     crate::normalize::normalize_request_messages(&mut request_messages);
 
     let mut request = ModelRequest {
@@ -220,12 +212,9 @@ pub(crate) async fn assemble_model_request(
         retry_attempt: 0,
     };
 
-    let verdict = guard_hook(
-        args.hooks
-            .before_provider_request_with_ctx(args.ctx, &mut request),
-    )
-    .instrument(args.turn_span.clone())
-    .await?;
+    let verdict = guard_hook(args.hooks.before_provider_request(args.ctx, &mut request))
+        .instrument(args.turn_span.clone())
+        .await?;
 
     // Normalize after `model.request` hooks (before computing the canonical
     // gate digest or capturing the pre-middleware baseline) so idempotent
@@ -253,24 +242,24 @@ pub(crate) async fn assemble_model_request(
                     let request_digest = model_request_gate_digest(&request);
                     return Ok(ModelRequestAssembly::Suspended(Box::new(
                         SuspensionRequest::ConfirmationRequired {
-                            interaction_id: format!(
-                                "confirm-model-{}-{}",
-                                args.attempt.model_call_id, args.attempt.attempt
-                            ),
-                            tool_call_id: args.attempt.model_call_id.clone(),
-                            operation_id: args.attempt.model_call_id.clone(),
-                            attempt: args.attempt.attempt,
+                            header: SuspensionHeader {
+                                interaction_id: format!(
+                                    "confirm-model-{}-{}",
+                                    args.attempt.model_call_id, args.attempt.attempt
+                                ),
+                                tool_call_id: args.attempt.model_call_id.clone(),
+                                operation_id: args.attempt.model_call_id.clone(),
+                                attempt: args.attempt.attempt,
+                                argument_digest: Some(request_digest),
+                                checkpoint: Some(serde_json::json!({
+                                    "model": request.model,
+                                })),
+                                ..SuspensionHeader::default()
+                            },
                             tool_name: "model.request".to_string(),
-                            argument_digest: request_digest,
                             reason: redact_text(&reason),
                             suggestions: Vec::new(),
                             scope_options: Vec::new(),
-                            remaining_timeout_ms: None,
-                            extension_id: None,
-                            extension_generation: None,
-                            checkpoint: Some(serde_json::json!({
-                                "model": request.model,
-                            })),
                         },
                     )));
                 }
@@ -369,7 +358,7 @@ pub(crate) async fn start_model_stream(
                 let attempt_cancel = req.attempt.cancel.clone();
                 let attempt_ctx =
                     invocation.readonly_with_cancel(req.attempt.frame(), attempt_cancel);
-                if let Err(error) = guard_hook(hooks.emit_with_ctx(
+                if let Err(error) = guard_hook(hooks.emit(
                     &attempt_ctx,
                     &HookEvent::ModelAttemptStart {
                         model: attempt_model.clone(),
@@ -400,7 +389,7 @@ pub(crate) async fn start_model_stream(
                 {
                     Ok(stream) => stream,
                     Err(error) => {
-                        let _ = guard_hook(hooks.emit_with_ctx(
+                        let _ = guard_hook(hooks.emit(
                             &attempt_ctx,
                             &HookEvent::ModelAttemptEnd {
                                 model: attempt_model,
@@ -426,7 +415,7 @@ pub(crate) async fn start_model_stream(
                             match &event {
                                 ModelEvent::Message(_) => {
                                     settled = true;
-                                    let _ = guard_hook(hooks.emit_with_ctx(
+                                    let _ = guard_hook(hooks.emit(
                                         &attempt_ctx,
                                         &HookEvent::ModelAttemptEnd {
                                             model: attempt_model.clone(),
@@ -440,7 +429,7 @@ pub(crate) async fn start_model_stream(
                                 }
                                 ModelEvent::Error(err) => {
                                     settled = true;
-                                    let _ = guard_hook(hooks.emit_with_ctx(
+                                    let _ = guard_hook(hooks.emit(
                                         &attempt_ctx,
                                         &HookEvent::ModelAttemptEnd {
                                             model: attempt_model.clone(),
@@ -458,7 +447,7 @@ pub(crate) async fn start_model_stream(
                         yield event;
                     }
                     if !settled {
-                        let _ = guard_hook(hooks.emit_with_ctx(
+                        let _ = guard_hook(hooks.emit(
                             &attempt_ctx,
                             &HookEvent::ModelAttemptEnd {
                                 model: attempt_model,

@@ -380,8 +380,10 @@ fn stage_final_runs_after_stage_late_and_stage_default() {
     }
 
     let mut request = ModelRequest::default();
-    let verdict =
-        futures::executor::block_on(registry.before_provider_request(&mut request)).unwrap();
+    let verdict = futures::executor::block_on(
+        registry.before_provider_request(&loom_core::ReadonlyContext::default(), &mut request),
+    )
+    .unwrap();
     assert_eq!(verdict, Verdict::Continue);
     assert_eq!(
         *log.lock().unwrap(),

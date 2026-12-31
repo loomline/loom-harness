@@ -352,19 +352,7 @@ impl RuntimeSession {
             .with_retryable(false)
             .with_details(serde_json::json!({ "code": "already_resolved" })));
         }
-        let is_expired = matches!(
-            &request,
-            SuspensionRequest::CredentialRequired {
-                remaining_timeout_ms: Some(0),
-                ..
-            } | SuspensionRequest::ConfirmationRequired {
-                remaining_timeout_ms: Some(0),
-                ..
-            } | SuspensionRequest::UserInput {
-                remaining_timeout_ms: Some(0),
-                ..
-            }
-        );
+        let is_expired = request.remaining_timeout_ms() == Some(0);
         if is_expired {
             return Err(LoomError::new(
                 ErrorKind::SuspensionExpired,

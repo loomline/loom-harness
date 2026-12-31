@@ -467,19 +467,18 @@ async fn turn_error_preserves_live_suspension_and_persists_invocation_error() {
                         execution: ExecutionRef::new(&sid, "runtime", "inv-susp")
                             .for_operation("op-susp"),
                         request: SuspensionRequest::ConfirmationRequired {
-                            interaction_id: "ix-live-susp".to_string(),
-                            tool_call_id: "call-live-susp".to_string(),
-                            operation_id: "op-susp".to_string(),
-                            attempt: 1,
+                            header: loom_core::SuspensionHeader {
+                                interaction_id: "ix-live-susp".to_string(),
+                                tool_call_id: "call-live-susp".to_string(),
+                                operation_id: "op-susp".to_string(),
+                                attempt: 1,
+                                argument_digest: Some("deadbeef".to_string()),
+                                ..loom_core::SuspensionHeader::default()
+                            },
                             tool_name: "susp_tool".to_string(),
-                            argument_digest: "deadbeef".to_string(),
                             reason: "confirm action".to_string(),
                             suggestions: vec![],
                             scope_options: vec![],
-                            remaining_timeout_ms: None,
-                            extension_id: None,
-                            extension_generation: None,
-                            checkpoint: None,
                         },
                     },
                 )

@@ -672,9 +672,10 @@ async fn recheck_model_request_gate(
 ) -> Result<(), LoomError> {
     let mut probe = rewrite.current.clone();
     let cancel = rewrite.current.attempt.cancel.clone();
+    let hook_ctx = loom_core::ReadonlyContext::from_cancel(cancel);
     match ctx
         .gate_hooks
-        .recheck_before_provider_request_with_cancel(&mut probe, &cancel)
+        .recheck_before_provider_request(&hook_ctx, &mut probe)
         .await
     {
         Ok(Verdict::Continue) => {

@@ -653,21 +653,30 @@ async fn hook_contribution_metadata_stage_once_and_point_preserved_through_runti
         optioned(&env).with_extension_host_spec(spec_with(adapter, source)),
     );
 
+    let hook_ctx = loom_core::ReadonlyContext::default();
     // Non-matching point does not invoke hook or burn `once`.
     session
         .hooks()
-        .emit(&loom_core::HookEvent::TurnStart { turn: 1 })
+        .emit(&hook_ctx, &loom_core::HookEvent::TurnStart { turn: 1 })
         .await
         .unwrap();
     assert!(order.lock().unwrap().is_empty());
 
     // First TurnEnd dispatches in `(stage, seq)` order: early-once before late.
-    session.hooks().on_turn_end(1, false).await.unwrap();
+    session
+        .hooks()
+        .on_turn_end(&hook_ctx, 1, false)
+        .await
+        .unwrap();
     assert_eq!(*order.lock().unwrap(), vec!["early-once", "late"]);
 
     // Second TurnEnd skips consumed `early-once` and runs `late` again.
     order.lock().unwrap().clear();
-    session.hooks().on_turn_end(2, false).await.unwrap();
+    session
+        .hooks()
+        .on_turn_end(&hook_ctx, 2, false)
+        .await
+        .unwrap();
     assert_eq!(*order.lock().unwrap(), vec!["late"]);
 }
 

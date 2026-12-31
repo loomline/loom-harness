@@ -124,7 +124,7 @@ pub(crate) fn run_tool_batch(
                 },
             )));
             started[index] = true;
-            if let Err(e) = guard_hook(exec.hooks.emit_with_ctx(&op_hook_ctxs[index],
+            if let Err(e) = guard_hook(exec.hooks.emit(&op_hook_ctxs[index],
                 &HookEvent::ToolCallStart {
                     tool_call_id: call.id.clone(),
                     tool_name: call.name.clone(),
@@ -314,7 +314,7 @@ pub(crate) fn run_tool_batch(
                                 },
                             )));
                             ended[index] = true;
-                            if let Err(e) = guard_hook(exec.hooks.emit_with_ctx(&op_hook_ctxs[index],
+                            if let Err(e) = guard_hook(exec.hooks.emit(&op_hook_ctxs[index],
                                 &HookEvent::ToolCallEnd {
                                     tool_call_id: call.id.clone(),
                                     tool_name: call.name.clone(),
@@ -369,7 +369,7 @@ pub(crate) fn run_tool_batch(
                                 match step {
                                     Ok(outcome) => break outcome,
                                     Err(Some(update)) => {
-                                        let _ = guard_hook(exec.hooks.emit_with_ctx(&op_hook_ctxs[index],
+                                        let _ = guard_hook(exec.hooks.emit(&op_hook_ctxs[index],
                                             &HookEvent::ToolProgress {
                                                 tool_call_id: call.id.clone(),
                                                 tool_name: call.name.clone(),
@@ -391,7 +391,7 @@ pub(crate) fn run_tool_batch(
                                 }
                             };
                             while let Ok(update) = rx.try_recv() {
-                                let _ = guard_hook(exec.hooks.emit_with_ctx(&op_hook_ctxs[index],
+                                let _ = guard_hook(exec.hooks.emit(&op_hook_ctxs[index],
                                     &HookEvent::ToolProgress {
                                         tool_call_id: call.id.clone(),
                                         tool_name: call.name.clone(),
@@ -460,7 +460,7 @@ pub(crate) fn run_tool_batch(
                                             },
                                         )));
                                         if let Err(e) =
-                                            guard_hook(exec.hooks.emit_with_ctx(&op_hook_ctxs[index],
+                                            guard_hook(exec.hooks.emit(&op_hook_ctxs[index],
                                                 &HookEvent::ToolCallEnd {
                                                     tool_call_id: call.id.clone(),
                                                     tool_name: call.name.clone(),
@@ -550,7 +550,7 @@ pub(crate) fn run_tool_batch(
                             )));
                             ended[index] = true;
                             if let Err(e) =
-                                guard_hook(exec.hooks.emit_with_ctx(&op_hook_ctxs[index],
+                                guard_hook(exec.hooks.emit(&op_hook_ctxs[index],
                                     &HookEvent::ToolCallEnd {
                                         tool_call_id: call.id.clone(),
                                         tool_name: call.name.clone(),
@@ -652,7 +652,7 @@ pub(crate) fn run_tool_batch(
                             remaining -= 1;
                             while let Ok((update_index, update)) = update_rx.try_recv() {
                                 let call = &calls[update_index];
-                                let _ = guard_hook(exec.hooks.emit_with_ctx(&op_hook_ctxs[update_index],
+                                let _ = guard_hook(exec.hooks.emit(&op_hook_ctxs[update_index],
                                     &HookEvent::ToolProgress {
                                         tool_call_id: call.id.clone(),
                                         tool_name: call.name.clone(),
@@ -723,7 +723,7 @@ pub(crate) fn run_tool_batch(
                                             },
                                         )));
                                         if let Err(e) =
-                                            guard_hook(exec.hooks.emit_with_ctx(&op_hook_ctxs[index],
+                                            guard_hook(exec.hooks.emit(&op_hook_ctxs[index],
                                                 &HookEvent::ToolCallEnd {
                                                     tool_call_id: call.id.clone(),
                                                     tool_name: call.name.clone(),
@@ -750,7 +750,7 @@ pub(crate) fn run_tool_batch(
                         ParallelStep::Outcome(None) => break 'parallel,
                         ParallelStep::Update(Some((index, update))) => {
                             let call = &calls[index];
-                            let _ = guard_hook(exec.hooks.emit_with_ctx(&op_hook_ctxs[index],
+                            let _ = guard_hook(exec.hooks.emit(&op_hook_ctxs[index],
                                 &HookEvent::ToolProgress {
                                     tool_call_id: call.id.clone(),
                                     tool_name: call.name.clone(),
@@ -776,7 +776,7 @@ pub(crate) fn run_tool_batch(
                 }
                 while let Ok((index, update)) = update_rx.try_recv() {
                     let call = &calls[index];
-                    let _ = guard_hook(exec.hooks.emit_with_ctx(&op_hook_ctxs[index],
+                    let _ = guard_hook(exec.hooks.emit(&op_hook_ctxs[index],
                         &HookEvent::ToolProgress {
                             tool_call_id: call.id.clone(),
                             tool_name: call.name.clone(),
@@ -878,7 +878,7 @@ pub(crate) fn run_tool_batch(
                     .invocation
                     .readonly_with_cancel(end_frame.clone(), CancellationToken::new())
                     .with_execution(op_execs[index].clone(), end_frame);
-                if let Err(e) = guard_hook(exec.hooks.emit_with_ctx(
+                if let Err(e) = guard_hook(exec.hooks.emit(
                     &end_ctx,
                     &HookEvent::ToolCallEnd {
                         tool_call_id: call.id.clone(),

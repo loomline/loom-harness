@@ -174,7 +174,8 @@ pub async fn run_compact_before(
     messages: &[Message],
     cancel: &CancellationToken,
 ) -> Result<bool, LoomError> {
-    match hooks.compact_before_with_cancel(messages, cancel).await? {
+    let ctx = loom_core::ReadonlyContext::from_cancel(cancel.clone());
+    match hooks.compact_before(&ctx, messages).await? {
         Verdict::Continue => Ok(true),
         Verdict::Deny { .. } | Verdict::Ask { .. } => Ok(false),
     }
@@ -198,7 +199,8 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<String, LoomError>>,
 {
-    match hooks.compact_summary_with_cancel(messages, cancel).await? {
+    let ctx = loom_core::ReadonlyContext::from_cancel(cancel.clone());
+    match hooks.compact_summary(&ctx, messages).await? {
         Some(claimed) => Ok(claimed),
         None => default_summarizer().await,
     }
@@ -218,6 +220,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<String, LoomError>>,
 {
+    let notify_ctx = loom_core::ReadonlyContext::default();
     let summary =
         match resolve_compact_summary_with_fallback(hooks, messages, cancel, default_summarizer)
             .await
@@ -225,17 +228,23 @@ where
             Ok(text) => text,
             Err(error) => {
                 let _ = hooks
-                    .emit(&HookEvent::CompactFailed {
-                        error: error.message.clone(),
-                    })
+                    .emit(
+                        &notify_ctx,
+                        &HookEvent::CompactFailed {
+                            error: error.message.clone(),
+                        },
+                    )
                     .await;
                 return Err(error);
             }
         };
     let _ = hooks
-        .emit(&HookEvent::CompactAfter {
-            summary_len: summary.len(),
-        })
+        .emit(
+            &notify_ctx,
+            &HookEvent::CompactAfter {
+                summary_len: summary.len(),
+            },
+        )
         .await;
     Ok(summary)
 }
@@ -355,10 +364,14 @@ impl Middleware for CompactionMiddleware {
                             Err(e) => {
                                 let cancelled =
                                     cancel.is_cancelled() || e.kind == ErrorKind::Cancelled;
+                                let hook_ctx = loom_core::ReadonlyContext::default();
                                 let _ = hooks
-                                    .emit(&HookEvent::CompactFailed {
-                                        error: e.message.clone(),
-                                    })
+                                    .emit(
+                                        &hook_ctx,
+                                        &HookEvent::CompactFailed {
+                                            error: e.message.clone(),
+                                        },
+                                    )
                                     .await;
                                 yield ModelEvent::CompactionEnd {
                                     trigger: trigger.clone(),
@@ -400,8 +413,9 @@ impl Middleware for CompactionMiddleware {
                                 // cancellation.
                                 yield ModelEvent::ContextReplaced { messages };
                                 if let Some(ref hooks) = hooks {
+                                    let hook_ctx = loom_core::ReadonlyContext::default();
                                     let _ = hooks
-                                        .emit(&HookEvent::CompactAfter { summary_len })
+                                        .emit(&hook_ctx, &HookEvent::CompactAfter { summary_len })
                                         .await;
                                 }
                                 if cancel.is_cancelled() {
@@ -420,10 +434,14 @@ impl Middleware for CompactionMiddleware {
                                 let cancelled =
                                     cancel.is_cancelled() || e.kind == ErrorKind::Cancelled;
                                 if let Some(ref hooks) = hooks {
+                                    let hook_ctx = loom_core::ReadonlyContext::default();
                                     let _ = hooks
-                                        .emit(&HookEvent::CompactFailed {
-                                            error: e.message.clone(),
-                                        })
+                                        .emit(
+                                            &hook_ctx,
+                                            &HookEvent::CompactFailed {
+                                                error: e.message.clone(),
+                                            },
+                                        )
                                         .await;
                                 }
                                 yield ModelEvent::CompactionEnd {
@@ -477,10 +495,14 @@ impl Middleware for CompactionMiddleware {
                                     Err(e) => {
                                         let cancelled = cancel.is_cancelled()
                                             || e.kind == ErrorKind::Cancelled;
+                                        let hook_ctx = loom_core::ReadonlyContext::default();
                                         let _ = hooks
-                                            .emit(&HookEvent::CompactFailed {
-                                                error: e.message.clone(),
-                                            })
+                                            .emit(
+                                                &hook_ctx,
+                                                &HookEvent::CompactFailed {
+                                                    error: e.message.clone(),
+                                                },
+                                            )
                                             .await;
                                         yield ModelEvent::CompactionEnd {
                                             trigger,
@@ -521,8 +543,12 @@ impl Middleware for CompactionMiddleware {
                                     };
                                     yield ModelEvent::ContextReplaced { messages };
                                     if let Some(ref hooks) = hooks {
+                                        let hook_ctx = loom_core::ReadonlyContext::default();
                                         let _ = hooks
-                                            .emit(&HookEvent::CompactAfter { summary_len })
+                                            .emit(
+                                                &hook_ctx,
+                                                &HookEvent::CompactAfter { summary_len },
+                                            )
                                             .await;
                                     }
                                     if cancel.is_cancelled() {
@@ -547,10 +573,14 @@ impl Middleware for CompactionMiddleware {
                                     let cancelled = cancel.is_cancelled()
                                         || e.kind == ErrorKind::Cancelled;
                                     if let Some(ref hooks) = hooks {
+                                        let hook_ctx = loom_core::ReadonlyContext::default();
                                         let _ = hooks
-                                            .emit(&HookEvent::CompactFailed {
-                                                error: e.message.clone(),
-                                            })
+                                            .emit(
+                                                &hook_ctx,
+                                                &HookEvent::CompactFailed {
+                                                    error: e.message.clone(),
+                                                },
+                                            )
                                             .await;
                                     }
                                     yield ModelEvent::CompactionEnd {

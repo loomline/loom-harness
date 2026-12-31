@@ -490,6 +490,17 @@ pub fn parse_tool_suspend_payload(
             ))),
         }
     };
+    let header = loom_core::SuspensionHeader {
+        interaction_id,
+        tool_call_id: call_id.to_string(),
+        operation_id: operation_id.to_string(),
+        attempt,
+        remaining_timeout_ms,
+        argument_digest: Some(argument_digest.to_string()),
+        extension_id: Some(extension_id.to_string()),
+        extension_generation: Some(extension_generation),
+        checkpoint,
+    };
     let req = match raw_kind {
         "confirmation" | "confirmation_required" => {
             let reason = obj
@@ -502,19 +513,11 @@ pub fn parse_tool_suspend_payload(
                 })?
                 .to_string();
             loom_core::SuspensionRequest::ConfirmationRequired {
-                interaction_id,
-                tool_call_id: call_id.to_string(),
-                operation_id: operation_id.to_string(),
-                attempt,
+                header,
                 tool_name: tool_name.to_string(),
-                argument_digest: argument_digest.to_string(),
                 reason,
                 suggestions: string_vec("suggestions")?,
                 scope_options: string_vec("scope_options")?,
-                remaining_timeout_ms,
-                extension_id: Some(extension_id.to_string()),
-                extension_generation: Some(extension_generation),
-                checkpoint,
             }
         }
         "credential" | "credential_required" => {
@@ -536,18 +539,10 @@ pub fn parse_tool_suspend_payload(
                 })?
                 .to_string();
             loom_core::SuspensionRequest::CredentialRequired {
-                interaction_id,
-                tool_call_id: call_id.to_string(),
-                operation_id: operation_id.to_string(),
-                attempt,
+                header,
                 audience,
                 scopes: string_vec("scopes")?,
                 reason,
-                remaining_timeout_ms,
-                argument_digest: Some(argument_digest.to_string()),
-                extension_id: Some(extension_id.to_string()),
-                extension_generation: Some(extension_generation),
-                checkpoint,
             }
         }
         "user_input" => {
@@ -561,17 +556,9 @@ pub fn parse_tool_suspend_payload(
                 })?
                 .to_string();
             loom_core::SuspensionRequest::UserInput {
-                interaction_id,
-                tool_call_id: call_id.to_string(),
-                operation_id: operation_id.to_string(),
-                attempt,
+                header,
                 prompt,
                 options: string_vec("options")?,
-                remaining_timeout_ms,
-                argument_digest: Some(argument_digest.to_string()),
-                extension_id: Some(extension_id.to_string()),
-                extension_generation: Some(extension_generation),
-                checkpoint,
             }
         }
         other => {

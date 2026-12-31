@@ -10,8 +10,8 @@ use crate::artifact::ArtifactRef;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, LoomError};
 use crate::execution::{
-    Context, ExecutionEffects, ExecutionRef, ReplaySafety, StateDelta, StateKey, SuspensionRequest,
-    ToolResumeContext,
+    Context, ExecutionEffects, ExecutionRef, ReplaySafety, StateDelta, StateKey, SuspensionHeader,
+    SuspensionRequest, ToolResumeContext,
 };
 pub use crate::message::ToolResult;
 
@@ -263,6 +263,222 @@ impl ToolUpdateSender {
     }
 }
 
+/// Optional shared metadata attached to any tool suspension prompt.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SuspensionOptions {
+    pub remaining_timeout_ms: Option<u64>,
+    pub argument_digest: Option<String>,
+    pub extension_id: Option<String>,
+    pub extension_generation: Option<u64>,
+    pub checkpoint: Option<serde_json::Value>,
+}
+
+impl SuspensionOptions {
+    pub fn with_remaining_timeout_ms(mut self, ms: u64) -> Self {
+        self.remaining_timeout_ms = Some(ms);
+        self
+    }
+
+    pub fn with_argument_digest(mut self, digest: impl Into<String>) -> Self {
+        self.argument_digest = Some(digest.into());
+        self
+    }
+
+    pub fn with_extension_metadata(
+        mut self,
+        extension_id: Option<String>,
+        extension_generation: Option<u64>,
+    ) -> Self {
+        self.extension_id = extension_id;
+        self.extension_generation = extension_generation;
+        self
+    }
+
+    pub fn with_checkpoint(mut self, checkpoint: serde_json::Value) -> Self {
+        self.checkpoint = Some(checkpoint);
+        self
+    }
+}
+
+/// Request payload for [`ToolContext::request_confirmation`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfirmationPrompt {
+    pub interaction_id: String,
+    pub argument_digest: String,
+    pub reason: String,
+    pub suggestions: Vec<String>,
+    pub scope_options: Vec<String>,
+    pub metadata: SuspensionOptions,
+}
+
+impl ConfirmationPrompt {
+    pub fn new(
+        interaction_id: impl Into<String>,
+        argument_digest: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            interaction_id: interaction_id.into(),
+            argument_digest: argument_digest.into(),
+            reason: reason.into(),
+            suggestions: Vec::new(),
+            scope_options: Vec::new(),
+            metadata: SuspensionOptions::default(),
+        }
+    }
+
+    pub fn with_suggestions(mut self, suggestions: Vec<String>) -> Self {
+        self.suggestions = suggestions;
+        self
+    }
+
+    pub fn with_scope_options(mut self, scope_options: Vec<String>) -> Self {
+        self.scope_options = scope_options;
+        self
+    }
+
+    pub fn with_remaining_timeout_ms(mut self, ms: u64) -> Self {
+        self.metadata.remaining_timeout_ms = Some(ms);
+        self
+    }
+
+    pub fn with_extension_metadata(
+        mut self,
+        extension_id: Option<String>,
+        extension_generation: Option<u64>,
+    ) -> Self {
+        self.metadata.extension_id = extension_id;
+        self.metadata.extension_generation = extension_generation;
+        self
+    }
+
+    pub fn with_checkpoint(mut self, checkpoint: serde_json::Value) -> Self {
+        self.metadata.checkpoint = Some(checkpoint);
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: SuspensionOptions) -> Self {
+        self.metadata = metadata;
+        self
+    }
+}
+
+/// Request payload for [`ToolContext::request_credential`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CredentialPrompt {
+    pub interaction_id: String,
+    pub audience: String,
+    pub scopes: Vec<String>,
+    pub reason: String,
+    pub metadata: SuspensionOptions,
+}
+
+impl CredentialPrompt {
+    pub fn new(
+        interaction_id: impl Into<String>,
+        audience: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            interaction_id: interaction_id.into(),
+            audience: audience.into(),
+            scopes: Vec::new(),
+            reason: reason.into(),
+            metadata: SuspensionOptions::default(),
+        }
+    }
+
+    pub fn with_scopes(mut self, scopes: Vec<String>) -> Self {
+        self.scopes = scopes;
+        self
+    }
+
+    pub fn with_remaining_timeout_ms(mut self, ms: u64) -> Self {
+        self.metadata.remaining_timeout_ms = Some(ms);
+        self
+    }
+
+    pub fn with_argument_digest(mut self, digest: impl Into<String>) -> Self {
+        self.metadata.argument_digest = Some(digest.into());
+        self
+    }
+
+    pub fn with_extension_metadata(
+        mut self,
+        extension_id: Option<String>,
+        extension_generation: Option<u64>,
+    ) -> Self {
+        self.metadata.extension_id = extension_id;
+        self.metadata.extension_generation = extension_generation;
+        self
+    }
+
+    pub fn with_checkpoint(mut self, checkpoint: serde_json::Value) -> Self {
+        self.metadata.checkpoint = Some(checkpoint);
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: SuspensionOptions) -> Self {
+        self.metadata = metadata;
+        self
+    }
+}
+
+/// Request payload for [`ToolContext::request_user_input`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserInputPrompt {
+    pub interaction_id: String,
+    pub prompt: String,
+    pub options: Vec<String>,
+    pub metadata: SuspensionOptions,
+}
+
+impl UserInputPrompt {
+    pub fn new(interaction_id: impl Into<String>, prompt: impl Into<String>) -> Self {
+        Self {
+            interaction_id: interaction_id.into(),
+            prompt: prompt.into(),
+            options: Vec::new(),
+            metadata: SuspensionOptions::default(),
+        }
+    }
+
+    pub fn with_options(mut self, options: Vec<String>) -> Self {
+        self.options = options;
+        self
+    }
+
+    pub fn with_remaining_timeout_ms(mut self, ms: u64) -> Self {
+        self.metadata.remaining_timeout_ms = Some(ms);
+        self
+    }
+
+    pub fn with_argument_digest(mut self, digest: impl Into<String>) -> Self {
+        self.metadata.argument_digest = Some(digest.into());
+        self
+    }
+
+    pub fn with_extension_metadata(
+        mut self,
+        extension_id: Option<String>,
+        extension_generation: Option<u64>,
+    ) -> Self {
+        self.metadata.extension_id = extension_id;
+        self.metadata.extension_generation = extension_generation;
+        self
+    }
+
+    pub fn with_checkpoint(mut self, checkpoint: serde_json::Value) -> Self {
+        self.metadata.checkpoint = Some(checkpoint);
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: SuspensionOptions) -> Self {
+        self.metadata = metadata;
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     pub call_id: String,
@@ -377,178 +593,58 @@ impl ToolContext {
         Ok(())
     }
 
-    /// Record a [`SuspensionRequest::ConfirmationRequired`] for this call.
-    #[allow(clippy::too_many_arguments)]
-    pub fn request_confirmation(
+    fn suspension_header(
         &self,
-        interaction_id: impl Into<String>,
-        argument_digest: impl Into<String>,
-        reason: impl Into<String>,
-        suggestions: Vec<String>,
-        scope_options: Vec<String>,
-        remaining_timeout_ms: Option<u64>,
-        extension_id: Option<String>,
-        extension_generation: Option<u64>,
-    ) -> Result<(), LoomError> {
-        self.request_confirmation_with_checkpoint(
-            interaction_id,
-            argument_digest,
-            reason,
-            suggestions,
-            scope_options,
-            remaining_timeout_ms,
-            extension_id,
-            extension_generation,
-            None,
-        )
-    }
-
-    /// Record a [`SuspensionRequest::ConfirmationRequired`] with optional
-    /// opaque resume checkpoint state.
-    #[allow(clippy::too_many_arguments)]
-    pub fn request_confirmation_with_checkpoint(
-        &self,
-        interaction_id: impl Into<String>,
-        argument_digest: impl Into<String>,
-        reason: impl Into<String>,
-        suggestions: Vec<String>,
-        scope_options: Vec<String>,
-        remaining_timeout_ms: Option<u64>,
-        extension_id: Option<String>,
-        extension_generation: Option<u64>,
-        checkpoint: Option<serde_json::Value>,
-    ) -> Result<(), LoomError> {
+        interaction_id: String,
+        metadata: SuspensionOptions,
+    ) -> SuspensionHeader {
         let operation_id = self
             .execution
             .operation_id
             .clone()
             .unwrap_or_else(|| self.call_id.clone());
-        self.request_suspension(SuspensionRequest::ConfirmationRequired {
-            interaction_id: interaction_id.into(),
+        SuspensionHeader {
+            interaction_id,
             tool_call_id: self.call_id.clone(),
             operation_id,
             attempt: self.attempt,
+            remaining_timeout_ms: metadata.remaining_timeout_ms,
+            argument_digest: metadata.argument_digest,
+            extension_id: metadata.extension_id,
+            extension_generation: metadata.extension_generation,
+            checkpoint: metadata.checkpoint,
+        }
+    }
+
+    /// Record a [`SuspensionRequest::ConfirmationRequired`] for this call.
+    pub fn request_confirmation(&self, prompt: ConfirmationPrompt) -> Result<(), LoomError> {
+        let mut metadata = prompt.metadata;
+        metadata.argument_digest = Some(prompt.argument_digest);
+        self.request_suspension(SuspensionRequest::ConfirmationRequired {
+            header: self.suspension_header(prompt.interaction_id, metadata),
             tool_name: self.tool_name.clone(),
-            argument_digest: argument_digest.into(),
-            reason: reason.into(),
-            suggestions,
-            scope_options,
-            remaining_timeout_ms,
-            extension_id,
-            extension_generation,
-            checkpoint,
+            reason: prompt.reason,
+            suggestions: prompt.suggestions,
+            scope_options: prompt.scope_options,
         })
     }
 
     /// Record a [`SuspensionRequest::CredentialRequired`] for this call.
-    pub fn request_credential(
-        &self,
-        interaction_id: impl Into<String>,
-        audience: impl Into<String>,
-        scopes: Vec<String>,
-        reason: impl Into<String>,
-        remaining_timeout_ms: Option<u64>,
-    ) -> Result<(), LoomError> {
-        self.request_credential_with_metadata(
-            interaction_id,
-            audience,
-            scopes,
-            reason,
-            remaining_timeout_ms,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
-
-    /// Record a [`SuspensionRequest::CredentialRequired`] carrying optional
-    /// digest, extension provenance, and resume checkpoint metadata.
-    #[allow(clippy::too_many_arguments)]
-    pub fn request_credential_with_metadata(
-        &self,
-        interaction_id: impl Into<String>,
-        audience: impl Into<String>,
-        scopes: Vec<String>,
-        reason: impl Into<String>,
-        remaining_timeout_ms: Option<u64>,
-        argument_digest: Option<String>,
-        extension_id: Option<String>,
-        extension_generation: Option<u64>,
-        checkpoint: Option<serde_json::Value>,
-    ) -> Result<(), LoomError> {
-        let operation_id = self
-            .execution
-            .operation_id
-            .clone()
-            .unwrap_or_else(|| self.call_id.clone());
+    pub fn request_credential(&self, prompt: CredentialPrompt) -> Result<(), LoomError> {
         self.request_suspension(SuspensionRequest::CredentialRequired {
-            interaction_id: interaction_id.into(),
-            tool_call_id: self.call_id.clone(),
-            operation_id,
-            attempt: self.attempt,
-            audience: audience.into(),
-            scopes,
-            reason: reason.into(),
-            remaining_timeout_ms,
-            argument_digest,
-            extension_id,
-            extension_generation,
-            checkpoint,
+            header: self.suspension_header(prompt.interaction_id, prompt.metadata),
+            audience: prompt.audience,
+            scopes: prompt.scopes,
+            reason: prompt.reason,
         })
     }
 
     /// Record a [`SuspensionRequest::UserInput`] for this call.
-    pub fn request_user_input(
-        &self,
-        interaction_id: impl Into<String>,
-        prompt: impl Into<String>,
-        options: Vec<String>,
-        remaining_timeout_ms: Option<u64>,
-    ) -> Result<(), LoomError> {
-        self.request_user_input_with_metadata(
-            interaction_id,
-            prompt,
-            options,
-            remaining_timeout_ms,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
-
-    /// Record a [`SuspensionRequest::UserInput`] carrying optional digest,
-    /// extension provenance, and resume checkpoint metadata.
-    #[allow(clippy::too_many_arguments)]
-    pub fn request_user_input_with_metadata(
-        &self,
-        interaction_id: impl Into<String>,
-        prompt: impl Into<String>,
-        options: Vec<String>,
-        remaining_timeout_ms: Option<u64>,
-        argument_digest: Option<String>,
-        extension_id: Option<String>,
-        extension_generation: Option<u64>,
-        checkpoint: Option<serde_json::Value>,
-    ) -> Result<(), LoomError> {
-        let operation_id = self
-            .execution
-            .operation_id
-            .clone()
-            .unwrap_or_else(|| self.call_id.clone());
+    pub fn request_user_input(&self, prompt: UserInputPrompt) -> Result<(), LoomError> {
         self.request_suspension(SuspensionRequest::UserInput {
-            interaction_id: interaction_id.into(),
-            tool_call_id: self.call_id.clone(),
-            operation_id,
-            attempt: self.attempt,
-            prompt: prompt.into(),
-            options,
-            remaining_timeout_ms,
-            argument_digest,
-            extension_id,
-            extension_generation,
-            checkpoint,
+            header: self.suspension_header(prompt.interaction_id, prompt.metadata),
+            prompt: prompt.prompt,
+            options: prompt.options,
         })
     }
 

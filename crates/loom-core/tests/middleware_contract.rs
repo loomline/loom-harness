@@ -388,17 +388,24 @@ fn hook_matcher_skips_unmatched_tool_hooks_without_consuming_once() {
     );
 
     block_on(async {
+        let ctx = loom_core::ReadonlyContext::default();
         // Non-matching tool name, namespace, and read_only must all be skipped.
         let mut net = payload("net_fetch", Some("net"), true);
-        let _ = registry.before_tool_call(&mut net).await.unwrap();
+        let _ = registry.before_tool_call(&ctx, &mut net).await.unwrap();
         let mut res = ToolResult::text("ok");
-        registry.after_tool_call(&net, &mut res).await.unwrap();
         registry
-            .emit(&HookEvent::ToolCallStart {
-                tool_call_id: "c1".into(),
-                tool_name: "net_fetch".into(),
-                arguments: json!({}),
-            })
+            .after_tool_call(&ctx, &net, &mut res)
+            .await
+            .unwrap();
+        registry
+            .emit(
+                &ctx,
+                &HookEvent::ToolCallStart {
+                    tool_call_id: "c1".into(),
+                    tool_name: "net_fetch".into(),
+                    arguments: json!({}),
+                },
+            )
             .await
             .unwrap();
         assert_eq!(hook.before.load(Ordering::SeqCst), 0);
@@ -407,14 +414,20 @@ fn hook_matcher_skips_unmatched_tool_hooks_without_consuming_once() {
 
         // Matching tool triggers `before` (consuming `once`), `after`, and `start`.
         let mut fs_ro = payload("fs_read", Some("fs"), true);
-        let _ = registry.before_tool_call(&mut fs_ro).await.unwrap();
-        registry.after_tool_call(&fs_ro, &mut res).await.unwrap();
+        let _ = registry.before_tool_call(&ctx, &mut fs_ro).await.unwrap();
         registry
-            .emit(&HookEvent::ToolCallStart {
-                tool_call_id: "c2".into(),
-                tool_name: "fs_read".into(),
-                arguments: json!({}),
-            })
+            .after_tool_call(&ctx, &fs_ro, &mut res)
+            .await
+            .unwrap();
+        registry
+            .emit(
+                &ctx,
+                &HookEvent::ToolCallStart {
+                    tool_call_id: "c2".into(),
+                    tool_name: "fs_read".into(),
+                    arguments: json!({}),
+                },
+            )
             .await
             .unwrap();
         assert_eq!(hook.before.load(Ordering::SeqCst), 1);
@@ -422,7 +435,7 @@ fn hook_matcher_skips_unmatched_tool_hooks_without_consuming_once() {
         assert_eq!(hook.events.load(Ordering::SeqCst), 1);
 
         // Second matching call does NOT re-run the `once` before hook.
-        let _ = registry.before_tool_call(&mut fs_ro).await.unwrap();
+        let _ = registry.before_tool_call(&ctx, &mut fs_ro).await.unwrap();
         assert_eq!(hook.before.load(Ordering::SeqCst), 1);
     });
 }

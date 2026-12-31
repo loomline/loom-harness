@@ -689,7 +689,7 @@ fn loadout_hook_narrows_without_widening_the_ceiling() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let hooks = HookRegistry::new().with(Arc::new(NarrowingLoadoutHook { log: log.clone() }));
     let mut loadout = toolkit.loadout();
-    block_on(hooks.tool_loadout(&mut loadout)).unwrap();
+    block_on(hooks.tool_loadout(&loom_core::ReadonlyContext::default(), &mut loadout)).unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["4".to_string()]);
     assert!(loadout.denied().contains("fetch"));
     assert!(!loadout.is_active("fetch"));
@@ -704,7 +704,7 @@ fn loadout_hook_narrows_without_widening_the_ceiling() {
     let failing = HookRegistry::new().with(Arc::new(FailingLoadoutHook));
     let mut loadout = toolkit.loadout();
     assert_eq!(
-        block_on(failing.tool_loadout(&mut loadout)),
+        block_on(failing.tool_loadout(&loom_core::ReadonlyContext::default(), &mut loadout)),
         Err(LoomError::config("loadout rejected"))
     );
 }

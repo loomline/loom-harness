@@ -152,19 +152,18 @@ async fn reload_preserves_durable_suspension_records_while_denying_orphan_epheme
                 execution: ExecutionRef::new(&session.id, "agent", "inv-dur-1")
                     .for_operation("op-dur-1"),
                 request: SuspensionRequest::ConfirmationRequired {
-                    interaction_id: "ix-dur-1".to_string(),
-                    tool_call_id: "call-dur-1".to_string(),
-                    operation_id: "op-dur-1".to_string(),
-                    attempt: 1,
+                    header: loom_core::SuspensionHeader {
+                        interaction_id: "ix-dur-1".to_string(),
+                        tool_call_id: "call-dur-1".to_string(),
+                        operation_id: "op-dur-1".to_string(),
+                        attempt: 1,
+                        argument_digest: Some(digest.clone()),
+                        ..loom_core::SuspensionHeader::default()
+                    },
                     tool_name: "write".to_string(),
-                    argument_digest: digest.clone(),
                     reason: "requires approval".to_string(),
                     suggestions: Vec::new(),
                     scope_options: Vec::new(),
-                    remaining_timeout_ms: None,
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: None,
                 },
             },
         )

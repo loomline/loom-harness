@@ -171,11 +171,13 @@ async fn dispatch_event(
     observers: &[Arc<dyn Hook>],
     event: HookEvent,
 ) {
+    let ctx = loom_core::ReadonlyContext::default();
     if let Some(hooks) = hooks {
-        let _ = AssertUnwindSafe(hooks.emit(&event)).catch_unwind().await;
+        let _ = AssertUnwindSafe(hooks.emit(&ctx, &event))
+            .catch_unwind()
+            .await;
     }
     for observer in observers {
-        let ctx = loom_core::ReadonlyContext::default();
         let _ = AssertUnwindSafe(observer.on_event(&ctx, &event))
             .catch_unwind()
             .await;

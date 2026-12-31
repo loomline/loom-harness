@@ -96,104 +96,109 @@ impl ToolResumeContext {
     }
 }
 
+/// Shared metadata header flattened across all [`SuspensionRequest`] variants.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SuspensionHeader {
+    pub interaction_id: String,
+    pub tool_call_id: String,
+    pub operation_id: String,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Value>,
+}
+
+impl SuspensionHeader {
+    pub fn new(
+        interaction_id: impl Into<String>,
+        tool_call_id: impl Into<String>,
+        operation_id: impl Into<String>,
+        attempt: u32,
+    ) -> Self {
+        Self {
+            interaction_id: interaction_id.into(),
+            tool_call_id: tool_call_id.into(),
+            operation_id: operation_id.into(),
+            attempt,
+            ..Self::default()
+        }
+    }
+}
+
 /// Structured tool suspension request. Suspensions are never error
 /// classifications; they halt further model calls until resolved by the host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SuspensionRequest {
     ConfirmationRequired {
-        interaction_id: String,
-        tool_call_id: String,
-        operation_id: String,
-        attempt: u32,
+        #[serde(flatten)]
+        header: SuspensionHeader,
         tool_name: String,
-        argument_digest: String,
         reason: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         suggestions: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         scope_options: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        remaining_timeout_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        extension_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        extension_generation: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        checkpoint: Option<Value>,
     },
     CredentialRequired {
-        interaction_id: String,
-        tool_call_id: String,
-        operation_id: String,
-        attempt: u32,
+        #[serde(flatten)]
+        header: SuspensionHeader,
         audience: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         scopes: Vec<String>,
         reason: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        remaining_timeout_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        argument_digest: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        extension_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        extension_generation: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        checkpoint: Option<Value>,
     },
     UserInput {
-        interaction_id: String,
-        tool_call_id: String,
-        operation_id: String,
-        attempt: u32,
+        #[serde(flatten)]
+        header: SuspensionHeader,
         prompt: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        remaining_timeout_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        argument_digest: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        extension_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        extension_generation: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        checkpoint: Option<Value>,
     },
 }
 
 impl SuspensionRequest {
-    pub fn interaction_id(&self) -> &str {
+    pub fn header(&self) -> &SuspensionHeader {
         match self {
-            Self::ConfirmationRequired { interaction_id, .. }
-            | Self::CredentialRequired { interaction_id, .. }
-            | Self::UserInput { interaction_id, .. } => interaction_id,
+            Self::ConfirmationRequired { header, .. }
+            | Self::CredentialRequired { header, .. }
+            | Self::UserInput { header, .. } => header,
         }
+    }
+
+    pub fn header_mut(&mut self) -> &mut SuspensionHeader {
+        match self {
+            Self::ConfirmationRequired { header, .. }
+            | Self::CredentialRequired { header, .. }
+            | Self::UserInput { header, .. } => header,
+        }
+    }
+
+    pub fn interaction_id(&self) -> &str {
+        &self.header().interaction_id
     }
 
     pub fn tool_call_id(&self) -> &str {
-        match self {
-            Self::ConfirmationRequired { tool_call_id, .. }
-            | Self::CredentialRequired { tool_call_id, .. }
-            | Self::UserInput { tool_call_id, .. } => tool_call_id,
-        }
+        &self.header().tool_call_id
     }
 
     pub fn operation_id(&self) -> &str {
-        match self {
-            Self::ConfirmationRequired { operation_id, .. }
-            | Self::CredentialRequired { operation_id, .. }
-            | Self::UserInput { operation_id, .. } => operation_id,
-        }
+        &self.header().operation_id
     }
 
     pub fn attempt(&self) -> u32 {
-        match self {
-            Self::ConfirmationRequired { attempt, .. }
-            | Self::CredentialRequired { attempt, .. }
-            | Self::UserInput { attempt, .. } => *attempt,
-        }
+        self.header().attempt
+    }
+
+    pub fn remaining_timeout_ms(&self) -> Option<u64> {
+        self.header().remaining_timeout_ms
     }
 
     pub fn tool_name(&self) -> Option<&str> {
@@ -204,80 +209,28 @@ impl SuspensionRequest {
     }
 
     pub fn argument_digest(&self) -> Option<&str> {
-        match self {
-            Self::ConfirmationRequired {
-                argument_digest, ..
-            } => Some(argument_digest.as_str()),
-            Self::CredentialRequired {
-                argument_digest, ..
-            }
-            | Self::UserInput {
-                argument_digest, ..
-            } => argument_digest.as_deref(),
-        }
+        self.header().argument_digest.as_deref()
     }
 
     pub fn extension_id(&self) -> Option<&str> {
-        match self {
-            Self::ConfirmationRequired { extension_id, .. }
-            | Self::CredentialRequired { extension_id, .. }
-            | Self::UserInput { extension_id, .. } => extension_id.as_deref(),
-        }
+        self.header().extension_id.as_deref()
     }
 
     pub fn extension_generation(&self) -> Option<u64> {
-        match self {
-            Self::ConfirmationRequired {
-                extension_generation,
-                ..
-            }
-            | Self::CredentialRequired {
-                extension_generation,
-                ..
-            }
-            | Self::UserInput {
-                extension_generation,
-                ..
-            } => *extension_generation,
-        }
+        self.header().extension_generation
     }
 
     pub fn checkpoint(&self) -> Option<&Value> {
-        match self {
-            Self::ConfirmationRequired { checkpoint, .. }
-            | Self::CredentialRequired { checkpoint, .. }
-            | Self::UserInput { checkpoint, .. } => checkpoint.as_ref(),
-        }
+        self.header().checkpoint.as_ref()
     }
 
     pub fn with_checkpoint(mut self, checkpoint: Option<Value>) -> Self {
-        match &mut self {
-            Self::ConfirmationRequired {
-                checkpoint: slot, ..
-            }
-            | Self::CredentialRequired {
-                checkpoint: slot, ..
-            }
-            | Self::UserInput {
-                checkpoint: slot, ..
-            } => *slot = checkpoint,
-        }
+        self.header_mut().checkpoint = checkpoint;
         self
     }
 
     pub fn with_argument_digest(mut self, digest: impl Into<String>) -> Self {
-        let digest = digest.into();
-        match &mut self {
-            Self::ConfirmationRequired {
-                argument_digest, ..
-            } => *argument_digest = digest,
-            Self::CredentialRequired {
-                argument_digest, ..
-            }
-            | Self::UserInput {
-                argument_digest, ..
-            } => *argument_digest = Some(digest),
-        }
+        self.header_mut().argument_digest = Some(digest.into());
         self
     }
 
@@ -287,45 +240,15 @@ impl SuspensionRequest {
         extension_generation: Option<u64>,
         argument_digest: Option<String>,
     ) -> Self {
-        match &mut self {
-            Self::ConfirmationRequired {
-                extension_id: ext_slot,
-                extension_generation: gen_slot,
-                argument_digest: digest_slot,
-                ..
-            } => {
-                if extension_id.is_some() {
-                    *ext_slot = extension_id;
-                }
-                if extension_generation.is_some() {
-                    *gen_slot = extension_generation;
-                }
-                if let Some(digest) = argument_digest {
-                    *digest_slot = digest;
-                }
-            }
-            Self::CredentialRequired {
-                extension_id: ext_slot,
-                extension_generation: gen_slot,
-                argument_digest: digest_slot,
-                ..
-            }
-            | Self::UserInput {
-                extension_id: ext_slot,
-                extension_generation: gen_slot,
-                argument_digest: digest_slot,
-                ..
-            } => {
-                if extension_id.is_some() {
-                    *ext_slot = extension_id;
-                }
-                if extension_generation.is_some() {
-                    *gen_slot = extension_generation;
-                }
-                if argument_digest.is_some() {
-                    *digest_slot = argument_digest;
-                }
-            }
+        let header = self.header_mut();
+        if extension_id.is_some() {
+            header.extension_id = extension_id;
+        }
+        if extension_generation.is_some() {
+            header.extension_generation = extension_generation;
+        }
+        if argument_digest.is_some() {
+            header.argument_digest = argument_digest;
         }
         self
     }
@@ -336,32 +259,10 @@ impl SuspensionRequest {
         operation_id: impl Into<String>,
         attempt: u32,
     ) -> Self {
-        let call_id = call_id.into();
-        let operation_id = operation_id.into();
-        match &mut self {
-            Self::ConfirmationRequired {
-                tool_call_id,
-                operation_id: op_slot,
-                attempt: attempt_slot,
-                ..
-            }
-            | Self::CredentialRequired {
-                tool_call_id,
-                operation_id: op_slot,
-                attempt: attempt_slot,
-                ..
-            }
-            | Self::UserInput {
-                tool_call_id,
-                operation_id: op_slot,
-                attempt: attempt_slot,
-                ..
-            } => {
-                *tool_call_id = call_id;
-                *op_slot = operation_id;
-                *attempt_slot = attempt;
-            }
-        }
+        let header = self.header_mut();
+        header.tool_call_id = call_id.into();
+        header.operation_id = operation_id.into();
+        header.attempt = attempt;
         self
     }
 }
@@ -824,4 +725,85 @@ pub fn merge_batch_effects(
         end_invocation,
         suspensions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suspension_header_flattens_wire_json_and_roundtrips_all_variants() {
+        let mut header = SuspensionHeader::new("ix-1", "call-1", "op-1", 2);
+        header.remaining_timeout_ms = Some(15_000);
+        header.argument_digest = Some("sha256:deadbeef".to_string());
+        header.extension_id = Some("ext-a".to_string());
+        header.extension_generation = Some(4);
+        header.checkpoint = Some(serde_json::json!({"step": 1}));
+
+        let variants = vec![
+            (
+                "confirmation_required",
+                SuspensionRequest::ConfirmationRequired {
+                    header: header.clone(),
+                    tool_name: "deploy".to_string(),
+                    reason: "needs review".to_string(),
+                    suggestions: vec!["once".to_string()],
+                    scope_options: vec!["session".to_string()],
+                },
+            ),
+            (
+                "credential_required",
+                SuspensionRequest::CredentialRequired {
+                    header: header.clone(),
+                    audience: "https://api.example".to_string(),
+                    scopes: vec!["read".to_string()],
+                    reason: "auth".to_string(),
+                },
+            ),
+            (
+                "user_input",
+                SuspensionRequest::UserInput {
+                    header: header.clone(),
+                    prompt: "Continue?".to_string(),
+                    options: vec!["yes".to_string()],
+                },
+            ),
+        ];
+
+        for (tag, req) in variants {
+            let wire = serde_json::to_value(&req).unwrap();
+            assert_eq!(wire["type"], tag);
+            assert!(wire.get("header").is_none(), "header must stay flattened");
+            assert_eq!(wire["interaction_id"], "ix-1");
+            assert_eq!(wire["tool_call_id"], "call-1");
+            assert_eq!(wire["operation_id"], "op-1");
+            assert_eq!(wire["attempt"], 2);
+            assert_eq!(wire["remaining_timeout_ms"], 15_000);
+            assert_eq!(wire["argument_digest"], "sha256:deadbeef");
+            assert_eq!(wire["extension_id"], "ext-a");
+            assert_eq!(wire["extension_generation"], 4);
+            assert_eq!(wire["checkpoint"], serde_json::json!({"step": 1}));
+
+            let decoded: SuspensionRequest = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded, req);
+            assert_eq!(decoded.header(), &header);
+            assert_eq!(decoded.remaining_timeout_ms(), Some(15_000));
+            assert_eq!(decoded.argument_digest(), Some("sha256:deadbeef"));
+        }
+
+        // Legacy redacted ConfirmationRequired JSON without `argument_digest`
+        // deserializes cleanly with `None` instead of failing to parse.
+        let redacted = serde_json::json!({
+            "type": "confirmation_required",
+            "interaction_id": "ix-redacted",
+            "tool_call_id": "call-r",
+            "operation_id": "op-r",
+            "attempt": 1,
+            "tool_name": "deploy",
+            "reason": "[redacted]"
+        });
+        let decoded: SuspensionRequest = serde_json::from_value(redacted).unwrap();
+        assert_eq!(decoded.argument_digest(), None);
+        assert_eq!(decoded.remaining_timeout_ms(), None);
+    }
 }

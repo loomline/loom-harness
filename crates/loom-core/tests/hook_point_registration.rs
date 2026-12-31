@@ -58,13 +58,14 @@ fn hook_registration_point_filters_dispatch_without_consuming_once() {
 
     registry.register(hook.clone(), reg);
 
-    block_on(registry.emit(&HookEvent::TurnStart { turn: 1 })).unwrap();
-    block_on(registry.emit(&HookEvent::AgentStart)).unwrap();
+    let ctx = loom_core::ReadonlyContext::default();
+    block_on(registry.emit(&ctx, &HookEvent::TurnStart { turn: 1 })).unwrap();
+    block_on(registry.emit(&ctx, &HookEvent::AgentStart)).unwrap();
     assert_eq!(hook.turn_start_calls.load(Ordering::SeqCst), 0);
     assert_eq!(hook.turn_end_calls.load(Ordering::SeqCst), 0);
 
-    block_on(registry.on_turn_end(1, false)).unwrap();
-    block_on(registry.on_turn_end(2, false)).unwrap();
+    block_on(registry.on_turn_end(&ctx, 1, false)).unwrap();
+    block_on(registry.on_turn_end(&ctx, 2, false)).unwrap();
     assert_eq!(hook.turn_end_calls.load(Ordering::SeqCst), 1);
 }
 
