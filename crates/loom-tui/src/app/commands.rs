@@ -126,7 +126,7 @@ impl AppState {
         if text_is_blank && self.attachments.is_empty() {
             return Vec::new();
         }
-        let search_effects = self.file_search.reset();
+        let search_effects = self.reset_file_search();
         self.triggers.reset();
         self.command_completion.reset();
 
@@ -829,7 +829,10 @@ impl AppState {
                             return Vec::new();
                         }
                     }
-                    return vec![Effect::SetPermissionMode(target_id)];
+                    return vec![Effect::SetPermissionMode {
+                        mode: target_id,
+                        quick_switch_id: None,
+                    }];
                 }
                 if effective_modes.is_empty() {
                     self.transcript

@@ -148,7 +148,7 @@ impl AppState {
         self.palette.reset();
         self.triggers.reset();
         self.command_completion.reset();
-        let effects = self.file_search.reset();
+        let effects = self.reset_file_search();
         self.disarm_quit();
         self.status_hint = None;
         let atoms = self.composer.atoms().to_vec();

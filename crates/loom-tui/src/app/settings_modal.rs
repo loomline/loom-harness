@@ -528,7 +528,7 @@ impl AppState {
     pub(crate) fn open_settings_modal(&mut self) -> Vec<Effect> {
         let modal_state = SettingsModalState::from_app_state(self);
         self.modals.push(Modal::Settings(modal_state));
-        self.file_search.reset()
+        self.reset_file_search()
     }
 
     /// Apply any queued changes from the topmost `Modal::Settings` onto this

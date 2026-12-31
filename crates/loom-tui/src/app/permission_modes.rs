@@ -16,22 +16,73 @@ use super::state::AppState;
 /// RPC to commit before emitting `ResolveInteraction` on the control lane.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PendingQuickSwitchApproval {
+    pub(crate) id: u64,
     pub(crate) session_id: String,
     pub(crate) interaction: PendingInteraction,
     pub(crate) resolution: loom_app_client::InteractionResolution,
 }
 
 impl AppState {
+    pub(super) fn try_quick_switch_approval(
+        &mut self,
+        key: crate::input::KeyStroke,
+    ) -> Option<Vec<Effect>> {
+        if self.read_only {
+            return None;
+        }
+        let interaction = match self.modals.top() {
+            Some(Modal::Approval {
+                interaction,
+                feedback: None,
+                guard_until,
+                ..
+            }) if !guard_until.is_some_and(|until| std::time::Instant::now() < until) => {
+                interaction
+            }
+            _ => return None,
+        };
+        if !super::modal_keys::plain_char(key).is_some_and(|c| c.eq_ignore_ascii_case(&'g')) {
+            return None;
+        }
+        let target_id = quick_switch_target(
+            &self.capabilities,
+            self.info.permission_mode.as_deref(),
+            interaction,
+        )?
+        .id
+        .clone();
+        let interaction = interaction.clone();
+        let id = self.next_quick_switch_id();
+        self.pending_quick_switch.push(PendingQuickSwitchApproval {
+            id,
+            session_id: self.session_id.clone(),
+            interaction,
+            resolution: loom_app_client::InteractionResolution::approved_with_scope(
+                loom_app_client::GrantScope::Once,
+            ),
+        });
+        if let Some(modal) = self.modals.pop() {
+            self.cleanup_closed_modal(&modal);
+        }
+        self.advance_interaction_queue();
+        Some(vec![Effect::SetPermissionMode {
+            mode: target_id,
+            quick_switch_id: Some(id),
+        }])
+    }
+
     pub(crate) fn apply_permission_mode_set_outcome(
         &mut self,
         session_id: &str,
+        quick_switch_id: Option<u64>,
         result: Result<String, ClientError>,
     ) -> Vec<Effect> {
-        let pending = self
-            .pending_quick_switch
-            .iter()
-            .position(|item| item.session_id == session_id)
-            .map(|idx| self.pending_quick_switch.remove(idx));
+        let pending = quick_switch_id.and_then(|id| {
+            self.pending_quick_switch
+                .iter()
+                .position(|item| item.id == id && item.session_id == session_id)
+                .map(|idx| self.pending_quick_switch.remove(idx))
+        });
         match result {
             Ok(mode) => {
                 self.info.permission_mode = Some(mode.clone());
@@ -43,16 +94,22 @@ impl AppState {
                 };
                 self.transcript.push_notice(message, NoticeLevel::Dim);
                 if let Some(pending) = pending {
-                    let interaction = pending.interaction;
-                    return vec![Effect::ResolveInteraction {
-                        interaction_id: interaction.id,
-                        session_id: interaction.session_id,
-                        invocation_id: interaction.invocation_id,
-                        operation_id: interaction.operation_id,
-                        attempt: interaction.attempt,
-                        argument_digest: interaction.argument_digest,
-                        resolution: pending.resolution,
-                    }];
+                    let still_pending = self.pending.get(&pending.interaction.id).is_some()
+                        || self
+                            .child_pending_approvals
+                            .contains_key(&pending.interaction.id);
+                    if still_pending {
+                        let interaction = pending.interaction;
+                        return vec![Effect::ResolveInteraction {
+                            interaction_id: interaction.id,
+                            session_id: interaction.session_id,
+                            invocation_id: interaction.invocation_id,
+                            operation_id: interaction.operation_id,
+                            attempt: interaction.attempt,
+                            argument_digest: interaction.argument_digest,
+                            resolution: pending.resolution,
+                        }];
+                    }
                 }
                 Vec::new()
             }

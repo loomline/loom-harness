@@ -220,6 +220,8 @@ pub enum RpcOutcome {
     PermissionModeSet {
         /// Session whose permission mode was updated when the effect was queued.
         session_id: String,
+        /// Correlation id linking a quick-switch approval resolution, if any.
+        quick_switch_id: Option<u64>,
         /// Effective canonical mode id or transport/RPC failure.
         result: Result<String, ClientError>,
     },

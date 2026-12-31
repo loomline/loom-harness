@@ -54,6 +54,7 @@ mod notifications;
 mod permission_modes_ux;
 mod pickers_and_navigation;
 mod queued_inputs;
+mod read_only_and_capability_guards;
 mod render_slots_and_hints;
 mod scene_compose;
 mod search;

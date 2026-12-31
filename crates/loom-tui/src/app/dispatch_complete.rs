@@ -48,21 +48,27 @@ impl AppState {
             }
             return effects;
         }
-        if !self.method_supported(loom_app_client::methods::FILES_SEARCH) {
-            let effects = self.file_search.reset();
-            return self.filter_file_search_cancel(effects);
+        let files_supported = self.method_supported(loom_app_client::methods::FILES_SEARCH);
+        let triggers_supported = self.method_supported(loom_app_client::methods::TRIGGER_LIST);
+        if !files_supported && !triggers_supported {
+            return self.reset_file_search();
         }
         if let Some(token) =
             crate::file_search::detect_file_token(self.composer.atoms(), self.composer.cursor())
         {
-            let mut effects = self.file_search.reopen(token, self.spinner_tick);
+            let mut effects =
+                self.file_search
+                    .reopen_with_search(token, self.spinner_tick, files_supported);
+            effects = self.filter_file_search_cancel(effects);
             effects.extend(self.sync_mentions());
-            return self.filter_file_search_cancel(effects);
+            return effects;
         }
-        if let Some(token) = crate::file_search::detect_unprefixed_path_token_atoms(
-            self.composer.atoms(),
-            self.composer.cursor(),
-        ) {
+        if files_supported
+            && let Some(token) = crate::file_search::detect_unprefixed_path_token_atoms(
+                self.composer.atoms(),
+                self.composer.cursor(),
+            )
+        {
             self.command_completion.reset();
             self.triggers.reset();
             let effects = self
@@ -92,6 +98,21 @@ impl AppState {
         out
     }
 
+    pub(super) fn guard_read_only_modal_effects(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
+        if !self.read_only {
+            return effects;
+        }
+        let mut allowed = Vec::with_capacity(effects.len());
+        for effect in effects {
+            if let Some(label) = read_only_effect_label(&effect) {
+                let _ = self.reject_read_only(label);
+            } else {
+                allowed.push(effect);
+            }
+        }
+        allowed
+    }
+
     pub(super) fn accept_unprefixed_path_completion(&mut self) -> Vec<Effect> {
         let Some(token) = self.file_search.token().cloned() else {
             return Vec::new();
@@ -103,9 +124,25 @@ impl AppState {
         self.composer
             .replace_range(token.start, token.end, &completed);
         self.vim.note_non_vim_edit(self.composer.editor_mut());
-        let effects = self.file_search.reset();
+        let effects = self.reset_file_search();
         self.triggers.reset();
         self.sync_palette();
         effects
+    }
+}
+
+pub(super) fn read_only_effect_label(effect: &Effect) -> Option<&'static str> {
+    match effect {
+        Effect::SwitchLeaf { .. } => Some("switch leaf"),
+        Effect::Fork(_) | Effect::ForkWithProfile { .. } => Some("fork"),
+        Effect::BoardPost { .. } => Some("board post"),
+        Effect::BoardMarkRead { .. } => Some("board mark read"),
+        Effect::TaskStop { .. } => Some("stop task"),
+        Effect::TaskSendInput { .. } => Some("send task input"),
+        Effect::ContinueSession { .. } => Some("continue session"),
+        Effect::SetPermissionMode { .. } => Some("set permission mode"),
+        Effect::Prompt { .. } => Some("prompt"),
+        Effect::RunCommand { .. } => Some("run command"),
+        _ => None,
     }
 }

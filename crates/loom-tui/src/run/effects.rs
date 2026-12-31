@@ -218,8 +218,12 @@ pub(crate) async fn execute_effect_with_workspace(
                 .await
                 .map(|_| ()),
         },
-        RpcEffect::SetPermissionMode(mode) => RpcOutcome::PermissionModeSet {
+        RpcEffect::SetPermissionMode {
+            mode,
+            quick_switch_id,
+        } => RpcOutcome::PermissionModeSet {
             session_id: session_id.to_string(),
+            quick_switch_id,
             result: client
                 .session_set_permission_mode(session_id, &mode)
                 .await
@@ -649,8 +653,11 @@ pub(crate) fn failure_outcome(
             label: "set thinking",
             result: Err(error),
         },
-        RpcEffect::SetPermissionMode(_) => RpcOutcome::PermissionModeSet {
+        RpcEffect::SetPermissionMode {
+            quick_switch_id, ..
+        } => RpcOutcome::PermissionModeSet {
             session_id: session_id.to_string(),
+            quick_switch_id,
             result: Err(error),
         },
         RpcEffect::Rename { .. } => RpcOutcome::Mutation {

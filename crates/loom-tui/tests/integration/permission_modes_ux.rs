@@ -109,7 +109,10 @@ fn mode_aliases_high_risk_confirm_safe_cycle_completions_and_notice() {
     let effects = press(&mut state, key(KeyCode::Enter));
     assert_eq!(
         effects,
-        vec![Effect::SetPermissionMode("accept-edits".into())]
+        vec![Effect::SetPermissionMode {
+            mode: "accept-edits".into(),
+            quick_switch_id: None,
+        }]
     );
 
     // Direct high-risk alias `/mode turbo` opens confirmation modal instead of switching.
@@ -130,19 +133,39 @@ fn mode_aliases_high_risk_confirm_safe_cycle_completions_and_notice() {
     // Shift+Tab cycles strictly over cycle_eligible modes (default -> accept-edits -> guarded -> default).
     let backtab = KeyStroke::new(KeyCode::BackTab, KeyModifiers::NONE);
     let e1 = press(&mut state, backtab);
-    assert_eq!(e1, vec![Effect::SetPermissionMode("accept-edits".into())]);
+    assert_eq!(
+        e1,
+        vec![Effect::SetPermissionMode {
+            mode: "accept-edits".into(),
+            quick_switch_id: None,
+        }]
+    );
     state.apply_rpc(RpcOutcome::PermissionModeSet {
         session_id: state.session_id.clone(),
+        quick_switch_id: None,
         result: Ok("accept-edits".into()),
     });
     let e2 = press(&mut state, backtab);
-    assert_eq!(e2, vec![Effect::SetPermissionMode("guarded".into())]);
+    assert_eq!(
+        e2,
+        vec![Effect::SetPermissionMode {
+            mode: "guarded".into(),
+            quick_switch_id: None,
+        }]
+    );
     state.apply_rpc(RpcOutcome::PermissionModeSet {
         session_id: state.session_id.clone(),
+        quick_switch_id: None,
         result: Ok("guarded".into()),
     });
     let e3 = press(&mut state, backtab);
-    assert_eq!(e3, vec![Effect::SetPermissionMode("default".into())]);
+    assert_eq!(
+        e3,
+        vec![Effect::SetPermissionMode {
+            mode: "default".into(),
+            quick_switch_id: None,
+        }]
+    );
 
     // Notice emitted on PermissionModeSet success and footer renders descriptor label.
     let rendered = render_text(&mut state, 100, 24);
@@ -197,9 +220,18 @@ fn approval_modal_renders_unavailable_reason_and_quick_switch_guard() {
         *guard_until = None;
     }
     let effects = press(&mut state, key(KeyCode::Char('g')));
-    assert_eq!(effects, vec![Effect::SetPermissionMode("guarded".into())]);
+    let qs_id = match effects.as_slice() {
+        [
+            Effect::SetPermissionMode {
+                mode,
+                quick_switch_id: Some(id),
+            },
+        ] if mode == "guarded" => *id,
+        other => panic!("expected quick-switch SetPermissionMode(guarded), got {other:?}"),
+    };
     let resolve_effects = state.apply_rpc(loom_tui::RpcOutcome::PermissionModeSet {
         session_id: state.session_id.clone(),
+        quick_switch_id: Some(qs_id),
         result: Ok("guarded".into()),
     });
     assert_eq!(resolve_effects.len(), 1);
@@ -288,6 +320,7 @@ fn stale_permission_mode_set_from_previous_session_is_ignored() {
 
     let effects = state.apply_rpc(RpcOutcome::PermissionModeSet {
         session_id: "session-a".into(),
+        quick_switch_id: None,
         result: Ok("bypass".into()),
     });
     assert!(effects.is_empty());
@@ -300,6 +333,7 @@ fn stale_permission_mode_set_from_previous_session_is_ignored() {
 
     let err_effects = state.apply_rpc(RpcOutcome::PermissionModeSet {
         session_id: "session-a".into(),
+        quick_switch_id: None,
         result: Err(loom_app_client::ClientError::Protocol(
             "stale failure".into(),
         )),
@@ -343,7 +377,13 @@ fn mode_ceiling_filters_alias_completions_and_cycle_when_permission_modes_omits_
         &mut state,
         KeyStroke::new(KeyCode::BackTab, KeyModifiers::NONE),
     );
-    assert_eq!(effects, vec![Effect::SetPermissionMode("default".into())]);
+    assert_eq!(
+        effects,
+        vec![Effect::SetPermissionMode {
+            mode: "default".into(),
+            quick_switch_id: None,
+        }]
+    );
 }
 
 #[test]

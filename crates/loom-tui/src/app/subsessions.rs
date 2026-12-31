@@ -206,7 +206,7 @@ impl AppState {
                 }
                 self.record_child_pending_approval(&owned);
                 self.ensure_interaction_modal(&owned);
-                let _ = self.file_search.reset();
+                let _ = self.reset_file_search();
                 let trigger = NotificationTrigger::Interaction {
                     id: owned.id.clone(),
                     kind: owned.kind.clone(),
@@ -225,6 +225,8 @@ impl AppState {
                     return false;
                 }
                 self.remove_child_pending_approval(interaction_id);
+                self.pending_quick_switch
+                    .retain(|item| item.interaction.id != *interaction_id);
                 self.remove_interaction_from_ui(interaction_id);
                 true
             }
@@ -300,7 +302,7 @@ impl AppState {
         if !self.modals.has_interaction(&interaction.id) {
             self.modals.push(modal_for_interaction(&interaction));
         }
-        self.file_search.reset()
+        self.reset_file_search()
     }
 
     /// Promote the child session currently previewed in the read-only side
@@ -330,11 +332,12 @@ impl AppState {
         let load_triggers = self.method_supported(methods::TRIGGER_LIST);
         let loading = load_sessions || load_triggers;
         let mut modal = SubsessionsModalState::new(&self.subsessions, profiles, loading);
-        modal.fork_supported =
-            self.subsession.is_none() && self.method_supported(methods::SESSION_FORK);
+        modal.fork_supported = !self.read_only
+            && self.subsession.is_none()
+            && self.method_supported(methods::SESSION_FORK);
         self.seed_inspector_tasks(&mut modal);
         self.modals.push(Modal::Subsessions(modal));
-        let mut effects = self.file_search.reset();
+        let mut effects = self.reset_file_search();
         if load_sessions {
             effects.push(Effect::LoadSubsessions {
                 parent_session_id: self.session_id.clone(),
@@ -537,7 +540,7 @@ impl AppState {
             }
         }
         self.vim.note_non_vim_edit(self.composer.editor_mut());
-        let effects = self.file_search.reset();
+        let effects = self.reset_file_search();
         self.triggers.reset();
         self.sync_palette();
         effects
@@ -598,7 +601,7 @@ impl AppState {
                 self.composer.set_text("");
                 self.vim.after_submit();
                 self.palette.reset();
-                let mut effects = self.file_search.reset();
+                let mut effects = self.reset_file_search();
                 self.triggers.reset();
                 self.command_completion.reset();
                 effects.push(Effect::PromptTarget {

@@ -30,7 +30,7 @@ impl AppState {
             return effects;
         }
         self.palette.reset();
-        effects.extend(self.file_search.reset());
+        effects.extend(self.reset_file_search());
         self.search.open();
         self.search_resume = None;
         self.clear_selection();

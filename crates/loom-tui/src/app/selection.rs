@@ -43,7 +43,7 @@ impl AppState {
             return Vec::new();
         };
         self.palette.reset();
-        let effects = self.file_search.reset();
+        let effects = self.reset_file_search();
         self.selection.clear();
         self.select_mode.enter(Some(cursor));
         self.status_hint = None;

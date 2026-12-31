@@ -22,7 +22,8 @@
 //! | `LoadSubagentHistory` | `session/history` for the related child session with a bounded limit | `RpcOutcome::ChildSessionHistory` |
 //! | `Prompt` | `session/prompt` | `RpcOutcome::Prompt` |
 //! | `Cancel` / `Compact` | `session/cancel` / `session/compact` | `RpcOutcome::Mutation` |
-//! | `SetModel` / `SetThinking` / `SetPermissionMode` / `Rename` | matching `session/*` mutation | `RpcOutcome::Mutation` |
+//! | `SetModel` / `SetThinking` / `Rename` | matching `session/*` mutation | `RpcOutcome::Mutation` |
+//! | `SetPermissionMode` | `session/set_permission_mode` | `RpcOutcome::PermissionModeSet` |
 //! | `Fork` | `session/fork` | `RpcOutcome::Fork` |
 //! | `LoadTree` | `session/tree` | `RpcOutcome::Tree` |
 //! | `SwitchLeaf` | `session/switch_leaf` | `RpcOutcome::SwitchLeaf` |

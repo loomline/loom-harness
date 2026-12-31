@@ -241,12 +241,14 @@ impl AppState {
                 };
                 self.queue_notification_trigger(&trigger);
                 let mut effects = search_effects;
-                effects.extend(self.file_search.reset());
+                effects.extend(self.reset_file_search());
                 return effects;
             }
             SessionEvent::InteractionResolved { interaction_id, .. } => {
                 self.pending.apply(event);
                 self.remove_child_pending_approval(interaction_id);
+                self.pending_quick_switch
+                    .retain(|item| item.interaction.id != *interaction_id);
                 self.remove_interaction_from_ui(interaction_id);
             }
             SessionEvent::SubsessionUpdated { descriptor } => {
@@ -366,7 +368,7 @@ impl AppState {
         match outcome {
             RpcOutcome::Opened(Ok(opened)) => {
                 let mut effects = self.apply_opened(opened);
-                effects.extend(self.file_search.reset());
+                effects.extend(self.reset_file_search());
                 effects
             }
             RpcOutcome::Opened(Err(error)) => {
@@ -383,7 +385,7 @@ impl AppState {
                         // from must not replace the current transcript.
                         if result.snapshot.session_id == self.session_id {
                             let mut effects = self.apply_reloaded(&result.snapshot);
-                            effects.extend(self.file_search.reset());
+                            effects.extend(self.reset_file_search());
                             return effects;
                         }
                     }
@@ -609,9 +611,17 @@ impl AppState {
                 }
                 Vec::new()
             }
-            RpcOutcome::PermissionModeSet { session_id, result } => {
+            RpcOutcome::PermissionModeSet {
+                session_id,
+                quick_switch_id,
+                result,
+            } => {
                 if session_id == self.session_id {
-                    return self.apply_permission_mode_set_outcome(&session_id, result);
+                    return self.apply_permission_mode_set_outcome(
+                        &session_id,
+                        quick_switch_id,
+                        result,
+                    );
                 }
                 Vec::new()
             }
@@ -713,7 +723,7 @@ impl AppState {
                             body,
                             scroll: 0,
                         });
-                        return self.file_search.reset();
+                        return self.reset_file_search();
                     }
                     Err(error) => self.report_error("list extensions", &error),
                 }

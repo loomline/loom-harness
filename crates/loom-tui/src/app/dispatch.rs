@@ -44,7 +44,7 @@ impl AppState {
     pub(super) fn handle_key(&mut self, key: KeyStroke) -> Vec<Effect> {
         let mut effects = Vec::new();
         if !self.modals.is_empty() {
-            effects.extend(self.file_search.reset());
+            effects.extend(self.reset_file_search());
         }
         let clears_or_quits = self.lookup_action(key) == Some(Action::ClearOrQuit);
         if !clears_or_quits {
@@ -94,34 +94,8 @@ impl AppState {
         key: KeyStroke,
         action: Option<Action>,
     ) -> DispatchOutcome {
-        if let Some(super::modals::Modal::Approval {
-            interaction,
-            feedback: None,
-            guard_until,
-            ..
-        }) = self.modals.top()
-            && !guard_until.is_some_and(|until| Instant::now() < until)
-            && super::modal_keys::plain_char(key).is_some_and(|c| c.eq_ignore_ascii_case(&'g'))
-            && let Some(target_desc) = super::permission_modes::quick_switch_target(
-                &self.capabilities,
-                self.info.permission_mode.as_deref(),
-                interaction,
-            )
-        {
-            let target_id = target_desc.id.clone();
-            let pending = super::permission_modes::PendingQuickSwitchApproval {
-                session_id: self.session_id.clone(),
-                interaction: interaction.clone(),
-                resolution: loom_app_client::InteractionResolution::approved_with_scope(
-                    loom_app_client::GrantScope::Once,
-                ),
-            };
-            self.pending_quick_switch.push(pending);
-            if let Some(modal) = self.modals.pop() {
-                self.cleanup_closed_modal(&modal);
-            }
-            self.advance_interaction_queue();
-            return DispatchOutcome::Handled(vec![Effect::SetPermissionMode(target_id)]);
+        if let Some(effects) = self.try_quick_switch_approval(key) {
+            return DispatchOutcome::Handled(effects);
         }
         let width = self.modal_content_width();
         let approval_recorder = self.capabilities.approval_recorder;
@@ -132,31 +106,17 @@ impl AppState {
             };
             modal.handle_key_at(key, action, width, approval_recorder, now)
         };
-        let is_tree_modal = matches!(
-            self.modals.top(),
-            Some(super::modals::Modal::TreePicker { .. })
-        );
         let mut settings_effects = self.apply_pending_settings_changes();
         match outcome {
             ModalKeyOutcome::None => DispatchOutcome::Handled(settings_effects),
             ModalKeyOutcome::Effect(effect) => {
-                if self.read_only
-                    && is_tree_modal
-                    && matches!(effect, Effect::SwitchLeaf { .. } | Effect::Fork(_))
-                {
-                    let action_label = if matches!(effect, Effect::Fork(_)) {
-                        "fork"
-                    } else {
-                        "switch leaf"
-                    };
-                    settings_effects.extend(self.reject_read_only(action_label));
-                    return DispatchOutcome::Handled(settings_effects);
-                }
-                settings_effects.extend(self.apply_modal_effect_list(vec![effect]));
+                let guarded = self.guard_read_only_modal_effects(vec![effect]);
+                settings_effects.extend(self.apply_modal_effect_list(guarded));
                 DispatchOutcome::Handled(settings_effects)
             }
             ModalKeyOutcome::Effects(more) => {
-                settings_effects.extend(self.apply_modal_effect_list(more));
+                let guarded = self.guard_read_only_modal_effects(more);
+                settings_effects.extend(self.apply_modal_effect_list(guarded));
                 DispatchOutcome::Handled(settings_effects)
             }
             ModalKeyOutcome::Warning(message) => {
@@ -228,10 +188,17 @@ impl AppState {
                 if closed_interaction {
                     self.advance_interaction_queue();
                 }
+                if self.read_only
+                    && let Some(label) = complete::read_only_effect_label(&effect)
+                {
+                    settings_effects.extend(self.reject_read_only(label));
+                    return DispatchOutcome::Handled(settings_effects);
+                }
                 if let Effect::JumpPendingApproval(target) = effect {
                     return DispatchOutcome::Handled(self.jump_pending_approval(target.as_deref()));
                 }
-                DispatchOutcome::Handled(vec![effect])
+                settings_effects.push(effect);
+                DispatchOutcome::Handled(settings_effects)
             }
         }
     }
@@ -346,7 +313,7 @@ impl AppState {
         let total = self.unified_mention_count();
         match self.keymap.resolve(&[Context::Palette], key) {
             Some(Action::PaletteDismiss) => {
-                let effects = self.file_search.dismiss();
+                let effects = self.dismiss_file_search();
                 self.triggers.reset();
                 DispatchOutcome::Handled(effects)
             }
@@ -471,7 +438,7 @@ impl AppState {
             && !self.search.is_active()
             && !self.history_search.is_active()
         {
-            let effects = self.file_search.reset();
+            let effects = self.reset_file_search();
             self.open_help();
             return DispatchOutcome::Handled(effects);
         }
@@ -641,7 +608,7 @@ impl AppState {
                 Vec::new()
             }
             Action::Help => {
-                let effects = self.file_search.reset();
+                let effects = self.reset_file_search();
                 self.open_help();
                 effects
             }
@@ -660,7 +627,7 @@ impl AppState {
                     self.palette.reset();
                     self.triggers.reset();
                     self.command_completion.reset();
-                    self.file_search.reset()
+                    self.reset_file_search()
                 }
             }
             Action::Submit => self.submit(false),
@@ -782,6 +749,9 @@ impl AppState {
             }
             Action::Complete => self.handle_complete_key(),
             Action::CyclePermissionMode => {
+                if self.read_only {
+                    return self.reject_read_only("set permission mode");
+                }
                 if !self.method_supported(loom_app_client::methods::SESSION_SET_PERMISSION_MODE) {
                     return Vec::new();
                 }
@@ -789,7 +759,10 @@ impl AppState {
                     &self.capabilities,
                     self.info.permission_mode.as_deref(),
                 ) {
-                    Some(next) => vec![Effect::SetPermissionMode(next)],
+                    Some(next) => vec![Effect::SetPermissionMode {
+                        mode: next,
+                        quick_switch_id: None,
+                    }],
                     None => Vec::new(),
                 }
             }
@@ -812,6 +785,9 @@ impl AppState {
                 }
             }
             Action::PasteClipboardImage => {
+                if self.read_only {
+                    return self.reject_read_only("paste image");
+                }
                 if !self.capabilities.attachments
                     || !self
                         .capabilities
@@ -897,7 +873,7 @@ impl AppState {
             self.palette.reset();
             self.triggers.reset();
             self.command_completion.reset();
-            return self.file_search.reset();
+            return self.reset_file_search();
         }
         // Tier 3: cancel an active running turn, compaction, or server command.
         if self.session_busy() {

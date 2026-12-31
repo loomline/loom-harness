@@ -154,6 +154,88 @@ async fn extension_ui_resolve_is_sent_while_command_run_awaits_it() {
 }
 
 #[tokio::test]
+async fn quick_switch_permission_mode_bypasses_serial_lane_while_normal_mode_waits() {
+    let mut fx = fixture().await;
+    fx.scheduler.submit(request(
+        1,
+        "s1",
+        RpcEffect::RunCommand {
+            name: "pick".to_string(),
+            arguments: String::new(),
+        },
+    ));
+    let run = next_request(&mut fx.peer).await;
+    assert_eq!(run["method"], "command/run");
+
+    // Normal SetPermissionMode stays on the serial lane behind command/run.
+    fx.scheduler.submit(request(
+        1,
+        "s1",
+        RpcEffect::SetPermissionMode {
+            mode: "auto".to_string(),
+            quick_switch_id: None,
+        },
+    ));
+    assert_no_request(&mut fx.peer).await;
+
+    // Quick-switch SetPermissionMode executes on the control lane immediately.
+    fx.scheduler.submit(request(
+        1,
+        "s1",
+        RpcEffect::SetPermissionMode {
+            mode: "edit".to_string(),
+            quick_switch_id: Some(7),
+        },
+    ));
+    let qs = next_request(&mut fx.peer).await;
+    assert_eq!(qs["method"], "session/set_permission_mode");
+    assert_eq!(qs["params"]["mode"], "edit");
+
+    reply(
+        &mut fx.peer,
+        &qs,
+        json!({"session_id": "s1", "mode": "edit"}),
+    )
+    .await;
+    let qs_outcome = next_outcome(&mut fx.outcomes).await;
+    assert!(matches!(
+        qs_outcome.outcome,
+        RpcOutcome::PermissionModeSet {
+            session_id,
+            quick_switch_id: Some(7),
+            result: Ok(mode),
+        } if session_id == "s1" && mode == "edit"
+    ));
+
+    // Once command/run finishes, the queued normal SetPermissionMode proceeds.
+    reply(&mut fx.peer, &run, json!({"output": "done"})).await;
+    let normal = next_request(&mut fx.peer).await;
+    assert_eq!(normal["method"], "session/set_permission_mode");
+    assert_eq!(normal["params"]["mode"], "auto");
+    reply(
+        &mut fx.peer,
+        &normal,
+        json!({"session_id": "s1", "mode": "auto"}),
+    )
+    .await;
+
+    let mut saw_run = false;
+    let mut saw_normal = false;
+    for _ in 0..2 {
+        match next_outcome(&mut fx.outcomes).await.outcome {
+            RpcOutcome::CommandRun { .. } => saw_run = true,
+            RpcOutcome::PermissionModeSet {
+                quick_switch_id: None,
+                result: Ok(mode),
+                ..
+            } if mode == "auto" => saw_normal = true,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert!(saw_run && saw_normal);
+}
+
+#[tokio::test]
 async fn other_tab_effects_are_not_blocked_by_slow_request() {
     let mut fx = fixture().await;
     fx.scheduler

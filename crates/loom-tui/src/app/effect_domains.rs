@@ -79,7 +79,10 @@ pub enum RpcEffect {
         provider: Option<String>,
     },
     SetThinking(String),
-    SetPermissionMode(String),
+    SetPermissionMode {
+        mode: String,
+        quick_switch_id: Option<u64>,
+    },
     Fork(Option<String>),
     ForkWithProfile {
         from_entry_id: Option<String>,
@@ -290,9 +293,13 @@ impl Effect {
                 ClassifiedEffect::Rpc(RpcEffect::SetModel { model, provider })
             }
             Self::SetThinking(level) => ClassifiedEffect::Rpc(RpcEffect::SetThinking(level)),
-            Self::SetPermissionMode(mode) => {
-                ClassifiedEffect::Rpc(RpcEffect::SetPermissionMode(mode))
-            }
+            Self::SetPermissionMode {
+                mode,
+                quick_switch_id,
+            } => ClassifiedEffect::Rpc(RpcEffect::SetPermissionMode {
+                mode,
+                quick_switch_id,
+            }),
             Self::Fork(entry_id) => ClassifiedEffect::Rpc(RpcEffect::Fork(entry_id)),
             Self::ForkWithProfile {
                 from_entry_id,

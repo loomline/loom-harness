@@ -480,7 +480,10 @@ fn permission_mode_picker_navigation_and_selection() {
     let effects = press(&mut state, key(KeyCode::Enter));
     assert_eq!(
         effects,
-        vec![Effect::SetPermissionMode("guarded".to_string())]
+        vec![Effect::SetPermissionMode {
+            mode: "guarded".to_string(),
+            quick_switch_id: None,
+        }]
     );
     assert!(state.modals.is_empty());
 
@@ -560,7 +563,10 @@ fn permission_mode_picker_descriptors_digit_jump_and_high_risk_confirm() {
     let effects = press(&mut state, key(KeyCode::Char('y')));
     assert_eq!(
         effects,
-        vec![Effect::SetPermissionMode("bypass".to_string())]
+        vec![Effect::SetPermissionMode {
+            mode: "bypass".to_string(),
+            quick_switch_id: None,
+        }]
     );
     assert!(state.modals.is_empty());
 }

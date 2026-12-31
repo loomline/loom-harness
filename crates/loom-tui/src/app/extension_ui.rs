@@ -475,7 +475,7 @@ impl AppState {
             },
         );
         self.notify_extension_ui_wait(request_id, prompt);
-        self.file_search.reset()
+        self.reset_file_search()
     }
 
     pub(crate) fn apply_extension_ui_update(

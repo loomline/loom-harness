@@ -39,12 +39,15 @@ impl AppState {
         } else {
             self.transcript.advance_reveal(now)
         };
-        let mut effects = if self.method_supported(loom_app_client::methods::FILES_SEARCH) {
+        let files_supported = self.method_supported(loom_app_client::methods::FILES_SEARCH);
+        let triggers_supported = self.method_supported(loom_app_client::methods::TRIGGER_LIST);
+        let mut effects = if files_supported {
             let ticked = self.file_search.on_tick(self.spinner_tick);
             self.filter_file_search_cancel(ticked)
+        } else if triggers_supported {
+            Vec::new()
         } else {
-            let reset = self.file_search.reset();
-            self.filter_file_search_cancel(reset)
+            self.reset_file_search()
         };
         if self.quit_armed && !self.quit_arm_active_at(now) {
             self.disarm_quit();

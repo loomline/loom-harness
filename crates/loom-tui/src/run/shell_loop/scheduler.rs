@@ -157,6 +157,10 @@ fn is_control_effect(effect: &RpcEffect) -> bool {
             | RpcEffect::TaskStop { .. }
             | RpcEffect::ResolveInteraction { .. }
             | RpcEffect::ExtensionUiResolve { .. }
+            | RpcEffect::SetPermissionMode {
+                quick_switch_id: Some(_),
+                ..
+            }
     )
 }
 

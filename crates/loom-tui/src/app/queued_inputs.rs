@@ -8,6 +8,9 @@ use super::state::AppState;
 impl AppState {
     /// Emit `Effect::DequeueInput` for the last queued prompt when supported.
     pub(crate) fn request_dequeue_last_input(&mut self) -> Vec<Effect> {
+        if self.read_only {
+            return self.reject_read_only("dequeue");
+        }
         if !self.method_supported(methods::SESSION_DEQUEUE_INPUT) {
             self.status_hint = Some("input queue dequeue is not supported".to_string());
             return Vec::new();

@@ -202,9 +202,13 @@ pub enum Effect {
     /// Set the thinking level. Report as a [`RpcOutcome::Mutation`] labeled
     /// `"set thinking"`.
     SetThinking(String),
-    /// Set the permission mode. Report as a [`RpcOutcome::Mutation`] labeled
-    /// `"set permission mode"`.
-    SetPermissionMode(String),
+    /// Set the permission mode. Report as a [`RpcOutcome::PermissionModeSet`].
+    SetPermissionMode {
+        /// Target permission mode id.
+        mode: String,
+        /// Optional correlation id linking a quick-switch approval resolution.
+        quick_switch_id: Option<u64>,
+    },
     /// Fork the current session at an entry (or the current leaf). Report
     /// [`RpcOutcome::Fork`].
     Fork(Option<String>),

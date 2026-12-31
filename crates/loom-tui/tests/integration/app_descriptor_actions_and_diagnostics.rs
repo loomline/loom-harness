@@ -92,7 +92,13 @@ fn pick_permission_mode_opens_picker_sets_direct_and_warns_when_unavailable() {
 
     // Direct argument emits SetPermissionMode.
     let effects = run_slash(&mut state, "/guard auto");
-    assert_eq!(effects, vec![Effect::SetPermissionMode("auto".to_string())]);
+    assert_eq!(
+        effects,
+        vec![Effect::SetPermissionMode {
+            mode: "auto".to_string(),
+            quick_switch_id: None,
+        }]
+    );
 
     // Empty permission_modes warns instead of opening an empty picker.
     let mut empty_caps = test_capabilities();

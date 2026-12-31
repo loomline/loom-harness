@@ -382,12 +382,17 @@ impl AppState {
                 for modal in self.modals.iter_mut() {
                     if let Modal::Subsessions(state) = modal {
                         state.tasks.replace_tasks(sorted.clone());
-                        if state.active_tab == InspectorTab::Tasks
-                            && !state.tasks.output_loading
-                            && let Some(effect) =
-                                task_read_output_effect(&mut state.tasks, session_id)
-                        {
-                            effects.push(effect);
+                        if state.active_tab == InspectorTab::Tasks {
+                            let selected_id =
+                                state.tasks.selected_task().map(|task| task.id.as_str());
+                            let selection_changed =
+                                selected_id != state.tasks.output_task_id.as_deref();
+                            if (selection_changed || !state.tasks.output_loading)
+                                && let Some(effect) =
+                                    task_read_output_effect(&mut state.tasks, session_id)
+                            {
+                                effects.push(effect);
+                            }
                         }
                     }
                 }

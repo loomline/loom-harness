@@ -37,7 +37,7 @@ impl AppState {
             self.transcript_pager_active = true;
             self.palette.reset();
             self.command_completion.reset();
-            effects.extend(self.file_search.reset());
+            effects.extend(self.reset_file_search());
             self.disarm_quit();
             self.status_hint = None;
             if self.terminal_mode == TerminalMode::Inline {

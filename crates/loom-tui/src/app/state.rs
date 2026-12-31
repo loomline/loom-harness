@@ -211,6 +211,8 @@ pub struct AppState {
     pub(crate) next_side_panel_load_id: u64,
     /// Next monotonic generation id assigned to modal requests (sessions, board, artifacts).
     pub(crate) next_modal_id: u64,
+    /// Next monotonic id assigned to quick-switch permission mode RPCs.
+    pub(crate) next_quick_switch_id: u64,
     /// Stashed approval resolutions waiting for a quick-switch `SetPermissionMode` RPC.
     pub(crate) pending_quick_switch: Vec<super::permission_modes::PendingQuickSwitchApproval>,
     /// Spinner and status activity.
@@ -459,6 +461,7 @@ impl AppState {
             next_prompt_id: 1,
             next_side_panel_load_id: 1,
             next_modal_id: 1,
+            next_quick_switch_id: 1,
             pending_quick_switch: Vec::new(),
             activity: if running {
                 Activity::Working
@@ -594,6 +597,14 @@ impl AppState {
     pub(crate) fn allocate_modal_id(&mut self) -> u64 {
         let id = self.next_modal_id;
         self.next_modal_id = self.next_modal_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Allocate a non-zero monotonic correlation id for a quick-switch
+    /// `SetPermissionMode` RPC.
+    pub(crate) fn next_quick_switch_id(&mut self) -> u64 {
+        let id = self.next_quick_switch_id;
+        self.next_quick_switch_id = self.next_quick_switch_id.wrapping_add(1).max(1);
         id
     }
 
@@ -848,7 +859,7 @@ impl AppState {
                 self.sync_palette();
                 self.triggers.reset();
                 self.command_completion.reset();
-                let mut effects = self.file_search.reset();
+                let mut effects = self.reset_file_search();
                 effects.extend(self.sync_mentions());
                 effects
             }
@@ -949,18 +960,33 @@ impl AppState {
             .collect()
     }
 
-    /// Recompute `@` file-search state from the composer cursor and token.
+    /// Reset `@` file-search state and drop `FileSearchCancel` when unsupported.
+    pub(crate) fn reset_file_search(&mut self) -> Vec<Effect> {
+        let effects = self.file_search.reset();
+        self.filter_file_search_cancel(effects)
+    }
+
+    /// Dismiss the `@` file-search popup and drop `FileSearchCancel` when unsupported.
+    pub(crate) fn dismiss_file_search(&mut self) -> Vec<Effect> {
+        let effects = self.file_search.dismiss();
+        self.filter_file_search_cancel(effects)
+    }
+
+    /// Recompute `@` file-search / mention popup state from the composer cursor and token.
     ///
-    /// An open modal or server without `files/search` suppresses file search
-    /// and resets any active search.
+    /// An open modal or server without either `files/search` or `trigger/list`
+    /// suppresses the popup and resets any active search. When only `trigger/list`
+    /// is advertised, the popup opens without scheduling `files/search`.
     pub fn sync_file_search(&mut self) -> Vec<Effect> {
-        if !self.modals.is_empty() || !self.method_supported(loom_app_client::methods::FILES_SEARCH)
-        {
-            let effects = self.file_search.reset();
-            return self.filter_file_search_cancel(effects);
+        let files_supported = self.method_supported(loom_app_client::methods::FILES_SEARCH);
+        let triggers_supported = self.method_supported(loom_app_client::methods::TRIGGER_LIST);
+        if !self.modals.is_empty() || (!files_supported && !triggers_supported) {
+            return self.reset_file_search();
         }
         let token = detect_file_token(self.composer.atoms(), self.composer.cursor());
-        let effects = self.file_search.sync(token, self.spinner_tick);
+        let effects = self
+            .file_search
+            .sync_with_search(token, self.spinner_tick, files_supported);
         self.filter_file_search_cancel(effects)
     }
 }

@@ -339,9 +339,10 @@ pub(super) fn permission_mode_key(
             }
             Some(Action::ModalConfirm) => {
                 return match modes.get(target_idx) {
-                    Some(mode) => {
-                        ModalKeyOutcome::CloseWith(Effect::SetPermissionMode(mode.clone()))
-                    }
+                    Some(mode) => ModalKeyOutcome::CloseWith(Effect::SetPermissionMode {
+                        mode: mode.clone(),
+                        quick_switch_id: None,
+                    }),
                     None => {
                         *confirming = None;
                         ModalKeyOutcome::None
@@ -354,9 +355,10 @@ pub(super) fn permission_mode_key(
             match ch.to_ascii_lowercase() {
                 'y' => {
                     return match modes.get(target_idx) {
-                        Some(mode) => {
-                            ModalKeyOutcome::CloseWith(Effect::SetPermissionMode(mode.clone()))
-                        }
+                        Some(mode) => ModalKeyOutcome::CloseWith(Effect::SetPermissionMode {
+                            mode: mode.clone(),
+                            quick_switch_id: None,
+                        }),
                         None => {
                             *confirming = None;
                             ModalKeyOutcome::None
@@ -388,7 +390,10 @@ pub(super) fn permission_mode_key(
             *confirming = Some(idx);
             return ModalKeyOutcome::None;
         }
-        ModalKeyOutcome::CloseWith(Effect::SetPermissionMode(mode.clone()))
+        ModalKeyOutcome::CloseWith(Effect::SetPermissionMode {
+            mode: mode.clone(),
+            quick_switch_id: None,
+        })
     };
 
     if let Some(ch) = plain_char(key)

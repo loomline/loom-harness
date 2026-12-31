@@ -335,11 +335,24 @@ impl FileSearchState {
     /// Explicitly reopen an `@` token search, bypassing dismissal suppression
     /// and emitting the search immediately when the query is non-empty.
     pub fn reopen(&mut self, token: FileToken, tick: u64) -> Vec<Effect> {
+        self.reopen_with_search(token, tick, true)
+    }
+
+    /// Reopen an `@` token popup, optionally suppressing `files/search`
+    /// scheduling when only `trigger/list` is supported.
+    pub(crate) fn reopen_with_search(
+        &mut self,
+        token: FileToken,
+        tick: u64,
+        search_enabled: bool,
+    ) -> Vec<Effect> {
         self.suppressed = None;
         self.explicit_unprefixed = false;
         self.unprefixed_prefix = None;
-        let mut effects = self.sync(Some(token), tick);
-        effects.extend(self.on_tick(tick.wrapping_add(FILE_SEARCH_DEBOUNCE_TICKS)));
+        let mut effects = self.sync_with_search(Some(token), tick, search_enabled);
+        if search_enabled {
+            effects.extend(self.on_tick(tick.wrapping_add(FILE_SEARCH_DEBOUNCE_TICKS)));
+        }
         effects
     }
 
@@ -399,6 +412,17 @@ impl FileSearchState {
     /// request; a bare `@` clears results without scheduling. A missing token
     /// resets the state and clears any dismissal suppression.
     pub fn sync(&mut self, token: Option<FileToken>, tick: u64) -> Vec<Effect> {
+        self.sync_with_search(token, tick, true)
+    }
+
+    /// Synchronize `@` popup state with `token`, scheduling `files/search` only
+    /// when `search_enabled` is true.
+    pub(crate) fn sync_with_search(
+        &mut self,
+        token: Option<FileToken>,
+        tick: u64,
+        search_enabled: bool,
+    ) -> Vec<Effect> {
         let Some(token) = token else {
             return self.reset();
         };
@@ -416,6 +440,13 @@ impl FileSearchState {
                 .is_some_and(|old| old.start == token.start && old.query == token.query);
         if same {
             self.token = Some(token);
+            if !search_enabled {
+                let effects = self.cancel_in_flight();
+                self.loading = false;
+                self.active_id = None;
+                self.debounce_due = None;
+                return effects;
+            }
             return Vec::new();
         }
         let effects = self.cancel_in_flight();
@@ -431,7 +462,7 @@ impl FileSearchState {
         self.error = None;
         self.active_id = None;
         self.debounce_due = None;
-        if !self.query.is_empty() {
+        if search_enabled && !self.query.is_empty() {
             self.next_id = self.next_id.wrapping_add(1).max(1);
             self.active_id = Some(format!("file-search-{}", self.next_id));
             self.debounce_due = Some(tick.wrapping_add(FILE_SEARCH_DEBOUNCE_TICKS));

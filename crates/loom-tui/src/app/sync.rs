@@ -26,6 +26,9 @@ impl AppState {
         let snapshot = &opened.snapshot;
         let outgoing_session = self.session_id.clone();
         let mut effects = self.cancel_pending_extension_ui(&outgoing_session);
+        // Cancel any in-flight file search using the outgoing session's capabilities
+        // before replacing `self.capabilities`.
+        effects.extend(self.reset_file_search());
         self.session_id = opened.session_id;
         self.hydrate_ui_descriptor_maps(snapshot);
         self.set_themes(snapshot.themes.clone());
@@ -210,7 +213,7 @@ impl AppState {
             self.output_tokens_per_sec = None;
             self.finish_turn_generation();
             self.activity_started_at = None;
-            effects.extend(self.file_search.reset());
+            effects.extend(self.reset_file_search());
         } else {
             if had_active_search {
                 effects.extend(self.search_refresh_preserving());

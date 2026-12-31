@@ -690,8 +690,11 @@ fn tasks_command_supports_list_stop_and_reports_usage_errors() {
 fn file_search_is_suppressed_without_capability() {
     let mut state = state_with_full_commands();
     let mut caps = test_capabilities();
-    caps.methods
-        .retain(|m| m != methods::FILES_SEARCH && m != methods::FILES_SEARCH_CANCEL);
+    caps.methods.retain(|m| {
+        m != methods::FILES_SEARCH
+            && m != methods::FILES_SEARCH_CANCEL
+            && m != methods::TRIGGER_LIST
+    });
     state.set_capabilities(caps);
 
     state.composer.set_text("@src/li");
@@ -770,12 +773,21 @@ fn approval_quick_switch_waits_for_permission_mode_commit_and_preserves_correlat
 
     // Pressing `g` emits ONLY SetPermissionMode first (no ResolveInteraction race).
     let effects = press(&mut state, key(KeyCode::Char('g')));
-    assert_eq!(effects, vec![Effect::SetPermissionMode("edit".to_string())]);
+    let qs_id = match effects.as_slice() {
+        [
+            Effect::SetPermissionMode {
+                mode,
+                quick_switch_id: Some(id),
+            },
+        ] if mode == "edit" => *id,
+        other => panic!("expected quick-switch SetPermissionMode(edit), got {other:?}"),
+    };
     assert!(state.modals.is_empty());
 
     // Committing the mode emits ResolveInteraction with all correlation fields preserved.
     let resolve_effects = state.apply_rpc(RpcOutcome::PermissionModeSet {
         session_id: SESSION.to_string(),
+        quick_switch_id: Some(qs_id),
         result: Ok("edit".to_string()),
     });
     assert!(matches!(
@@ -803,9 +815,19 @@ fn approval_quick_switch_waits_for_permission_mode_commit_and_preserves_correlat
     let _ =
         state.handle_session_event(&event(12, SessionEvent::InteractionPending { interaction }));
     let effects = press(&mut state, key(KeyCode::Char('g')));
-    assert_eq!(effects, vec![Effect::SetPermissionMode("edit".to_string())]);
+    let qs_id2 = match effects.as_slice() {
+        [
+            Effect::SetPermissionMode {
+                mode,
+                quick_switch_id: Some(id),
+            },
+        ] if mode == "edit" => *id,
+        other => panic!("expected quick-switch SetPermissionMode(edit), got {other:?}"),
+    };
+    assert_ne!(qs_id, qs_id2);
     let fail_effects = state.apply_rpc(RpcOutcome::PermissionModeSet {
         session_id: SESSION.to_string(),
+        quick_switch_id: Some(qs_id2),
         result: Err(rpc_error()),
     });
     assert!(fail_effects.is_empty());

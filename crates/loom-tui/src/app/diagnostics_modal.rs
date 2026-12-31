@@ -324,7 +324,7 @@ impl AppState {
     pub(crate) fn open_diagnostics_modal(&mut self) -> Vec<super::effects::Effect> {
         let modal_state = DiagnosticsModalState::from_diagnostics(&self.diagnostics);
         self.modals.push(Modal::Diagnostics(modal_state));
-        self.file_search.reset()
+        self.reset_file_search()
     }
 
     /// Refresh an already-open diagnostics modal if live diagnostics change.
