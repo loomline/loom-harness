@@ -102,6 +102,11 @@ impl RuntimeSession {
                     .reset_streaks();
                 self.prompt_capture.reset();
                 self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
+                // Clear stale branch telemetry before reloading so a store
+                // load failure cannot retain the previous branch's state.
+                self.error_evidence.clear();
+                self.request_projector
+                    .seed_cache_tracker(loom_session::CacheMissTracker::new());
                 // Replay the full cache-miss tracker from the target branch
                 // rather than snapshotting penultimate `prev_prompt_tokens`.
                 if let Ok(session) = self.load_session() {

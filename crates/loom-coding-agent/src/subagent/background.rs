@@ -239,9 +239,15 @@ impl SubagentHost {
                 .is_ok()
             && find_parent_child_record(&root, caller_session_id, child_session_id).is_err()
         {
+            let artifact_refs = super::extract_artifact_refs(&input);
+            if !artifact_refs.is_empty() {
+                self.authorize_context_refs_for(caller_session_id, &artifact_refs)?;
+            }
             let runtime = self.runtime();
             return if steer {
-                runtime.send_agent_input_with_outcome(child_session_id, input)
+                super::with_steer_caller(caller_session_id, || {
+                    runtime.send_agent_input_with_outcome(child_session_id, input)
+                })
             } else {
                 runtime.queue_agent_input_with_outcome(child_session_id, input)
             };
@@ -295,12 +301,18 @@ impl SubagentHost {
         // Every tracked or persisted child must still be owned by the caller;
         // the live runtime registry alone is not an authorization boundary.
         let link = find_parent_child_record(context, caller_session_id, child_session_id)?;
+        let artifact_refs = super::extract_artifact_refs(&input);
+        if !artifact_refs.is_empty() {
+            self.authorize_context_refs_for(caller_session_id, &artifact_refs)?;
+        }
         let runtime = self.runtime();
         if runtime.child_status(child_session_id).is_none() {
             self.cold_resume(context, link, caller_session_id, child_session_id)?;
         }
         if steer {
-            runtime.send_agent_input_with_outcome(child_session_id, input)
+            super::with_steer_caller(caller_session_id, || {
+                runtime.send_agent_input_with_outcome(child_session_id, input)
+            })
         } else {
             runtime.queue_agent_input_with_outcome(child_session_id, input)
         }

@@ -443,3 +443,106 @@ async fn run_turn_with_settled_drives_admitted_wake_continuation_turn() {
         )
     }));
 }
+
+#[test]
+fn with_options_and_configure_options_without_extensions_stay_disabled() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let via_with = EmbeddingBuilder::new(&workspace)
+        .with_state_dir_name(".state")
+        .with_config(base_config())
+        .with_model_catalog(test_catalog())
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .with_options(loom_embed::SessionOptions::new().without_extensions());
+
+    let opts = via_with.session_options();
+    assert!(opts.extensions_disabled);
+    #[cfg(feature = "extensions")]
+    assert!(opts.extension_host.is_none());
+
+    #[cfg(feature = "app-server")]
+    {
+        let server_config = via_with.try_server_config().expect("server config");
+        assert!(!server_config.capabilities.extensions);
+        assert!(!server_config.capabilities.ui_descriptors);
+        assert!(!server_config.capabilities.ui_rich_documents);
+        assert!(!server_config.capabilities.ui_resources);
+    }
+
+    let via_configure = EmbeddingBuilder::new(&workspace)
+        .with_state_dir_name(".state")
+        .with_config(base_config())
+        .with_model_catalog(test_catalog())
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .configure_options(|opts| {
+            *opts = opts.clone().without_extensions();
+        });
+
+    let configured_opts = via_configure.session_options();
+    assert!(configured_opts.extensions_disabled);
+    #[cfg(feature = "extensions")]
+    assert!(configured_opts.extension_host.is_none());
+
+    #[cfg(feature = "app-server")]
+    {
+        let server_config = via_configure.try_server_config().expect("server config");
+        assert!(!server_config.capabilities.extensions);
+        assert!(!server_config.capabilities.ui_descriptors);
+        assert!(!server_config.capabilities.ui_rich_documents);
+        assert!(!server_config.capabilities.ui_resources);
+    }
+}
+
+#[cfg(feature = "extensions")]
+#[test]
+fn with_options_custom_extension_host_spec_and_composite_survive() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let custom_spec = ExtensionHostSpec::new().with_default_runtime("custom-rt");
+    let builder = EmbeddingBuilder::new(&workspace)
+        .with_state_dir_name(".state")
+        .with_config(base_config())
+        .with_model_catalog(test_catalog())
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .with_options(loom_embed::SessionOptions::new().with_extension_host_spec(custom_spec));
+
+    let opts = builder.session_options();
+    assert!(!opts.extensions_disabled);
+    let resolved_spec = opts
+        .extension_host
+        .expect("custom extension host spec must survive session_options()");
+    assert_eq!(resolved_spec.default_runtime.as_deref(), Some("custom-rt"));
+    assert!(
+        !opts.extension_features.iter().any(|f| f == "scripting"),
+        "default scripting feature must not be injected over a custom host spec"
+    );
+
+    let composite = Arc::new(loom_embed::CompositeExtensionHost::builder().build());
+    let composite_builder = EmbeddingBuilder::new(&workspace)
+        .with_state_dir_name(".state")
+        .with_config(base_config())
+        .with_model_catalog(test_catalog())
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .with_api_key_store(memory_keys())
+        .with_provider(Arc::new(ScriptedProvider::new(vec![])))
+        .with_options(
+            loom_embed::SessionOptions::new().with_composite_host(Arc::clone(&composite)),
+        );
+
+    let session = composite_builder
+        .build_session()
+        .expect("composite host from with_options");
+    let attached = session
+        .session()
+        .composite_host()
+        .expect("composite host attached via with_options");
+    assert!(Arc::ptr_eq(attached, &composite));
+}

@@ -170,7 +170,6 @@ impl RuntimeSession {
         if !failed_blobs.is_empty() {
             let mut partial_audit_entry_id = None;
             if !erased_blob_ids.is_empty() {
-                self.apply_transition(SessionTransition::SecurityErasure);
                 if let Ok(partial) = self.store.erase_entries(
                     &self.session_id,
                     None,
@@ -180,6 +179,7 @@ impl RuntimeSession {
                 ) {
                     partial_audit_entry_id = Some(partial.audit_entry.id);
                 }
+                self.apply_transition(SessionTransition::SecurityErasure);
                 let _ = self.restore_activation_from_store_and_rebuild();
             }
             let failed_ids: Vec<&str> = failed_blobs.iter().map(|(id, _)| id.as_str()).collect();

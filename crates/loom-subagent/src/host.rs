@@ -26,7 +26,7 @@ use crate::tools::{
 
 const DEFAULT_DELEGATION_TOOL_NAMES: [&str; 1] = [DELEGATE_TOOL_NAME];
 
-pub(crate) fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
+pub fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
     match mode.as_str() {
         PermissionMode::BYPASS => 0,
         PermissionMode::GUARDED => 1,

@@ -214,7 +214,18 @@ impl RuntimeSession {
             #[cfg(feature = "extensions")]
             extension_grants,
         } = input;
-        let mut layers = self.hook_config.middlewares.clone();
+        // Defer host `extra:*` middlewares behind extension middlewares so they
+        // remain innermost within `MiddlewareSlot::Extension`, preserving
+        // declared order for explicit `with_middleware` layers.
+        let mut layers = Vec::with_capacity(self.hook_config.middlewares.len());
+        let mut extra_layers = Vec::new();
+        for layer in &self.hook_config.middlewares {
+            if layer.slot == MiddlewareSlot::Extension && layer.name.starts_with("extra:") {
+                extra_layers.push(layer.clone());
+            } else {
+                layers.push(layer.clone());
+            }
+        }
         if !self.config.is_middleware_disabled("retry") {
             let retry = RetryMiddleware::new(self.config.retry.resolved());
             layers.push(MiddlewareLayer::new(
@@ -355,6 +366,7 @@ impl RuntimeSession {
             ));
         }
         layers.extend(extension_middlewares.iter().cloned());
+        layers.extend(extra_layers);
         let is_disabled = |name: &str| self.config.is_middleware_disabled(name);
         let flat = order_middlewares(layers.clone(), &is_disabled);
         let mut mw_registry = loom_core::MiddlewareRegistry::new();

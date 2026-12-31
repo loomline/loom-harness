@@ -614,6 +614,18 @@ impl EmbeddingBuilder {
             .unwrap_or(ExtensionHostOption::Default)
     }
 
+    #[cfg_attr(
+        not(any(feature = "extensions", feature = "app-server")),
+        allow(dead_code)
+    )]
+    pub(crate) fn extensions_disabled(&self) -> bool {
+        match &self.extension_host {
+            Some(ExtensionHostOption::Disabled) => true,
+            Some(_) => false,
+            None => self.options.extensions_disabled,
+        }
+    }
+
     #[cfg(feature = "app-server")]
     pub fn with_ui_broker(mut self, broker: Arc<dyn UiBrokerBackend>) -> Self {
         self.ui_broker = Some(broker);
@@ -742,20 +754,30 @@ impl EmbeddingBuilder {
             ExtensionHostOption::Default => {
                 #[cfg(feature = "extensions")]
                 {
-                    let mut spec = default_extension_host_spec();
-                    #[cfg(feature = "scripting")]
-                    if spec.is_some() && !features.iter().any(|feature| feature == "scripting") {
-                        features.push("scripting".to_string());
-                    }
-                    if self.has_attached_abi_services() && spec.is_none() {
-                        spec = Some(loom_runtime::ExtensionHostSpec::new());
-                    }
-                    match spec {
-                        Some(mut spec) => {
-                            self.apply_abi_services(&mut spec);
-                            options.with_extension_host_spec(spec)
+                    if self.extension_host.is_none() && options.extensions_disabled {
+                        options.without_extensions()
+                    } else if self.extension_host.is_none()
+                        && let Some(mut spec) = options.extension_host.take()
+                    {
+                        self.apply_abi_services(&mut spec);
+                        options.with_extension_host_spec(spec)
+                    } else {
+                        let mut spec = default_extension_host_spec();
+                        #[cfg(feature = "scripting")]
+                        if spec.is_some() && !features.iter().any(|feature| feature == "scripting")
+                        {
+                            features.push("scripting".to_string());
                         }
-                        None => options,
+                        if self.has_attached_abi_services() && spec.is_none() {
+                            spec = Some(loom_runtime::ExtensionHostSpec::new());
+                        }
+                        match spec {
+                            Some(mut spec) => {
+                                self.apply_abi_services(&mut spec);
+                                options.with_extension_host_spec(spec)
+                            }
+                            None => options,
+                        }
                     }
                 }
                 #[cfg(not(feature = "extensions"))]
@@ -772,7 +794,7 @@ impl EmbeddingBuilder {
             }
         };
         #[cfg(feature = "extensions")]
-        if !matches!(ext_option, ExtensionHostOption::Disabled)
+        if !self.extensions_disabled()
             && let Some(composite) = &self.composite_host
         {
             options = options.with_composite_host(composite.clone());

@@ -324,7 +324,9 @@ impl SubagentLifecycleObserver for CodingSubagentObserver {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             for handler in handlers {
-                handler(child_session_id);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handler(child_session_id);
+                }));
             }
         }
     }
@@ -824,16 +826,23 @@ impl SubagentHost {
         child_session_id: &str,
         input: &str,
     ) -> Result<bool, LoomError> {
-        self.steer_child_input(child_session_id, loom_core::AgentInput::text(input))
+        self.steer_child_input("", child_session_id, loom_core::AgentInput::text(input))
     }
 
     /// Queue a full [`loom_core::AgentInput`] (text and media blocks) as steer
     /// input into a running child agent registered for `child_session_id`.
+    /// Authorizes every [`loom_core::MediaSource::Artifact`] handle against
+    /// `caller_session_id` before granting it to the child's handle scope.
     pub(crate) fn steer_child_input(
         &self,
+        caller_session_id: &str,
         child_session_id: &str,
         input: loom_core::AgentInput,
     ) -> Result<bool, LoomError> {
+        let artifact_refs = extract_artifact_refs(&input);
+        if !artifact_refs.is_empty() {
+            self.authorize_context_refs_for(caller_session_id, &artifact_refs)?;
+        }
         let handle = self
             .inner
             .steers
@@ -843,22 +852,18 @@ impl SubagentHost {
             .cloned();
         match handle {
             Some(handle) => {
-                let active_policy = self
-                    .inner
-                    .contexts
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .child_handle_policies
-                    .get(child_session_id)
-                    .map(|(_, policy)| policy.clone());
-                if let Some(policy) = active_policy {
-                    for block in &input.content {
-                        if let loom_core::ContentBlock::Media {
-                            source: loom_core::MediaSource::Artifact(artifact),
-                            ..
-                        } = block
-                        {
-                            policy.allow_handle(ContextHandleRef::Blob(artifact.id.clone()));
+                if !artifact_refs.is_empty() {
+                    let active_policy = self
+                        .inner
+                        .contexts
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .child_handle_policies
+                        .get(child_session_id)
+                        .map(|(_, policy)| policy.clone());
+                    if let Some(policy) = active_policy {
+                        for handle_ref in artifact_refs {
+                            policy.allow_handle(handle_ref);
                         }
                     }
                 }
@@ -868,6 +873,43 @@ impl SubagentHost {
             None => Ok(false),
         }
     }
+}
+
+std::thread_local! {
+    static ACTIVE_STEER_CALLER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn extract_artifact_refs(input: &loom_core::AgentInput) -> Vec<ContextHandleRef> {
+    input
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            loom_core::ContentBlock::Media {
+                source: loom_core::MediaSource::Artifact(artifact),
+                ..
+            } => Some(ContextHandleRef::Blob(artifact.id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn with_steer_caller<T>(caller_session_id: &str, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<String>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE_STEER_CALLER.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous =
+        ACTIVE_STEER_CALLER.with(|slot| slot.borrow_mut().replace(caller_session_id.to_string()));
+    let _guard = Guard(previous);
+    f()
+}
+
+pub(super) fn current_steer_caller() -> Option<String> {
+    ACTIVE_STEER_CALLER.with(|slot| slot.borrow().clone())
 }
 
 /// [`BlobStore`] wrapper for spilling oversized descendant returns into the
@@ -908,5 +950,7 @@ impl BlobStore for ParentGrantingBlobStore {
     }
 }
 
+#[cfg(test)]
+mod steer_and_parity_tests;
 #[cfg(test)]
 mod tests;

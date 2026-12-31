@@ -552,3 +552,126 @@ fn transition_matrix_resets_and_preserves_expected_subsystems() {
         );
     }
 }
+
+#[test]
+fn switch_leaf_clears_error_evidence_and_cache_tracker_when_load_fails() {
+    use loom_core::LoomError;
+    use loom_session::{Session, SessionEntry, SessionStore, SessionSummary};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailLoadStore {
+        inner: MemorySessionStore,
+        fail_load: AtomicBool,
+    }
+
+    impl SessionStore for FailLoadStore {
+        fn create(&self) -> Result<Session, LoomError> {
+            self.inner.create()
+        }
+        fn load(&self, id: &str) -> Result<Session, LoomError> {
+            if self.fail_load.load(Ordering::SeqCst) {
+                return Err(LoomError::session("simulated load failure"));
+            }
+            self.inner.load(id)
+        }
+        fn list(&self) -> Result<Vec<SessionSummary>, LoomError> {
+            self.inner.list()
+        }
+        fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+            self.inner.append(id, kind)
+        }
+        fn append_from(
+            &self,
+            id: &str,
+            parent_id: &loom_session::EntryId,
+            kind: EntryKind,
+        ) -> Result<SessionEntry, LoomError> {
+            self.inner.append_from(id, parent_id, kind)
+        }
+        fn set_leaf(&self, id: &str, leaf: &loom_session::EntryId) -> Result<(), LoomError> {
+            self.inner.set_leaf(id, leaf)
+        }
+        fn fork(&self, id: &str, entry_id: &loom_session::EntryId) -> Result<Session, LoomError> {
+            self.inner.fork(id, entry_id)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig {
+        model: Some("m".to_string()),
+        provider: Some("p".to_string()),
+        ..Default::default()
+    };
+    config.providers.insert(
+        "p".to_string(),
+        ProviderSettings {
+            kind: "openai".to_string(),
+            models: vec![ProviderModelConfig {
+                id: "m".to_string(),
+                context_window: Some(8192),
+                max_output_tokens: Some(512),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model(
+        &config,
+        &catalog,
+        &EnvKeys::new("T_M", "T_P", "T_U"),
+        "m",
+        &no_env,
+    )
+    .unwrap();
+    let store = Arc::new(FailLoadStore {
+        inner: MemorySessionStore::new(),
+        fail_load: AtomicBool::new(false),
+    });
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let options = SessionOptions::new()
+        .with_session_store(store.clone())
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .without_extensions();
+    let mut session = RuntimeSession::new(
+        SessionPaths::new(dir.path().join("ws"), ".state"),
+        config,
+        resolved,
+        Some(provider),
+        options,
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+
+    seed_dirty_state(&mut session);
+    assert!(
+        !RuntimeErrorEvidenceHook::from_store(session.error_evidence.clone())
+            .collect(&[])
+            .is_empty()
+    );
+    assert_eq!(
+        session
+            .request_projector
+            .cache_telemetry()
+            .prev_prompt_tokens,
+        Some(1009)
+    );
+
+    store.fail_load.store(true, Ordering::SeqCst);
+    session.apply_transition(SessionTransition::SwitchLeaf);
+
+    assert!(
+        RuntimeErrorEvidenceHook::from_store(session.error_evidence.clone())
+            .collect(&[])
+            .is_empty(),
+        "SwitchLeaf must clear stale error_evidence even when load_session fails"
+    );
+    assert_eq!(
+        session
+            .request_projector
+            .cache_telemetry()
+            .prev_prompt_tokens,
+        None,
+        "SwitchLeaf must clear stale cache_tracker even when load_session fails"
+    );
+}

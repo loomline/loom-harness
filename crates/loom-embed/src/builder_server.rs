@@ -18,7 +18,7 @@ use loom_runtime::{
 use loom_session::FileSessionStore;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::builder::{EmbeddingBuilder, ExtensionHostOption};
+use crate::builder::EmbeddingBuilder;
 
 impl EmbeddingBuilder {
     /// Backend factory for the app-server protocol using the builder's
@@ -304,10 +304,9 @@ impl EmbeddingBuilder {
         runtime_config: &loom_runtime::RuntimeConfig,
     ) -> BackendCapabilities {
         let mut capabilities = BackendCapabilities::default();
-        let extensions_disabled =
-            matches!(self.extension_host_option(), ExtensionHostOption::Disabled)
-                || !runtime_config.extensions_host_enabled()
-                || !cfg!(feature = "extensions");
+        let extensions_disabled = self.extensions_disabled()
+            || !runtime_config.extensions_host_enabled()
+            || !cfg!(feature = "extensions");
         if extensions_disabled {
             capabilities.extensions = false;
             capabilities.ui_descriptors = false;

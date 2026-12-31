@@ -189,6 +189,8 @@ impl ChildModelHandles {
             .as_ref()
         {
             projector.clear_epoch_anchor();
+            projector.discard_staged();
+            projector.clear_stale_s3_estimate();
             let mut budget = next_compaction.context_budget();
             if let Some(max_tokens) = next_params.max_tokens {
                 budget = budget.with_max_output_tokens(Some(max_tokens as usize));

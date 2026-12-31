@@ -75,7 +75,7 @@ pub use gate_hooks::{
 };
 pub use host::{
     ChildDerivationOptions, DerivedChildContext, ParentContext, PlanAskPredicate,
-    SubagentPermissionSnapshot, ToolRewriter, derive_child_context,
+    SubagentPermissionSnapshot, ToolRewriter, derive_child_context, mode_restrictiveness,
 };
 pub use isolation::{
     ChildExtensionIsolation, ChildJobGuard, ChildScopedHeaderHook, ScopedProviderHeadersFn,

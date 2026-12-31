@@ -154,7 +154,28 @@ impl ChildAgentRunner for HostChildRunner {
         child_session_id: &str,
         input: &loom_core::AgentInput,
     ) -> Result<bool, LoomError> {
-        upgrade_host(&self.inner)?.steer_child_input(child_session_id, input.clone())
+        let host = upgrade_host(&self.inner)?;
+        let caller_session_id = if super::extract_artifact_refs(input).is_empty() {
+            String::new()
+        } else if let Some(caller) = super::current_steer_caller() {
+            caller
+        } else {
+            let root = host.context()?;
+            root.store
+                .load(child_session_id)
+                .ok()
+                .and_then(|session| super::child_metadata(&session))
+                .and_then(|meta| meta.parent_session_id)
+                .ok_or_else(|| {
+                    LoomError::new(
+                        ErrorKind::Permission,
+                        format!(
+                            "cannot authorize artifact handles steered into child session `{child_session_id}` without a caller session"
+                        ),
+                    )
+                })?
+        };
+        host.steer_child_input(&caller_session_id, child_session_id, input.clone())
     }
 
     fn finalize_child(&self, context: ChildFinalizeContext<'_>) -> Option<String> {

@@ -1,0 +1,385 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+
+use loom_artifacts::ContextHandleRef;
+use loom_core::{
+    AgentInput, ArtifactRef, ContentBlock, ErrorKind, MediaKind, MediaSource, ModelAttemptContext,
+    ModelParams, ModelRequest, PermissionMode, ProjectionInput, ReadonlyContext, RequestProjector,
+    SystemPrompt, Toolkit,
+};
+use loom_providers::ModelCapabilities;
+use loom_resources::ResourceSet;
+use loom_runtime::RuntimeRequestProjector;
+use loom_runtime::session::SteerRouter;
+use loom_session::{CompactionConfig, FileSessionStore, SessionStore};
+use loom_subagent::{ScopedHandlePolicy, SubagentDefinition, SubagentToolHost};
+use loom_testing::ScriptedProvider;
+
+use super::child_lifecycle::ChildModelHandles;
+use super::{SubagentContext, SubagentHost};
+use crate::config::{Config, ModelOverride};
+use crate::permission::{CodingPermissionSnapshot, PlanModeState};
+use crate::session_build::sessions_dir;
+
+fn test_config() -> Config {
+    let mut config = Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        ..Config::default()
+    };
+    config.models.insert(
+        "test-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: Some(8192),
+            max_output_tokens: Some(512),
+            ..Default::default()
+        },
+    );
+    config.models.insert(
+        "other-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: Some(16384),
+            max_output_tokens: Some(1024),
+            ..Default::default()
+        },
+    );
+    config
+}
+
+fn empty_host(workspace: &std::path::Path) -> (SubagentHost, String, Arc<dyn SessionStore>) {
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(workspace)));
+    let root = store.create().unwrap();
+    let provider: Arc<dyn loom_core::ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let context = SubagentContext {
+        workspace: workspace.to_path_buf(),
+        store: store.clone(),
+        services: None,
+        provider,
+        provider_name: "openai".to_string(),
+        model: "test-model".to_string(),
+        params: loom_core::ModelParams::default(),
+        model_info: None,
+        config: test_config(),
+        session_id: root.id.clone(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(workspace, &root.id),
+        ),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
+        toolkit: Toolkit::new(Vec::new(), Vec::new()),
+        hooks: loom_core::HookRegistry::new(),
+        middlewares: Vec::new(),
+        context_hook: None,
+        provider_resolver: None,
+        notifications: None,
+        budget: None,
+        extension_definitions: Vec::new(),
+        builtin_tool_names: Default::default(),
+        extension_hooks: loom_core::HookRegistry::new(),
+        extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
+    };
+    let host = SubagentHost::new(context).unwrap();
+    (host, root.id, store)
+}
+
+fn artifact_input(blob_id: &str) -> AgentInput {
+    AgentInput::new(vec![
+        ContentBlock::text("look at this"),
+        ContentBlock::media(
+            MediaKind::Image,
+            "image/png",
+            MediaSource::Artifact(ArtifactRef {
+                id: blob_id.to_string(),
+                location: format!("blob:{blob_id}"),
+                bytes: 12,
+                sha256: Some(blob_id.to_string()),
+            }),
+        ),
+    ])
+}
+
+#[test]
+fn steer_child_input_authorizes_artifact_handles_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (host, root_id, store) = empty_host(&workspace);
+
+    let child_id = store.create().unwrap().id;
+    let unauth_caller = store.create().unwrap().id;
+    let auth_caller = store.create().unwrap().id;
+    let blob_a = "a".repeat(64);
+    let blob_b = "b".repeat(64);
+
+    let child_policy = ScopedHandlePolicy::new();
+    let unauth_policy = ScopedHandlePolicy::new();
+    let auth_policy = ScopedHandlePolicy::new();
+    auth_policy.allow_handle(ContextHandleRef::Blob(blob_a.clone()));
+
+    {
+        let mut contexts = host.inner.contexts.lock().unwrap();
+        contexts
+            .child_handle_policies
+            .insert(child_id.clone(), (1, child_policy.clone()));
+        contexts
+            .child_handle_policies
+            .insert(unauth_caller.clone(), (2, unauth_policy));
+        contexts
+            .child_handle_policies
+            .insert(auth_caller.clone(), (3, auth_policy));
+    }
+
+    let router = SteerRouter::new(None);
+    router.begin_turn();
+    host.inner
+        .steers
+        .lock()
+        .unwrap()
+        .insert(child_id.clone(), router.handle());
+
+    // Unauthorized non-root caller fails closed without granting or steering.
+    let err = host
+        .steer_child_input(&unauth_caller, &child_id, artifact_input(&blob_a))
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Permission);
+    assert!(
+        !child_policy.is_allowed(&ContextHandleRef::Blob(blob_a.clone())),
+        "unauthorized steer must not grant artifact handle to child"
+    );
+    assert!(
+        router.queued_user_seqs().is_empty(),
+        "unauthorized steer must not enqueue input"
+    );
+
+    // Authorized non-root caller succeeds and grants only its authorized handle.
+    assert!(
+        host.steer_child_input(&auth_caller, &child_id, artifact_input(&blob_a))
+            .unwrap()
+    );
+    assert!(child_policy.is_allowed(&ContextHandleRef::Blob(blob_a)));
+    assert_eq!(router.queued_user_seqs().len(), 1);
+
+    // Root retains ambient authority when no explicit root policy is set.
+    assert!(
+        host.steer_child_input(&root_id, &child_id, artifact_input(&blob_b))
+            .unwrap()
+    );
+    assert!(child_policy.is_allowed(&ContextHandleRef::Blob(blob_b)));
+    assert_eq!(router.queued_user_seqs().len(), 2);
+}
+
+#[test]
+fn child_model_handles_apply_model_change_discards_staged_and_clears_s3_estimate() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+    let child_id = store.create().unwrap().id;
+    let config = test_config();
+    let runtime = config.runtime_config();
+    let catalog = crate::config::build_catalog(&config);
+    let model_info = catalog
+        .get("test-model")
+        .cloned()
+        .unwrap_or_else(|| crate::config::fallback_model_info("test-model", "openai"));
+    let resolved = crate::config::ResolvedModel {
+        model: "test-model".to_string(),
+        provider: "openai".to_string(),
+        base_url: None,
+        params: loom_core::ModelParams::default(),
+        info: model_info.clone(),
+    };
+    let provider: Arc<dyn loom_core::ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let summarizer: Arc<dyn loom_session::Summarizer> =
+        Arc::new(crate::compaction::ProviderSummarizer::new(
+            provider,
+            "test-model".to_string(),
+            loom_core::ModelParams::default(),
+        ));
+
+    let projector = Arc::new(RuntimeRequestProjector::standalone(4));
+    let sys_prompt = SystemPrompt::new();
+    let params = ModelParams::default();
+    let cancel = loom_core::CancellationToken::new();
+    let readonly_ctx = ReadonlyContext::from_cancel(cancel);
+    let initial_messages = vec![loom_core::Message::user("hello")];
+    let input = ProjectionInput {
+        messages: &initial_messages,
+        system_prompt: &sys_prompt,
+        tools: &[],
+        tool_specs: &[],
+        params: &params,
+        compaction_attempt: 0,
+    };
+    // Produce an initial committed report with non-zero s3_estimated_tokens.
+    projector.set_staged_commit(false);
+    let _ = projector.project(&readonly_ctx, &input).unwrap();
+    let stats = loom_runtime::S3GateStats {
+        estimated_tokens: 321,
+        ..Default::default()
+    };
+    projector.record_s3_stats(stats);
+    assert_eq!(projector.last_report().unwrap().s3_estimated_tokens, 321);
+
+    // Park a staged candidate before switching models.
+    projector.set_staged_commit(true);
+    let staged_messages = vec![loom_core::Message::user("staged")];
+    let staged_input = ProjectionInput {
+        messages: &staged_messages,
+        system_prompt: &sys_prompt,
+        tools: &[],
+        tool_specs: &[],
+        params: &params,
+        compaction_attempt: 0,
+    };
+    let _ = projector.project(&readonly_ctx, &staged_input).unwrap();
+
+    struct CountingObserver(Arc<AtomicUsize>);
+    impl loom_runtime::ContextReportObserver for CountingObserver {
+        fn on_report(&self, _report: &loom_runtime::ContextReport) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let observed = Arc::new(AtomicUsize::new(0));
+    projector.set_observer(Some(Arc::new(CountingObserver(Arc::clone(&observed)))));
+
+    let handles = ChildModelHandles {
+        media_capabilities: Arc::new(RwLock::new(ModelCapabilities::default())),
+        compaction_config: Arc::new(RwLock::new(CompactionConfig::new(8192))),
+        summarizer: Arc::new(RwLock::new(summarizer)),
+        store,
+        config,
+        services: None,
+        extension_set: None,
+        provider_name: Arc::new(RwLock::new("openai".to_string())),
+        rewrite_state: Arc::new(RwLock::new(loom_runtime::LiveModelRewriteState {
+            config: runtime,
+            catalog,
+            resolved,
+        })),
+        context_budget: None,
+        projector: Arc::new(RwLock::new(Some(Arc::clone(&projector)))),
+        system_prompt: None,
+        toolkit: Toolkit::new(Vec::new(), Vec::new()),
+        budget: None,
+    };
+
+    handles.apply_model_change(&child_id, "other-model", None, None);
+
+    assert_eq!(
+        projector.last_report().unwrap().s3_estimated_tokens,
+        0,
+        "apply_model_change must clear stale s3_estimated_tokens"
+    );
+
+    // Verify staged projection was discarded by confirming commit_middleware
+    // does not emit a report for the pre-switch staged candidate.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut mw_registry = loom_core::MiddlewareRegistry::new();
+        mw_registry.add(projector.commit_middleware());
+        let req = ModelRequest {
+            model: "other-model".to_string(),
+            system: None,
+            messages: vec![loom_core::Message::user("post-switch")],
+            ephemeral_tail: Vec::new(),
+            ephemeral_tail_meta: Vec::new(),
+            prompt_cache_key: None,
+            skip_cache_write: false,
+            tools: Vec::new(),
+            params: ModelParams::default(),
+            attempt: ModelAttemptContext::new(
+                loom_core::ExecutionRef::new(child_id.clone(), "test", "child"),
+                "call-1",
+                0,
+                loom_core::CancellationToken::new(),
+            ),
+            reprojection_attempt: 0,
+            overflow_compaction_attempt: 0,
+            retry_attempt: 0,
+        };
+        let _ = mw_registry
+            .run_model_call(req, |_| {
+                Box::pin(async { Box::pin(futures::stream::empty()) as loom_core::ModelStream })
+            })
+            .await;
+    });
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        0,
+        "discarded staged projection must not emit a stale report after model switch"
+    );
+}
+
+#[tokio::test]
+async fn define_subagent_rejects_tools_when_parent_toolset_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (host, root_id, _store) = empty_host(&workspace);
+
+    let mut with_tool = SubagentDefinition::named("helper");
+    with_tool.description = "helps with tasks".to_string();
+    with_tool.prompt = Some("be helpful".to_string());
+    with_tool.tools = Some(vec!["bash".to_string()]);
+    let err = host.define_subagent(&root_id, with_tool).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Permission);
+    assert!(err.message.contains("bash"), "{}", err.message);
+
+    let mut without_tools = SubagentDefinition::named("empty-helper");
+    without_tools.description = "helps with no tools".to_string();
+    without_tools.prompt = Some("be helpful".to_string());
+    let registered = host
+        .define_subagent(&root_id, without_tools)
+        .await
+        .expect("empty toolset inherits Some(vec![])");
+    assert_eq!(registered.tools, Some(Vec::new()));
+}
+
+#[test]
+fn approval_cleanup_continues_after_panicking_handler() {
+    use loom_subagent::SubagentLifecycleObserver;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (host, _root_id, _store) = empty_host(&workspace);
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h1 = Arc::clone(&hits);
+    let h3 = Arc::clone(&hits);
+    host.add_approval_cleanup_handler(Arc::new(move |_| {
+        h1.fetch_add(1, Ordering::SeqCst);
+    }));
+    host.add_approval_cleanup_handler(Arc::new(|_| {
+        panic!("boom in sibling approval cleanup handler");
+    }));
+    host.add_approval_cleanup_handler(Arc::new(move |_| {
+        h3.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let observer = super::CodingSubagentObserver {
+        host: {
+            let slot = Arc::new(std::sync::OnceLock::new());
+            let _ = slot.set(Arc::downgrade(&host.inner));
+            slot
+        },
+    };
+    observer.on_approval_cleanup("child-123");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}

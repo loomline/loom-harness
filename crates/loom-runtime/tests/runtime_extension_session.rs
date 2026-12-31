@@ -795,3 +795,100 @@ async fn backend_call_extension_rpc_enforces_capability_and_mints_lease() {
     assert_eq!(err.kind, loom_core::ErrorKind::Permission);
     assert!(err.message.contains("admin:missing"), "{}", err.message);
 }
+
+#[tokio::test]
+async fn extra_middlewares_run_after_extension_middlewares_preserving_onion_order() {
+    use async_trait::async_trait;
+    use loom_core::{
+        CancellationToken, LoomError, Middleware, MiddlewareContext, Next, SystemPrompt,
+    };
+    use loom_runtime::{MiddlewareLayer, MiddlewareSlot};
+
+    struct OrderMiddleware {
+        label: &'static str,
+        trace: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Middleware for OrderMiddleware {
+        fn name(&self) -> &str {
+            self.label
+        }
+
+        async fn system_prompt(
+            &self,
+            _ctx: &MiddlewareContext<'_>,
+            prompt: SystemPrompt,
+            next: Next<SystemPrompt, Result<SystemPrompt, LoomError>>,
+        ) -> Result<SystemPrompt, LoomError> {
+            self.trace
+                .lock()
+                .unwrap()
+                .push(format!("enter:{}", self.label));
+            let result = next.call(prompt).await?;
+            self.trace
+                .lock()
+                .unwrap()
+                .push(format!("exit:{}", self.label));
+            result
+        }
+    }
+
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let explicit: Arc<dyn Middleware> = Arc::new(OrderMiddleware {
+        label: "explicit",
+        trace: Arc::clone(&trace),
+    });
+    let ext_mw: Arc<dyn Middleware> = Arc::new(OrderMiddleware {
+        label: "ext",
+        trace: Arc::clone(&trace),
+    });
+    let extra_mw: Arc<dyn Middleware> = Arc::new(OrderMiddleware {
+        label: "extra",
+        trace: Arc::clone(&trace),
+    });
+
+    let ext = Arc::new(TestExt::new("order-ext").with_middleware_for_points(
+        "ext",
+        [loom_core::MiddlewarePoint::SystemPrompt],
+        ext_mw,
+    ));
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("ok"),
+    )]]));
+
+    let hooks = RuntimeHooks::new()
+        .with_extra_middleware(extra_mw)
+        .with_middleware(MiddlewareLayer::new(
+            MiddlewareSlot::Extension,
+            "explicit",
+            explicit,
+        ));
+    let mut session = start_with(
+        &env,
+        bypass_config("gpt-4o-mini"),
+        provider,
+        hooks,
+        optioned(&env).with_extension_host_spec(spec_with(adapter, source)),
+    );
+
+    session
+        .run_turn("hello", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *trace.lock().unwrap(),
+        vec![
+            "enter:explicit",
+            "enter:ext",
+            "enter:extra",
+            "exit:extra",
+            "exit:ext",
+            "exit:explicit",
+        ]
+    );
+}

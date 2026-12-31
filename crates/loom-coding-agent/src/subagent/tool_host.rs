@@ -7,32 +7,21 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_artifacts::{BlobStore, ContextHandleRef};
 use loom_core::{
-    CancellationToken, ErrorKind, ExecutionMode, LoomError, PermissionMode, Tool, ToolAnnotations,
-    ToolContext, ToolExposure, ToolResult, ToolScope,
+    CancellationToken, ErrorKind, ExecutionMode, LoomError, Tool, ToolAnnotations, ToolContext,
+    ToolExposure, ToolResult, ToolScope,
 };
 use loom_subagent::{
     BackgroundHandle, ChildExecution, ChildSessionSpec, ChildSummary, ChildTarget,
     DELEGATE_TOOL_NAME, DefinitionSource, DelegateTool, ForegroundCallbacks,
     ForegroundEnvelopeOptions, ScopedHandlePolicy, SendInputOutcome, StopMode, SubagentDefinition,
     SubagentOutcome, SubagentProgress, SubagentToolHost, finalize_foreground_outcome,
-    narrow_spec_context_budget,
+    mode_restrictiveness, narrow_spec_context_budget,
 };
 use serde_json::{Value, json};
 
 use super::telemetry::telemetry_status_event_sink;
 use super::worktree::worktree_path_for;
 use super::{SubagentContext, SubagentHost};
-
-fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
-    match mode.as_str() {
-        PermissionMode::BYPASS => 0,
-        PermissionMode::GUARDED => 1,
-        PermissionMode::ACCEPT_EDITS => 2,
-        PermissionMode::DEFAULT => 3,
-        PermissionMode::DONT_ASK => 4,
-        _ => 4,
-    }
-}
 
 fn workspace_blob_store(context: &SubagentContext) -> Arc<dyn BlobStore> {
     match &context.services {
@@ -494,24 +483,22 @@ impl SubagentToolHost for SubagentHost {
             .into_iter()
             .map(|tool| tool.name().to_string())
             .collect();
-        if !parent_tools.is_empty() {
-            match &definition.tools {
-                Some(requested) => {
-                    for tool in requested {
-                        if !parent_tools.contains(tool) {
-                            return Err(LoomError::new(
-                                ErrorKind::Permission,
-                                format!(
-                                    "session-temporary subagent `{}` cannot grant tool `{tool}` absent from parent toolset",
-                                    definition.name
-                                ),
-                            ));
-                        }
+        match &definition.tools {
+            Some(requested) => {
+                for tool in requested {
+                    if !parent_tools.contains(tool) {
+                        return Err(LoomError::new(
+                            ErrorKind::Permission,
+                            format!(
+                                "session-temporary subagent `{}` cannot grant tool `{tool}` absent from parent toolset",
+                                definition.name
+                            ),
+                        ));
                     }
                 }
-                None => {
-                    definition.tools = Some(parent_tools.into_iter().collect());
-                }
+            }
+            None => {
+                definition.tools = Some(parent_tools.into_iter().collect());
             }
         }
         let mut registry = self
