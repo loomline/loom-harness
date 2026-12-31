@@ -248,8 +248,8 @@ impl AppState {
                     self.palette.reset();
                     return DispatchOutcome::Handled(self.submit(false));
                 }
-                self.complete_palette();
-                DispatchOutcome::Handled(Vec::new())
+                let effects = self.complete_palette();
+                DispatchOutcome::Handled(effects)
             }
             Some(Action::PaletteDismiss) => {
                 self.palette.reset();
@@ -412,6 +412,12 @@ impl AppState {
             return DispatchOutcome::Handled(effects);
         }
         match self.lookup_action(key) {
+            Some(Action::HistorySearch)
+                if self.vim.enabled() && self.vim.mode() != VimMode::Insert && is_ctrl_r(key) =>
+            {
+                let (_, effects) = self.handle_vim_normal_edit(key);
+                DispatchOutcome::Handled(effects)
+            }
             Some(action) => {
                 let effects = self.perform_action(action, key);
                 if self.vim.enabled() {
@@ -819,12 +825,14 @@ impl AppState {
         Vec::new()
     }
 
-    fn complete_palette(&mut self) {
+    fn complete_palette(&mut self) -> Vec<Effect> {
         if let Some(completed) = self.palette.complete() {
             self.composer.set_text(&completed);
             self.vim.note_non_vim_edit(self.composer.editor_mut());
             self.sync_palette();
+            return self.sync_mentions();
         }
+        Vec::new()
     }
 
     fn dispatch_agent_strip_key(&mut self, key: KeyStroke) -> DispatchOutcome {
@@ -933,6 +941,12 @@ impl AppState {
 
 fn plain_escape(key: KeyStroke) -> bool {
     key.code == KeyCode::Esc && key.modifiers == KeyModifiers::NONE
+}
+
+fn is_ctrl_r(key: KeyStroke) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&'r'))
 }
 
 #[cfg(test)]

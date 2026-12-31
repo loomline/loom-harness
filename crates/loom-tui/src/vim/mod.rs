@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::editor::Editor;
+use crate::editor::{Atom, Editor};
 use crate::input::KeyStroke;
 use crate::width::sanitize_text;
 
@@ -205,7 +205,16 @@ pub(crate) enum LastChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RegisterContent {
     pub text: String,
+    pub atoms: Vec<Atom>,
     pub linewise: bool,
+}
+
+pub(super) fn atom_expanded_text(atom: &Atom) -> &str {
+    match atom {
+        Atom::Text(text) => text,
+        Atom::Paste(paste) => &paste.content,
+        Atom::Mention { insert_text, .. } => insert_text,
+    }
 }
 
 /// Composer-local Vim state.
@@ -471,6 +480,8 @@ impl VimState {
             KeyCode::Char(ch) => self.handle_char(ch, editor),
             KeyCode::Left => self.handle_char('h', editor),
             KeyCode::Right => self.handle_char('l', editor),
+            KeyCode::Up => self.handle_char('k', editor),
+            KeyCode::Down => self.handle_char('j', editor),
             KeyCode::Home => self.handle_char('0', editor),
             KeyCode::End => self.handle_char('$', editor),
             KeyCode::Delete => self.handle_char('x', editor),

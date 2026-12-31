@@ -6,7 +6,9 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use super::motion;
 use super::operator;
-use super::{InsertEntry, InsertPrepare, LastChange, Operator, VimMode, VimState};
+use super::{
+    InsertEntry, InsertPrepare, LastChange, Operator, VimMode, VimState, atom_expanded_text,
+};
 use crate::editor::Editor;
 use crate::input::KeyStroke;
 use crate::width::sanitize_text;
@@ -73,6 +75,8 @@ impl VimState {
     ) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Direct callers can still trigger redo with Ctrl+R; in AppState,
+        // dispatch_vim_insert_key intercepts Ctrl+R for Action::HistorySearch.
         if ctrl && !alt && matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&'r')) {
             let changed = editor.redo();
             if changed {
@@ -82,6 +86,14 @@ impl VimState {
         }
         let before_len = editor.atoms().len();
         let before_cursor = editor.cursor();
+        let deleted_atom_text = if key.code == KeyCode::Backspace && !ctrl && before_cursor > 0 {
+            editor
+                .atoms()
+                .get(before_cursor - 1)
+                .map(|atom| atom_expanded_text(atom).to_string())
+        } else {
+            None
+        };
         let handled = editor.handle_edit_key(key, width);
         if !handled {
             return false;
@@ -98,7 +110,30 @@ impl VimState {
             KeyCode::Backspace if !ctrl => {
                 let deleted = editor.atoms().len() < before_len;
                 if deleted {
-                    self.insert_capture.pop();
+                    if let Some(suffix) = deleted_atom_text
+                        && let Some(prefix) = self.insert_capture.strip_suffix(suffix.as_str())
+                    {
+                        self.insert_capture.truncate(prefix.len());
+                    } else {
+                        self.insert_capture.clear();
+                    }
+                }
+            }
+            KeyCode::Delete if !ctrl => {
+                if editor.atoms().len() < before_len {
+                    self.insert_capture.clear();
+                }
+            }
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+                if !ctrl =>
+            {
+                if editor.cursor() != before_cursor {
+                    self.insert_capture.clear();
                 }
             }
             KeyCode::Char(_) if ctrl => {
@@ -112,9 +147,7 @@ impl VimState {
                     }
                 }
             }
-            _ => {
-                let _ = before_cursor;
-            }
+            _ => {}
         }
         true
     }

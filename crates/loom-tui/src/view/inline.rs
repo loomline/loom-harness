@@ -66,7 +66,7 @@ pub(crate) fn compose_inline_live(
         };
     }
 
-    let composer_render = state.composer.render(state.composer_width(), theme);
+    let composer_render = super::composer::render_composer(state, state.composer_width(), theme);
     let composer_lines = composer_render.lines.len();
     let header_line =
         super::ui_descriptors::slot_line(state, UiSlot::Header, width as usize, theme);

@@ -703,3 +703,280 @@ fn escape_sequence_validation() {
     assert!(validate_vim_escape_sequence("j j").is_err());
     assert!(validate_vim_escape_sequence("").is_err());
 }
+
+#[test]
+fn visual_selection_range_matches_charwise_and_linewise_modes() {
+    let mut state = new_state();
+    let mut editor = new_editor("alpha\nbeta\ngamma");
+    assert_eq!(state.visual_selection_range(&editor), None);
+
+    keys(&mut state, &mut editor, "vll");
+    assert_eq!(state.visual_selection_range(&editor), Some((0, 3)));
+    // Swapping anchor and cursor preserves the same range.
+    press_normal(&mut state, &mut editor, 'o');
+    assert_eq!(state.visual_selection_range(&editor), Some((0, 3)));
+
+    // Linewise selection covers full line contents on both selected lines.
+    press_normal(&mut state, &mut editor, 'V');
+    press_normal(&mut state, &mut editor, 'j');
+    assert_eq!(state.visual_selection_range(&editor), Some((0, 10)));
+
+    state.handle_normal_key(key(KeyCode::Esc), &mut editor);
+    assert_eq!(state.visual_selection_range(&editor), None);
+
+    // Empty editor reports no selection even after entering visual.
+    let mut empty = new_editor("");
+    press_normal(&mut state, &mut empty, 'v');
+    assert_eq!(state.visual_selection_range(&empty), None);
+}
+
+#[test]
+fn normal_and_visual_up_down_arrow_keys_move_by_line() {
+    let mut state = new_state();
+    let mut editor = new_editor("first\nsecond\nthird");
+    let down = state.handle_normal_key(key(KeyCode::Down), &mut editor);
+    assert!(down.handled);
+    assert_eq!(editor.cursor(), 6);
+    let down2 = state.handle_normal_key(key(KeyCode::Down), &mut editor);
+    assert!(down2.handled);
+    assert_eq!(editor.cursor(), 13);
+    let up = state.handle_normal_key(key(KeyCode::Up), &mut editor);
+    assert!(up.handled);
+    assert_eq!(editor.cursor(), 6);
+
+    // Arrow keys extend VisualLine selection.
+    press_normal(&mut state, &mut editor, 'V');
+    state.handle_normal_key(key(KeyCode::Down), &mut editor);
+    assert_eq!(state.visual_selection_range(&editor), Some((6, 18)));
+}
+
+#[test]
+fn insert_capture_backspace_handles_combining_grapheme_clusters() {
+    // Pasted combining sequence stored as a single grapheme atom.
+    let mut state = new_state();
+    let mut editor = new_editor("");
+    press_normal(&mut state, &mut editor, 'i');
+    editor.insert_str("e\u{301}");
+    state.note_paste(&mut editor, "e\u{301}");
+    assert_eq!(editor.atoms().len(), 1);
+    assert!(state.handle_insert_key(key(KeyCode::Backspace), &mut editor, 80));
+    escape(&mut state, &mut editor);
+    assert_eq!(editor.expanded_text(), "");
+    press_normal(&mut state, &mut editor, '.');
+    assert_eq!(editor.expanded_text(), "");
+
+    // Separately typed base char + combining mark stored as two atoms.
+    let mut state = new_state();
+    let mut editor = new_editor("");
+    press_normal(&mut state, &mut editor, 'i');
+    assert!(state.handle_insert_key(KeyStroke::char('e'), &mut editor, 80));
+    assert!(state.handle_insert_key(KeyStroke::char('\u{301}'), &mut editor, 80));
+    assert!(state.handle_insert_key(key(KeyCode::Backspace), &mut editor, 80));
+    escape(&mut state, &mut editor);
+    assert_eq!(editor.expanded_text(), "e");
+    press_normal(&mut state, &mut editor, '.');
+    assert_eq!(editor.expanded_text(), "ee");
+}
+
+#[test]
+fn insert_capture_clears_on_cursor_move_delete_and_ctrl_z() {
+    let mut state = new_state();
+    let mut editor = new_editor("hi");
+    press_normal(&mut state, &mut editor, 'i');
+    insert_text(&mut state, &mut editor, "ab");
+    assert!(state.handle_insert_key(key(KeyCode::Left), &mut editor, 80));
+    insert_text(&mut state, &mut editor, "X");
+    escape(&mut state, &mut editor);
+    assert_eq!(editor.expanded_text(), "aXbhi");
+    // Only post-move text repeats, not "abX".
+    press_normal(&mut state, &mut editor, '.');
+    assert_eq!(editor.expanded_text(), "aXXbhi");
+
+    // Mid-text forward Delete clears capture.
+    let mut state = new_state();
+    let mut editor = new_editor("zz");
+    press_normal(&mut state, &mut editor, 'i');
+    insert_text(&mut state, &mut editor, "ab");
+    assert!(state.handle_insert_key(key(KeyCode::Delete), &mut editor, 80));
+    escape(&mut state, &mut editor);
+    assert_eq!(editor.expanded_text(), "abz");
+    press_normal(&mut state, &mut editor, '.');
+    assert_eq!(editor.expanded_text(), "abz");
+
+    // Ctrl+Z undo clears capture so dot repeat does not replay undone text.
+    let mut state = new_state();
+    let mut editor = new_editor("base");
+    press_normal(&mut state, &mut editor, 'A');
+    insert_text(&mut state, &mut editor, "!");
+    assert!(state.handle_insert_key(
+        KeyStroke::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
+        &mut editor,
+        80,
+    ));
+    assert_eq!(editor.expanded_text(), "base");
+    escape(&mut state, &mut editor);
+    press_normal(&mut state, &mut editor, '.');
+    assert_eq!(editor.expanded_text(), "base");
+}
+
+#[test]
+fn counted_text_objects_expand_words_and_nested_brackets() {
+    let mut state = new_state();
+    let mut editor = new_editor("one two three");
+    keys(&mut state, &mut editor, "2diw");
+    assert_eq!(editor.expanded_text(), " three");
+
+    let mut state = new_state();
+    let mut editor = new_editor("one two three");
+    keys(&mut state, &mut editor, "2daw");
+    assert_eq!(editor.expanded_text(), "three");
+
+    let mut state = new_state();
+    let mut editor = new_editor("foo-bar baz qux");
+    keys(&mut state, &mut editor, "2diW");
+    assert_eq!(editor.expanded_text(), " qux");
+
+    let mut state = new_state();
+    let mut editor = new_editor("a (b (c) d) e");
+    editor.set_cursor(6);
+    keys(&mut state, &mut editor, "2ci(");
+    insert_text(&mut state, &mut editor, "X");
+    escape(&mut state, &mut editor);
+    assert_eq!(editor.expanded_text(), "a (X) e");
+
+    let mut state = new_state();
+    let mut editor = new_editor("a (b (c) d) e");
+    editor.set_cursor(6);
+    keys(&mut state, &mut editor, "2da(");
+    assert_eq!(editor.expanded_text(), "a  e");
+
+    // Sibling ')' directly before inner '(' still contributes to nesting depth.
+    let mut state = new_state();
+    let mut editor = new_editor("(()(x))");
+    editor.set_cursor(4);
+    keys(&mut state, &mut editor, "2di(");
+    assert_eq!(editor.expanded_text(), "()");
+
+    // Count deeper than available nesting leaves text untouched.
+    let mut state = new_state();
+    let mut editor = new_editor("(only)");
+    editor.set_cursor(2);
+    keys(&mut state, &mut editor, "2di(");
+    assert_eq!(editor.expanded_text(), "(only)");
+
+    // Visual mode text object also honors count.
+    let mut state = new_state();
+    let mut editor = new_editor("a (b (c) d) e");
+    editor.set_cursor(6);
+    keys(&mut state, &mut editor, "v2i(");
+    assert_eq!(state.visual_selection_range(&editor), Some((3, 10)));
+}
+
+#[test]
+fn paste_atom_is_distinct_from_punctuation_for_word_motions_and_objects() {
+    use crate::editor::PasteBlock;
+
+    let paste = Atom::Paste(PasteBlock::new(1, "l1\nl2\nl3\nl4\nl5"));
+    let mut editor = Editor::new();
+    editor.set_atoms(vec![
+        paste.clone(),
+        Atom::Text(".".to_string()),
+        Atom::Text(" ".to_string()),
+        Atom::Text("h".to_string()),
+        Atom::Text("i".to_string()),
+    ]);
+    editor.set_cursor(0);
+
+    let mut state = new_state();
+    press_normal(&mut state, &mut editor, 'w');
+    assert_eq!(editor.cursor(), 1);
+
+    editor.set_cursor(0);
+    keys(&mut state, &mut editor, "diw");
+    assert_eq!(editor.expanded_text(), ". hi");
+
+    // BIGWORD still spans paste plus adjacent punctuation.
+    let mut editor = Editor::new();
+    editor.set_atoms(vec![
+        paste,
+        Atom::Text(".".to_string()),
+        Atom::Text(" ".to_string()),
+        Atom::Text("h".to_string()),
+        Atom::Text("i".to_string()),
+    ]);
+    editor.set_cursor(0);
+    keys(&mut state, &mut editor, "diW");
+    assert_eq!(editor.expanded_text(), " hi");
+}
+
+#[test]
+fn word_end_stops_before_trailing_whitespace() {
+    let mut state = new_state();
+    let mut editor = new_editor("hi   ");
+    editor.set_cursor(1);
+    press_normal(&mut state, &mut editor, 'e');
+    assert_eq!(editor.cursor(), 1);
+
+    editor.set_cursor(0);
+    press_normal(&mut state, &mut editor, 'e');
+    assert_eq!(editor.cursor(), 1);
+
+    let mut editor = new_editor("hi  by  ");
+    keys(&mut state, &mut editor, "3e");
+    assert_eq!(editor.cursor(), 5);
+
+    let mut editor = new_editor("   ");
+    press_normal(&mut state, &mut editor, 'e');
+    assert_eq!(editor.cursor(), 0);
+
+    let mut editor = new_editor("a b");
+    press_normal(&mut state, &mut editor, 'e');
+    assert_eq!(editor.cursor(), 2);
+}
+
+#[test]
+fn yank_and_put_preserve_paste_and_mention_atoms() {
+    use crate::editor::PasteBlock;
+    use loom_app_client::TriggerKind;
+
+    let paste = Atom::Paste(PasteBlock::new(1, "l1\nl2\nl3\nl4\nl5"));
+    let mention = Atom::Mention {
+        kind: TriggerKind::Subsession,
+        id: "child-1".to_string(),
+        label: "worker".to_string(),
+        insert_text: "@worker".to_string(),
+    };
+
+    // Charwise yank/put preserves collapsed paste atom.
+    let mut editor = Editor::new();
+    editor.set_atoms(vec![
+        paste.clone(),
+        Atom::Text(" ".to_string()),
+        mention.clone(),
+    ]);
+    editor.set_cursor(0);
+    let mut state = new_state();
+    keys(&mut state, &mut editor, "yl");
+    keys(&mut state, &mut editor, "0P");
+    assert!(matches!(editor.atoms()[0], Atom::Paste(_)));
+    assert!(matches!(editor.atoms()[1], Atom::Paste(_)));
+    assert_eq!(editor.atoms().len(), 4);
+
+    // Linewise yank/put preserves both paste and mention atoms.
+    let mut editor = Editor::new();
+    editor.set_atoms(vec![
+        paste.clone(),
+        Atom::Text(" ".to_string()),
+        mention.clone(),
+    ]);
+    editor.set_cursor(0);
+    let mut state = new_state();
+    keys(&mut state, &mut editor, "yy");
+    press_normal(&mut state, &mut editor, 'p');
+    assert_eq!(editor.atoms().len(), 7);
+    assert!(matches!(editor.atoms()[0], Atom::Paste(_)));
+    assert!(matches!(editor.atoms()[2], Atom::Mention { .. }));
+    assert!(matches!(editor.atoms()[3], Atom::Text(ref t) if t == "\n"));
+    assert!(matches!(editor.atoms()[4], Atom::Paste(_)));
+    assert!(matches!(editor.atoms()[6], Atom::Mention { .. }));
+}

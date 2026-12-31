@@ -93,6 +93,7 @@ enum WordClass {
     Space,
     Word,
     Punct,
+    Paste,
 }
 
 fn word_class(atom: &Atom, big: bool) -> WordClass {
@@ -101,7 +102,7 @@ fn word_class(atom: &Atom, big: bool) -> WordClass {
             if big {
                 WordClass::Word
             } else {
-                WordClass::Punct
+                WordClass::Paste
             }
         }
         Atom::Mention { .. } => WordClass::Word,
@@ -339,20 +340,23 @@ fn word_end(atoms: &[Atom], cursor: usize, count: usize, big: bool) -> usize {
     }
     let mut index = cursor.min(len - 1);
     for _ in 0..count.max(1) {
-        if index + 1 < len {
-            index += 1;
-        }
-        while index < len && word_class(&atoms[index], big) == WordClass::Space {
-            index += 1;
-        }
-        if index >= len {
-            index = len;
+        let mut probe = index;
+        if probe + 1 < len {
+            probe += 1;
+        } else {
             break;
         }
-        let class = word_class(&atoms[index], big);
-        while index + 1 < len && same_class(word_class(&atoms[index + 1], big), class, big) {
-            index += 1;
+        while probe < len && word_class(&atoms[probe], big) == WordClass::Space {
+            probe += 1;
         }
+        if probe >= len {
+            break;
+        }
+        let class = word_class(&atoms[probe], big);
+        while probe + 1 < len && same_class(word_class(&atoms[probe + 1], big), class, big) {
+            probe += 1;
+        }
+        index = probe;
     }
     index
 }
@@ -515,6 +519,7 @@ fn find_bracket_pair(
     cursor: usize,
     open: char,
     close: char,
+    exclude_close_at_cursor: bool,
 ) -> Option<(usize, usize)> {
     if atoms.is_empty() || cursor >= atoms.len() {
         return None;
@@ -523,7 +528,7 @@ fn find_bracket_pair(
     let mut open_index = None;
     let mut index = cursor;
     loop {
-        if atom_is_char(&atoms[index], close) && index != cursor {
+        if atom_is_char(&atoms[index], close) && !(exclude_close_at_cursor && index == cursor) {
             depth += 1;
         } else if atom_is_char(&atoms[index], open) {
             if depth == 0 {
@@ -569,10 +574,63 @@ fn find_quote_pair(atoms: &[Atom], cursor: usize, quote: char) -> Option<(usize,
     None
 }
 
-pub(crate) fn resolve_text_object(editor: &Editor, object: TextObject) -> Option<RangeSpec> {
+fn resolve_word_object(
+    atoms: &[Atom],
+    cursor: usize,
+    big: bool,
+    around: bool,
+) -> Option<RangeSpec> {
+    let len = atoms.len();
+    if cursor >= len {
+        return None;
+    }
+    let class = word_class(&atoms[cursor], big);
+    let mut start = cursor;
+    while start > 0 && same_class(word_class(&atoms[start - 1], big), class, big) {
+        start -= 1;
+    }
+    let mut end = cursor + 1;
+    while end < len && same_class(word_class(&atoms[end], big), class, big) {
+        end += 1;
+    }
+    if around {
+        if class != WordClass::Space {
+            let mut after = end;
+            while after < len && is_horizontal_space_atom(&atoms[after]) {
+                after += 1;
+            }
+            if after > end {
+                end = after;
+            } else {
+                let mut before = start;
+                while before > 0 && is_horizontal_space_atom(&atoms[before - 1]) {
+                    before -= 1;
+                }
+                start = before;
+            }
+        } else {
+            let mut after = end;
+            if after < len && !is_space_atom(&atoms[after]) {
+                let next_class = word_class(&atoms[after], big);
+                while after < len && same_class(word_class(&atoms[after], big), next_class, big) {
+                    after += 1;
+                }
+                end = after;
+            }
+        }
+    }
+    Some(RangeSpec::charwise(start, end))
+}
+
+pub(crate) fn resolve_text_object_with_count(
+    editor: &Editor,
+    object: TextObject,
+    count: usize,
+) -> Option<RangeSpec> {
     let atoms = editor.atoms();
     let len = atoms.len();
     let cursor = editor.cursor();
+    let count = count.max(1);
     if len == 0 {
         return None;
     }
@@ -581,53 +639,47 @@ pub(crate) fn resolve_text_object(editor: &Editor, object: TextObject) -> Option
         | TextObject::AroundWord
         | TextObject::InnerBigWord
         | TextObject::AroundBigWord => {
-            if cursor >= len {
-                return None;
-            }
             let big = matches!(object, TextObject::InnerBigWord | TextObject::AroundBigWord);
             let around = matches!(object, TextObject::AroundWord | TextObject::AroundBigWord);
-            let class = word_class(&atoms[cursor], big);
-            let mut start = cursor;
-            while start > 0 && word_class(&atoms[start - 1], big) == class {
-                start -= 1;
-            }
-            let mut end = cursor + 1;
-            while end < len && word_class(&atoms[end], big) == class {
-                end += 1;
-            }
-            if around {
-                if class != WordClass::Space {
-                    let mut after = end;
-                    while after < len && is_horizontal_space_atom(&atoms[after]) {
-                        after += 1;
-                    }
-                    if after > end {
-                        end = after;
-                    } else {
-                        let mut before = start;
-                        while before > 0 && is_horizontal_space_atom(&atoms[before - 1]) {
-                            before -= 1;
-                        }
-                        start = before;
-                    }
-                } else {
-                    let mut after = end;
-                    if after < len && !is_space_atom(&atoms[after]) {
-                        let next_class = word_class(&atoms[after], big);
-                        while after < len
-                            && same_class(word_class(&atoms[after], big), next_class, big)
-                        {
-                            after += 1;
-                        }
-                        end = after;
+            let first = resolve_word_object(atoms, cursor, big, around)?;
+            let start = first.start;
+            let mut end = first.end;
+            for _ in 1..count {
+                let mut next = end;
+                while next < len && is_horizontal_space_atom(&atoms[next]) {
+                    next += 1;
+                }
+                if next >= len || is_newline_atom(&atoms[next]) {
+                    break;
+                }
+                let next_class = word_class(&atoms[next], big);
+                while next < len && same_class(word_class(&atoms[next], big), next_class, big) {
+                    next += 1;
+                }
+                if around {
+                    while next < len && is_horizontal_space_atom(&atoms[next]) {
+                        next += 1;
                     }
                 }
+                end = next;
             }
             Some(RangeSpec::charwise(start, end))
         }
         TextObject::InnerBracket(bracket) | TextObject::AroundBracket(bracket) => {
             let (open, close) = bracket_chars(bracket);
-            let (open_index, close_index) = find_bracket_pair(atoms, cursor, open, close)?;
+            let mut search_from = cursor;
+            let mut pair = None;
+            for step in 0..count {
+                let found = find_bracket_pair(atoms, search_from, open, close, step == 0)?;
+                pair = Some(found);
+                if step + 1 < count {
+                    if found.0 == 0 {
+                        return None;
+                    }
+                    search_from = found.0 - 1;
+                }
+            }
+            let (open_index, close_index) = pair?;
             if matches!(object, TextObject::InnerBracket(_)) {
                 Some(RangeSpec::charwise(open_index + 1, close_index))
             } else {
@@ -693,7 +745,9 @@ pub(crate) fn resolve_target(
                 linewise: true,
             })
         }
-        ChangeTarget::TextObject { object, .. } => resolve_text_object(editor, *object),
+        ChangeTarget::TextObject { object, count } => {
+            resolve_text_object_with_count(editor, *object, *count)
+        }
         ChangeTarget::ForwardChars { count } => {
             let atoms = editor.atoms();
             let (_, line_end) = line_bounds(atoms, editor.cursor());

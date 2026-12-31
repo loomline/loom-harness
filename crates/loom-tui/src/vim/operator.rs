@@ -2,8 +2,39 @@
 
 use super::motion::{self, RangeSpec};
 use super::{ChangeTarget, InsertEntry, LastChange, Operator, RegisterContent, VimMode, VimState};
-use crate::editor::Editor;
+use crate::editor::{Atom, Editor};
 use crate::width::sanitize_text;
+
+fn has_rich_atoms(atoms: &[Atom]) -> bool {
+    atoms
+        .iter()
+        .any(|atom| matches!(atom, Atom::Paste(_) | Atom::Mention { .. }))
+}
+
+fn first_line_non_blank_offset_atoms(atoms: &[Atom]) -> usize {
+    atoms
+        .iter()
+        .take_while(|atom| matches!(atom, Atom::Text(t) if t == " " || t == "\t"))
+        .count()
+}
+
+fn atoms_slice(editor: &Editor, start: usize, end: usize) -> Vec<Atom> {
+    let atoms = editor.atoms();
+    let len = atoms.len();
+    let start = start.min(len);
+    let end = end.clamp(start, len);
+    atoms[start..end].to_vec()
+}
+
+fn paste_atoms_at(editor: &mut Editor, insert_at: usize, inserted: Vec<Atom>, cursor_after: usize) {
+    let mut atoms = editor.atoms().to_vec();
+    let at = insert_at.min(atoms.len());
+    atoms.splice(at..at, inserted);
+    // Preserve paste/mention atoms verbatim when Editor lacks an undo-preserving
+    // atom-splice helper; plain-text pastes stay on Editor::replace_range.
+    editor.set_atoms(atoms);
+    editor.set_cursor(cursor_after);
+}
 
 fn insert_plain_text(editor: &mut Editor, text: &str) {
     for ch in text.chars() {
@@ -133,56 +164,121 @@ impl VimState {
             self.reset_pending();
             return false;
         }
+        let rich = has_rich_atoms(&content.atoms);
         let mut edited = false;
         if content.linewise {
-            let repeated = if count == 1 {
-                content.text.clone()
-            } else {
-                let mut joined = String::new();
+            if rich {
+                let mut repeated = Vec::new();
                 for index in 0..count {
                     if index > 0 {
-                        joined.push('\n');
+                        repeated.push(Atom::Text("\n".to_string()));
                     }
-                    joined.push_str(&content.text);
+                    repeated.extend(content.atoms.iter().cloned());
                 }
-                joined
-            };
-            let len = editor.atoms().len();
-            if len == 0 {
-                if !repeated.is_empty() {
-                    editor.replace_range(0, 0, &repeated);
-                    let offset = first_line_non_blank_offset(&repeated);
-                    editor.set_cursor(offset.min(editor.atoms().len()));
+                let offset = first_line_non_blank_offset_atoms(&repeated);
+                let len = editor.atoms().len();
+                if len == 0 {
+                    if !repeated.is_empty() {
+                        let end = repeated.len();
+                        paste_atoms_at(editor, 0, repeated, offset.min(end));
+                        edited = true;
+                    }
+                } else if before {
+                    let cursor = editor.cursor();
+                    let (line_start, _) = motion::line_bounds(editor.atoms(), cursor);
+                    repeated.push(Atom::Text("\n".to_string()));
+                    paste_atoms_at(editor, line_start, repeated, line_start + offset);
+                    edited = true;
+                } else {
+                    let cursor = editor.cursor();
+                    let (_, line_end) = motion::line_bounds(editor.atoms(), cursor);
+                    let has_newline =
+                        line_end < len && motion::is_newline_atom(&editor.atoms()[line_end]);
+                    if has_newline {
+                        let insert_at = line_end + 1;
+                        repeated.push(Atom::Text("\n".to_string()));
+                        paste_atoms_at(editor, insert_at, repeated, insert_at + offset);
+                    } else {
+                        let insert_at = len;
+                        let mut block = Vec::with_capacity(repeated.len() + 1);
+                        block.push(Atom::Text("\n".to_string()));
+                        block.extend(repeated);
+                        paste_atoms_at(editor, insert_at, block, insert_at + 1 + offset);
+                    }
                     edited = true;
                 }
-            } else if before {
-                let cursor = editor.cursor();
-                let (line_start, _) = motion::line_bounds(editor.atoms(), cursor);
-                let block = format!("{repeated}\n");
-                editor.replace_range(line_start, line_start, &block);
-                let new_cursor = line_start + first_line_non_blank_offset(&repeated);
-                editor.set_cursor(new_cursor);
-                edited = true;
             } else {
-                let cursor = editor.cursor();
-                let (_, line_end) = motion::line_bounds(editor.atoms(), cursor);
-                let has_newline =
-                    line_end < len && motion::is_newline_atom(&editor.atoms()[line_end]);
-                if has_newline {
-                    let insert_at = line_end + 1;
-                    let block = format!("{repeated}\n");
-                    editor.replace_range(insert_at, insert_at, &block);
-                    let new_cursor = insert_at + first_line_non_blank_offset(&repeated);
-                    editor.set_cursor(new_cursor);
+                let repeated = if count == 1 {
+                    content.text.clone()
                 } else {
-                    let insert_at = len;
-                    let block = format!("\n{repeated}");
-                    editor.replace_range(insert_at, insert_at, &block);
-                    let new_cursor = insert_at + 1 + first_line_non_blank_offset(&repeated);
+                    let mut joined = String::new();
+                    for index in 0..count {
+                        if index > 0 {
+                            joined.push('\n');
+                        }
+                        joined.push_str(&content.text);
+                    }
+                    joined
+                };
+                let len = editor.atoms().len();
+                if len == 0 {
+                    if !repeated.is_empty() {
+                        editor.replace_range(0, 0, &repeated);
+                        let offset = first_line_non_blank_offset(&repeated);
+                        editor.set_cursor(offset.min(editor.atoms().len()));
+                        edited = true;
+                    }
+                } else if before {
+                    let cursor = editor.cursor();
+                    let (line_start, _) = motion::line_bounds(editor.atoms(), cursor);
+                    let block = format!("{repeated}\n");
+                    editor.replace_range(line_start, line_start, &block);
+                    let new_cursor = line_start + first_line_non_blank_offset(&repeated);
                     editor.set_cursor(new_cursor);
+                    edited = true;
+                } else {
+                    let cursor = editor.cursor();
+                    let (_, line_end) = motion::line_bounds(editor.atoms(), cursor);
+                    let has_newline =
+                        line_end < len && motion::is_newline_atom(&editor.atoms()[line_end]);
+                    if has_newline {
+                        let insert_at = line_end + 1;
+                        let block = format!("{repeated}\n");
+                        editor.replace_range(insert_at, insert_at, &block);
+                        let new_cursor = insert_at + first_line_non_blank_offset(&repeated);
+                        editor.set_cursor(new_cursor);
+                    } else {
+                        let insert_at = len;
+                        let block = format!("\n{repeated}");
+                        editor.replace_range(insert_at, insert_at, &block);
+                        let new_cursor = insert_at + 1 + first_line_non_blank_offset(&repeated);
+                        editor.set_cursor(new_cursor);
+                    }
+                    edited = true;
                 }
-                edited = true;
             }
+        } else if rich {
+            let mut repeated = Vec::with_capacity(content.atoms.len().saturating_mul(count));
+            for _ in 0..count {
+                repeated.extend(content.atoms.iter().cloned());
+            }
+            let len = editor.atoms().len();
+            let cursor = editor.cursor();
+            let insert_at = if before {
+                cursor.min(len)
+            } else if len == 0 {
+                0
+            } else {
+                (cursor + 1).min(len)
+            };
+            let inserted_len = repeated.len();
+            paste_atoms_at(
+                editor,
+                insert_at,
+                repeated,
+                (insert_at + inserted_len).saturating_sub(1),
+            );
+            edited = inserted_len > 0;
         } else {
             let text = if count == 1 {
                 content.text.clone()
@@ -231,51 +327,14 @@ impl VimState {
         editor: &mut Editor,
         operator: Operator,
     ) -> bool {
-        let Some(anchor) = self.visual_anchor else {
-            self.reset_pending();
-            return false;
-        };
-        let len = editor.atoms().len();
-        if len == 0 {
-            self.mode = VimMode::Normal;
-            self.visual_anchor = None;
-            self.reset_pending();
-            return false;
-        }
-        let cursor = editor.cursor().min(len - 1);
-        let anchor = anchor.min(len - 1);
-        let linewise = self.mode == VimMode::VisualLine;
         let for_change = operator == Operator::Change;
-        let (spec, target) = if linewise {
-            let atoms = editor.atoms();
-            let anchor_line = motion::line_index_of(atoms, anchor);
-            let cursor_line = motion::line_index_of(atoms, cursor);
-            let (start, end, text_start, text_end) =
-                motion::linewise_range(atoms, anchor_line, cursor_line, for_change);
-            let lines = anchor_line.abs_diff(cursor_line) + 1;
-            (
-                RangeSpec {
-                    start,
-                    end,
-                    text_start,
-                    text_end,
-                    linewise: true,
-                },
-                ChangeTarget::Line { count: lines },
-            )
-        } else {
-            let start = anchor.min(cursor);
-            let end = anchor.max(cursor) + 1;
-            (
-                RangeSpec {
-                    start,
-                    end,
-                    text_start: start,
-                    text_end: end,
-                    linewise: false,
-                },
-                ChangeTarget::ForwardChars { count: end - start },
-            )
+        let Some((spec, target)) = self.resolve_visual_spec(editor, for_change) else {
+            if self.visual_anchor.is_some() && editor.atoms().is_empty() {
+                self.mode = VimMode::Normal;
+                self.visual_anchor = None;
+            }
+            self.reset_pending();
+            return false;
         };
         let register = self.selected_register.take();
         self.apply_operator_spec(editor, operator, spec, Some(target), register, true)
@@ -292,8 +351,10 @@ impl VimState {
     ) -> bool {
         let had_visual = matches!(self.mode, VimMode::Visual | VimMode::VisualLine);
         let text = editor.expanded_range(spec.text_start, spec.text_end);
+        let atoms = atoms_slice(editor, spec.text_start, spec.text_end);
         let content = RegisterContent {
             text,
+            atoms,
             linewise: spec.linewise,
         };
         match operator {
@@ -388,8 +449,10 @@ impl VimState {
                         return false;
                     };
                     let text = editor.expanded_range(spec.text_start, spec.text_end);
+                    let atoms = atoms_slice(editor, spec.text_start, spec.text_end);
                     let content = RegisterContent {
                         text,
+                        atoms,
                         linewise: spec.linewise,
                     };
                     if !content.text.is_empty() || spec.linewise {

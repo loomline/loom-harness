@@ -1,10 +1,74 @@
 //! Visual-mode key handling.
 
 use super::motion;
-use super::{Motion, Operator, VimMode, VimState, find_kind, motion_for_char, parse_text_object};
+use super::{
+    ChangeTarget, Motion, Operator, VimMode, VimState, find_kind, motion_for_char,
+    parse_text_object,
+};
 use crate::editor::Editor;
 
 impl VimState {
+    /// Resolve the active Visual or VisualLine selection to its operator range
+    /// and corresponding dot-repeat target.
+    pub(super) fn resolve_visual_spec(
+        &self,
+        editor: &Editor,
+        for_change: bool,
+    ) -> Option<(motion::RangeSpec, ChangeTarget)> {
+        if !self.enabled() {
+            return None;
+        }
+        let anchor = self.visual_anchor?;
+        let atoms = editor.atoms();
+        let len = atoms.len();
+        if len == 0 {
+            return None;
+        }
+        let cursor = editor.cursor().min(len - 1);
+        let anchor = anchor.min(len - 1);
+        match self.mode {
+            VimMode::VisualLine => {
+                let anchor_line = motion::line_index_of(atoms, anchor);
+                let cursor_line = motion::line_index_of(atoms, cursor);
+                let (start, end, text_start, text_end) =
+                    motion::linewise_range(atoms, anchor_line, cursor_line, for_change);
+                let lines = anchor_line.abs_diff(cursor_line) + 1;
+                Some((
+                    motion::RangeSpec {
+                        start,
+                        end,
+                        text_start,
+                        text_end,
+                        linewise: true,
+                    },
+                    ChangeTarget::Line { count: lines },
+                ))
+            }
+            VimMode::Visual => {
+                let start = anchor.min(cursor);
+                let end = anchor.max(cursor) + 1;
+                Some((
+                    motion::RangeSpec {
+                        start,
+                        end,
+                        text_start: start,
+                        text_end: end,
+                        linewise: false,
+                    },
+                    ChangeTarget::ForwardChars { count: end - start },
+                ))
+            }
+            VimMode::Normal | VimMode::Insert => None,
+        }
+    }
+
+    /// Return the active visual selection as an exclusive atom index range
+    /// `(start_atom, end_atom)` matching visual operator resolution.
+    pub fn visual_selection_range(&self, editor: &Editor) -> Option<(usize, usize)> {
+        let (spec, _) = self.resolve_visual_spec(editor, true)?;
+        Some((spec.text_start, spec.text_end))
+    }
+
     pub(super) fn handle_visual_char(&mut self, ch: char, editor: &mut Editor) -> bool {
         if self.pending_register {
             self.pending_register = false;
@@ -37,7 +101,8 @@ impl VimState {
                 self.reset_pending();
                 return false;
             };
-            let Some(range) = motion::resolve_text_object(editor, object) else {
+            let count = self.count.take().unwrap_or(1).max(1);
+            let Some(range) = motion::resolve_text_object_with_count(editor, object, count) else {
                 self.reset_pending();
                 return false;
             };

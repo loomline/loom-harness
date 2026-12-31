@@ -6,6 +6,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::app::{Activity, AppState};
+use crate::editor::{ComposerRender, LayoutCellKind};
 use crate::theme::Theme;
 use crate::width::truncate_with_ellipsis;
 
@@ -405,6 +406,59 @@ pub(crate) fn composer_window(
     (offset, rows)
 }
 
+/// Render the composer with optional Vim visual selection highlighting.
+///
+/// Maps highlights by `LayoutCell::atom` so soft-wrapped lines, wide
+/// graphemes, paste blocks, and mention chips highlight accurately without
+/// shifting cursor positions.
+pub(crate) fn render_composer(state: &AppState, width: usize, theme: &Theme) -> ComposerRender {
+    let editor = state.composer.editor();
+    let Some((sel_start, sel_end)) = state.vim.visual_selection_range(editor) else {
+        return editor.render(width, theme);
+    };
+    if sel_start >= sel_end {
+        return editor.render(width, theme);
+    }
+    let layout = editor.layout(width);
+    let mut lines = Vec::with_capacity(layout.rows.len());
+    for row in &layout.rows {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for cell in &row.cells {
+            let base_style: Style = match cell.kind {
+                LayoutCellKind::Text => theme.base,
+                LayoutCellKind::Paste => theme.tool,
+                LayoutCellKind::Mention => theme.accent,
+            };
+            let style = if cell.atom >= sel_start && cell.atom < sel_end {
+                base_style.patch(theme.selection)
+            } else {
+                base_style
+            };
+            if let Some(last) = spans.last_mut()
+                && last.style == style
+            {
+                last.content.to_mut().push_str(&cell.text);
+                continue;
+            }
+            spans.push(Span::styled(cell.text.clone(), style));
+        }
+        let mut line = Line::from(spans);
+        line.style = theme.base;
+        lines.push(line);
+    }
+    let (row, col) = layout
+        .cursor_positions
+        .get(editor.cursor())
+        .copied()
+        .unwrap_or((0, 0));
+    let last_row = lines.len().saturating_sub(1) as u16;
+    ComposerRender {
+        lines,
+        cursor_row: (row as u16).min(last_row),
+        cursor_col: col.min(u16::MAX as usize) as u16,
+    }
+}
+
 /// One-line attachment summary shown between transcript and composer.
 pub(crate) fn attachments_line(names: &[String], width: usize, theme: &Theme) -> Line<'static> {
     let joined = names
@@ -417,4 +471,162 @@ pub(crate) fn attachments_line(names: &[String], width: usize, theme: &Theme) ->
         truncate_with_ellipsis(&text, width),
         theme.dim,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::{Atom, MentionAtom, PasteBlock};
+    use crate::input::KeyStroke;
+    use crate::vim::VimMode;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use loom_app_client::{SessionInfo, SessionStatus, Snapshot, TriggerKind};
+
+    fn test_app_state() -> AppState {
+        AppState::from_snapshot(&Snapshot {
+            session_id: "s1".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        })
+    }
+
+    fn selected_text(line: &Line<'static>, theme: &Theme) -> String {
+        line.spans
+            .iter()
+            .filter(|span| span.style.bg == theme.selection.bg)
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn render_composer_highlights_visual_charwise_and_linewise_selections() {
+        let theme = Theme::dark();
+        let mut state = test_app_state();
+        state.vim.set_enabled(true);
+        state.composer.set_text("hello\nworld\nend");
+        state.composer.editor_mut().set_cursor(0);
+
+        // No highlight in Normal mode.
+        let normal = render_composer(&state, 20, &theme);
+        assert!(selected_text(&normal.lines[0], &theme).is_empty());
+
+        // Forward charwise Visual selection: "hel".
+        state
+            .vim
+            .handle_normal_key(KeyStroke::char('v'), state.composer.editor_mut());
+        state
+            .vim
+            .handle_normal_key(KeyStroke::char('l'), state.composer.editor_mut());
+        state
+            .vim
+            .handle_normal_key(KeyStroke::char('l'), state.composer.editor_mut());
+        let visual = render_composer(&state, 20, &theme);
+        assert_eq!(selected_text(&visual.lines[0], &theme), "hel");
+        assert!(selected_text(&visual.lines[1], &theme).is_empty());
+
+        // VisualLine across first two lines highlights both lines.
+        state
+            .vim
+            .handle_normal_key(KeyStroke::char('V'), state.composer.editor_mut());
+        state
+            .vim
+            .handle_normal_key(KeyStroke::char('j'), state.composer.editor_mut());
+        assert_eq!(state.vim.mode(), VimMode::VisualLine);
+        let vline = render_composer(&state, 20, &theme);
+        assert_eq!(selected_text(&vline.lines[0], &theme), "hello");
+        assert_eq!(selected_text(&vline.lines[1], &theme), "world");
+        assert!(selected_text(&vline.lines[2], &theme).is_empty());
+    }
+
+    #[test]
+    fn render_composer_highlights_wrapped_lines_and_wide_graphemes() {
+        let theme = Theme::dark();
+        let mut state = test_app_state();
+        state.vim.set_enabled(true);
+        // Width 6 wraps "你好世界" (8 cells) onto two rows: "你好世" (6) + "界" (2).
+        state.composer.set_text("你好世界");
+        state.composer.editor_mut().set_cursor(1);
+        state
+            .vim
+            .handle_normal_key(KeyStroke::char('v'), state.composer.editor_mut());
+        state
+            .vim
+            .handle_normal_key(KeyStroke::char('l'), state.composer.editor_mut());
+        state
+            .vim
+            .handle_normal_key(KeyStroke::char('l'), state.composer.editor_mut());
+        let rendered = render_composer(&state, 6, &theme);
+        assert_eq!(rendered.lines.len(), 2);
+        assert_eq!(selected_text(&rendered.lines[0], &theme), "好世");
+        assert_eq!(selected_text(&rendered.lines[1], &theme), "界");
+        assert_eq!((rendered.cursor_row, rendered.cursor_col), (1, 0));
+    }
+
+    #[test]
+    fn render_composer_highlights_paste_and_mention_chips_without_shifting_cursor() {
+        let theme = Theme::dark();
+        let mut state = test_app_state();
+        state.vim.set_enabled(true);
+        let paste = PasteBlock::new(1, "l1\nl2\nl3\nl4\nl5");
+        let label = paste.label.clone();
+        state.composer.set_atoms(vec![Atom::Paste(paste)]);
+        state.composer.replace_range_with_mention(
+            1,
+            1,
+            MentionAtom {
+                kind: TriggerKind::Subsession,
+                id: "c1".to_string(),
+                label: "worker".to_string(),
+                insert_text: "@worker".to_string(),
+            },
+        );
+        state.composer.editor_mut().set_cursor(0);
+        state
+            .vim
+            .handle_normal_key(KeyStroke::char('v'), state.composer.editor_mut());
+        state
+            .vim
+            .handle_normal_key(KeyStroke::char('l'), state.composer.editor_mut());
+        let rendered = render_composer(&state, 40, &theme);
+        let baseline = state.composer.render(40, &theme);
+        assert_eq!(
+            (rendered.cursor_row, rendered.cursor_col),
+            (baseline.cursor_row, baseline.cursor_col)
+        );
+        assert_eq!(selected_text(&rendered.lines[0], &theme), label);
+        assert_eq!(selected_text(&rendered.lines[1], &theme), "@worker");
+        // Exit visual clears highlight cleanly.
+        state.vim.handle_normal_key(
+            KeyStroke::new(KeyCode::Esc, KeyModifiers::NONE),
+            state.composer.editor_mut(),
+        );
+        let cleared = render_composer(&state, 40, &theme);
+        assert!(selected_text(&cleared.lines[0], &theme).is_empty());
+    }
 }
