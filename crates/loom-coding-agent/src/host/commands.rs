@@ -8,12 +8,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use loom_app_server::{ExtensionUiBroker, ExtensionUiRequest};
 use loom_core::{ErrorKind, LoomError, PermissionMode};
 use loom_packages::Consent;
 use loom_protocol::results::{CommandInfo, CommandKind, CommandOutputAction, ExtensionInfo};
 use loom_runtime::{
     CommandContext, CommandExecutionOutcome, CommandSpec, RuntimeCommandHandler, RuntimeSession,
 };
+use loom_ui_contract::{ExtensionUiAction, UiDocument, UiListItem, UiNode};
 
 use crate::builtin_policy::BuiltinDisableSet;
 use crate::builtins::{
@@ -110,6 +112,58 @@ impl RuntimeCommandHandler for ModeCommandHandler {
     }
 }
 
+const EXT_UI_EXTENSION_ID: &str = "loom.ext";
+const EXT_CONSENT_CONFIRM_ID: &str = "approve";
+
+async fn prompt_ext_consent(
+    session_id: &str,
+    broker: Arc<dyn ExtensionUiBroker>,
+    added: &[String],
+) -> Result<bool, LoomError> {
+    let document = UiDocument {
+        title: Some("Extension Capability Consent".to_string()),
+        body: vec![
+            UiNode::Text {
+                text: "New capabilities require approval before continuing:".to_string(),
+                link: None,
+            },
+            UiNode::List {
+                items: added
+                    .iter()
+                    .map(|capability| UiListItem {
+                        label: capability.clone(),
+                        detail: None,
+                        link: None,
+                    })
+                    .collect(),
+            },
+            UiNode::Confirm {
+                id: EXT_CONSENT_CONFIRM_ID.to_string(),
+                label: "Approve these capabilities?".to_string(),
+                default: Some(false),
+            },
+        ],
+        actions: Vec::new(),
+    };
+    let handle = broker
+        .show(ExtensionUiRequest {
+            session_id: session_id.to_string(),
+            extension: EXT_UI_EXTENSION_ID.to_string(),
+            generation: 1,
+            document,
+        })
+        .await?;
+    let response = broker.wait(&handle).await?;
+    if response.action == ExtensionUiAction::Cancelled {
+        return Ok(false);
+    }
+    Ok(response
+        .values
+        .get(EXT_CONSENT_CONFIRM_ID)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false))
+}
+
 struct ExtCommandHandler {
     state: CodingHostState,
 }
@@ -159,14 +213,48 @@ impl RuntimeCommandHandler for ExtCommandHandler {
                     }
                     text
                 }
-                ext_commands::OpOutcome::ConsentRequired { added, .. } => {
-                    return Err(LoomError::new(
-                        ErrorKind::Permission,
-                        format!(
-                            "new capabilities require consent: {}; run /ext interactively to approve",
-                            added.join(", ")
-                        ),
-                    ));
+                ext_commands::OpOutcome::ConsentRequired { added, request } => {
+                    let Some(broker) = super::setup_command::attached_ui_broker(ctx) else {
+                        return Err(LoomError::new(
+                            ErrorKind::Permission,
+                            format!(
+                                "new capabilities require consent: {}; run /ext interactively to approve",
+                                added.join(", ")
+                            ),
+                        ));
+                    };
+                    if !prompt_ext_consent(ctx.session_id(), broker, &added).await? {
+                        return Err(LoomError::new(
+                            ErrorKind::Permission,
+                            format!(
+                                "capability consent declined: {}; nothing changed",
+                                added.join(", ")
+                            ),
+                        ));
+                    }
+                    match ext_commands::execute_request(
+                        &manager,
+                        request,
+                        Consent::new().approve(added.iter().cloned()),
+                    )
+                    .await?
+                    {
+                        ext_commands::OpOutcome::Done(text) => {
+                            if is_mutation {
+                                ctx.try_reload_extensions()?;
+                            }
+                            text
+                        }
+                        ext_commands::OpOutcome::ConsentRequired { added, .. } => {
+                            return Err(LoomError::new(
+                                ErrorKind::Permission,
+                                format!(
+                                    "new capabilities still require consent: {}",
+                                    added.join(", ")
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
         };

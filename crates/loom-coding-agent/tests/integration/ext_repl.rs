@@ -1,17 +1,21 @@
 use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use futures::stream;
+use loom_app_server::{ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest};
 use loom_coding_agent::config::{Config, ModelOverride, PackagesSettings};
 use loom_coding_agent::repl::{CommandAction, handle_command, run_repl_with_lines_mode};
 use loom_coding_agent::session::CodingSession;
-use loom_core::{ErrorKind, Message, ModelEvent};
+use loom_core::{ErrorKind, LoomError, Message, ModelEvent};
 use loom_packages::{InstallOptions, PackageConfig, PackageManager, PackageScope};
 use loom_testing::ScriptedProvider;
+use loom_ui_contract::{ExtensionUiAction, ExtensionUiResponse, UiDocument, UiNode};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -470,4 +474,210 @@ async fn repl_ext_authoring_inspect_link_unlink_and_rollback() {
     );
     let lock = fs::read_to_string(workspace.join(".loom/packages.lock")).unwrap();
     assert!(lock.contains("\"1.0.0\""), "{lock}");
+}
+
+struct ScriptedExtUiBroker {
+    responses: Mutex<VecDeque<ExtensionUiResponse>>,
+    shown: Mutex<Vec<ExtensionUiRequest>>,
+}
+
+impl ScriptedExtUiBroker {
+    fn new(responses: Vec<ExtensionUiResponse>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            shown: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn shown_requests(&self) -> Vec<ExtensionUiRequest> {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[async_trait]
+impl ExtensionUiBroker for ScriptedExtUiBroker {
+    async fn show(&self, request: ExtensionUiRequest) -> Result<ExtensionUiHandle, LoomError> {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let id = format!("ext-ui-req-{}", shown.len() + 1);
+        let handle = ExtensionUiHandle {
+            request_id: id,
+            session_id: request.session_id.clone(),
+            extension: request.extension.clone(),
+            generation: request.generation,
+        };
+        shown.push(request);
+        Ok(handle)
+    }
+
+    async fn update(
+        &self,
+        _handle: &ExtensionUiHandle,
+        _document: UiDocument,
+    ) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn close(
+        &self,
+        _handle: &ExtensionUiHandle,
+        _reason: Option<String>,
+    ) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn wait(&self, _handle: &ExtensionUiHandle) -> Result<ExtensionUiResponse, LoomError> {
+        self.responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .ok_or_else(|| LoomError::config("no scripted UI response remaining"))
+    }
+}
+
+fn confirm_response(action: ExtensionUiAction, approve: Option<bool>) -> ExtensionUiResponse {
+    let mut values = BTreeMap::new();
+    if let Some(value) = approve {
+        values.insert("approve".to_string(), json!(value));
+    }
+    ExtensionUiResponse {
+        action,
+        values,
+        action_id: None,
+    }
+}
+
+#[tokio::test]
+async fn ext_command_prompts_ui_broker_and_retries_on_approval() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let source = dir.path().join("source/ui-approve-pkg");
+    write_package_source(
+        &source,
+        "ui-approve-pkg",
+        "1.0.0",
+        &["tool:register"],
+        &[],
+        "",
+    );
+    project_manager(&workspace)
+        .install(
+            PackageScope::Project,
+            &format!("local:{}", source.display()),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+
+    write_package_source(
+        &source,
+        "ui-approve-pkg",
+        "1.1.0",
+        &["tool:register", "command:register", "session:write"],
+        &[],
+        "",
+    );
+
+    let broker = Arc::new(ScriptedExtUiBroker::new(vec![confirm_response(
+        ExtensionUiAction::Submitted,
+        Some(true),
+    )]));
+    let (mut session, _provider) = session_with(&workspace, test_config(true, None), vec![]);
+    session.set_extension_ui_broker(Some(broker.clone()));
+
+    let outcome = handle_command(&mut session, "/ext update ui-approve-pkg --project")
+        .await
+        .unwrap();
+    match outcome {
+        CommandAction::Output(text) => {
+            assert!(
+                text.contains("updated ui-approve-pkg 1.1.0 (project)"),
+                "{text}"
+            );
+        }
+        other => panic!("expected Output, got {other:?}"),
+    }
+
+    let shown = broker.shown_requests();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].extension, "loom.ext");
+    assert_eq!(shown[0].session_id, session.session_id());
+    let listed: Vec<String> = shown[0]
+        .document
+        .body
+        .iter()
+        .find_map(|node| match node {
+            UiNode::List { items } => Some(items.iter().map(|i| i.label.clone()).collect()),
+            _ => None,
+        })
+        .expect("consent prompt should list added capabilities");
+    assert_eq!(listed, vec!["command:register", "session:write"]);
+    assert!(shown[0].document.body.iter().any(|node| matches!(
+        node,
+        UiNode::Confirm {
+            id,
+            default: Some(false),
+            ..
+        } if id == "approve"
+    )));
+
+    let installed = workspace.join(".loom/packages/ui-approve-pkg");
+    assert!(installed.join("1.1.0").is_dir());
+    let lock = fs::read_to_string(workspace.join(".loom/packages.lock")).unwrap();
+    assert!(lock.contains("\"1.1.0\""), "{lock}");
+    assert!(lock.contains("command:register"), "{lock}");
+    assert!(lock.contains("session:write"), "{lock}");
+}
+
+#[tokio::test]
+async fn ext_command_ui_broker_decline_and_cancel_fail_closed_without_mutation() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let source = dir.path().join("source/ui-deny-pkg");
+    write_package_source(&source, "ui-deny-pkg", "1.0.0", &["tool:register"], &[], "");
+    project_manager(&workspace)
+        .install(
+            PackageScope::Project,
+            &format!("local:{}", source.display()),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+
+    write_package_source(
+        &source,
+        "ui-deny-pkg",
+        "1.1.0",
+        &["tool:register", "command:register"],
+        &[],
+        "",
+    );
+
+    let broker = Arc::new(ScriptedExtUiBroker::new(vec![
+        confirm_response(ExtensionUiAction::Submitted, Some(false)),
+        confirm_response(ExtensionUiAction::Cancelled, None),
+        confirm_response(ExtensionUiAction::Submitted, None),
+    ]));
+    let (mut session, _provider) = session_with(&workspace, test_config(true, None), vec![]);
+    session.set_extension_ui_broker(Some(broker.clone()));
+
+    for case in ["decline", "cancel", "missing-confirm-value"] {
+        let error = handle_command(&mut session, "/ext update ui-deny-pkg --project")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Permission, "{case}: {error}");
+        assert!(
+            error.message.contains("command:register"),
+            "{case}: {error}"
+        );
+    }
+
+    assert_eq!(broker.shown_requests().len(), 3);
+    let installed = workspace.join(".loom/packages/ui-deny-pkg");
+    assert!(installed.join("1.0.0").is_dir());
+    assert!(!installed.join("1.1.0").exists());
+    let lock = fs::read_to_string(workspace.join(".loom/packages.lock")).unwrap();
+    assert!(lock.contains("\"1.0.0\""), "{lock}");
+    assert!(!lock.contains("command:register"), "{lock}");
 }
