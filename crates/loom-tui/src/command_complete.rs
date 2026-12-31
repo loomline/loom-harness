@@ -3,8 +3,102 @@
 
 use loom_app_client::{ClientError, CommandCompleteResult, TriggerItem};
 
-use crate::editor::Composer;
+use crate::editor::{Atom, Composer};
 use crate::slash::SlashCommand;
+
+/// Cursor-local completion target parsed from line 0 of a [`Composer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandCompletionContext {
+    /// Command name without the leading `/`.
+    pub command: String,
+    /// Active argument token prefix before the cursor.
+    pub prefix: String,
+    /// Start atom index of the active argument token (inclusive).
+    pub arg_start_atom: usize,
+    /// End atom index of the active argument token (exclusive).
+    pub arg_end_atom: usize,
+}
+
+fn is_ws_text_atom(atom: &Atom) -> bool {
+    matches!(atom, Atom::Text(t) if t.chars().all(char::is_whitespace))
+}
+
+/// Parse a cursor-local `/<command> ... <prefix>` completion target on line 0.
+///
+/// Stops before any newline or [`Atom::Paste`] so expanded large pastes and
+/// subsequent lines are never sent as RPC completion prefixes.
+pub fn parse_command_completion_from_composer(
+    composer: &Composer,
+) -> Option<CommandCompletionContext> {
+    let atoms = composer.atoms();
+    let cursor = composer.cursor().min(atoms.len());
+    if cursor == 0 || !matches!(atoms.first(), Some(Atom::Text(t)) if t == "/") {
+        return None;
+    }
+    for atom in &atoms[..cursor] {
+        match atom {
+            Atom::Text(t) if t.contains('\n') => return None,
+            Atom::Paste(_) => return None,
+            _ => {}
+        }
+    }
+    let mut ws_idx = None;
+    for (idx, atom) in atoms[1..cursor].iter().enumerate() {
+        let abs = idx + 1;
+        match atom {
+            Atom::Text(t) if t.chars().all(char::is_whitespace) => {
+                ws_idx = Some(abs);
+                break;
+            }
+            Atom::Text(_) => {}
+            Atom::Paste(_) | Atom::Mention { .. } => return None,
+        }
+    }
+    let ws_idx = ws_idx?;
+    if ws_idx <= 1 {
+        return None;
+    }
+    let mut command = String::new();
+    for atom in &atoms[1..ws_idx] {
+        if let Atom::Text(t) = atom {
+            command.push_str(t);
+        }
+    }
+    if command.is_empty() {
+        return None;
+    }
+    let mut arg_start_atom = cursor;
+    while arg_start_atom > ws_idx + 1 {
+        match &atoms[arg_start_atom - 1] {
+            atom @ Atom::Text(_) if !is_ws_text_atom(atom) => {
+                arg_start_atom -= 1;
+            }
+            _ => break,
+        }
+    }
+    let mut arg_end_atom = cursor;
+    while arg_end_atom < atoms.len() {
+        match &atoms[arg_end_atom] {
+            atom @ Atom::Text(_) if !is_ws_text_atom(atom) => {
+                arg_end_atom += 1;
+            }
+            _ => break,
+        }
+    }
+    let mut prefix = String::new();
+    for atom in &atoms[arg_start_atom..cursor] {
+        if let Atom::Text(t) = atom {
+            prefix.push_str(t);
+        }
+    }
+    // Empty prefix right after whitespace is valid for listing all candidates.
+    Some(CommandCompletionContext {
+        command,
+        prefix,
+        arg_start_atom,
+        arg_end_atom,
+    })
+}
 
 /// Parse `/<command> <prefix>` when the composer contains a slash command
 /// followed by whitespace and an argument prefix.
@@ -70,6 +164,25 @@ impl CommandCompletionState {
         self.truncated = false;
     }
 
+    /// Reconcile completion state against the active line-0 cursor token of a
+    /// [`Composer`], avoiding expansion of large paste blocks or other lines.
+    pub fn sync_composer(
+        &mut self,
+        composer: &Composer,
+        commands: &[SlashCommand],
+        supported: bool,
+    ) -> Option<(String, String)> {
+        if !supported {
+            self.reset();
+            return None;
+        }
+        let Some(ctx) = parse_command_completion_from_composer(composer) else {
+            self.reset();
+            return None;
+        };
+        self.reconcile(ctx.command, ctx.prefix, commands)
+    }
+
     /// Reconcile completion state against current composer text.
     ///
     /// Returns `Some((command, prefix))` when the caller should issue a new
@@ -88,6 +201,15 @@ impl CommandCompletionState {
             self.reset();
             return None;
         };
+        self.reconcile(command, prefix, commands)
+    }
+
+    fn reconcile(
+        &mut self,
+        command: String,
+        prefix: String,
+        commands: &[SlashCommand],
+    ) -> Option<(String, String)> {
         let has_completions = commands.iter().any(|cmd| {
             cmd.has_completions
                 && (cmd.name.eq_ignore_ascii_case(&command)
@@ -160,14 +282,108 @@ impl CommandCompletionState {
         self.selected = ((self.selected as isize + delta).rem_euclid(len)) as usize;
     }
 
-    /// Replace the argument prefix with the selected candidate's `insert_text`.
+    /// Replace only the active argument token with the selected candidate's
+    /// `insert_text`, preserving other arguments, trailing lines, paste/mention
+    /// atoms, and undo history.
     pub fn accept_selected(&mut self, composer: &mut Composer) -> bool {
         let Some(item) = self.items.get(self.selected) else {
             return false;
         };
-        let next = format!("/{} {}", self.command, item.insert_text);
-        composer.set_text(&next);
+        let Some(ctx) = parse_command_completion_from_composer(composer) else {
+            self.reset();
+            return false;
+        };
+        if ctx.command != self.command {
+            self.reset();
+            return false;
+        }
+        let insert_text = item.insert_text.clone();
+        composer.replace_range(ctx.arg_start_atom, ctx.arg_end_atom, &insert_text);
         self.reset();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_item(label: &str, insert_text: &str) -> TriggerItem {
+        TriggerItem {
+            id: label.to_string(),
+            label: label.to_string(),
+            insert_text: insert_text.to_string(),
+            description: String::new(),
+            kind: loom_app_client::TriggerKind::Custom,
+            group: None,
+            color: None,
+            disambiguator: None,
+        }
+    }
+
+    #[test]
+    fn parses_cursor_local_multi_arg_and_stops_at_newline_and_paste() {
+        let mut composer = Composer::new();
+        composer.set_text("/deploy prod st trailing\nsecond line");
+        // Cursor right after "st" (index 15).
+        composer.editor_mut().set_cursor(15);
+        let ctx = parse_command_completion_from_composer(&composer).expect("ctx");
+        assert_eq!(ctx.command, "deploy");
+        assert_eq!(ctx.prefix, "st");
+        assert_eq!(ctx.arg_start_atom, 13);
+        assert_eq!(ctx.arg_end_atom, 15);
+
+        // Moving cursor onto line 1 disables completion.
+        let end = composer.atoms().len();
+        composer.editor_mut().set_cursor(end);
+        assert!(parse_command_completion_from_composer(&composer).is_none());
+
+        // Cursor after a paste block disables completion so pasted text is never sent.
+        let mut pasted = Composer::new();
+        pasted.insert_str("/deploy ");
+        pasted.insert_str("line1\nline2\nline3\nline4\nline5");
+        assert!(parse_command_completion_from_composer(&pasted).is_none());
+
+        // Cursor inside a token before a paste block keeps the paste atom untouched.
+        let mut before_paste = Composer::new();
+        before_paste.insert_str("/deploy st");
+        let after_st = before_paste.cursor();
+        before_paste.insert_str("line1\nline2\nline3\nline4\nline5");
+        before_paste.editor_mut().set_cursor(after_st);
+        let ctx = parse_command_completion_from_composer(&before_paste).expect("ctx");
+        assert_eq!(ctx.command, "deploy");
+        assert_eq!(ctx.prefix, "st");
+        assert_eq!(ctx.arg_start_atom, 8);
+        assert_eq!(ctx.arg_end_atom, after_st);
+    }
+
+    #[test]
+    fn accept_selected_replaces_only_active_token_and_preserves_atoms_and_undo() {
+        let mut composer = Composer::new();
+        composer.insert_str("/deploy prod st");
+        let replace_cursor = composer.cursor();
+        composer.insert_str("ag ");
+        composer.insert_str("line1\nline2\nline3\nline4\nline5");
+        composer.insert_str("\nfooter");
+        composer.editor_mut().set_cursor(replace_cursor);
+        let before_atoms = composer.atoms().to_vec();
+
+        let mut state = CommandCompletionState::new();
+        state.apply_local("deploy", "st", vec![test_item("staging", "staging")]);
+        assert!(state.accept_selected(&mut composer));
+        assert!(
+            composer
+                .expanded_text()
+                .starts_with("/deploy prod staging ")
+        );
+        assert!(composer.expanded_text().ends_with("\nfooter"));
+        assert!(
+            composer
+                .atoms()
+                .iter()
+                .any(|atom| matches!(atom, Atom::Paste(_)))
+        );
+        assert!(composer.undo());
+        assert_eq!(composer.atoms(), before_atoms.as_slice());
     }
 }

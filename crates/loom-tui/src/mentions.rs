@@ -101,17 +101,26 @@ impl TriggerState {
         true
     }
 
-    /// Apply a `trigger/list` response, ignoring stale queries when closed.
+    /// Apply a `trigger/list` response, ignoring stale queries and responses
+    /// arriving after `reset()`.
     pub fn apply_result(
         &mut self,
         query: Option<&str>,
         result: Result<TriggerListResult, ClientError>,
     ) {
-        if let Some(q) = query
-            && self.requested_query.is_some()
-            && self.requested_query.as_deref() != Some(q)
-        {
-            return;
+        match query {
+            Some(q) if self.requested_query.as_deref() != Some(q) => return,
+            // An unfiltered `None` response must never overwrite an active
+            // non-empty query; it stays accepted when `requested_query` is
+            // `None` so modal-driven unfiltered loads still populate profiles.
+            None if self
+                .requested_query
+                .as_deref()
+                .is_some_and(|active| !active.is_empty()) =>
+            {
+                return;
+            }
+            _ => {}
         }
         self.loading = false;
         match result {
@@ -417,5 +426,56 @@ fn resolve_bare_dm_text(text: &str, subsessions: &[SubsessionDescriptor]) -> DmR
                 suggestions,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(title: &str) -> TriggerListResult {
+        TriggerListResult {
+            groups: vec![TriggerGroup {
+                prefix: "@".to_string(),
+                kind: TriggerKind::Profile,
+                title: title.to_string(),
+                items: vec![TriggerItem {
+                    id: title.to_string(),
+                    label: title.to_string(),
+                    insert_text: format!("@{title}"),
+                    description: String::new(),
+                    kind: TriggerKind::Profile,
+                    group: None,
+                    color: None,
+                    disambiguator: None,
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn apply_result_rejects_stale_responses_after_reset_and_mismatch() {
+        let mut state = TriggerState::new();
+        assert!(state.sync_query("foo"));
+        state.reset();
+
+        state.apply_result(Some("foo"), Ok(group("late-after-reset")));
+        assert!(state.groups().is_empty());
+
+        // Active non-empty query rejects both mismatched query and unfiltered None.
+        assert!(state.sync_query("bar"));
+        state.apply_result(Some("foo"), Ok(group("mismatched")));
+        state.apply_result(None, Ok(group("late-unfiltered")));
+        assert!(state.groups().is_empty());
+
+        state.apply_result(Some("bar"), Ok(group("current")));
+        assert_eq!(state.groups().len(), 1);
+        assert_eq!(state.groups()[0].title, "current");
+
+        // Unfiltered modal-driven load remains accepted when no query is active.
+        let mut modal_state = TriggerState::new();
+        modal_state.apply_result(None, Ok(group("profiles")));
+        assert_eq!(modal_state.groups().len(), 1);
+        assert_eq!(modal_state.groups()[0].title, "profiles");
     }
 }

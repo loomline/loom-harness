@@ -42,7 +42,11 @@ impl ClipboardProvider for SystemClipboardProvider {
     }
 }
 
-fn validate_image_bytes(bytes: Vec<u8>) -> Result<Option<ClipboardImage>, String> {
+fn validate_typed_image_bytes(
+    bytes: Vec<u8>,
+    name: &str,
+    media_type: &str,
+) -> Result<Option<ClipboardImage>, String> {
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -53,11 +57,44 @@ fn validate_image_bytes(bytes: Vec<u8>) -> Result<Option<ClipboardImage>, String
         ));
     }
     Ok(Some(ClipboardImage {
-        name: "clipboard.png".to_string(),
-        media_type: "image/png".to_string(),
+        name: name.to_string(),
+        media_type: media_type.to_string(),
         bytes,
     }))
 }
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn validate_image_bytes(bytes: Vec<u8>) -> Result<Option<ClipboardImage>, String> {
+    validate_typed_image_bytes(bytes, "clipboard.png", "image/png")
+}
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_IMAGE_MIMES: &[(&str, &str)] = &[
+    ("image/png", "clipboard.png"),
+    ("image/jpeg", "clipboard.jpg"),
+    ("image/webp", "clipboard.webp"),
+    ("image/gif", "clipboard.gif"),
+];
+
+#[cfg(any(target_os = "linux", test))]
+fn select_linux_image_mime(type_list: &str) -> Option<(&'static str, &'static str)> {
+    for &(mime, filename) in LINUX_IMAGE_MIMES {
+        if type_list.lines().any(|line| line.trim() == mime) {
+            return Some((mime, filename));
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_CLIPBOARD_SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; \
+     Add-Type -AssemblyName System.Drawing; \
+     if ([System.Windows.Forms.Clipboard]::ContainsImage()) { \
+       $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+       if ($null -eq $img) { exit 1 }; \
+       $img.Save($env:LOOM_CLIPBOARD_PATH, [System.Drawing.Imaging.ImageFormat]::Png); \
+       Write-Output 'ok' \
+     } else { Write-Output 'empty' }";
 
 fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
@@ -234,17 +271,16 @@ fn read_system_clipboard_image() -> Result<Option<ClipboardImage>, String> {
         MAX_METADATA_BYTES,
     ) {
         let list = String::from_utf8_lossy(&types);
-        if list.lines().any(|line| line.trim() == "image/png") {
+        if let Some((mime, filename)) = select_linux_image_mime(&list) {
             let data = run_command_bounded(
-                Command::new("wl-paste").args(["--no-newline", "--type", "image/png"]),
+                Command::new("wl-paste").args(["--no-newline", "--type", mime]),
                 MAX_ATTACHMENT_BYTES,
             )
             .map_err(|error| format!("failed to run wl-paste: {error}"))?;
             if let Some(bytes) = data {
-                return validate_image_bytes(bytes);
+                return validate_typed_image_bytes(bytes, filename, mime);
             }
         }
-        return Ok(None);
     }
 
     if let Ok(Some(targets)) = run_command_bounded(
@@ -252,14 +288,14 @@ fn read_system_clipboard_image() -> Result<Option<ClipboardImage>, String> {
         MAX_METADATA_BYTES,
     ) {
         let list = String::from_utf8_lossy(&targets);
-        if list.lines().any(|line| line.trim() == "image/png") {
+        if let Some((mime, filename)) = select_linux_image_mime(&list) {
             let data = run_command_bounded(
-                Command::new("xclip").args(["-selection", "clipboard", "-t", "image/png", "-o"]),
+                Command::new("xclip").args(["-selection", "clipboard", "-t", mime, "-o"]),
                 MAX_ATTACHMENT_BYTES,
             )
             .map_err(|error| format!("failed to run xclip: {error}"))?;
             if let Some(bytes) = data {
-                return validate_image_bytes(bytes);
+                return validate_typed_image_bytes(bytes, filename, mime);
             }
         }
     }
@@ -273,16 +309,10 @@ fn read_system_clipboard_image() -> Result<Option<ClipboardImage>, String> {
 
     let tmp = PrivateTempFile::create("clipboard.png")
         .map_err(|error| format!("failed to create temporary clipboard file: {error}"))?;
-    let script = "Add-Type -AssemblyName System.Windows.Forms; \
-                  if ([System.Windows.Forms.Clipboard]::ContainsImage()) { \
-                    $img = [System.Windows.Forms.Clipboard]::GetImage(); \
-                    $img.Save($env:LOOM_CLIPBOARD_PATH, [System.Drawing.Imaging.ImageFormat]::Png); \
-                    Write-Output 'ok' \
-                  } else { Write-Output 'empty' }";
     let Some(stdout) = run_command_bounded(
         Command::new("powershell")
             .env("LOOM_CLIPBOARD_PATH", tmp.path())
-            .args(["-NoProfile", "-Command", script]),
+            .args(["-NoProfile", "-Command", WINDOWS_CLIPBOARD_SCRIPT]),
         MAX_METADATA_BYTES,
     )
     .map_err(|error| format!("failed to run powershell: {error}"))?
@@ -355,5 +385,32 @@ mod tests {
         }
         assert!(!file_path.exists());
         assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn linux_mime_selection_supports_common_formats_and_prefers_png() {
+        assert_eq!(
+            select_linux_image_mime("text/plain\nimage/webp\nimage/png\n"),
+            Some(("image/png", "clipboard.png"))
+        );
+        assert_eq!(
+            select_linux_image_mime("image/gif\nimage/jpeg\n"),
+            Some(("image/jpeg", "clipboard.jpg"))
+        );
+        assert_eq!(
+            select_linux_image_mime("text/html\nimage/webp\n"),
+            Some(("image/webp", "clipboard.webp"))
+        );
+        assert_eq!(
+            select_linux_image_mime("image/gif\n"),
+            Some(("image/gif", "clipboard.gif"))
+        );
+        assert_eq!(select_linux_image_mime("text/plain\n"), None);
+    }
+
+    #[test]
+    fn windows_clipboard_script_loads_system_drawing_and_guards_null_image() {
+        assert!(WINDOWS_CLIPBOARD_SCRIPT.contains("Add-Type -AssemblyName System.Drawing"));
+        assert!(WINDOWS_CLIPBOARD_SCRIPT.contains("if ($null -eq $img) { exit 1 }"));
     }
 }

@@ -10,7 +10,9 @@ use loom_app_client::{
 };
 
 use crate::editor::Composer;
-use crate::slash::{LocalCommandId, SlashCommand, lookup_local_command, parse_slash};
+use crate::slash::{
+    LocalCommandId, SlashCommand, SlashInvocation, lookup_local_command, parse_slash,
+};
 use crate::term::TerminalMode;
 use crate::transcript::NoticeLevel;
 
@@ -113,7 +115,7 @@ impl AppState {
         self.command_completion.reset();
 
         let invocation = if self.attachments.is_empty() {
-            parse_slash(&text)
+            slash_invocation_from_typed_atoms(&self.composer, &text)
         } else {
             None
         };
@@ -133,8 +135,11 @@ impl AppState {
             return search_effects;
         }
 
-        if let Some((spec, rest)) =
-            crate::input_prefix::match_input_prefix(&self.input_prefixes, &text)
+        let typed_prefix = self.composer.leading_typed_text();
+        if !self.composer.starts_with_paste_atom()
+            && let Some((spec, rest)) =
+                crate::input_prefix::match_input_prefix(&self.input_prefixes, &text)
+            && typed_prefix.starts_with(spec.prefix.as_str())
             && !rest.trim().is_empty()
         {
             if !self.attachments.is_empty() {
@@ -920,3 +925,26 @@ impl AppState {
         lines.join("\n")
     }
 }
+
+/// Parse a leading slash command only when the `/<name>` token (and its
+/// separating whitespace when followed by arguments) came from typed text
+/// rather than an expanded paste block.
+fn slash_invocation_from_typed_atoms(composer: &Composer, text: &str) -> Option<SlashInvocation> {
+    if composer.starts_with_paste_atom() {
+        return None;
+    }
+    let invocation = parse_slash(text)?;
+    let typed_prefix = composer.leading_typed_text();
+    let name_end = 1 + invocation.name.len();
+    if typed_prefix.len() < name_end {
+        return None;
+    }
+    if text.len() > name_end && typed_prefix.len() == name_end {
+        return None;
+    }
+    Some(invocation)
+}
+
+#[cfg(test)]
+#[path = "commands_tests.rs"]
+mod tests;

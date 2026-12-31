@@ -540,14 +540,16 @@ fn history_recall_draft_dedupe_and_cap() {
     assert_eq!(composer.history_index(), None);
     assert!(!composer.history_next());
 
-    // Edit a recalled entry, then returning past newest restores the draft.
+    // Editing a recalled entry exits history browsing so subsequent Up/Down
+    // navigates lines instead of overwriting the edited draft.
     composer.set_text("draft text");
     assert!(composer.history_prev());
     assert_eq!(composer.expanded_text(), "second");
     composer.insert_char('!');
     assert_eq!(composer.expanded_text(), "second!");
-    assert!(composer.history_next());
-    assert_eq!(composer.expanded_text(), "draft text");
+    assert_eq!(composer.history_index(), None);
+    assert!(!composer.history_next());
+    assert_eq!(composer.expanded_text(), "second!");
 
     // Cap drops the oldest entries.
     let mut composer = loom_tui::Composer::new();

@@ -797,6 +797,29 @@ impl Editor {
         true
     }
 
+    /// True when the first non-whitespace atom is a paste block.
+    pub fn starts_with_paste_atom(&self) -> bool {
+        self.atoms
+            .iter()
+            .find(|atom| match atom {
+                Atom::Text(text) => !text.chars().all(char::is_whitespace),
+                Atom::Paste(_) | Atom::Mention { .. } => true,
+            })
+            .is_some_and(|atom| matches!(atom, Atom::Paste(_)))
+    }
+
+    /// Contiguous leading `Atom::Text` prefix before the first non-text atom.
+    pub fn leading_typed_text(&self) -> String {
+        let mut out = String::new();
+        for atom in &self.atoms {
+            match atom {
+                Atom::Text(text) => out.push_str(text),
+                Atom::Paste(_) | Atom::Mention { .. } => break,
+            }
+        }
+        out
+    }
+
     /// Replace the text with plain sanitized graphemes and put the cursor at
     /// the end. Clears undo and redo; keeps the kill buffer and paste id
     /// counter. Used by history recall and slash-command completion.
@@ -806,6 +829,38 @@ impl Editor {
         self.cursor = self.atoms.len();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.coalesce_insert = false;
+    }
+
+    /// Replace the buffer with plain sanitized graphemes as a single undoable
+    /// step, preserving existing atoms (including paste and mention blocks) on
+    /// the undo stack.
+    pub fn set_text_undoable(&mut self, text: &str) {
+        let sanitized = sanitize_text(text);
+        let replacement = sanitized_atoms(&sanitized);
+        if replacement == self.atoms {
+            self.cursor = self.atoms.len();
+            self.coalesce_insert = false;
+            return;
+        }
+        self.begin_edit(false);
+        self.atoms = replacement;
+        self.cursor = self.atoms.len();
+        self.coalesce_insert = false;
+    }
+
+    /// Prepend sanitized text before existing atoms as a single undoable step,
+    /// keeping existing paste and mention atoms intact and advancing the cursor.
+    pub fn prepend_text_preserving_atoms(&mut self, prefix: &str) {
+        let sanitized = sanitize_text(prefix);
+        if sanitized.is_empty() {
+            return;
+        }
+        let prefix_atoms = sanitized_atoms(&sanitized);
+        let added = prefix_atoms.len();
+        self.begin_edit(false);
+        self.atoms.splice(0..0, prefix_atoms);
+        self.cursor += added;
         self.coalesce_insert = false;
     }
 
@@ -1058,23 +1113,70 @@ impl Composer {
         }
     }
 
-    /// Replace the buffer text and exit history browsing.
-    pub fn set_text(&mut self, text: &str) {
+    fn clear_history_browsing(&mut self) {
         self.history_index = None;
         self.draft.clear();
+    }
+
+    fn snapshot_if_browsing(&self) -> Option<Vec<Atom>> {
+        self.history_index
+            .is_some()
+            .then(|| self.editor.atoms.clone())
+    }
+
+    fn exit_history_if_changed(&mut self, before: Option<Vec<Atom>>) {
+        if let Some(before) = before
+            && self.editor.atoms != before
+        {
+            self.clear_history_browsing();
+        }
+    }
+
+    /// Replace the buffer text and exit history browsing.
+    pub fn set_text(&mut self, text: &str) {
+        self.clear_history_browsing();
         self.editor.set_text(text);
+    }
+
+    /// Replace the buffer with plain sanitized graphemes as an undoable step
+    /// and exit history browsing.
+    pub fn set_text_undoable(&mut self, text: &str) {
+        let before = self.snapshot_if_browsing();
+        self.editor.set_text_undoable(text);
+        self.exit_history_if_changed(before);
+    }
+
+    /// Prepend sanitized text before existing atoms as an undoable step,
+    /// preserving paste and mention atoms and exiting history browsing.
+    pub fn prepend_text_preserving_atoms(&mut self, prefix: &str) {
+        let before = self.snapshot_if_browsing();
+        self.editor.prepend_text_preserving_atoms(prefix);
+        self.exit_history_if_changed(before);
+    }
+
+    /// True when the first non-whitespace atom is a paste block.
+    pub fn starts_with_paste_atom(&self) -> bool {
+        self.editor.starts_with_paste_atom()
+    }
+
+    /// Contiguous leading `Atom::Text` prefix before the first non-text atom.
+    pub fn leading_typed_text(&self) -> String {
+        self.editor.leading_typed_text()
     }
 
     /// Replace the buffer atoms (preserving paste and mention atoms) and exit history browsing.
     pub(crate) fn set_atoms(&mut self, atoms: Vec<Atom>) {
-        self.history_index = None;
-        self.draft.clear();
+        self.clear_history_browsing();
         self.editor.set_atoms(atoms);
     }
 
-    /// Handle an editing key through the underlying editor.
+    /// Handle an editing key through the underlying editor, exiting history
+    /// browsing only when buffer content changes.
     pub fn handle_edit_key(&mut self, key: KeyStroke, width: usize) -> bool {
-        self.editor.handle_edit_key(key, width)
+        let before = self.snapshot_if_browsing();
+        let handled = self.editor.handle_edit_key(key, width);
+        self.exit_history_if_changed(before);
+        handled
     }
 
     /// Render the composer at `width` with `theme`.
@@ -1127,53 +1229,86 @@ impl Composer {
         self.editor.kill_buffer()
     }
 
-    /// Insert text with large-paste handling.
+    /// Insert text with large-paste handling, exiting history browsing if changed.
     pub fn insert_str(&mut self, text: &str) {
+        let before = self.snapshot_if_browsing();
         self.editor.insert_str(text);
+        self.exit_history_if_changed(before);
     }
 
-    /// Insert one character.
+    /// Insert one character, exiting history browsing if changed.
     pub fn insert_char(&mut self, ch: char) {
+        let before = self.snapshot_if_browsing();
         self.editor.insert_char(ch);
+        self.exit_history_if_changed(before);
     }
 
-    /// Replace an atom range with plain text, preserving history browsing.
+    /// Replace an atom range with plain text, exiting history browsing if changed.
     pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> bool {
-        self.editor.replace_range(start, end, text)
+        let before = self.snapshot_if_browsing();
+        let changed = self.editor.replace_range(start, end, text);
+        self.exit_history_if_changed(before);
+        changed
     }
 
-    /// Replace an atom range with a typed mention atom.
+    /// Replace an atom range with a typed mention atom, exiting history browsing if changed.
     pub fn replace_range_with_mention(&mut self, start: usize, end: usize, mention: MentionAtom) {
+        let before = self.snapshot_if_browsing();
         self.editor.replace_range_with_mention(start, end, mention);
+        self.exit_history_if_changed(before);
     }
 
-    /// Insert a line break.
+    /// Insert a line break and exit history browsing.
     pub fn newline(&mut self) {
         self.editor.newline();
+        self.clear_history_browsing();
     }
 
-    /// Delete the atom before the cursor.
+    /// Delete the atom before the cursor, exiting history browsing if changed.
     pub fn backspace(&mut self) -> bool {
-        self.editor.backspace()
+        let changed = self.editor.backspace();
+        if changed {
+            self.clear_history_browsing();
+        }
+        changed
     }
 
-    /// Delete the atom at the cursor.
+    /// Delete the atom at the cursor, exiting history browsing if changed.
     pub fn delete(&mut self) -> bool {
-        self.editor.delete()
+        let changed = self.editor.delete();
+        if changed {
+            self.clear_history_browsing();
+        }
+        changed
     }
 
-    /// Undo one edit step.
+    /// Undo one edit step, exiting history browsing if changed.
     pub fn undo(&mut self) -> bool {
-        self.editor.undo()
+        let changed = self.editor.undo();
+        if changed {
+            self.clear_history_browsing();
+        }
+        changed
     }
 
-    /// Redo one edit step.
+    /// Redo one edit step, exiting history browsing if changed.
     pub fn redo(&mut self) -> bool {
-        self.editor.redo()
+        let changed = self.editor.redo();
+        if changed {
+            self.clear_history_browsing();
+        }
+        changed
     }
 
-    /// Clear the text, keeping the kill buffer.
+    /// Clear the text, keeping the kill buffer and exiting history browsing if non-empty.
     pub fn clear(&mut self) {
+        if !self.editor.is_empty() {
+            self.clear_history_browsing();
+        }
         self.editor.clear();
     }
 }
+
+#[cfg(test)]
+#[path = "editor_tests.rs"]
+mod tests;

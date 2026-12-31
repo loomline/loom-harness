@@ -133,62 +133,118 @@ pub fn resolve_editor_command(
     split_editor_command("vi")
 }
 
-fn create_temp_file() -> io::Result<(PathBuf, fs::File)> {
-    let directory = std::env::temp_dir();
-    let pid = std::process::id();
-    for _ in 0..100 {
-        let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = directory.join(format!("loom-tui-edit-{pid}-{sequence}.txt"));
-        match OpenOptions::new()
-            .write(true)
-            .read(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
+struct PrivateEditorTemp {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl PrivateEditorTemp {
+    fn create() -> io::Result<(Self, fs::File)> {
+        use std::fs::DirBuilder;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let directory = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut last_err = None;
+        for _ in 0..100 {
+            let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = directory.join(format!("loom-tui-edit-{pid}-{nanos:x}-{sequence}"));
+            let mut dir_builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                dir_builder.mode(0o700);
+            }
+            match dir_builder.create(&dir) {
+                Ok(()) => {
+                    let path = dir.join("prompt.md");
+                    let mut opts = OpenOptions::new();
+                    opts.write(true).read(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                        opts.custom_flags(libc::O_NOFOLLOW);
+                    }
+                    match opts.open(&path) {
+                        Ok(file) => return Ok((Self { dir, path }, file)),
+                        Err(error) => {
+                            let _ = fs::remove_dir(&dir);
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
         }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate a unique temp editor file",
+            )
+        }))
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a unique temp editor file",
-    ))
+
+    fn read_to_string(&self) -> io::Result<String> {
+        use std::io::Read;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&self.path)?;
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        Ok(content)
+    }
+}
+
+impl Drop for PrivateEditorTemp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir(&self.dir);
+    }
 }
 
 /// Run the configured editor on `initial` and return the edited text.
 ///
-/// The temp file is always removed before returning, including on editor
-/// failure or non-zero exit.
+/// The temp file and its private directory are always removed before returning,
+/// including on editor failure or non-zero exit.
 pub fn edit_text(
     initial: &str,
     env: &dyn Fn(&str) -> Option<String>,
     run: &mut dyn FnMut(&Path, &[String]) -> io::Result<ExitStatus>,
 ) -> Result<String, ExternalEditorError> {
     let command = resolve_editor_command(env)?;
-    let (path, mut file) = create_temp_file().map_err(ExternalEditorError::TempFile)?;
+    let (temp, mut file) = PrivateEditorTemp::create().map_err(ExternalEditorError::TempFile)?;
     let write_result = file
         .write_all(initial.as_bytes())
         .and_then(|_| file.flush());
     drop(file);
     if let Err(error) = write_result {
-        let _ = fs::remove_file(&path);
         return Err(ExternalEditorError::Write(error));
     }
-    let outcome = run(&path, &command)
+    run(&temp.path, &command)
         .map_err(|error| ExternalEditorError::Spawn {
             program: command[0].clone(),
             error,
         })
         .and_then(|status| {
             if status.success() {
-                fs::read_to_string(&path).map_err(ExternalEditorError::Read)
+                temp.read_to_string().map_err(ExternalEditorError::Read)
             } else {
                 Err(ExternalEditorError::NonZeroExit(status.code()))
             }
-        });
-    let _ = fs::remove_file(&path);
-    outcome
+        })
 }
 
 /// Spawn an editor process with inherited stdio, waiting for it to exit.
@@ -206,4 +262,50 @@ pub fn spawn_editor(path: &Path, command: &[String]) -> io::Result<ExitStatus> {
 /// terminal stdio. Callers restore the terminal before and re-enter after.
 pub fn edit_text_from_env(initial: &str) -> Result<String, ExternalEditorError> {
     edit_text(initial, &|key| std::env::var(key).ok(), &mut spawn_editor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_file_uses_private_dir_md_suffix_and_cleans_up_dir() {
+        let mut seen_path = PathBuf::new();
+        let mut seen_dir = PathBuf::new();
+        let env = |key: &str| (key == "EDITOR").then(|| "fake".to_string());
+        let result = edit_text("hello", &env, &mut |path, _| {
+            seen_path = path.to_path_buf();
+            seen_dir = path.parent().expect("private parent dir").to_path_buf();
+            assert_eq!(path.extension().and_then(|s| s.to_str()), Some("md"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir_mode = fs::metadata(&seen_dir).unwrap().permissions().mode() & 0o777;
+                let file_mode = fs::metadata(&seen_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(dir_mode, 0o700, "temp dir mode was {dir_mode:#o}");
+                assert_eq!(file_mode, 0o600, "temp file mode was {file_mode:#o}");
+            }
+            fs::write(path, "updated").unwrap();
+            Command::new("true").status()
+        })
+        .unwrap();
+        assert_eq!(result, "updated");
+        assert!(!seen_path.exists());
+        assert!(!seen_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_text_refuses_symlink_replacement_on_read() {
+        let target = tempfile::NamedTempFile::new().unwrap();
+        fs::write(target.path(), "secret").unwrap();
+        let env = |key: &str| (key == "EDITOR").then(|| "fake".to_string());
+        let error = edit_text("hello", &env, &mut |path, _| {
+            fs::remove_file(path).unwrap();
+            std::os::unix::fs::symlink(target.path(), path).unwrap();
+            Command::new("true").status()
+        })
+        .unwrap_err();
+        assert!(matches!(error, ExternalEditorError::Read(_)));
+    }
 }

@@ -440,9 +440,8 @@ impl AppState {
             self.command_completion.reset();
             return effects;
         }
-        let text = self.composer.expanded_text();
-        if let Some((cmd, prefix)) =
-            crate::command_complete::parse_command_completion_context(&text)
+        if let Some(ctx) =
+            crate::command_complete::parse_command_completion_from_composer(&self.composer)
         {
             let is_mode_cmd = self.commands.iter().any(|entry| {
                 matches!(
@@ -451,21 +450,26 @@ impl AppState {
                         kind: loom_app_client::CommandActionKind::PickPermissionMode,
                         ..
                     })
-                ) && (entry.name.eq_ignore_ascii_case(&cmd)
-                    || entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(&cmd)))
+                ) && (entry.name.eq_ignore_ascii_case(&ctx.command)
+                    || entry
+                        .aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&ctx.command)))
             });
             if is_mode_cmd {
                 let items =
-                    super::permission_modes::mode_completion_items(&self.capabilities, &prefix);
-                self.command_completion.apply_local(&cmd, &prefix, items);
+                    super::permission_modes::mode_completion_items(&self.capabilities, &ctx.prefix);
+                self.command_completion
+                    .apply_local(&ctx.command, &ctx.prefix, items);
                 return effects;
             }
         }
         let complete_supported = self.method_supported(methods::COMMAND_COMPLETE);
-        if let Some((command, prefix)) =
-            self.command_completion
-                .sync(&text, &self.commands, complete_supported)
-        {
+        if let Some((command, prefix)) = self.command_completion.sync_composer(
+            &self.composer,
+            &self.commands,
+            complete_supported,
+        ) {
             effects.push(Effect::CompleteCommand {
                 session_id: self.session_id.clone(),
                 command,

@@ -755,7 +755,7 @@ impl AppState {
     ) -> Vec<Effect> {
         match result {
             Ok(text) => {
-                self.composer.set_text(&text);
+                self.composer.set_text_undoable(&text);
                 self.vim.after_external_change(self.composer.editor_mut());
                 self.status_hint = None;
                 self.sync_palette();
