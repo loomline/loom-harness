@@ -9,6 +9,10 @@
 use loom_app_client::Message;
 use loom_protocol::SnapshotMessage;
 
+use crate::tool::ToolStatus;
+
+use super::activity_group;
+use super::cell::{ActivityEntry, ToolCellData};
 use super::{Cell, CellId, CellKind, ScrollLineHint, ScrollTarget, Transcript};
 
 impl Transcript {
@@ -34,25 +38,61 @@ impl Transcript {
         let mut older = Transcript::new();
         older.render_descriptors = self.render_descriptors.clone();
         older.item_renderers = self.item_renderers.clone();
+        older.tool_renderers = self.tool_renderers.clone();
         for message in messages {
             older.push_snapshot_message(message);
         }
         let older_cells = std::mem::take(&mut older.cells);
         let mut kept: Vec<Cell> = Vec::with_capacity(older_cells.len());
         let mut merged_any = false;
-        for cell in older_cells {
-            let call_id = match &cell.kind {
-                CellKind::Tool { call_id, .. } => Some(call_id.clone()),
-                _ => None,
-            };
-            if let Some(call_id) = call_id
-                && let Some(&existing_index) = self.tool_cells.get(&call_id)
-            {
-                merge_tool_cell(&mut self.cells[existing_index], &cell);
-                merged_any = true;
-                continue;
+        for mut cell in older_cells {
+            match &mut cell.kind {
+                CellKind::Tool { call_id, .. } => {
+                    if let Some(&existing_index) = self.tool_cells.get(call_id)
+                        && merge_tool_cell(
+                            &mut self.cells[existing_index],
+                            &cell,
+                            &self.tool_renderers,
+                            &self.render_descriptors,
+                        )
+                    {
+                        merged_any = true;
+                        continue;
+                    }
+                    kept.push(cell);
+                }
+                CellKind::ActivityGroup { entries, .. } => {
+                    let old_entries = std::mem::take(entries);
+                    let mut remaining = Vec::with_capacity(old_entries.len());
+                    let mut has_tool = false;
+                    for entry in old_entries {
+                        match entry {
+                            ActivityEntry::Tool { item_summary, tool } => {
+                                if let Some(&existing_index) = self.tool_cells.get(&tool.call_id)
+                                    && merge_tool_into_cell(
+                                        &mut self.cells[existing_index],
+                                        &tool,
+                                        &self.tool_renderers,
+                                        &self.render_descriptors,
+                                    )
+                                {
+                                    merged_any = true;
+                                    continue;
+                                }
+                                has_tool = true;
+                                remaining.push(ActivityEntry::Tool { item_summary, tool });
+                            }
+                            other => remaining.push(other),
+                        }
+                    }
+                    if has_tool {
+                        *entries = remaining;
+                        activity_group::update_group_state(&mut cell);
+                        kept.push(cell);
+                    }
+                }
+                _ => kept.push(cell),
             }
-            kept.push(cell);
         }
         if kept.is_empty() {
             if merged_any {
@@ -70,6 +110,9 @@ impl Transcript {
         self.cells = kept;
         if let Some(active) = self.active.as_mut() {
             active.cell_index += prepended;
+        }
+        if let Some(compaction_index) = self.active_compaction_cell.as_mut() {
+            *compaction_index += prepended;
         }
         self.rebuild_tool_index();
         self.generation = super::next_generation();
@@ -112,50 +155,209 @@ impl Transcript {
     }
 }
 
-fn merge_tool_cell(existing: &mut Cell, older: &Cell) {
+struct ToolFieldsMut<'a> {
+    name: &'a mut String,
+    arguments: &'a mut serde_json::Value,
+    output: &'a mut String,
+    status: &'a mut ToolStatus,
+    is_error: &'a mut bool,
+    error_kind: &'a mut Option<loom_app_client::ErrorKind>,
+    duration_ms: &'a mut Option<u64>,
+    started_at: &'a mut Option<std::time::Instant>,
+    truncated: &'a mut Option<loom_protocol::TruncatedOutput>,
+    structured_output: &'a mut Option<serde_json::Value>,
+    render_text: &'a mut Option<String>,
+}
+
+struct ToolFieldsRef<'a> {
+    call_id: &'a str,
+    name: &'a str,
+    arguments: &'a serde_json::Value,
+    output: &'a str,
+    status: ToolStatus,
+    is_error: bool,
+    error_kind: Option<loom_app_client::ErrorKind>,
+    duration_ms: Option<u64>,
+    truncated: Option<&'a loom_protocol::TruncatedOutput>,
+    structured_output: Option<&'a serde_json::Value>,
+    render_text: Option<&'a str>,
+}
+
+fn apply_older_tool_fields(existing: ToolFieldsMut<'_>, older: ToolFieldsRef<'_>) {
+    if (existing.name.is_empty() || existing.name == "tool") && !older.name.is_empty() {
+        *existing.name = older.name.to_string();
+    }
+    if existing.arguments.is_null() && !older.arguments.is_null() {
+        *existing.arguments = older.arguments.clone();
+    }
+    if existing.render_text.is_none()
+        && let Some(rt) = older.render_text
+    {
+        *existing.render_text = Some(rt.to_string());
+    }
+    let adopt_result = (existing.output.is_empty() && !older.output.is_empty())
+        || (*existing.status == ToolStatus::Running && older.status == ToolStatus::Done);
+    if adopt_result {
+        if existing.output.is_empty() {
+            *existing.output = older.output.to_string();
+        }
+        *existing.status = older.status;
+        *existing.is_error = older.is_error;
+        *existing.error_kind = older.error_kind;
+        *existing.duration_ms = older.duration_ms;
+        if older.status == ToolStatus::Done {
+            *existing.started_at = None;
+        }
+        *existing.truncated = older.truncated.cloned();
+        *existing.structured_output = older.structured_output.cloned();
+    }
+}
+
+fn merge_fields_into_cell(
+    existing: &mut Cell,
+    older: ToolFieldsRef<'_>,
+    renderers: &crate::tool::ToolRendererRegistry,
+    descriptors: &super::descriptors::RenderDescriptorMap,
+) -> bool {
+    match &mut existing.kind {
+        CellKind::Tool {
+            call_id,
+            name,
+            arguments,
+            output,
+            status,
+            is_error,
+            error_kind,
+            duration_ms,
+            started_at,
+            truncated,
+            structured_output,
+            render_text,
+            ..
+        } if call_id == older.call_id => {
+            apply_older_tool_fields(
+                ToolFieldsMut {
+                    name,
+                    arguments,
+                    output,
+                    status,
+                    is_error,
+                    error_kind,
+                    duration_ms,
+                    started_at,
+                    truncated,
+                    structured_output,
+                    render_text,
+                },
+                older,
+            );
+            if *status == ToolStatus::Done {
+                existing.set_finalized(true);
+            }
+            existing.invalidate();
+            true
+        }
+        CellKind::ActivityGroup { entries, .. } => {
+            let Some((item_summary, tool)) = activity_group::group_tool_mut(entries, older.call_id)
+            else {
+                return false;
+            };
+            apply_older_tool_fields(
+                ToolFieldsMut {
+                    name: &mut tool.name,
+                    arguments: &mut tool.arguments,
+                    output: &mut tool.output,
+                    status: &mut tool.status,
+                    is_error: &mut tool.is_error,
+                    error_kind: &mut tool.error_kind,
+                    duration_ms: &mut tool.duration_ms,
+                    started_at: &mut tool.started_at,
+                    truncated: &mut tool.truncated,
+                    structured_output: &mut tool.structured_output,
+                    render_text: &mut tool.render_text,
+                },
+                older,
+            );
+            if let Some(hint) = activity_group::resolve_group_hint(
+                &tool.name,
+                &tool.arguments,
+                renderers,
+                descriptors,
+            ) {
+                *item_summary = hint.item_summary;
+            }
+            activity_group::update_group_state(existing);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn merge_tool_into_cell(
+    existing: &mut Cell,
+    older: &ToolCellData,
+    renderers: &crate::tool::ToolRendererRegistry,
+    descriptors: &super::descriptors::RenderDescriptorMap,
+) -> bool {
+    merge_fields_into_cell(
+        existing,
+        ToolFieldsRef {
+            call_id: &older.call_id,
+            name: &older.name,
+            arguments: &older.arguments,
+            output: &older.output,
+            status: older.status,
+            is_error: older.is_error,
+            error_kind: older.error_kind,
+            duration_ms: older.duration_ms,
+            truncated: older.truncated.as_ref(),
+            structured_output: older.structured_output.as_ref(),
+            render_text: older.render_text.as_deref(),
+        },
+        renderers,
+        descriptors,
+    )
+}
+
+fn merge_tool_cell(
+    existing: &mut Cell,
+    older: &Cell,
+    renderers: &crate::tool::ToolRendererRegistry,
+    descriptors: &super::descriptors::RenderDescriptorMap,
+) -> bool {
     let CellKind::Tool {
-        name: older_name,
-        arguments: older_arguments,
-        output: older_output,
-        status: older_status,
-        is_error: older_error,
-        duration_ms: older_duration,
-        truncated: older_truncated,
-        render_text: older_render_text,
-        ..
-    } = &older.kind
-    else {
-        return;
-    };
-    let CellKind::Tool {
+        call_id,
         name,
         arguments,
         output,
         status,
         is_error,
+        error_kind,
         duration_ms,
         truncated,
+        structured_output,
         render_text,
         ..
-    } = &mut existing.kind
+    } = &older.kind
     else {
-        return;
+        return false;
     };
-    if (name.is_empty() || name == "tool") && !older_name.is_empty() {
-        *name = older_name.clone();
-    }
-    if arguments.is_null() && !older_arguments.is_null() {
-        *arguments = older_arguments.clone();
-    }
-    if render_text.is_none() && older_render_text.is_some() {
-        *render_text = older_render_text.clone();
-    }
-    if output.is_empty() && !older_output.is_empty() {
-        *output = older_output.clone();
-        *status = *older_status;
-        *is_error = *older_error;
-        *duration_ms = *older_duration;
-        *truncated = older_truncated.clone();
-    }
-    existing.invalidate();
+    merge_fields_into_cell(
+        existing,
+        ToolFieldsRef {
+            call_id,
+            name,
+            arguments,
+            output,
+            status: *status,
+            is_error: *is_error,
+            error_kind: *error_kind,
+            duration_ms: *duration_ms,
+            truncated: truncated.as_ref(),
+            structured_output: structured_output.as_ref(),
+            render_text: render_text.as_deref(),
+        },
+        renderers,
+        descriptors,
+    )
 }

@@ -13,6 +13,9 @@ mod events;
 mod history;
 mod inline;
 mod items;
+mod live_output;
+#[cfg(test)]
+mod regression_tests;
 mod render;
 mod render_items;
 mod render_tool;
@@ -332,10 +335,48 @@ impl Transcript {
         for entry in &snapshot.messages {
             self.push_snapshot_message(&entry.message);
         }
+        if snapshot.status != loom_app_client::SessionStatus::Running {
+            self.finalize_orphaned_snapshot_tools();
+        }
         if snapshot.status != loom_app_client::SessionStatus::Running
             && let Some(last_error) = &snapshot.info.last_error
         {
             self.push_cell(error_card::error_cell_from_failure_record(last_error), true);
+        }
+    }
+
+    fn finalize_orphaned_snapshot_tools(&mut self) {
+        for cell in &mut self.cells {
+            match &mut cell.kind {
+                CellKind::Tool {
+                    status,
+                    started_at,
+                    live_output,
+                    ..
+                } if *status == ToolStatus::Running => {
+                    *status = ToolStatus::Done;
+                    *started_at = None;
+                    *live_output = None;
+                    cell.set_finalized(true);
+                }
+                CellKind::ActivityGroup { entries, .. } => {
+                    let mut group_changed = false;
+                    for entry in entries.iter_mut() {
+                        if let ActivityEntry::Tool { tool, .. } = entry
+                            && tool.status == ToolStatus::Running
+                        {
+                            tool.status = ToolStatus::Done;
+                            tool.started_at = None;
+                            tool.live_output = None;
+                            group_changed = true;
+                        }
+                    }
+                    if group_changed {
+                        activity_group::update_group_state(cell);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -398,7 +439,7 @@ impl Transcript {
                 self.push_cell(
                     CellKind::Assistant {
                         parts,
-                        markdown: MarkdownCache::new(),
+                        markdown_slots: Vec::new(),
                     },
                     true,
                 );
@@ -423,6 +464,7 @@ impl Transcript {
                             name: name.clone(),
                             arguments: arguments.clone(),
                             output: String::new(),
+                            live_output: None,
                             progress: None,
                             status: ToolStatus::Running,
                             is_error: false,
@@ -445,6 +487,7 @@ impl Transcript {
                                     name: name.clone(),
                                     arguments: arguments.clone(),
                                     output: String::new(),
+                                    live_output: None,
                                     progress: None,
                                     status: ToolStatus::Running,
                                     is_error: false,
@@ -525,6 +568,7 @@ impl Transcript {
                                     name,
                                     arguments: Value::Null,
                                     output,
+                                    live_output: None,
                                     progress: None,
                                     status: ToolStatus::Done,
                                     is_error: *is_error,
@@ -561,7 +605,7 @@ impl Transcript {
         self.push_cell(
             CellKind::Assistant {
                 parts: Vec::new(),
-                markdown: MarkdownCache::new(),
+                markdown_slots: Vec::new(),
             },
             false,
         )

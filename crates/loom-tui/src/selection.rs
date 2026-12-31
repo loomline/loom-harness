@@ -526,7 +526,11 @@ pub(crate) fn extract_text(transcript: &Transcript, selection: &TranscriptSelect
                             let eff_from = from.max(right_start).min(chars.len());
                             let eff_to = to.min(chars.len());
                             if eff_from < eff_to {
-                                lines.push(chars[eff_from..eff_to].iter().collect());
+                                let mut slice: String = chars[eff_from..eff_to].iter().collect();
+                                if !end_endpoint || end.char_offset >= chars.len() {
+                                    slice = slice.trim_end().to_string();
+                                }
+                                lines.push(slice);
                             } else if !start_endpoint && !end_endpoint {
                                 lines.push(String::new());
                             }

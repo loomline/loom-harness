@@ -78,7 +78,7 @@ fn links_show_text_and_dim_url_when_different() {
 
     let narrow = render_markdown("[example](https://example.com/very/long)", 12, &theme);
     assert_fits(&narrow, 12);
-    assert!(!lines_to_text(&narrow).contains("https://"));
+    assert!(lines_to_text(&narrow).contains("https://"));
 }
 
 #[test]

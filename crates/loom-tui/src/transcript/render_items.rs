@@ -122,7 +122,7 @@ pub(super) fn render_custom_item(
         }
     }
     if !body.trim().is_empty() {
-        out.extend(wrap_line(Line::from(Span::styled(body, theme.base)), width));
+        out.extend(crate::markdown::render_markdown(&body, width, theme));
     }
     out
 }

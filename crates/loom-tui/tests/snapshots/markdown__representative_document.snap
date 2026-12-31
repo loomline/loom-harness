@@ -5,7 +5,8 @@ expression: lines_to_text(&lines)
 Release notes
 
 Ship markdown rendering with inline code
-and docs.
+and docs
+(https://example.com/docs).
 
 • first item
 • second item with a longer description

@@ -12,6 +12,7 @@ use super::activity_group;
 use super::cell::{ActivityEntry, CellKind, ToolCellData};
 use super::descriptors;
 use super::events::MAX_STREAMING_BLOCKS;
+use super::live_output::LiveToolOutput;
 use super::{ActiveMessage, BlockSlot, Transcript, extract_content_output};
 
 const STREAMING_ARGS_PREVIEW_BYTES: usize = 160;
@@ -83,6 +84,7 @@ impl Transcript {
                 name: name.to_string(),
                 arguments: Value::Null,
                 output: String::new(),
+                live_output: None,
                 progress: Some("preparing arguments (0 bytes)".to_string()),
                 status: ToolStatus::Running,
                 is_error: false,
@@ -104,6 +106,7 @@ impl Transcript {
                         name: name.to_string(),
                         arguments: Value::Null,
                         output: String::new(),
+                        live_output: None,
                         progress: Some("preparing arguments (0 bytes)".to_string()),
                         status: ToolStatus::Running,
                         is_error: false,
@@ -340,6 +343,7 @@ impl Transcript {
                     name,
                     arguments: cell_arguments,
                     output,
+                    live_output,
                     progress,
                     status,
                     is_error,
@@ -353,6 +357,7 @@ impl Transcript {
                     *name = tool_name.to_string();
                     *cell_arguments = arguments.clone();
                     output.clear();
+                    *live_output = None;
                     *progress = None;
                     *status = ToolStatus::Running;
                     *is_error = false;
@@ -371,6 +376,7 @@ impl Transcript {
                         tool.name = tool_name.to_string();
                         tool.arguments = arguments.clone();
                         tool.output.clear();
+                        tool.live_output = None;
                         tool.progress = None;
                         tool.status = ToolStatus::Running;
                         tool.is_error = false;
@@ -404,6 +410,7 @@ impl Transcript {
                 name: tool_name.to_string(),
                 arguments: arguments.clone(),
                 output: String::new(),
+                live_output: None,
                 progress: None,
                 status: ToolStatus::Running,
                 is_error: false,
@@ -425,6 +432,7 @@ impl Transcript {
                         name: tool_name.to_string(),
                         arguments: arguments.clone(),
                         output: String::new(),
+                        live_output: None,
                         progress: None,
                         status: ToolStatus::Running,
                         is_error: false,
@@ -468,12 +476,23 @@ impl Transcript {
                     return false;
                 }
                 match &mut self.cells[index].kind {
-                    CellKind::Tool { output, .. } => output.push_str(delta),
+                    CellKind::Tool {
+                        output,
+                        live_output,
+                        ..
+                    } => {
+                        let buffer = live_output
+                            .get_or_insert_with(|| LiveToolOutput::from_existing(output));
+                        buffer.push_delta(delta, output);
+                    }
                     CellKind::ActivityGroup { entries, .. } => {
                         if let Some((_, tool)) =
                             activity_group::group_tool_mut(entries, tool_call_id)
                         {
-                            tool.output.push_str(delta);
+                            let buffer = tool
+                                .live_output
+                                .get_or_insert_with(|| LiveToolOutput::from_existing(&tool.output));
+                            buffer.push_delta(delta, &mut tool.output);
                         } else {
                             return false;
                         }
@@ -542,6 +561,7 @@ impl Transcript {
             match &mut self.cells[index].kind {
                 CellKind::Tool {
                     output: cell_output,
+                    live_output: cell_live_output,
                     progress: cell_progress,
                     status,
                     is_error: cell_error,
@@ -553,6 +573,7 @@ impl Transcript {
                     ..
                 } => {
                     *cell_output = output;
+                    *cell_live_output = None;
                     *cell_progress = None;
                     *status = ToolStatus::Done;
                     *cell_error = is_error;
@@ -567,6 +588,7 @@ impl Transcript {
                 CellKind::ActivityGroup { entries, .. } => {
                     if let Some((_, tool)) = activity_group::group_tool_mut(entries, tool_call_id) {
                         tool.output = output;
+                        tool.live_output = None;
                         tool.progress = None;
                         tool.status = ToolStatus::Done;
                         tool.is_error = is_error;
@@ -588,6 +610,7 @@ impl Transcript {
                     name: tool_name.to_string(),
                     arguments: Value::Null,
                     output,
+                    live_output: None,
                     progress: None,
                     status: ToolStatus::Done,
                     is_error,

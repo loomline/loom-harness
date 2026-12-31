@@ -265,8 +265,17 @@ fn emit_split_row(
             spans.push(Span::styled(gutter, gutter_style));
         }
 
+        let mut right_used = 0usize;
         if let Some(row) = right_wrapped.get(r) {
+            for span in &row.spans {
+                right_used += display_width(span.content.as_ref());
+            }
             spans.extend(row.spans.clone());
+        }
+        let right_pad_len = right_code_w.saturating_sub(right_used);
+        if right_pad_len > 0 {
+            let pad_style = right.map_or(styles.context_line, |spec| spec.base_style);
+            spans.push(Span::styled(" ".repeat(right_pad_len), pad_style));
         }
 
         out.push(Line::from(spans));
@@ -287,4 +296,39 @@ fn wrap_side(side: Option<&SideSpec<'_>>, code_width: usize, theme: &Theme) -> V
         theme,
     ));
     wrap_line(Line::from(spans).style(spec.base_style), code_width.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::{DiffLayout, DiffRenderOptions, render_unified_diff_with_options};
+
+    #[test]
+    fn split_diff_pads_right_column_with_added_line_tint() {
+        let theme = Theme::dark();
+        let diff = "@@ -1,1 +1,1 @@\n-old\n+new\n";
+        let options = DiffRenderOptions {
+            layout: DiffLayout::Split,
+            file_path: None,
+            line_numbers: true,
+            syntax_highlight: false,
+            word_diff: false,
+        };
+        let width = 80;
+        let lines = render_unified_diff_with_options(diff, &theme, width, &options);
+        let change_line = lines.get(1).expect("change row");
+        let last_span = change_line.spans.last().expect("right padding span");
+        assert!(
+            last_span.content.as_ref().chars().all(|c| c == ' ') && !last_span.content.is_empty(),
+            "expected trailing right-column padding, got {last_span:?}"
+        );
+        let styles = diff_styles(&theme);
+        assert_eq!(last_span.style.bg, styles.add_line.bg);
+        let total_w: usize = change_line
+            .spans
+            .iter()
+            .map(|s| display_width(s.content.as_ref()))
+            .sum();
+        assert_eq!(total_w, width);
+    }
 }

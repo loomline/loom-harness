@@ -41,7 +41,9 @@ fn snapshot_reconstructs_cells_in_order() {
             ),
         ]),
     ];
-    let transcript = Transcript::from_snapshot(&snapshot(messages));
+    let mut sn = snapshot(messages);
+    sn.status = loom_app_client::SessionStatus::Running;
+    let transcript = Transcript::from_snapshot(&sn);
     assert_eq!(transcript.cells().len(), 4);
 
     match transcript.cells()[0].kind() {
@@ -78,6 +80,7 @@ fn snapshot_reconstructs_cells_in_order() {
             structured_output: _,
             render_text: _,
             started_at: _,
+            live_output: _,
         } => {
             assert_eq!(call_id, "c1");
             assert_eq!(name, "bash");
@@ -168,7 +171,9 @@ fn snapshot_handles_summaries_media_placeholders_and_running_tools() {
             tool_call("c2", "read", json!({"path": "x"})),
         ]),
     ];
-    let transcript = Transcript::from_snapshot(&snapshot(messages));
+    let mut sn = snapshot(messages);
+    sn.status = loom_app_client::SessionStatus::Running;
+    let transcript = Transcript::from_snapshot(&sn);
     assert_eq!(transcript.cells().len(), 6);
     match transcript.cells()[0].kind() {
         CellKind::CompactionSummary { text, .. } => assert_eq!(text, "# Plan\nbody"),
@@ -615,6 +620,7 @@ fn tool_end_without_start_and_error_fallbacks() {
             structured_output: _,
             render_text: _,
             started_at: _,
+            live_output: _,
         } => {
             assert_eq!(call_id, "c1");
             assert_eq!(name, "grep");

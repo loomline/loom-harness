@@ -251,6 +251,25 @@ pub(super) fn model_picker_key(
             *selected = move_selection(*selected, 1, len);
             ModalKeyOutcome::None
         }
+        Some(Action::ModalPageUp) => {
+            let len = filter_models(models, &filter.expanded_text()).len();
+            *selected = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), len);
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalPageDown) => {
+            let len = filter_models(models, &filter.expanded_text()).len();
+            *selected = move_selection(*selected, MODAL_SCROLL_PAGE as isize, len);
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalTop) => {
+            *selected = 0;
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalBottom) => {
+            let len = filter_models(models, &filter.expanded_text()).len();
+            *selected = len.saturating_sub(1);
+            ModalKeyOutcome::None
+        }
         _ => {
             let before = filter.expanded_text();
             if handle_single_line_key(filter, key, width) && filter.expanded_text() != before {
@@ -274,6 +293,22 @@ pub(super) fn thinking_picker_key(
         }
         Some(Action::ModalDown) => {
             *selected = move_selection(*selected, 1, options.len());
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalPageUp) => {
+            *selected = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), options.len());
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalPageDown) => {
+            *selected = move_selection(*selected, MODAL_SCROLL_PAGE as isize, options.len());
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalTop) => {
+            *selected = 0;
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalBottom) => {
+            *selected = options.len().saturating_sub(1);
             ModalKeyOutcome::None
         }
         Some(Action::ModalConfirm) => match options.get(*selected) {
@@ -370,6 +405,22 @@ pub(super) fn permission_mode_key(
         }
         Some(Action::ModalDown) => {
             *selected = move_selection(*selected, 1, modes.len());
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalPageUp) => {
+            *selected = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), modes.len());
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalPageDown) => {
+            *selected = move_selection(*selected, MODAL_SCROLL_PAGE as isize, modes.len());
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalTop) => {
+            *selected = 0;
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalBottom) => {
+            *selected = modes.len().saturating_sub(1);
             ModalKeyOutcome::None
         }
         Some(Action::ModalConfirm) => activate(*selected, confirming),
@@ -488,5 +539,121 @@ pub(super) fn close_tab_key(
             }
             ModalKeyOutcome::None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    #[test]
+    fn pickers_support_page_and_boundary_navigation() {
+        let models: Vec<ModelSummary> = (0..25)
+            .map(|i| ModelSummary {
+                id: format!("m-{i}"),
+                provider: "p".to_string(),
+                api: None,
+                context_window: 1000,
+                max_output_tokens: 256,
+                capabilities: None,
+                pricing: None,
+                base_url_override: None,
+                context_window_overridden: None,
+            })
+            .collect();
+        let mut filter = Composer::new();
+        let mut selected = 0;
+        let key = KeyStroke::new(KeyCode::Null, KeyModifiers::NONE);
+        model_picker_key(
+            &models,
+            &mut selected,
+            &mut filter,
+            key,
+            Some(Action::ModalPageDown),
+            40,
+        );
+        assert_eq!(selected, MODAL_SCROLL_PAGE);
+        model_picker_key(
+            &models,
+            &mut selected,
+            &mut filter,
+            key,
+            Some(Action::ModalBottom),
+            40,
+        );
+        assert_eq!(selected, 24);
+        model_picker_key(
+            &models,
+            &mut selected,
+            &mut filter,
+            key,
+            Some(Action::ModalPageUp),
+            40,
+        );
+        assert_eq!(selected, 24 - MODAL_SCROLL_PAGE);
+        model_picker_key(
+            &models,
+            &mut selected,
+            &mut filter,
+            key,
+            Some(Action::ModalTop),
+            40,
+        );
+        assert_eq!(selected, 0);
+
+        let options: Vec<String> = (0..20).map(|i| format!("opt-{i}")).collect();
+        selected = 0;
+        thinking_picker_key(&options, &mut selected, Some(Action::ModalPageDown));
+        assert_eq!(selected, MODAL_SCROLL_PAGE);
+        thinking_picker_key(&options, &mut selected, Some(Action::ModalBottom));
+        assert_eq!(selected, 19);
+        thinking_picker_key(&options, &mut selected, Some(Action::ModalPageUp));
+        assert_eq!(selected, 19 - MODAL_SCROLL_PAGE);
+        thinking_picker_key(&options, &mut selected, Some(Action::ModalTop));
+        assert_eq!(selected, 0);
+
+        selected = 0;
+        let mut confirming = None;
+        permission_mode_key(
+            &options,
+            &[],
+            None,
+            &mut selected,
+            &mut confirming,
+            key,
+            Some(Action::ModalPageDown),
+        );
+        assert_eq!(selected, MODAL_SCROLL_PAGE);
+        permission_mode_key(
+            &options,
+            &[],
+            None,
+            &mut selected,
+            &mut confirming,
+            key,
+            Some(Action::ModalBottom),
+        );
+        assert_eq!(selected, 19);
+        permission_mode_key(
+            &options,
+            &[],
+            None,
+            &mut selected,
+            &mut confirming,
+            key,
+            Some(Action::ModalPageUp),
+        );
+        assert_eq!(selected, 19 - MODAL_SCROLL_PAGE);
+        permission_mode_key(
+            &options,
+            &[],
+            None,
+            &mut selected,
+            &mut confirming,
+            key,
+            Some(Action::ModalTop),
+        );
+        assert_eq!(selected, 0);
     }
 }

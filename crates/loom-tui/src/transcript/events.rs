@@ -22,6 +22,8 @@ impl Transcript {
                 if *role != Role::Assistant {
                     return false;
                 }
+                self.flush_reveal();
+                self.finalize_active_message();
                 let cell_index = self.push_assistant_cell();
                 self.active = Some(ActiveMessage {
                     message_id: message_id.clone(),
@@ -212,12 +214,22 @@ impl Transcript {
         }
     }
 
+    fn finalize_active_message(&mut self) {
+        if let Some(active) = self.active.take()
+            && let Some(cell) = self.cells.get_mut(active.cell_index)
+        {
+            cell.set_finalized(true);
+            cell.invalidate();
+        }
+    }
+
     pub(super) fn ensure_active_cell(&mut self, message_id: &str) -> usize {
         if let Some(active) = self.active.as_ref()
             && active.message_id == message_id
         {
             return active.cell_index;
         }
+        self.finalize_active_message();
         let cell_index = self.push_assistant_cell();
         self.active = Some(ActiveMessage {
             message_id: message_id.to_string(),
@@ -392,9 +404,15 @@ impl Transcript {
                     .take_if(|active| active.message_id == message_id);
                 if let Some(active) = &taken {
                     if let CellKind::Assistant {
-                        parts: cell_parts, ..
+                        parts: cell_parts,
+                        markdown_slots,
                     } = &mut self.cells[active.cell_index].kind
                     {
+                        let text_count = parts
+                            .iter()
+                            .filter(|part| matches!(part, AssistantPart::Text(_)))
+                            .count();
+                        markdown_slots.truncate(text_count);
                         *cell_parts = parts;
                     }
                     self.cells[active.cell_index].invalidate();
@@ -403,7 +421,7 @@ impl Transcript {
                     self.push_cell(
                         CellKind::Assistant {
                             parts,
-                            markdown: MarkdownCache::new(),
+                            markdown_slots: Vec::new(),
                         },
                         true,
                     );

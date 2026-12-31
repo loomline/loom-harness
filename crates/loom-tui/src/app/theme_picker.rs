@@ -6,6 +6,7 @@ use serde_json::json;
 use crate::action::Action;
 
 use super::modal_keys::{ModalKeyOutcome, move_selection};
+use super::modals::MODAL_SCROLL_PAGE;
 
 /// Resolve `theme_name` against advertised descriptors (falling back to built-in
 /// `dark`/`light` when `themes` is empty), preserving `fallback.color_depth`.
@@ -63,6 +64,25 @@ pub(crate) fn theme_picker_key(
         }
         Some(Action::ModalDown) => {
             let next = move_selection(*selected, 1, themes.len());
+            *selected = next;
+            ModalKeyOutcome::PreviewTheme(themes.get(next).map(|t| t.name.clone()))
+        }
+        Some(Action::ModalPageUp) => {
+            let next = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), themes.len());
+            *selected = next;
+            ModalKeyOutcome::PreviewTheme(themes.get(next).map(|t| t.name.clone()))
+        }
+        Some(Action::ModalPageDown) => {
+            let next = move_selection(*selected, MODAL_SCROLL_PAGE as isize, themes.len());
+            *selected = next;
+            ModalKeyOutcome::PreviewTheme(themes.get(next).map(|t| t.name.clone()))
+        }
+        Some(Action::ModalTop) => {
+            *selected = 0;
+            ModalKeyOutcome::PreviewTheme(themes.first().map(|t| t.name.clone()))
+        }
+        Some(Action::ModalBottom) => {
+            let next = themes.len().saturating_sub(1);
             *selected = next;
             ModalKeyOutcome::PreviewTheme(themes.get(next).map(|t| t.name.clone()))
         }
@@ -154,5 +174,68 @@ mod tests {
         assert_eq!(state.theme_name.as_deref(), Some("light"));
         assert!(state.take_preferences_dirty());
         assert_eq!(state.status_hint.as_deref(), Some("theme: light"));
+    }
+
+    #[test]
+    fn theme_picker_supports_page_and_boundary_navigation() {
+        let themes: Vec<loom_app_client::ThemeDescriptor> = (0..20)
+            .map(|i| loom_app_client::ThemeDescriptor {
+                name: format!("t-{i}"),
+                description: None,
+                data: serde_json::json!({ "base": "dark" }),
+            })
+            .collect();
+        let mut selected = 0;
+        let original = Some("t-0".to_string());
+
+        let outcome = super::theme_picker_key(
+            &themes,
+            &mut selected,
+            &original,
+            Some(crate::action::Action::ModalPageDown),
+        );
+        assert_eq!(selected, super::MODAL_SCROLL_PAGE);
+        assert!(matches!(
+            outcome,
+            super::ModalKeyOutcome::PreviewTheme(Some(name))
+                if name == format!("t-{}", super::MODAL_SCROLL_PAGE)
+        ));
+
+        let outcome = super::theme_picker_key(
+            &themes,
+            &mut selected,
+            &original,
+            Some(crate::action::Action::ModalBottom),
+        );
+        assert_eq!(selected, 19);
+        assert!(matches!(
+            outcome,
+            super::ModalKeyOutcome::PreviewTheme(Some(name)) if name == "t-19"
+        ));
+
+        let outcome = super::theme_picker_key(
+            &themes,
+            &mut selected,
+            &original,
+            Some(crate::action::Action::ModalPageUp),
+        );
+        assert_eq!(selected, 19 - super::MODAL_SCROLL_PAGE);
+        assert!(matches!(
+            outcome,
+            super::ModalKeyOutcome::PreviewTheme(Some(name))
+                if name == format!("t-{}", 19 - super::MODAL_SCROLL_PAGE)
+        ));
+
+        let outcome = super::theme_picker_key(
+            &themes,
+            &mut selected,
+            &original,
+            Some(crate::action::Action::ModalTop),
+        );
+        assert_eq!(selected, 0);
+        assert!(matches!(
+            outcome,
+            super::ModalKeyOutcome::PreviewTheme(Some(name)) if name == "t-0"
+        ));
     }
 }

@@ -190,6 +190,8 @@ impl AppState {
             self.transcript
                 .restore_scroll_offset(top, width, height, unseen);
         }
+        self.history_cursor = snapshot.history_cursor.clone();
+        self.history_loading = false;
         if !same_session {
             self.side_panel = None;
             self.attachments.clear();
@@ -231,8 +233,6 @@ impl AppState {
                 _ => self.cursor = Some(SessionCursor::from_snapshot(snapshot)),
             }
         }
-        self.history_cursor = snapshot.history_cursor.clone();
-        self.history_loading = false;
         let item_renderers = self.transcript.item_renderers().clone();
         self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
         self.status = snapshot.status;
@@ -368,5 +368,69 @@ impl AppState {
         self.cursor
             .as_ref()
             .is_some_and(|cursor| cursor.is_stale_snapshot(snapshot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_app_client::{Message, SessionInfo, SnapshotMessage};
+
+    fn snap(seq: u64, cursor: Option<&str>, text: &str) -> Snapshot {
+        Snapshot {
+            session_id: "s-sync".to_string(),
+            log_epoch: 1,
+            seq,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: vec![SnapshotMessage {
+                entry_id: None,
+                message: Message::user(text),
+            }],
+            history_cursor: cursor.map(str::to_string),
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resync_updates_history_cursor_before_refreshing_active_search() {
+        let mut state = AppState::from_snapshot(&snap(1, None, "hello"));
+        state.search.open();
+        state.search.set_query("missing");
+        state.search.recompute(&state.transcript, true);
+        state.history_loading = true;
+
+        let effects = state.apply_resync(&snap(2, Some("cursor-2"), "still absent"));
+        assert_eq!(state.history_cursor.as_deref(), Some("cursor-2"));
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::LoadHistory {
+                    before_entry_id, ..
+                } if before_entry_id.as_deref() == Some("cursor-2")
+            )),
+            "expected LoadHistory using refreshed cursor, got {effects:?}"
+        );
     }
 }

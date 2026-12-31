@@ -125,6 +125,7 @@ fn take_tool_data(kind: CellKind) -> Option<ToolCellData> {
             name,
             arguments,
             output,
+            live_output,
             progress,
             status,
             is_error,
@@ -139,6 +140,7 @@ fn take_tool_data(kind: CellKind) -> Option<ToolCellData> {
             name,
             arguments,
             output,
+            live_output,
             progress,
             status,
             is_error,
@@ -473,7 +475,22 @@ pub(super) fn render_activity_group(render: ActivityGroupRender<'_>) -> Vec<Line
                         descriptors,
                     },
                 );
-                out.extend(indent_lines(lines));
+                let bounded: Vec<Line<'static>> = lines
+                    .into_iter()
+                    .flat_map(|line| {
+                        let line_w: usize = line
+                            .spans
+                            .iter()
+                            .map(|span| crate::width::display_width(span.content.as_ref()))
+                            .sum();
+                        if line_w <= inner {
+                            vec![line]
+                        } else {
+                            wrap_line(line, inner)
+                        }
+                    })
+                    .collect();
+                out.extend(indent_lines(bounded));
             }
         }
     }

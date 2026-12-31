@@ -50,10 +50,13 @@ pub(crate) fn render_cell(
     } = *ctx;
     match kind {
         CellKind::User { text, attachments } => render_user(text, attachments, width, theme),
-        CellKind::Assistant { parts, markdown } => render_assistant(
+        CellKind::Assistant {
+            parts,
+            markdown_slots,
+        } => render_assistant(
             parts,
             finalized,
-            markdown,
+            markdown_slots,
             width,
             theme,
             options,
@@ -97,7 +100,10 @@ pub(crate) fn render_cell(
                 renderers,
                 descriptors,
             },
-        ),
+        )
+        .into_iter()
+        .flat_map(|line| wrap_if_overflow(line, width))
+        .collect(),
         CellKind::ActivityGroup {
             active_label,
             done_label,
@@ -362,24 +368,44 @@ fn render_user(
     out
 }
 
+fn wrap_if_overflow(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let line_w: usize = line
+        .spans
+        .iter()
+        .map(|span| display_width(span.content.as_ref()))
+        .sum();
+    if line_w <= width {
+        vec![line]
+    } else {
+        wrap_line(line, width)
+    }
+}
+
 fn render_assistant(
     parts: &[AssistantPart],
     finalized: bool,
-    markdown: &mut MarkdownCache,
+    markdown_slots: &mut Vec<MarkdownCache>,
     width: usize,
     theme: &Theme,
     options: RenderOptions,
     markdown_transforms: &MarkdownTransformPipeline,
 ) -> Vec<Line<'static>> {
     let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
+    let mut text_slot = 0usize;
     for part in parts {
         let lines = match part {
             AssistantPart::Text(text) => {
+                let slot = text_slot;
+                text_slot += 1;
                 if text.trim().is_empty() {
                     Vec::new()
                 } else {
+                    while markdown_slots.len() <= slot {
+                        markdown_slots.push(MarkdownCache::new());
+                    }
                     let transformed = markdown_transforms.apply(text);
-                    markdown.render(&transformed, width, theme)
+                    markdown_slots[slot].render(&transformed, width, theme)
                 }
             }
             AssistantPart::Thinking(thinking) => {
@@ -434,6 +460,7 @@ fn render_assistant(
             chunks.push(lines);
         }
     }
+    markdown_slots.truncate(text_slot);
     let mut out = Vec::new();
     for (index, chunk) in chunks.into_iter().enumerate() {
         if index > 0 {

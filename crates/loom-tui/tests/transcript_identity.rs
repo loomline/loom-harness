@@ -74,7 +74,7 @@ fn stable_cell_ids_and_finalization_across_streaming_and_tools() {
 
 #[test]
 fn snapshot_finalization_marks_only_running_tools_live() {
-    let sn = snapshot(vec![
+    let mut sn = snapshot(vec![
         Message::user("hello"),
         Message::assistant(vec![
             text_block("running"),
@@ -88,6 +88,7 @@ fn snapshot_finalization_marks_only_running_tools_live() {
             false,
         )]),
     ]);
+    sn.status = loom_app_client::SessionStatus::Running;
     let transcript = Transcript::from_snapshot(&sn);
     let ids: Vec<u64> = transcript
         .cells()
@@ -171,11 +172,12 @@ fn snapshot_replacement_resets_ids_and_finalization() {
     transcript.push_error("two");
     assert_eq!(transcript.cells().last().unwrap().id().value(), 1);
 
-    let sn = snapshot(vec![Message::assistant(vec![tool_call(
+    let mut sn = snapshot(vec![Message::assistant(vec![tool_call(
         "c1",
         "bash",
         bash_args("ls"),
     )])]);
+    sn.status = loom_app_client::SessionStatus::Running;
     transcript.replace_snapshot(&sn);
     assert_eq!(transcript.cells().len(), 2);
     assert_eq!(transcript.cells()[0].id().value(), 0);

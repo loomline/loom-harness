@@ -322,9 +322,14 @@ impl<'a> Renderer<'a> {
         } else {
             format!(" ({})", frame.url)
         };
+        let style = self.theme.dim;
         if used + display_width(&suffix) <= self.width.max(1) {
-            let style = self.theme.dim;
             buf.push_span(Span::styled(suffix, style));
+        } else {
+            if used > 0 {
+                buf.hard_break();
+            }
+            buf.push_span(Span::styled(format!("({})", frame.url), style));
         }
     }
 
@@ -643,8 +648,10 @@ pub fn render_markdown_with_osc8(
         return Vec::new();
     }
     let mut renderer = Renderer::new(width, theme, osc8_links);
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES;
     for event in Parser::new_ext(&cleaned, options) {
         match event {
             Event::Start(tag) => renderer.handle_start(tag),
@@ -693,4 +700,47 @@ pub fn render_markdown_with_osc8(
         }
     }
     renderer.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_osc8_long_link_wraps_url_instead_of_dropping() {
+        let theme = Theme::dark();
+        let md = "See [docs](https://example.com/very/long/path/to/documentation).";
+        let lines = render_markdown_with_osc8(md, 24, &theme, false);
+        let joined: String = lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(
+            joined.contains("https://example.com/"),
+            "URL was dropped: {joined:?}"
+        );
+        assert!(
+            joined.contains("documentation)"),
+            "URL tail was dropped: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn footnotes_are_enabled_and_render_reference_marker() {
+        let theme = Theme::dark();
+        let md = "Claim[^1].\n\n[^1]: supporting detail";
+        let lines = render_markdown(md, 40, &theme);
+        let joined: String = lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(
+            joined.contains("[^1]"),
+            "expected footnote reference marker in {joined:?}"
+        );
+        assert!(
+            joined.contains("supporting detail"),
+            "expected footnote definition text in {joined:?}"
+        );
+    }
 }

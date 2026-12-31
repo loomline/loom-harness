@@ -502,18 +502,14 @@ fn render_code(language: Option<&str>, code: &str, ctx: &RenderContext<'_>, widt
             width,
         ));
     }
-    let cleaned = sanitize_text(code);
-    for raw in cleaned.split('\n') {
-        let prefix = "│ ";
-        let inner_width = width.saturating_sub(display_width(prefix)).max(1);
-        for row in wrap_text(raw, inner_width) {
-            lines.push(fit_line(
-                Line::from(vec![
-                    Span::styled(prefix, ctx.theme.dim),
-                    Span::styled(row, ctx.theme.base),
-                ]),
-                width,
-            ));
+    let prefix = "│ ";
+    let inner_width = width.saturating_sub(display_width(prefix)).max(1);
+    for hl_line in crate::highlight::highlight_code(code, language, ctx.theme) {
+        for row in crate::width::wrap_line(hl_line, inner_width) {
+            let mut spans = Vec::with_capacity(row.spans.len() + 1);
+            spans.push(Span::styled(prefix, ctx.theme.dim));
+            spans.extend(row.spans);
+            lines.push(fit_line(Line::from(spans), width));
         }
     }
     Block {
@@ -532,25 +528,15 @@ fn render_diff(path: Option<&str>, diff: &str, ctx: &RenderContext<'_>, width: u
             width,
         ));
     }
-    let cleaned = sanitize_text(diff);
-    for raw in cleaned.split('\n') {
-        let style = if raw.starts_with("+++")
-            || raw.starts_with("---")
-            || raw.starts_with("@@")
-            || raw.starts_with("diff ")
-            || raw.starts_with("index ")
-        {
-            ctx.theme.dim
-        } else if raw.starts_with('+') {
-            ctx.theme.success
-        } else if raw.starts_with('-') {
-            ctx.theme.error
-        } else {
-            ctx.theme.base
-        };
-        for row in wrap_text(raw, width) {
-            lines.push(fit_line(Line::from(Span::styled(row, style)), width));
-        }
+    let options = crate::diff::DiffRenderOptions {
+        layout: crate::diff::DiffLayout::Unified,
+        file_path: path,
+        line_numbers: true,
+        syntax_highlight: true,
+        word_diff: true,
+    };
+    for line in crate::diff::render_unified_diff_with_options(diff, ctx.theme, width, &options) {
+        lines.push(fit_line(line, width));
     }
     Block {
         lines,
@@ -944,5 +930,40 @@ fn render_node_document(nodes: &[UiNode], ctx: &RenderContext<'_>, width: usize)
         lines,
         cursor,
         focus_range,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_and_diff_nodes_use_highlight_and_unified_diff_renderers() {
+        let theme = Theme::dark();
+        let ctx = RenderContext {
+            controls: &[],
+            focused_id: None,
+            actions_focused: false,
+            selected_action: 0,
+            theme: &theme,
+        };
+        let code = render_code(Some("rust"), "fn main() { let x = 1; }", &ctx, 60);
+        let has_highlight = code.lines.iter().skip(1).any(|line| line.spans.len() > 2);
+        assert!(
+            has_highlight,
+            "expected highlighted spans: {:?}",
+            code.lines
+        );
+
+        let diff = render_diff(Some("a.rs"), "@@ -1,1 +1,1 @@\n-old\n+new\n", &ctx, 60);
+        let diff_text: String = diff
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(
+            diff_text.contains('│'),
+            "expected unified diff gutter chrome: {diff_text:?}"
+        );
     }
 }

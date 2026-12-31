@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::theme::Theme;
-use crate::width::sanitize_text;
+use crate::width::{display_width, sanitize_text, truncate_to_width};
 
 use super::cell::{CellKind, NoticeLevel};
 use super::render::emit_prefixed;
@@ -226,7 +226,8 @@ pub(crate) fn render_error_card(
     out
 }
 
-/// Append a concise semantic error tag to the first line of a failed tool cell.
+/// Append a concise semantic error tag to the first line of a failed tool cell,
+/// keeping the resulting line within `width`.
 pub(crate) fn append_tool_error_tag(
     lines: &mut [Line<'static>],
     is_error: bool,
@@ -240,12 +241,66 @@ pub(crate) fn append_tool_error_tag(
     let Some(tag) = error_kind.and_then(tool_error_tag) else {
         return;
     };
-    if let Some(first) = lines.first_mut() {
-        first
-            .spans
-            .push(Span::styled(format!(" {tag}"), theme.error));
-        let _ = width;
+    let Some(first) = lines.first_mut() else {
+        return;
+    };
+    let width = width.max(1);
+    let suffix = format!(" {tag}");
+    let suffix_w = display_width(&suffix);
+    let current_w: usize = first
+        .spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+    if current_w + suffix_w <= width {
+        first.spans.push(Span::styled(suffix, theme.error));
+        return;
     }
+    if suffix_w >= width {
+        // Viewport cannot hold both header and error tag; clamp the existing
+        // header to `width` rather than overflowing or erasing the tool name.
+        let mut kept = Vec::new();
+        let mut used = 0usize;
+        for span in first.spans.drain(..) {
+            let span_w = display_width(span.content.as_ref());
+            if used + span_w <= width {
+                used += span_w;
+                kept.push(span);
+            } else {
+                let rem = width.saturating_sub(used);
+                if rem > 0 {
+                    let piece = truncate_to_width(span.content.as_ref(), rem).to_string();
+                    if !piece.is_empty() {
+                        kept.push(Span::styled(piece, span.style));
+                    }
+                }
+                break;
+            }
+        }
+        first.spans = kept;
+        return;
+    }
+    let budget = width - suffix_w;
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for span in first.spans.drain(..) {
+        let span_w = display_width(span.content.as_ref());
+        if used + span_w <= budget {
+            used += span_w;
+            kept.push(span);
+        } else {
+            let rem = budget.saturating_sub(used);
+            if rem > 0 {
+                let piece = truncate_to_width(span.content.as_ref(), rem).to_string();
+                if !piece.is_empty() {
+                    kept.push(Span::styled(piece, span.style));
+                }
+            }
+            break;
+        }
+    }
+    kept.push(Span::styled(suffix, theme.error));
+    first.spans = kept;
 }
 
 /// Format a compaction timeline start label.

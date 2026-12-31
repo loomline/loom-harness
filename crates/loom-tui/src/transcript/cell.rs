@@ -13,6 +13,8 @@ use crate::markdown::MarkdownCache;
 use crate::theme::Theme;
 use crate::tool::ToolStatus;
 
+use super::live_output::LiveToolOutput;
+
 /// Data carried by a single tool invocation inside a cell or activity group.
 #[derive(Debug, Clone)]
 pub struct ToolCellData {
@@ -24,6 +26,8 @@ pub struct ToolCellData {
     pub arguments: Value,
     /// Accumulated or final output text.
     pub output: String,
+    /// Bounded live streaming state while stdout/stderr deltas arrive.
+    pub(crate) live_output: Option<LiveToolOutput>,
     /// Latest transient progress payload, cleared when the call ends.
     pub progress: Option<String>,
     /// Running or finished status.
@@ -94,8 +98,9 @@ pub enum CellKind {
     Assistant {
         /// Ordered text and thinking parts.
         parts: Vec<AssistantPart>,
-        /// Persistent Markdown cache for streaming text parts.
-        markdown: MarkdownCache,
+        /// Per-text-part Markdown caches so interleaved thinking parts never
+        /// thrash a single shared cache across frames.
+        markdown_slots: Vec<MarkdownCache>,
     },
     /// One tool invocation and its streamed or final output.
     Tool {
@@ -107,6 +112,8 @@ pub enum CellKind {
         arguments: Value,
         /// Accumulated or final output text.
         output: String,
+        /// Bounded live streaming state while stdout/stderr deltas arrive.
+        live_output: Option<LiveToolOutput>,
         /// Latest transient progress payload, cleared when the call ends.
         progress: Option<String>,
         /// Running or finished status.
