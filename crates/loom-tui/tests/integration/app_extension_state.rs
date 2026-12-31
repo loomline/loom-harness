@@ -193,9 +193,10 @@ fn reopened_reloaded_and_refreshed_snapshots_replace_extension_states() {
         json!({"status": "active"}),
         Some(status("reloaded", ExtensionStateLevel::Success)),
     )];
-    state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
-        snapshot: reloaded,
-    })));
+    state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult { snapshot: reloaded }),
+    });
     assert_eq!(pairs(&state), vec![("loom-goal", "goal", 5)]);
 
     let mut opened = snapshot();
@@ -236,8 +237,11 @@ fn reopened_reloaded_and_refreshed_snapshots_replace_extension_states() {
         json!({}),
         Some(status("refreshed", ExtensionStateLevel::Info)),
     )];
-    state.apply_rpc(RpcOutcome::Refreshed(Ok(SessionLoadResult {
-        snapshot: refreshed,
-    })));
+    state.apply_rpc(RpcOutcome::Refreshed {
+        session_id: "session-2".to_string(),
+        result: Ok(SessionLoadResult {
+            snapshot: refreshed,
+        }),
+    });
     assert_eq!(pairs(&state), vec![("loom-goal", "goal", 7)]);
 }

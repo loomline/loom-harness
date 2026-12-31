@@ -387,10 +387,13 @@ fn resource_diagnostics_surface_and_deduplicate_across_open_commands_and_reloads
     );
 
     // Explicit extension reload updates dedupe state and emits hint only when new/changed diagnostics appear.
-    state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
-        reloaded: true,
-        diagnostics: vec![d1.clone()],
-    })));
+    state.apply_rpc(RpcOutcome::ExtensionsReloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(ExtensionReloadResult {
+            reloaded: true,
+            diagnostics: vec![d1.clone()],
+        }),
+    });
     assert_eq!(state.warning_or_error_diagnostic_count(), 1);
     assert!(state.status_hint.is_none());
 

@@ -373,18 +373,22 @@ impl AppState {
                 self.report_error("open session", &error);
                 Vec::new()
             }
-            RpcOutcome::Reloaded(Ok(result)) => {
-                // A stale reload from a session the user already switched away
-                // from must not replace the current transcript.
-                if result.snapshot.session_id == self.session_id {
-                    let mut effects = self.apply_reloaded(&result.snapshot);
-                    effects.extend(self.file_search.reset());
-                    return effects;
+            RpcOutcome::Reloaded { session_id, result } => {
+                if session_id != self.session_id {
+                    return Vec::new();
                 }
-                Vec::new()
-            }
-            RpcOutcome::Reloaded(Err(error)) => {
-                self.report_error("reload session", &error);
+                match result {
+                    Ok(result) => {
+                        // A stale reload from a session the user already switched away
+                        // from must not replace the current transcript.
+                        if result.snapshot.session_id == self.session_id {
+                            let mut effects = self.apply_reloaded(&result.snapshot);
+                            effects.extend(self.file_search.reset());
+                            return effects;
+                        }
+                    }
+                    Err(error) => self.report_error("reload session", &error),
+                }
                 Vec::new()
             }
             RpcOutcome::Resynced { session_id, result } => {
@@ -405,12 +409,14 @@ impl AppState {
                     }
                 }
             }
-            RpcOutcome::Refreshed(Ok(result)) => {
-                self.apply_refreshed(&result.snapshot);
-                Vec::new()
-            }
-            RpcOutcome::Refreshed(Err(error)) => {
-                self.report_error("refresh snapshot", &error);
+            RpcOutcome::Refreshed { session_id, result } => {
+                if session_id != self.session_id {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(result) => self.apply_refreshed(&result.snapshot),
+                    Err(error) => self.report_error("refresh snapshot", &error),
+                }
                 Vec::new()
             }
             RpcOutcome::Commands { session_id, result } => {
@@ -440,37 +446,53 @@ impl AppState {
                 Vec::new()
             }
             RpcOutcome::Prompt {
+                session_id,
                 prompt_id,
-                result: Ok(result),
+                result,
             } => {
-                self.pending_prompts.remove(&prompt_id);
-                if result.queued {
-                    self.status_hint = Some("prompt queued behind active turn".to_string());
+                let pending = self.pending_prompts.remove(&prompt_id);
+                if session_id != self.session_id {
+                    return Vec::new();
                 }
-                Vec::new()
-            }
-            RpcOutcome::Prompt {
-                prompt_id,
-                result: Err(error),
-            } => {
-                self.report_error("prompt", &error);
-                if let Some(pending) = self.pending_prompts.remove(&prompt_id) {
-                    return self.restore_failed_prompt(pending);
+                match result {
+                    Ok(result) => {
+                        if result.queued {
+                            self.status_hint = Some("prompt queued behind active turn".to_string());
+                        }
+                        Vec::new()
+                    }
+                    Err(error) => {
+                        self.report_error("prompt", &error);
+                        if let Some(pending) = pending {
+                            return self.restore_failed_prompt(pending);
+                        }
+                        Vec::new()
+                    }
                 }
-                Vec::new()
             }
             RpcOutcome::InputDequeued {
                 session_id,
                 input_id,
                 result,
             } => self.apply_input_dequeued(&session_id, &input_id, result),
-            RpcOutcome::Sessions(Ok(result)) => {
-                self.finish_sessions_load(Some(result.sessions));
-                Vec::new()
-            }
-            RpcOutcome::Sessions(Err(error)) => {
-                self.finish_sessions_load(None);
-                self.report_error("list sessions", &error);
+            RpcOutcome::Sessions {
+                session_id,
+                request_id,
+                result,
+            } => {
+                if session_id != self.session_id {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(result) => {
+                        self.finish_sessions_load(request_id, Some(result.sessions));
+                    }
+                    Err(error) => {
+                        if self.finish_sessions_load(request_id, None) {
+                            self.report_error("list sessions", &error);
+                        }
+                    }
+                }
                 Vec::new()
             }
             RpcOutcome::Subsessions {
@@ -500,25 +522,58 @@ impl AppState {
                 }
                 Vec::new()
             }
-            RpcOutcome::BoardList(result) => self.apply_board_list_outcome(result),
-            RpcOutcome::BoardRead(result) => {
-                self.apply_board_read_outcome(result);
+            RpcOutcome::BoardList {
+                session_id,
+                modal_id,
+                request_id,
+                result,
+            } => self.apply_board_list_outcome(&session_id, modal_id, request_id, result),
+            RpcOutcome::BoardRead {
+                session_id,
+                modal_id,
+                request_id,
+                result,
+            } => {
+                self.apply_board_read_outcome(&session_id, modal_id, request_id, result);
                 Vec::new()
             }
-            RpcOutcome::BoardPosted(result) => {
-                self.apply_board_post_outcome(result);
+            RpcOutcome::BoardPosted {
+                session_id,
+                modal_id,
+                result,
+            } => {
+                self.apply_board_post_outcome(&session_id, modal_id, result);
                 Vec::new()
             }
-            RpcOutcome::BoardMarkedRead { board_id, result } => {
-                self.apply_board_mark_read_outcome(&board_id, result);
+            RpcOutcome::BoardMarkedRead {
+                session_id,
+                modal_id,
+                board_id,
+                result,
+            } => {
+                self.apply_board_mark_read_outcome(&session_id, modal_id, &board_id, result);
                 Vec::new()
             }
-            RpcOutcome::ArtifactList(result) => self.apply_artifact_list_outcome(result),
+            RpcOutcome::ArtifactList {
+                session_id,
+                modal_id,
+                request_id,
+                result,
+            } => self.apply_artifact_list_outcome(&session_id, modal_id, request_id, result),
             RpcOutcome::ArtifactPreview {
+                session_id,
+                modal_id,
+                request_id,
                 artifact_id,
                 result,
             } => {
-                self.apply_artifact_preview_outcome(&artifact_id, result);
+                self.apply_artifact_preview_outcome(
+                    &session_id,
+                    modal_id,
+                    request_id,
+                    &artifact_id,
+                    result,
+                );
                 Vec::new()
             }
             RpcOutcome::Models { session_id, result } => {
@@ -547,7 +602,7 @@ impl AppState {
                                 .iter()
                                 .any(|modal| matches!(modal, Modal::SessionPicker { .. }))
                         {
-                            return vec![Effect::LoadSessions];
+                            return self.request_sessions_reload();
                         }
                     }
                     Err(error) => self.report_error(label, &error),
@@ -556,7 +611,7 @@ impl AppState {
             }
             RpcOutcome::PermissionModeSet { session_id, result } => {
                 if session_id == self.session_id {
-                    self.apply_permission_mode_set_outcome(result);
+                    return self.apply_permission_mode_set_outcome(&session_id, result);
                 }
                 Vec::new()
             }
@@ -581,24 +636,31 @@ impl AppState {
             RpcOutcome::SwitchLeaf { session_id, result } => {
                 self.apply_switch_leaf_outcome(session_id, result)
             }
-            RpcOutcome::Deleted { session_id, result } => match result {
+            RpcOutcome::Deleted {
+                origin_session_id,
+                session_id,
+                result,
+            } => match result {
                 Ok(_) => {
                     if session_id == self.session_id {
                         vec![Effect::OpenSession {
                             target: SessionTarget::New { model: None },
                         }]
-                    } else if self
-                        .modals
-                        .iter()
-                        .any(|modal| matches!(modal, Modal::SessionPicker { .. }))
+                    } else if origin_session_id == self.session_id
+                        && self
+                            .modals
+                            .iter()
+                            .any(|modal| matches!(modal, Modal::SessionPicker { .. }))
                     {
-                        vec![Effect::LoadSessions]
+                        self.request_sessions_reload()
                     } else {
                         Vec::new()
                     }
                 }
                 Err(error) => {
-                    self.report_error("delete session", &error);
+                    if origin_session_id == self.session_id {
+                        self.report_error("delete session", &error);
+                    }
                     Vec::new()
                 }
             },
@@ -639,7 +701,10 @@ impl AppState {
                 name,
                 result,
             } => self.apply_command_run_outcome(&session_id, &name, result),
-            RpcOutcome::Extensions(result) => {
+            RpcOutcome::Extensions { session_id, result } => {
+                if session_id != self.session_id {
+                    return Vec::new();
+                }
                 match result {
                     Ok(list) => {
                         let body = super::diagnostics::extensions_report(&list);
@@ -654,7 +719,10 @@ impl AppState {
                 }
                 Vec::new()
             }
-            RpcOutcome::ExtensionsReloaded(result) => {
+            RpcOutcome::ExtensionsReloaded { session_id, result } => {
+                if session_id != self.session_id {
+                    return Vec::new();
+                }
                 match result {
                     Ok(reloaded) => {
                         let text = if reloaded.reloaded {
@@ -725,12 +793,20 @@ impl AppState {
                 Vec::new()
             }
             RpcOutcome::FileSearchCancelled { .. } => Vec::new(),
-            RpcOutcome::StatusHint(hint) => {
-                self.status_hint = Some(hint);
+            RpcOutcome::StatusHint { session_id, hint } => {
+                if session_id == self.session_id {
+                    self.status_hint = Some(hint);
+                }
                 Vec::new()
             }
-            RpcOutcome::Error { context, error } => {
-                self.report_error(context, &error);
+            RpcOutcome::Error {
+                session_id,
+                context,
+                error,
+            } => {
+                if session_id.as_deref().is_none_or(|id| id == self.session_id) {
+                    self.report_error(context, &error);
+                }
                 Vec::new()
             }
         }

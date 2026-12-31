@@ -209,6 +209,10 @@ pub struct AppState {
     pub(crate) next_prompt_id: u64,
     /// Next monotonic id assigned to side-panel history loads.
     pub(crate) next_side_panel_load_id: u64,
+    /// Next monotonic generation id assigned to modal requests (sessions, board, artifacts).
+    pub(crate) next_modal_id: u64,
+    /// Stashed approval resolutions waiting for a quick-switch `SetPermissionMode` RPC.
+    pub(crate) pending_quick_switch: Vec<super::permission_modes::PendingQuickSwitchApproval>,
     /// Spinner and status activity.
     pub activity: Activity,
     /// Local instant when the current busy activity began.
@@ -454,6 +458,8 @@ impl AppState {
             pending_prompts: BTreeMap::new(),
             next_prompt_id: 1,
             next_side_panel_load_id: 1,
+            next_modal_id: 1,
+            pending_quick_switch: Vec::new(),
             activity: if running {
                 Activity::Working
             } else {
@@ -581,6 +587,13 @@ impl AppState {
     pub(crate) fn allocate_side_panel_load_id(&mut self) -> u64 {
         let id = self.next_side_panel_load_id;
         self.next_side_panel_load_id = self.next_side_panel_load_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Allocate a non-zero monotonic generation id for modal requests.
+    pub(crate) fn allocate_modal_id(&mut self) -> u64 {
+        let id = self.next_modal_id;
+        self.next_modal_id = self.next_modal_id.wrapping_add(1).max(1);
         id
     }
 
@@ -924,15 +937,31 @@ impl AppState {
             .update_from_input(&self.composer.display_text());
     }
 
+    /// Drop `FileSearchCancel` effects when the server does not advertise
+    /// `files/search/cancel`.
+    pub(crate) fn filter_file_search_cancel(&self, effects: Vec<Effect>) -> Vec<Effect> {
+        if self.method_supported(loom_app_client::methods::FILES_SEARCH_CANCEL) {
+            return effects;
+        }
+        effects
+            .into_iter()
+            .filter(|effect| !matches!(effect, Effect::FileSearchCancel { .. }))
+            .collect()
+    }
+
     /// Recompute `@` file-search state from the composer cursor and token.
     ///
-    /// An open modal suppresses file search and resets any active search.
+    /// An open modal or server without `files/search` suppresses file search
+    /// and resets any active search.
     pub fn sync_file_search(&mut self) -> Vec<Effect> {
-        if !self.modals.is_empty() {
-            return self.file_search.reset();
+        if !self.modals.is_empty() || !self.method_supported(loom_app_client::methods::FILES_SEARCH)
+        {
+            let effects = self.file_search.reset();
+            return self.filter_file_search_cancel(effects);
         }
         let token = detect_file_token(self.composer.atoms(), self.composer.cursor());
-        self.file_search.sync(token, self.spinner_tick)
+        let effects = self.file_search.sync(token, self.spinner_tick);
+        self.filter_file_search_cancel(effects)
     }
 }
 

@@ -433,7 +433,7 @@ fn board_modal_renders_multiline_markdown_and_sends_reply_to() {
 
     // Shift+R refreshes board.
     let effects = press(&mut state, key(KeyCode::Char('R')));
-    assert!(matches!(effects.as_slice(), [Effect::LoadBoardRead(_)]));
+    assert!(matches!(effects.as_slice(), [Effect::LoadBoardRead { .. }]));
 }
 
 #[test]
@@ -490,16 +490,22 @@ fn artifact_modal_renders_markdown_and_code_paginates_copies_and_clamps_visual_s
 
     // Pressing `m` requests next page at offset 32 with append=true.
     let more_effects = press(&mut state, key(KeyCode::Char('m')));
-    assert!(matches!(
-        more_effects.as_slice(),
-        [Effect::LoadArtifactPreview {
-            offset: 32,
-            append: true,
-            ..
-        }]
-    ));
+    let more_req = match more_effects.as_slice() {
+        [
+            Effect::LoadArtifactPreview {
+                offset: 32,
+                append: true,
+                request_id,
+                ..
+            },
+        ] => *request_id,
+        other => panic!("expected LoadArtifactPreview, got {other:?}"),
+    };
     let page2 = "\npage two";
     state.apply_rpc(RpcOutcome::ArtifactPreview {
+        session_id: state.session_id.clone(),
+        modal_id: 0,
+        request_id: more_req,
         artifact_id: "art-1".to_string(),
         result: Ok(ArtifactReadResult {
             data_base64: encode_base64(page2.as_bytes()),

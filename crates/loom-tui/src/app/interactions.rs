@@ -39,7 +39,13 @@ impl AppState {
         } else {
             self.transcript.advance_reveal(now)
         };
-        let mut effects = self.file_search.on_tick(self.spinner_tick);
+        let mut effects = if self.method_supported(loom_app_client::methods::FILES_SEARCH) {
+            let ticked = self.file_search.on_tick(self.spinner_tick);
+            self.filter_file_search_cancel(ticked)
+        } else {
+            let reset = self.file_search.reset();
+            self.filter_file_search_cancel(reset)
+        };
         if self.quit_armed && !self.quit_arm_active_at(now) {
             self.disarm_quit();
             if self.status_hint.as_deref() == Some(QUIT_ARM_HINT) {

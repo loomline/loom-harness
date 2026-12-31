@@ -24,6 +24,16 @@ pub const ARTIFACT_PREVIEW_BYTES: usize = 32 * 1024;
 /// State owned by `Modal::Artifacts`.
 #[derive(Debug, Clone)]
 pub struct ArtifactModalState {
+    /// Owning session id when the modal was opened.
+    pub session_id: String,
+    /// Monotonic generation id assigned when the modal is opened.
+    pub modal_id: u64,
+    /// Sequence id of the latest `artifact/list` request issued by this modal.
+    pub list_request_id: u64,
+    /// Sequence id of the latest `artifact/read` request issued by this modal.
+    pub preview_request_id: u64,
+    /// Next request sequence id allocated within this modal.
+    next_request_id: u64,
     /// Optional scope filter supplied when opening the modal.
     pub scope_id: Option<String>,
     /// Artifacts returned by `artifact/list` or collected from truncated tool cells.
@@ -59,6 +69,11 @@ impl ArtifactModalState {
     /// Create a new artifact inspector modal state.
     pub fn new(scope_id: Option<String>, loading: bool) -> Self {
         Self {
+            session_id: String::new(),
+            modal_id: 0,
+            list_request_id: 0,
+            preview_request_id: 0,
+            next_request_id: 1,
             scope_id,
             artifacts: Vec::new(),
             artifact_refs: BTreeMap::new(),
@@ -74,6 +89,13 @@ impl ArtifactModalState {
             loading,
             error: None,
         }
+    }
+
+    /// Allocate a non-zero monotonic request sequence id for this modal.
+    pub(crate) fn allocate_request_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        id
     }
 
     /// Currently selected artifact entry, if any.
@@ -214,6 +236,8 @@ fn preview_effect(state: &mut ArtifactModalState) -> Option<Effect> {
         .get(&entry.artifact_id)
         .cloned()
         .map(Box::new);
+    let request_id = state.allocate_request_id();
+    state.preview_request_id = request_id;
     state.preview_loading = true;
     state.preview_artifact_id = Some(entry.artifact_id.clone());
     state.preview = None;
@@ -227,6 +251,8 @@ fn preview_effect(state: &mut ArtifactModalState) -> Option<Effect> {
         artifact_ref,
         offset: 0,
         append: false,
+        modal_id: state.modal_id,
+        request_id,
     })
 }
 
@@ -241,6 +267,8 @@ fn load_more_preview_effect(state: &mut ArtifactModalState) -> Option<Effect> {
         .get(&entry.artifact_id)
         .cloned()
         .map(Box::new);
+    let request_id = state.allocate_request_id();
+    state.preview_request_id = request_id;
     state.preview_loading = true;
     state.preview_appending = true;
     Some(Effect::LoadArtifactPreview {
@@ -248,7 +276,19 @@ fn load_more_preview_effect(state: &mut ArtifactModalState) -> Option<Effect> {
         artifact_ref,
         offset,
         append: true,
+        modal_id: state.modal_id,
+        request_id,
     })
+}
+
+fn list_artifacts_effect(state: &mut ArtifactModalState) -> Effect {
+    let request_id = state.allocate_request_id();
+    state.list_request_id = request_id;
+    Effect::LoadArtifacts {
+        scope_id: state.scope_id.clone(),
+        modal_id: state.modal_id,
+        request_id,
+    }
 }
 
 pub(crate) fn artifact_modal_key(
@@ -307,9 +347,7 @@ pub(crate) fn artifact_modal_key(
         _ => match plain_char(key) {
             Some('r') => {
                 state.loading = true;
-                ModalKeyOutcome::Effect(Effect::LoadArtifacts {
-                    scope_id: state.scope_id.clone(),
-                })
+                ModalKeyOutcome::Effect(list_artifacts_effect(state))
             }
             Some('m') => load_more_preview_effect(state)
                 .map_or(ModalKeyOutcome::None, ModalKeyOutcome::Effect),
@@ -329,14 +367,17 @@ impl AppState {
     /// Opens the generic artifact modal backing `CommandActionKind::InspectArtifacts`.
     pub(crate) fn open_artifact_modal(&mut self, scope_id: Option<String>) -> Vec<Effect> {
         let supported = self.method_supported(methods::ARTIFACT_LIST);
-        let mut modal = ArtifactModalState::new(scope_id.clone(), supported);
+        let mut modal = ArtifactModalState::new(scope_id, supported);
+        modal.session_id = self.session_id.clone();
+        modal.modal_id = self.allocate_modal_id();
         if !supported {
             modal.error = Some("artifact listing is not supported by this server".to_string());
             self.modals.push(Modal::Artifacts(modal));
             return Vec::new();
         }
+        let effect = list_artifacts_effect(&mut modal);
         self.modals.push(Modal::Artifacts(modal));
-        vec![Effect::LoadArtifacts { scope_id }]
+        vec![effect]
     }
 
     /// Opens the generic artifact modal populated with truncated tool output
@@ -434,6 +475,8 @@ impl AppState {
         }
         let selected = selected_from_cursor.unwrap_or_else(|| artifacts.len().saturating_sub(1));
         let mut modal = ArtifactModalState::new(Some("tool output".to_string()), false);
+        modal.session_id = self.session_id.clone();
+        modal.modal_id = self.allocate_modal_id();
         modal.artifacts = artifacts;
         modal.artifact_refs = artifact_refs;
         modal.selected = selected;
@@ -449,34 +492,53 @@ impl AppState {
 
     pub(crate) fn apply_artifact_list_outcome(
         &mut self,
+        session_id: &str,
+        modal_id: u64,
+        request_id: u64,
         result: Result<ArtifactListResult, ClientError>,
     ) -> Vec<Effect> {
+        if session_id != self.session_id {
+            return Vec::new();
+        }
         let mut effects = Vec::new();
         match result {
             Ok(list) => {
                 for modal in self.modals.iter_mut() {
                     if let Modal::Artifacts(state) = modal
+                        && state.modal_id == modal_id
+                        && state.list_request_id == request_id
                         && let Some(entry) = state.apply_list(list.artifacts.clone())
                         && self.capabilities.supports_method(methods::ARTIFACT_READ)
                     {
+                        let preview_req = state.allocate_request_id();
+                        state.preview_request_id = preview_req;
                         effects.push(Effect::LoadArtifactPreview {
                             entry,
                             artifact_ref: None,
                             offset: 0,
                             append: false,
+                            modal_id: state.modal_id,
+                            request_id: preview_req,
                         });
                     }
                 }
             }
             Err(error) => {
                 let message = error.to_string();
+                let mut matched = false;
                 for modal in self.modals.iter_mut() {
-                    if let Modal::Artifacts(state) = modal {
+                    if let Modal::Artifacts(state) = modal
+                        && state.modal_id == modal_id
+                        && state.list_request_id == request_id
+                    {
+                        matched = true;
                         state.loading = false;
                         state.error = Some(message.clone());
                     }
                 }
-                self.report_error("list artifacts", &error);
+                if matched {
+                    self.report_error("list artifacts", &error);
+                }
             }
         }
         effects
@@ -484,29 +546,44 @@ impl AppState {
 
     pub(crate) fn apply_artifact_preview_outcome(
         &mut self,
+        session_id: &str,
+        modal_id: u64,
+        request_id: u64,
         artifact_id: &str,
         result: Result<ArtifactReadResult, ClientError>,
     ) {
+        if session_id != self.session_id {
+            return;
+        }
         match result {
             Ok(read) => {
                 for modal in self.modals.iter_mut() {
-                    if let Modal::Artifacts(state) = modal {
+                    if let Modal::Artifacts(state) = modal
+                        && state.modal_id == modal_id
+                        && state.preview_request_id == request_id
+                    {
                         state.apply_preview(artifact_id, read.clone());
                     }
                 }
             }
             Err(error) => {
                 let message = error.to_string();
+                let mut matched = false;
                 for modal in self.modals.iter_mut() {
                     if let Modal::Artifacts(state) = modal
+                        && state.modal_id == modal_id
+                        && state.preview_request_id == request_id
                         && state.preview_artifact_id.as_deref() == Some(artifact_id)
                     {
+                        matched = true;
                         state.preview_loading = false;
                         state.preview_appending = false;
                         state.error = Some(message.clone());
                     }
                 }
-                self.report_error("read artifact", &error);
+                if matched {
+                    self.report_error("read artifact", &error);
+                }
             }
         }
     }

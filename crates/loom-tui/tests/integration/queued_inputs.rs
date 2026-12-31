@@ -73,11 +73,12 @@ fn snapshot_paths_and_live_event_seed_queued_inputs() {
     let mut reload_snap = snapshot();
     reload_snap.seq = 30;
     reload_snap.queued_inputs = vec![item("q-4", "reloaded", StreamingBehavior::Steer)];
-    let _ = state.apply_rpc(RpcOutcome::Reloaded(Ok(
-        loom_app_client::SessionLoadResult {
+    let _ = state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: reload_snap.session_id.clone(),
+        result: Ok(loom_app_client::SessionLoadResult {
             snapshot: reload_snap,
-        },
-    )));
+        }),
+    });
     assert_eq!(state.queued_inputs[0].id, "q-4");
 
     // Live transient event replaces queue without advancing durable seq.

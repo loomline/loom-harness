@@ -193,9 +193,10 @@ fn stale_snapshot_does_not_rewind_cursor_or_transcript() {
     assert!(text.contains("live reply"), "{text}");
     assert!(!text.contains("older snapshot"), "{text}");
 
-    let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
-        snapshot: older,
-    })));
+    let effects = state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult { snapshot: older }),
+    });
     assert!(effects.is_empty(), "{effects:?}");
     assert_eq!(state.cursor().expect("cursor").seq, start + 1);
 }
@@ -328,9 +329,12 @@ fn open_resync_and_reload_classify_snapshot_with_item_renderers() {
         state.transcript.cells()[0].kind()
     );
 
-    state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
-        snapshot: custom_snapshot(12, "reloaded"),
-    })));
+    state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult {
+            snapshot: custom_snapshot(12, "reloaded"),
+        }),
+    });
     assert!(
         matches!(
             state.transcript.cells()[0].kind(),

@@ -281,7 +281,10 @@ fn ctrl_v_emits_clipboard_image_effect_and_status_hint_avoids_error_notice() {
     let effects = state.handle_term(ctrl('v'));
     assert_eq!(effects, vec![Effect::PasteClipboardImage]);
 
-    state.apply_rpc(RpcOutcome::StatusHint("no image in clipboard".to_string()));
+    state.apply_rpc(RpcOutcome::StatusHint {
+        session_id: "s-ergonomics".to_string(),
+        hint: "no image in clipboard".to_string(),
+    });
     assert_eq!(state.status_hint.as_deref(), Some("no image in clipboard"));
     assert!(state.transcript.cells().is_empty());
 

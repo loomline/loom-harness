@@ -149,7 +149,7 @@ pub(crate) struct TabRpcApplied {
 pub(crate) fn is_switch_outcome(outcome: &RpcOutcome) -> bool {
     matches!(
         outcome,
-        RpcOutcome::Opened(_) | RpcOutcome::Reloaded(_) | RpcOutcome::Resynced { .. }
+        RpcOutcome::Opened(_) | RpcOutcome::Reloaded { .. } | RpcOutcome::Resynced { .. }
     )
 }
 

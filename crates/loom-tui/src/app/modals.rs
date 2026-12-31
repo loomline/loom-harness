@@ -173,6 +173,8 @@ pub enum Modal {
         entries: Vec<SessionListEntry>,
         /// True while the initial `session/list` request is in flight.
         loading: bool,
+        /// Generation id matching the active `session/list` request.
+        load_id: u64,
         /// Filter editor text; matches name, id, last user message, and model.
         filter: Composer,
         /// Index into the filtered, threaded entry list.

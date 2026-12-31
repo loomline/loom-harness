@@ -112,12 +112,18 @@ pub(crate) async fn execute_effect_with_workspace(
         RpcEffect::OpenSession { target } => {
             RpcOutcome::Opened(open_session(client, &target).await)
         }
-        RpcEffect::ReloadTranscript => RpcOutcome::Reloaded(client.session_load(session_id).await),
+        RpcEffect::ReloadTranscript => RpcOutcome::Reloaded {
+            session_id: session_id.to_string(),
+            result: client.session_load(session_id).await,
+        },
         RpcEffect::ResyncTranscript => RpcOutcome::Resynced {
             session_id: session_id.to_string(),
             result: client.session_load(session_id).await,
         },
-        RpcEffect::RefreshSnapshot => RpcOutcome::Refreshed(client.session_load(session_id).await),
+        RpcEffect::RefreshSnapshot => RpcOutcome::Refreshed {
+            session_id: session_id.to_string(),
+            result: client.session_load(session_id).await,
+        },
         RpcEffect::RefreshCommands => RpcOutcome::Commands {
             session_id: session_id.to_string(),
             result: client.command_list(session_id).await,
@@ -143,7 +149,9 @@ pub(crate) async fn execute_effect_with_workspace(
             prompt_id,
             content,
             behavior,
+            record_history: _,
         } => RpcOutcome::Prompt {
+            session_id: session_id.to_string(),
             prompt_id,
             result: client.session_prompt(session_id, content, behavior).await,
         },
@@ -155,6 +163,7 @@ pub(crate) async fn execute_effect_with_workspace(
         } => {
             let parent = (target != session_id).then_some(session_id);
             RpcOutcome::Prompt {
+                session_id: session_id.to_string(),
                 prompt_id,
                 result: client
                     .session_prompt_with_parent(&target, parent, content, behavior)
@@ -251,10 +260,15 @@ pub(crate) async fn execute_effect_with_workspace(
                 .await,
         },
         RpcEffect::DeleteSession(target) => RpcOutcome::Deleted {
+            origin_session_id: session_id.to_string(),
             session_id: target.clone(),
             result: client.session_delete(&target).await,
         },
-        RpcEffect::LoadSessions => RpcOutcome::Sessions(client.session_list().await),
+        RpcEffect::LoadSessions { request_id } => RpcOutcome::Sessions {
+            session_id: session_id.to_string(),
+            request_id,
+            result: client.session_list().await,
+        },
         RpcEffect::LoadSubsessions { parent_session_id } => RpcOutcome::Subsessions {
             result: client
                 .session_list_with_params(loom_app_client::SessionListParams {
@@ -291,15 +305,35 @@ pub(crate) async fn execute_effect_with_workspace(
                 .command_complete(&target, &command, &prefix, None)
                 .await,
         },
-        RpcEffect::LoadBoards => RpcOutcome::BoardList(client.board_list(session_id).await),
-        RpcEffect::LoadBoardRead(params) => RpcOutcome::BoardRead(client.board_read(params).await),
+        RpcEffect::LoadBoards {
+            modal_id,
+            request_id,
+        } => RpcOutcome::BoardList {
+            session_id: session_id.to_string(),
+            modal_id,
+            request_id,
+            result: client.board_list(session_id).await,
+        },
+        RpcEffect::LoadBoardRead {
+            params,
+            modal_id,
+            request_id,
+        } => RpcOutcome::BoardRead {
+            session_id: session_id.to_string(),
+            modal_id,
+            request_id,
+            result: client.board_read(params).await,
+        },
         RpcEffect::BoardPost {
             board_id,
             sender,
             body,
             reply_to,
-        } => RpcOutcome::BoardPosted(
-            client
+            modal_id,
+        } => RpcOutcome::BoardPosted {
+            session_id: session_id.to_string(),
+            modal_id,
+            result: client
                 .board_post(loom_app_client::BoardPostParams {
                     session_id: session_id.to_string(),
                     board_id,
@@ -308,12 +342,15 @@ pub(crate) async fn execute_effect_with_workspace(
                     reply_to,
                 })
                 .await,
-        ),
+        },
         RpcEffect::BoardMarkRead {
             board_id,
             member_id,
             last_read_seq,
+            modal_id,
         } => RpcOutcome::BoardMarkedRead {
+            session_id: session_id.to_string(),
+            modal_id,
             board_id: board_id.clone(),
             result: client
                 .board_mark_read(loom_app_client::BoardMarkReadParams {
@@ -324,20 +361,29 @@ pub(crate) async fn execute_effect_with_workspace(
                 })
                 .await,
         },
-        RpcEffect::LoadArtifacts { scope_id } => RpcOutcome::ArtifactList(
-            client
+        RpcEffect::LoadArtifacts {
+            scope_id,
+            modal_id,
+            request_id,
+        } => RpcOutcome::ArtifactList {
+            session_id: session_id.to_string(),
+            modal_id,
+            request_id,
+            result: client
                 .artifact_list(loom_app_client::ArtifactListParams {
                     session_id: session_id.to_string(),
                     scope_id,
                     kind: None,
                 })
                 .await,
-        ),
+        },
         RpcEffect::LoadArtifactPreview {
             entry,
             artifact_ref,
             offset,
             append: _,
+            modal_id,
+            request_id,
         } => {
             let artifact_id = entry.artifact_id.clone();
             let resolved_ref = artifact_ref
@@ -351,6 +397,9 @@ pub(crate) async fn execute_effect_with_workspace(
                 })
                 .await;
             RpcOutcome::ArtifactPreview {
+                session_id: session_id.to_string(),
+                modal_id,
+                request_id,
                 artifact_id,
                 result,
             }
@@ -425,12 +474,14 @@ pub(crate) async fn execute_effect_with_workspace(
             name: name.clone(),
             result: client.command_run(session_id, &name, &arguments).await,
         },
-        RpcEffect::ListExtensions => {
-            RpcOutcome::Extensions(client.extension_list(session_id).await)
-        }
-        RpcEffect::ReloadExtensions => {
-            RpcOutcome::ExtensionsReloaded(client.extension_reload(session_id).await)
-        }
+        RpcEffect::ListExtensions => RpcOutcome::Extensions {
+            session_id: session_id.to_string(),
+            result: client.extension_list(session_id).await,
+        },
+        RpcEffect::ReloadExtensions => RpcOutcome::ExtensionsReloaded {
+            session_id: session_id.to_string(),
+            result: client.extension_reload(session_id).await,
+        },
         RpcEffect::ReloadResources => RpcOutcome::ResourcesReloaded {
             session_id: session_id.to_string(),
             result: client.reload_resources(session_id).await,
@@ -529,12 +580,18 @@ pub(crate) fn failure_outcome(
 ) -> RpcOutcome {
     match effect {
         RpcEffect::OpenSession { .. } => RpcOutcome::Opened(Err(error)),
-        RpcEffect::ReloadTranscript => RpcOutcome::Reloaded(Err(error)),
+        RpcEffect::ReloadTranscript => RpcOutcome::Reloaded {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
         RpcEffect::ResyncTranscript => RpcOutcome::Resynced {
             session_id: session_id.to_string(),
             result: Err(error),
         },
-        RpcEffect::RefreshSnapshot => RpcOutcome::Refreshed(Err(error)),
+        RpcEffect::RefreshSnapshot => RpcOutcome::Refreshed {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
         RpcEffect::RefreshCommands => RpcOutcome::Commands {
             session_id: session_id.to_string(),
             result: Err(error),
@@ -554,6 +611,7 @@ pub(crate) fn failure_outcome(
         },
         RpcEffect::Prompt { prompt_id, .. } | RpcEffect::PromptTarget { prompt_id, .. } => {
             RpcOutcome::Prompt {
+                session_id: session_id.to_string(),
                 prompt_id,
                 result: Err(error),
             }
@@ -612,11 +670,16 @@ pub(crate) fn failure_outcome(
             session_id: session_id.to_string(),
             result: Err(error),
         },
-        RpcEffect::DeleteSession(session_id) => RpcOutcome::Deleted {
-            session_id,
+        RpcEffect::DeleteSession(target) => RpcOutcome::Deleted {
+            origin_session_id: session_id.to_string(),
+            session_id: target,
             result: Err(error),
         },
-        RpcEffect::LoadSessions => RpcOutcome::Sessions(Err(error)),
+        RpcEffect::LoadSessions { request_id } => RpcOutcome::Sessions {
+            session_id: session_id.to_string(),
+            request_id,
+            result: Err(error),
+        },
         RpcEffect::LoadSubsessions { parent_session_id } => RpcOutcome::Subsessions {
             parent_session_id,
             result: Err(error),
@@ -636,15 +699,57 @@ pub(crate) fn failure_outcome(
             prefix,
             result: Err(error),
         },
-        RpcEffect::LoadBoards => RpcOutcome::BoardList(Err(error)),
-        RpcEffect::LoadBoardRead(_) => RpcOutcome::BoardRead(Err(error)),
-        RpcEffect::BoardPost { .. } => RpcOutcome::BoardPosted(Err(error)),
-        RpcEffect::BoardMarkRead { board_id, .. } => RpcOutcome::BoardMarkedRead {
+        RpcEffect::LoadBoards {
+            modal_id,
+            request_id,
+        } => RpcOutcome::BoardList {
+            session_id: session_id.to_string(),
+            modal_id,
+            request_id,
+            result: Err(error),
+        },
+        RpcEffect::LoadBoardRead {
+            modal_id,
+            request_id,
+            ..
+        } => RpcOutcome::BoardRead {
+            session_id: session_id.to_string(),
+            modal_id,
+            request_id,
+            result: Err(error),
+        },
+        RpcEffect::BoardPost { modal_id, .. } => RpcOutcome::BoardPosted {
+            session_id: session_id.to_string(),
+            modal_id,
+            result: Err(error),
+        },
+        RpcEffect::BoardMarkRead {
+            board_id, modal_id, ..
+        } => RpcOutcome::BoardMarkedRead {
+            session_id: session_id.to_string(),
+            modal_id,
             board_id,
             result: Err(error),
         },
-        RpcEffect::LoadArtifacts { .. } => RpcOutcome::ArtifactList(Err(error)),
-        RpcEffect::LoadArtifactPreview { entry, .. } => RpcOutcome::ArtifactPreview {
+        RpcEffect::LoadArtifacts {
+            modal_id,
+            request_id,
+            ..
+        } => RpcOutcome::ArtifactList {
+            session_id: session_id.to_string(),
+            modal_id,
+            request_id,
+            result: Err(error),
+        },
+        RpcEffect::LoadArtifactPreview {
+            entry,
+            modal_id,
+            request_id,
+            ..
+        } => RpcOutcome::ArtifactPreview {
+            session_id: session_id.to_string(),
+            modal_id,
+            request_id,
             artifact_id: entry.artifact_id,
             result: Err(error),
         },
@@ -671,8 +776,14 @@ pub(crate) fn failure_outcome(
             name,
             result: Err(error),
         },
-        RpcEffect::ListExtensions => RpcOutcome::Extensions(Err(error)),
-        RpcEffect::ReloadExtensions => RpcOutcome::ExtensionsReloaded(Err(error)),
+        RpcEffect::ListExtensions => RpcOutcome::Extensions {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
+        RpcEffect::ReloadExtensions => RpcOutcome::ExtensionsReloaded {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
         RpcEffect::ReloadResources => RpcOutcome::ResourcesReloaded {
             session_id: session_id.to_string(),
             result: Err(error),
@@ -795,9 +906,10 @@ mod tests {
         assert!(matches!(
             prompt_outcome,
             crate::app::RpcOutcome::Prompt {
+                session_id,
                 prompt_id: 9,
                 result: Ok(_),
-            }
+            } if session_id == "parent-1"
         ));
 
         let cancel_outcome = execute_effect(

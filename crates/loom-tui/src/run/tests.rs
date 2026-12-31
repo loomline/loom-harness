@@ -321,11 +321,12 @@ fn welcome_builder_refreshes_welcome_on_snapshot_and_state_changes() {
     refreshed.seq = 2;
     refreshed.info.model = Some("claude-sonnet-4-5".to_string());
     refreshed.info.provider = Some("anthropic".to_string());
-    let _ = state.apply_rpc(RpcOutcome::Refreshed(Ok(
-        loom_app_client::SessionLoadResult {
+    let _ = state.apply_rpc(RpcOutcome::Refreshed {
+        session_id: state.session_id.clone(),
+        result: Ok(loom_app_client::SessionLoadResult {
             snapshot: refreshed,
-        },
-    )));
+        }),
+    });
     assert_eq!(
         state.welcome.as_ref().map(|w| w.title.as_str()),
         Some("claude-sonnet-4-5")

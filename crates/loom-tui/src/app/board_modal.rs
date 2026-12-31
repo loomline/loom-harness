@@ -48,6 +48,14 @@ pub enum BoardModalMode {
 pub struct BoardModalState {
     /// Owning session id used for `board/read` calls triggered inside the modal.
     pub session_id: String,
+    /// Monotonic generation id assigned when the modal is opened.
+    pub modal_id: u64,
+    /// Sequence id of the latest `board/list` request issued by this modal.
+    pub list_request_id: u64,
+    /// Sequence id of the latest `board/read` request issued by this modal.
+    pub read_request_id: u64,
+    /// Next request sequence id allocated within this modal.
+    next_request_id: u64,
     /// Boards returned by `board/list`.
     pub boards: Vec<BoardSummary>,
     /// Currently active board id.
@@ -93,6 +101,10 @@ impl BoardModalState {
     pub fn new(session_id: String, initial_board_id: Option<String>, loading: bool) -> Self {
         Self {
             session_id,
+            modal_id: 0,
+            list_request_id: 0,
+            read_request_id: 0,
+            next_request_id: 1,
             boards: Vec::new(),
             selected_board_id: initial_board_id,
             board_selected: 0,
@@ -113,6 +125,13 @@ impl BoardModalState {
             error: None,
             compose_reply_to: None,
         }
+    }
+
+    /// Allocate a non-zero monotonic request sequence id for this modal.
+    pub(crate) fn allocate_request_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        id
     }
 
     /// Title of the currently selected board, if known.
@@ -294,8 +313,24 @@ impl BoardModalState {
     }
 }
 
-fn read_effect(state: &BoardModalState, session_id: &str) -> Option<Effect> {
-    state.read_params(session_id).map(Effect::LoadBoardRead)
+fn read_effect(state: &mut BoardModalState, session_id: &str) -> Option<Effect> {
+    let params = state.read_params(session_id)?;
+    let request_id = state.allocate_request_id();
+    state.read_request_id = request_id;
+    Some(Effect::LoadBoardRead {
+        params,
+        modal_id: state.modal_id,
+        request_id,
+    })
+}
+
+fn list_effect(state: &mut BoardModalState) -> Effect {
+    let request_id = state.allocate_request_id();
+    state.list_request_id = request_id;
+    Effect::LoadBoards {
+        modal_id: state.modal_id,
+        request_id,
+    }
 }
 
 pub(crate) fn board_modal_key(
@@ -384,6 +419,7 @@ fn posts_mode_key(
                                 board_id,
                                 member_id: DEFAULT_BOARD_MEMBER_ID.to_string(),
                                 last_read_seq: state.latest_seq,
+                                modal_id: state.modal_id,
                             });
                         }
                     }
@@ -403,7 +439,7 @@ fn posts_mode_key(
                             state.mode = BoardModalMode::PickBoard;
                         } else {
                             state.loading = true;
-                            return ModalKeyOutcome::Effect(Effect::LoadBoards);
+                            return ModalKeyOutcome::Effect(list_effect(state));
                         }
                     }
                     'r' => {
@@ -420,7 +456,7 @@ fn posts_mode_key(
                         if let Some(effect) = read_effect(state, session_id) {
                             return ModalKeyOutcome::Effect(effect);
                         }
-                        return ModalKeyOutcome::Effect(Effect::LoadBoards);
+                        return ModalKeyOutcome::Effect(list_effect(state));
                     }
                     _ => {}
                 }
@@ -557,6 +593,7 @@ fn input_mode_key(
                             sender: Some(DEFAULT_BOARD_MEMBER_ID.to_string()),
                             body,
                             reply_to,
+                            modal_id: state.modal_id,
                         })
                     } else {
                         ModalKeyOutcome::None
@@ -580,16 +617,17 @@ impl AppState {
         let supported = self.method_supported(methods::BOARD_LIST);
         let mut modal =
             BoardModalState::new(self.session_id.clone(), initial_board_id.clone(), supported);
+        modal.modal_id = self.allocate_modal_id();
         if !supported {
             modal.error = Some("boards are not supported by this server".to_string());
             self.modals.push(Modal::Board(modal));
             return Vec::new();
         }
-        let mut effects = vec![Effect::LoadBoards];
-        if let Some(params) = modal.read_params(&self.session_id)
-            && self.method_supported(methods::BOARD_READ)
+        let mut effects = vec![list_effect(&mut modal)];
+        if self.method_supported(methods::BOARD_READ)
+            && let Some(effect) = read_effect(&mut modal, &self.session_id)
         {
-            effects.push(Effect::LoadBoardRead(params));
+            effects.push(effect);
         }
         self.modals.push(Modal::Board(modal));
         effects
@@ -605,30 +643,45 @@ impl AppState {
 
     pub(crate) fn apply_board_list_outcome(
         &mut self,
+        session_id: &str,
+        modal_id: u64,
+        request_id: u64,
         result: Result<BoardListResult, ClientError>,
     ) -> Vec<Effect> {
+        if session_id != self.session_id {
+            return Vec::new();
+        }
         let mut effects = Vec::new();
         match result {
             Ok(list) => {
                 for modal in self.modals.iter_mut() {
                     if let Modal::Board(state) = modal
-                        && let Some(_board_id) = state.apply_list(list.boards.clone())
-                        && let Some(params) = state.read_params(&self.session_id)
+                        && state.modal_id == modal_id
+                        && state.list_request_id == request_id
+                        && state.apply_list(list.boards.clone()).is_some()
                         && self.capabilities.supports_method(methods::BOARD_READ)
+                        && let Some(effect) = read_effect(state, &self.session_id)
                     {
-                        effects.push(Effect::LoadBoardRead(params));
+                        effects.push(effect);
                     }
                 }
             }
             Err(error) => {
                 let message = error.to_string();
+                let mut matched = false;
                 for modal in self.modals.iter_mut() {
-                    if let Modal::Board(state) = modal {
+                    if let Modal::Board(state) = modal
+                        && state.modal_id == modal_id
+                        && state.list_request_id == request_id
+                    {
+                        matched = true;
                         state.loading = false;
                         state.error = Some(message.clone());
                     }
                 }
-                self.report_error("list boards", &error);
+                if matched {
+                    self.report_error("list boards", &error);
+                }
             }
         }
         effects
@@ -636,37 +689,60 @@ impl AppState {
 
     pub(crate) fn apply_board_read_outcome(
         &mut self,
+        session_id: &str,
+        modal_id: u64,
+        request_id: u64,
         result: Result<BoardReadResult, ClientError>,
     ) {
+        if session_id != self.session_id {
+            return;
+        }
         match result {
             Ok(read) => {
                 for modal in self.modals.iter_mut() {
-                    if let Modal::Board(state) = modal {
+                    if let Modal::Board(state) = modal
+                        && state.modal_id == modal_id
+                        && state.read_request_id == request_id
+                    {
                         state.apply_read(read.clone());
                     }
                 }
             }
             Err(error) => {
                 let message = error.to_string();
+                let mut matched = false;
                 for modal in self.modals.iter_mut() {
-                    if let Modal::Board(state) = modal {
+                    if let Modal::Board(state) = modal
+                        && state.modal_id == modal_id
+                        && state.read_request_id == request_id
+                    {
+                        matched = true;
                         state.loading = false;
                         state.error = Some(message.clone());
                     }
                 }
-                self.report_error("read board", &error);
+                if matched {
+                    self.report_error("read board", &error);
+                }
             }
         }
     }
 
     pub(crate) fn apply_board_post_outcome(
         &mut self,
+        session_id: &str,
+        modal_id: u64,
         result: Result<BoardPostResult, ClientError>,
     ) {
+        if session_id != self.session_id {
+            return;
+        }
         match result {
             Ok(posted) => {
                 for modal in self.modals.iter_mut() {
-                    if let Modal::Board(state) = modal {
+                    if let Modal::Board(state) = modal
+                        && state.modal_id == modal_id
+                    {
                         state.apply_board_posted(&posted.post.board_id, &posted.post);
                         state.error = None;
                     }
@@ -674,25 +750,37 @@ impl AppState {
             }
             Err(error) => {
                 let message = error.to_string();
+                let mut matched = false;
                 for modal in self.modals.iter_mut() {
-                    if let Modal::Board(state) = modal {
+                    if let Modal::Board(state) = modal
+                        && state.modal_id == modal_id
+                    {
+                        matched = true;
                         state.error = Some(message.clone());
                     }
                 }
-                self.report_error("post to board", &error);
+                if matched {
+                    self.report_error("post to board", &error);
+                }
             }
         }
     }
 
     pub(crate) fn apply_board_mark_read_outcome(
         &mut self,
+        session_id: &str,
+        modal_id: u64,
         board_id: &str,
         result: Result<BoardMarkReadResult, ClientError>,
     ) {
+        if session_id != self.session_id {
+            return;
+        }
         match result {
             Ok(done) => {
                 for modal in self.modals.iter_mut() {
                     if let Modal::Board(state) = modal
+                        && state.modal_id == modal_id
                         && state.selected_board_id.as_deref() == Some(board_id)
                     {
                         state.apply_mark_read(done.last_read_seq);
@@ -701,12 +789,18 @@ impl AppState {
             }
             Err(error) => {
                 let message = error.to_string();
+                let mut matched = false;
                 for modal in self.modals.iter_mut() {
-                    if let Modal::Board(state) = modal {
+                    if let Modal::Board(state) = modal
+                        && state.modal_id == modal_id
+                    {
+                        matched = true;
                         state.error = Some(message.clone());
                     }
                 }
-                self.report_error("mark board read", &error);
+                if matched {
+                    self.report_error("mark board read", &error);
+                }
             }
         }
     }

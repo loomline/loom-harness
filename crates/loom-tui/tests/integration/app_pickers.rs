@@ -22,6 +22,7 @@ fn session_picker_state() -> loom_tui::AppState {
     state.modals.push(Modal::SessionPicker {
         entries: entries(),
         loading: false,
+        load_id: 0,
         filter: Composer::new(),
         selected: 0,
         mode: PickerMode::Browse,

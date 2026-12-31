@@ -480,12 +480,16 @@ pub(crate) fn subsessions_modal_key(
             if is_tab_switch {
                 state.active_tab = InspectorTab::Tasks;
                 state.tasks.loading = true;
-                if state.tasks.output_task_id.is_none() {
-                    let _ = task_read_output_effect(&mut state.tasks, &state.root_session_id);
-                }
-                return ModalKeyOutcome::Effect(Effect::TaskList {
+                let mut effects = vec![Effect::TaskList {
                     session_id: state.root_session_id.clone(),
-                });
+                }];
+                if state.tasks.output_task_id.is_none()
+                    && let Some(read_effect) =
+                        task_read_output_effect(&mut state.tasks, &state.root_session_id)
+                {
+                    effects.push(read_effect);
+                }
+                return ModalKeyOutcome::Effects(effects);
             }
             let filter_empty = state.filter.is_empty();
             match action {

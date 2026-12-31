@@ -623,9 +623,10 @@ fn refreshed_after_agent_end_keeps_event_cursor_for_late_durable_events() {
     snap.info.model = Some("refreshed-model".to_string());
     snap.messages = vec![entry("e13", assistant_message("late reply"))];
     snap.pending_interactions = vec![approval("int-late")];
-    state.apply_rpc(RpcOutcome::Refreshed(Ok(SessionLoadResult {
-        snapshot: snap,
-    })));
+    state.apply_rpc(RpcOutcome::Refreshed {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult { snapshot: snap }),
+    });
 
     assert_eq!(state.info.model.as_deref(), Some("refreshed-model"));
     assert_eq!(

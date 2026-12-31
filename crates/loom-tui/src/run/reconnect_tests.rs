@@ -796,6 +796,7 @@ async fn effects_fail_immediately_while_disconnected_or_resubscribing() {
                 text: "never resend".to_string(),
             }],
             behavior: StreamingBehavior::FollowUp,
+            record_history: true,
         },
         "s1",
         error,
@@ -803,9 +804,10 @@ async fn effects_fail_immediately_while_disconnected_or_resubscribing() {
     assert!(matches!(
         &outcome,
         RpcOutcome::Prompt {
+            session_id,
             prompt_id: 1,
             result: Err(ClientError::Protocol(message)),
-        } if message.contains("connection disconnected")
+        } if session_id == "s1" && message.contains("connection disconnected")
     ));
     let effects = shell.tabs[0].state.apply_rpc(outcome);
     assert!(

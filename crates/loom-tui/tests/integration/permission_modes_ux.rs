@@ -191,14 +191,19 @@ fn approval_modal_renders_unavailable_reason_and_quick_switch_guard() {
     assert!(text.contains("Local host"), "{text}");
     assert!(text.contains("g: Switch to Guarded & allow"), "{text}");
 
-    // Bypass 1s guard and press 'g' -> switches to guarded and approves once.
+    // Bypass 1s guard and press 'g' -> emits ONLY SetPermissionMode first so
+    // ResolveInteraction cannot race ahead on the control lane.
     if let Some(Modal::Approval { guard_until, .. }) = state.modals.top_mut() {
         *guard_until = None;
     }
     let effects = press(&mut state, key(KeyCode::Char('g')));
-    assert_eq!(effects.len(), 2);
-    assert_eq!(effects[0], Effect::SetPermissionMode("guarded".into()));
-    match &effects[1] {
+    assert_eq!(effects, vec![Effect::SetPermissionMode("guarded".into())]);
+    let resolve_effects = state.apply_rpc(loom_tui::RpcOutcome::PermissionModeSet {
+        session_id: state.session_id.clone(),
+        result: Ok("guarded".into()),
+    });
+    assert_eq!(resolve_effects.len(), 1);
+    match &resolve_effects[0] {
         Effect::ResolveInteraction {
             interaction_id,
             invocation_id,

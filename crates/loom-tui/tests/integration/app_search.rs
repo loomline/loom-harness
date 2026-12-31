@@ -401,9 +401,10 @@ fn search_clears_on_session_switch_and_reload_and_ignores_old_outcomes() {
     let mut reloaded = snapshot_with(vec![entry("r1", user_message("reloaded needle"))]);
     reloaded.session_id = "session-2".to_string();
     reloaded.history_cursor = Some("reload-cursor".to_string());
-    let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
-        snapshot: reloaded,
-    })));
+    let effects = state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: reloaded.session_id.clone(),
+        result: Ok(SessionLoadResult { snapshot: reloaded }),
+    });
     assert_eq!(effects, vec![Effect::RefreshCommands, Effect::LoadModels]);
     assert!(!state.search.is_active());
     assert_eq!(state.search.query(), "");

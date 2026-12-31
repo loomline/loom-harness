@@ -46,9 +46,10 @@ fn refreshed_ignores_stale_snapshot_and_syncs_running_with_status() {
     let mut stale = snapshot();
     stale.seq = 5;
     stale.status = SessionStatus::Idle;
-    state.apply_rpc(RpcOutcome::Refreshed(Ok(SessionLoadResult {
-        snapshot: stale,
-    })));
+    state.apply_rpc(RpcOutcome::Refreshed {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult { snapshot: stale }),
+    });
     assert!(state.running);
     assert_eq!(state.status, SessionStatus::Idle);
 
@@ -56,9 +57,10 @@ fn refreshed_ignores_stale_snapshot_and_syncs_running_with_status() {
     let mut fresh = snapshot();
     fresh.seq = 12;
     fresh.status = SessionStatus::Idle;
-    state.apply_rpc(RpcOutcome::Refreshed(Ok(SessionLoadResult {
-        snapshot: fresh,
-    })));
+    state.apply_rpc(RpcOutcome::Refreshed {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult { snapshot: fresh }),
+    });
     assert!(!state.running);
     assert_eq!(state.activity, Activity::Idle);
 }
@@ -233,9 +235,12 @@ fn parent_resync_and_reload_preserve_child_approvals_and_extension_ui() {
     let mut reload_snap = snapshot();
     reload_snap.seq = 14;
     reload_snap.pending_extension_ui = vec![ui_show];
-    let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
-        snapshot: reload_snap,
-    })));
+    let effects = state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult {
+            snapshot: reload_snap,
+        }),
+    });
     assert!(
         !effects
             .iter()

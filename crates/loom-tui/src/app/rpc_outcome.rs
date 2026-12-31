@@ -36,14 +36,24 @@ pub enum RpcOutcome {
     /// Result of `OpenSession`.
     Opened(Result<OpenedSession, ClientError>),
     /// Result of `ReloadTranscript`.
-    Reloaded(Result<SessionLoadResult, ClientError>),
+    Reloaded {
+        /// Session whose transcript reload was requested.
+        session_id: String,
+        /// Reloaded snapshot or transport/RPC failure.
+        result: Result<SessionLoadResult, ClientError>,
+    },
     /// Result of `ResyncTranscript` for the session current when it was issued.
     Resynced {
         session_id: String,
         result: Result<SessionLoadResult, ClientError>,
     },
     /// Result of `RefreshSnapshot`.
-    Refreshed(Result<SessionLoadResult, ClientError>),
+    Refreshed {
+        /// Session whose snapshot refresh was requested.
+        session_id: String,
+        /// Refreshed snapshot or transport/RPC failure.
+        result: Result<SessionLoadResult, ClientError>,
+    },
     /// Result of `RefreshCommands`.
     Commands {
         /// Session whose commands were requested when the effect was queued.
@@ -71,6 +81,8 @@ pub enum RpcOutcome {
     },
     /// Result of `Prompt` or `PromptTarget`.
     Prompt {
+        /// Originating tab session id when the prompt effect was queued.
+        session_id: String,
         /// Correlation id matching the originating prompt effect.
         prompt_id: u64,
         /// Prompt result or error.
@@ -86,7 +98,14 @@ pub enum RpcOutcome {
         result: Result<SessionDequeueInputResult, ClientError>,
     },
     /// Result of `LoadSessions`.
-    Sessions(Result<SessionListResult, ClientError>),
+    Sessions {
+        /// Originating tab session id when the list was requested.
+        session_id: String,
+        /// Generation id matching the active session picker load.
+        request_id: u64,
+        /// Session list entries or error.
+        result: Result<SessionListResult, ClientError>,
+    },
     /// Result of `LoadSubsessions`.
     Subsessions {
         /// Parent session id that was queried.
@@ -115,22 +134,66 @@ pub enum RpcOutcome {
         result: Result<loom_app_client::CommandCompleteResult, ClientError>,
     },
     /// Result of `LoadBoards`.
-    BoardList(Result<BoardListResult, ClientError>),
+    BoardList {
+        /// Originating tab session id.
+        session_id: String,
+        /// Owning board modal generation id.
+        modal_id: u64,
+        /// Request sequence id within the modal.
+        request_id: u64,
+        /// Board list or error.
+        result: Result<BoardListResult, ClientError>,
+    },
     /// Result of `LoadBoardRead`.
-    BoardRead(Result<BoardReadResult, ClientError>),
+    BoardRead {
+        /// Originating tab session id.
+        session_id: String,
+        /// Owning board modal generation id.
+        modal_id: u64,
+        /// Request sequence id within the modal.
+        request_id: u64,
+        /// Board read result or error.
+        result: Result<BoardReadResult, ClientError>,
+    },
     /// Result of `BoardPost`.
-    BoardPosted(Result<BoardPostResult, ClientError>),
+    BoardPosted {
+        /// Originating tab session id.
+        session_id: String,
+        /// Owning board modal generation id.
+        modal_id: u64,
+        /// Post result or error.
+        result: Result<BoardPostResult, ClientError>,
+    },
     /// Result of `BoardMarkRead`.
     BoardMarkedRead {
+        /// Originating tab session id.
+        session_id: String,
+        /// Owning board modal generation id.
+        modal_id: u64,
         /// Board whose cursor was updated.
         board_id: String,
         /// Mark-read result or error.
         result: Result<BoardMarkReadResult, ClientError>,
     },
     /// Result of `LoadArtifacts`.
-    ArtifactList(Result<ArtifactListResult, ClientError>),
+    ArtifactList {
+        /// Originating tab session id.
+        session_id: String,
+        /// Owning artifact modal generation id.
+        modal_id: u64,
+        /// Request sequence id within the modal.
+        request_id: u64,
+        /// Artifact list or error.
+        result: Result<ArtifactListResult, ClientError>,
+    },
     /// Result of `LoadArtifactPreview`.
     ArtifactPreview {
+        /// Originating tab session id.
+        session_id: String,
+        /// Owning artifact modal generation id.
+        modal_id: u64,
+        /// Request sequence id within the modal.
+        request_id: u64,
         /// Artifact id that was requested.
         artifact_id: String,
         /// Read result or error.
@@ -183,6 +246,8 @@ pub enum RpcOutcome {
     },
     /// Result of `DeleteSession`.
     Deleted {
+        /// Originating tab session id when the delete was requested.
+        origin_session_id: String,
         /// Session that was deleted.
         session_id: String,
         /// Success or failure.
@@ -216,9 +281,19 @@ pub enum RpcOutcome {
         result: Result<CommandRunResult, ClientError>,
     },
     /// Result of `ListExtensions`.
-    Extensions(Result<ExtensionListResult, ClientError>),
+    Extensions {
+        /// Originating tab session id.
+        session_id: String,
+        /// Extension list or failure.
+        result: Result<ExtensionListResult, ClientError>,
+    },
     /// Result of `ReloadExtensions`.
-    ExtensionsReloaded(Result<ExtensionReloadResult, ClientError>),
+    ExtensionsReloaded {
+        /// Originating tab session id.
+        session_id: String,
+        /// Reload report or failure.
+        result: Result<ExtensionReloadResult, ClientError>,
+    },
     /// Result of `ReloadResources`.
     ResourcesReloaded {
         /// Session whose resources were reloaded when the effect was queued.
@@ -293,9 +368,16 @@ pub enum RpcOutcome {
         result: Result<FileSearchCancelResult, ClientError>,
     },
     /// Non-error transient status hint reported by a runner effect.
-    StatusHint(String),
+    StatusHint {
+        /// Originating tab session id.
+        session_id: String,
+        /// Transient hint text.
+        hint: String,
+    },
     /// Generic transport or protocol failure for any effect.
     Error {
+        /// Originating tab session id, when scoped to a session.
+        session_id: Option<String>,
         /// Short context used in the error notice, for example `"prompt"`.
         context: &'static str,
         /// Failure from the client.
@@ -306,6 +388,7 @@ pub enum RpcOutcome {
 impl From<ClientError> for RpcOutcome {
     fn from(error: ClientError) -> Self {
         Self::Error {
+            session_id: None,
             context: "client error",
             error,
         }

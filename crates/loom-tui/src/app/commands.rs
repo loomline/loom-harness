@@ -21,6 +21,16 @@ use super::modals::{Modal, PickerMode, model_matches_current};
 use super::state::{AppState, PendingPrompt, PendingPromptDraft};
 
 impl AppState {
+    /// Emit a warning notice and status hint when a mutating command or prompt
+    /// is attempted on a read-only tab.
+    pub(super) fn reject_read_only(&mut self, action: &str) -> Vec<Effect> {
+        let label = self.read_only_label().unwrap_or("read-only");
+        let message = format!("session is {label}; {action} disabled");
+        self.status_hint = Some(message.clone());
+        self.transcript.push_notice(message, NoticeLevel::Warning);
+        Vec::new()
+    }
+
     /// Apply a `command/run` result for the session it was queued against.
     ///
     /// A command queued while a session switch was in flight can complete
@@ -48,8 +58,11 @@ impl AppState {
             }
         };
         if outcome.output_action == CommandOutputAction::SubmitToModel {
+            if self.read_only {
+                return self.reject_read_only(&format!("/{name}"));
+            }
             if outcome.output.trim().is_empty() {
-                return Vec::new();
+                return self.command_refresh_effects();
             }
             self.transcript.scroll_bottom();
             let behavior = self.streaming_behavior(false, self.running);
@@ -61,13 +74,16 @@ impl AppState {
                     draft: None,
                 },
             );
-            return vec![Effect::Prompt {
+            let mut effects = vec![Effect::Prompt {
                 prompt_id,
                 content: vec![PromptContent::Text {
                     text: outcome.output,
                 }],
                 behavior,
+                record_history: false,
             }];
+            effects.extend(self.command_refresh_effects());
+            return effects;
         }
         if outcome.output_action == CommandOutputAction::Silent {
             return self.command_refresh_effects();
@@ -205,6 +221,7 @@ impl AppState {
             prompt_id,
             content,
             behavior,
+            record_history: true,
         });
         effects
     }
@@ -307,6 +324,9 @@ impl AppState {
             return self.dispatch_local_slash(def.id, arguments);
         }
         if self.method_supported(methods::COMMAND_RUN) {
+            if self.read_only {
+                return self.reject_read_only(&format!("/{original_name}"));
+            }
             return vec![Effect::RunCommand {
                 name: original_name.to_string(),
                 arguments: arguments.to_string(),
@@ -326,6 +346,9 @@ impl AppState {
                 arguments,
             );
         }
+        if self.read_only {
+            return self.reject_read_only(&format!("/{}", command.name));
+        }
         vec![Effect::RunCommand {
             name: command.name,
             arguments: arguments.to_string(),
@@ -343,6 +366,11 @@ impl AppState {
                     .is_some_and(|w| w.eq_ignore_ascii_case("reflow"))
                 {
                     let arg = parts.next();
+                    if parts.next().is_some() {
+                        self.transcript
+                            .push_error("usage: /display reflow [off|nonmux|always]".to_string());
+                        return Vec::new();
+                    }
                     let next = match arg {
                         None => match self.inline_reflow_mode {
                             crate::term::InlineReflowMode::Off => {
@@ -520,8 +548,41 @@ impl AppState {
                 });
                 Vec::new()
             }
-            LocalCommandId::Dequeue => self.request_dequeue_last_input(),
-            LocalCommandId::Tasks => self.open_tasks_modal(),
+            LocalCommandId::Dequeue => {
+                if self.read_only {
+                    return self.reject_read_only("dequeue");
+                }
+                self.request_dequeue_last_input()
+            }
+            LocalCommandId::Tasks => {
+                let args: Vec<&str> = arguments.split_whitespace().collect();
+                match args.as_slice() {
+                    [] => self.open_tasks_modal(),
+                    [verb] if verb.eq_ignore_ascii_case("list") => self.open_tasks_modal(),
+                    [verb, task_id] if verb.eq_ignore_ascii_case("stop") => {
+                        if self.read_only {
+                            return self.reject_read_only("stop task");
+                        }
+                        if !self.method_supported(methods::TASK_STOP) {
+                            self.transcript.push_notice(
+                                "task stop is not supported by this server",
+                                NoticeLevel::Warning,
+                            );
+                            return Vec::new();
+                        }
+                        vec![Effect::TaskStop {
+                            session_id: self.session_id.clone(),
+                            task_id: (*task_id).to_string(),
+                            reason: None,
+                        }]
+                    }
+                    _ => {
+                        self.transcript
+                            .push_error("usage: /tasks [list|stop <task_id>]".to_string());
+                        Vec::new()
+                    }
+                }
+            }
             LocalCommandId::Diagnostics => self.open_diagnostics_modal(),
             LocalCommandId::Help => {
                 self.open_help();
@@ -546,6 +607,24 @@ impl AppState {
             _ => format!("usage: /{name}"),
         };
         let trimmed = arguments.trim();
+        if self.read_only
+            && matches!(
+                action.kind,
+                CommandActionKind::PickModel
+                    | CommandActionKind::PickThinking
+                    | CommandActionKind::PickFork
+                    | CommandActionKind::Attach
+                    | CommandActionKind::NewSession
+                    | CommandActionKind::RenameSession
+                    | CommandActionKind::Compact
+                    | CommandActionKind::PickPermissionMode
+                    | CommandActionKind::ReloadExtensions
+                    | CommandActionKind::ReloadResources
+                    | CommandActionKind::ContinueSession
+            )
+        {
+            return self.reject_read_only(&format!("/{name}"));
+        }
         match action.kind {
             CommandActionKind::PickModel => {
                 if !trimmed.is_empty() {
@@ -586,16 +665,20 @@ impl AppState {
                     filter.set_text(trimmed);
                 }
                 let loading = self.method_supported(methods::SESSION_LIST);
+                let load_id = if loading { self.allocate_modal_id() } else { 0 };
                 self.modals.push(Modal::SessionPicker {
                     entries: Vec::new(),
                     loading,
+                    load_id,
                     filter,
                     selected: 0,
                     mode: PickerMode::Browse,
                     current_session: Some(self.session_id.clone()),
                 });
                 if loading {
-                    vec![Effect::LoadSessions]
+                    vec![Effect::LoadSessions {
+                        request_id: load_id,
+                    }]
                 } else {
                     Vec::new()
                 }
@@ -631,6 +714,13 @@ impl AppState {
             }
             CommandActionKind::PickTree => {
                 if trimmed.is_empty() {
+                    if !self.method_supported(methods::SESSION_TREE) {
+                        self.transcript.push_notice(
+                            "session tree is not supported by this server",
+                            NoticeLevel::Warning,
+                        );
+                        return Vec::new();
+                    }
                     self.modals.push(Modal::TreePicker {
                         tree: None,
                         selected: 0,
@@ -640,11 +730,7 @@ impl AppState {
                         searching: false,
                         error: None,
                     });
-                    if self.method_supported(methods::SESSION_TREE) {
-                        vec![Effect::LoadTree]
-                    } else {
-                        Vec::new()
-                    }
+                    vec![Effect::LoadTree]
                 } else {
                     self.transcript.push_error(usage(hint));
                     Vec::new()
@@ -703,12 +789,14 @@ impl AppState {
                     );
                     return Vec::new();
                 }
+                let effective_modes =
+                    super::permission_modes::effective_mode_ids(&self.capabilities);
                 if !trimmed.is_empty() {
                     let Some(target_id) =
                         super::permission_modes::resolve_mode_id(&self.capabilities, trimmed)
                     else {
-                        let available = if !self.capabilities.permission_modes.is_empty() {
-                            self.capabilities.permission_modes.join(", ")
+                        let available = if !effective_modes.is_empty() {
+                            effective_modes.join(", ")
                         } else {
                             "none".to_string()
                         };
@@ -743,12 +831,12 @@ impl AppState {
                     }
                     return vec![Effect::SetPermissionMode(target_id)];
                 }
-                if self.capabilities.permission_modes.is_empty() {
+                if effective_modes.is_empty() {
                     self.transcript
                         .push_notice("no permission modes available", NoticeLevel::Warning);
                     return Vec::new();
                 }
-                let modes = self.capabilities.permission_modes.clone();
+                let modes = effective_modes;
                 let descriptors = self.capabilities.permission_mode_descriptors.clone();
                 let current = self.info.permission_mode.clone();
                 let selected = current
@@ -824,6 +912,11 @@ impl AppState {
                         "cannot continue while a turn is running",
                         NoticeLevel::Warning,
                     );
+                    return Vec::new();
+                }
+                if !self.resumable && self.pause_reason.is_none() {
+                    self.transcript
+                        .push_notice("session is not paused or resumable", NoticeLevel::Warning);
                     return Vec::new();
                 }
                 let recovery_note = (!trimmed.is_empty()).then(|| trimmed.to_string());

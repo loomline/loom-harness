@@ -6,15 +6,23 @@ use super::modals::{Modal, filter_models, model_matches_current};
 use super::state::AppState;
 
 impl AppState {
-    pub(crate) fn finish_sessions_load(&mut self, sessions: Option<Vec<SessionListEntry>>) {
+    pub(crate) fn finish_sessions_load(
+        &mut self,
+        request_id: u64,
+        sessions: Option<Vec<SessionListEntry>>,
+    ) -> bool {
+        let mut matched = false;
         for modal in self.modals.iter_mut() {
             if let Modal::SessionPicker {
                 entries,
                 loading,
+                load_id,
                 selected,
                 ..
             } = modal
+                && *load_id == request_id
             {
+                matched = true;
                 *loading = false;
                 if let Some(list) = &sessions {
                     *entries = list.clone();
@@ -22,6 +30,21 @@ impl AppState {
                 }
             }
         }
+        matched
+    }
+
+    pub(crate) fn request_sessions_reload(&mut self) -> Vec<super::effects::Effect> {
+        let request_id = self.allocate_modal_id();
+        for modal in self.modals.iter_mut() {
+            if let Modal::SessionPicker {
+                loading, load_id, ..
+            } = modal
+            {
+                *loading = true;
+                *load_id = request_id;
+            }
+        }
+        vec![super::effects::Effect::LoadSessions { request_id }]
     }
 
     pub(crate) fn apply_models(&mut self, models: Vec<loom_app_client::ModelSummary>) {

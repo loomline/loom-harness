@@ -388,6 +388,14 @@ fn inline_live_composes_file_search_popup_with_highlight_and_selection() {
     use loom_app_client::{FileSearchMatch, FileSearchResult};
 
     let mut state = test_state();
+    state
+        .capabilities
+        .methods
+        .push(loom_app_client::methods::FILES_SEARCH.to_string());
+    state
+        .capabilities
+        .methods
+        .push(loom_app_client::methods::FILES_SEARCH_CANCEL.to_string());
     state.composer.set_text("@ma");
     let _ = state.sync_file_search();
     let search_id = state
@@ -906,6 +914,14 @@ fn file_palette_shows_searching_during_debounce_window() {
     use super::inline::compose_inline_live;
 
     let mut state = test_state();
+    state
+        .capabilities
+        .methods
+        .push(loom_app_client::methods::FILES_SEARCH.to_string());
+    state
+        .capabilities
+        .methods
+        .push(loom_app_client::methods::FILES_SEARCH_CANCEL.to_string());
     state.composer.set_text("@ma");
     let _ = state.sync_file_search();
     assert!(state.file_search.is_searching());

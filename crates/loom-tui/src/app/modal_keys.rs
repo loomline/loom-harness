@@ -22,6 +22,10 @@ pub(crate) enum ModalKeyOutcome {
     None,
     /// Keep the modal open and emit one effect.
     Effect(Effect),
+    /// Keep the modal open and emit multiple effects in order.
+    Effects(Vec<Effect>),
+    /// Keep the modal open and surface a warning notice and status hint.
+    Warning(String),
     /// Pop the modal.
     Close,
     /// Pop a child approval modal without denying it (kept in pending badge).

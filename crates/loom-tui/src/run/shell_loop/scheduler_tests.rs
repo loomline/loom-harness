@@ -59,6 +59,7 @@ fn prompt(text: &str) -> RpcEffect {
             text: text.to_string(),
         }],
         behavior: StreamingBehavior::FollowUp,
+        record_history: true,
     }
 }
 
@@ -249,7 +250,10 @@ async fn effects_queued_for_a_removed_client_report_their_own_failure_outcome() 
         "a queued switch must complete its switch accounting"
     );
     let reloaded = next_outcome(&mut fx.outcomes).await;
-    assert!(matches!(reloaded.outcome, RpcOutcome::Reloaded(Err(_))));
+    assert!(matches!(
+        reloaded.outcome,
+        RpcOutcome::Reloaded { result: Err(_), .. }
+    ));
     let history = next_outcome(&mut fx.outcomes).await;
     assert!(
         matches!(history.outcome, RpcOutcome::History { result: Err(_), .. }),

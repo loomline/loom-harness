@@ -724,6 +724,14 @@ mod tests {
     #[test]
     fn apply_opened_seeds_pending_extension_ui_and_propagates_file_search_cancel() {
         let mut state = base_state();
+        state
+            .capabilities
+            .methods
+            .push(loom_app_client::methods::FILES_SEARCH.to_string());
+        state
+            .capabilities
+            .methods
+            .push(loom_app_client::methods::FILES_SEARCH_CANCEL.to_string());
         state.composer.set_text("@foo");
         let _ = state.sync_file_search();
         let _ = state
@@ -765,6 +773,14 @@ mod tests {
     #[test]
     fn apply_reloaded_seeds_pending_extension_ui_and_propagates_file_search_cancel() {
         let mut state = base_state();
+        state
+            .capabilities
+            .methods
+            .push(loom_app_client::methods::FILES_SEARCH.to_string());
+        state
+            .capabilities
+            .methods
+            .push(loom_app_client::methods::FILES_SEARCH_CANCEL.to_string());
         state.composer.set_text("@bar");
         let _ = state.sync_file_search();
         let _ = state
@@ -781,9 +797,10 @@ mod tests {
             5,
             vec![pending_ui("session-1", "req-reload", "Reload")],
         );
-        let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
-            snapshot: snap,
-        })));
+        let effects = state.apply_rpc(RpcOutcome::Reloaded {
+            session_id: "session-1".to_string(),
+            result: Ok(SessionLoadResult { snapshot: snap }),
+        });
         assert!(state.pending_extension_ui.contains_key("req-reload"));
         assert!(matches!(
             state.modals.top(),
@@ -801,6 +818,14 @@ mod tests {
     #[test]
     fn apply_resync_seeds_pending_extension_ui_and_propagates_file_search_cancel() {
         let mut state = base_state();
+        state
+            .capabilities
+            .methods
+            .push(loom_app_client::methods::FILES_SEARCH.to_string());
+        state
+            .capabilities
+            .methods
+            .push(loom_app_client::methods::FILES_SEARCH_CANCEL.to_string());
         state.composer.set_text("@baz");
         let _ = state.sync_file_search();
         let _ = state

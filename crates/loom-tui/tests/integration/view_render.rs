@@ -355,6 +355,7 @@ fn session_picker_modal(filter: &str, selected: usize, mode: PickerMode) -> Moda
     Modal::SessionPicker {
         entries: session_entries(),
         loading: false,
+        load_id: 0,
         filter: filter_composer,
         selected,
         mode,

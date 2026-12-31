@@ -439,9 +439,12 @@ fn snapshot_replacement_and_session_switch_clear_selection() {
     up(&mut state, column + 5, row);
     assert!(!state.selection.is_empty());
 
-    state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
-        snapshot: snapshot_with(vec![entry("a2", assistant_message("fresh"))]),
-    })));
+    state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult {
+            snapshot: snapshot_with(vec![entry("a2", assistant_message("fresh"))]),
+        }),
+    });
     assert!(state.selection.is_empty());
     assert!(!state.select_mode.is_active());
 

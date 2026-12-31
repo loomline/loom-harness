@@ -280,9 +280,10 @@ fn tree_switch_success_closes_picker_and_reloads_transcript() {
         entry("u2", user_message("second prompt")),
     ]);
     snap.info.name = Some("switched".to_string());
-    let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
-        snapshot: snap,
-    })));
+    let effects = state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult { snapshot: snap }),
+    });
     assert_eq!(effects, vec![Effect::RefreshCommands, Effect::LoadModels]);
     let text = render(&mut state);
     assert!(text.contains("second prompt"));

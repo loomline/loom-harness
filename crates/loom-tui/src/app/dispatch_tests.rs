@@ -320,6 +320,14 @@ fn tab_complete_reopens_slash_reopens_at_and_triggers_unprefixed_paths() {
     use loom_app_client::{FileSearchMatch, FileSearchResult};
 
     let mut state = test_state(Vec::new());
+    state
+        .capabilities
+        .methods
+        .push(loom_app_client::methods::FILES_SEARCH.to_string());
+    state
+        .capabilities
+        .methods
+        .push(loom_app_client::methods::FILES_SEARCH_CANCEL.to_string());
     state.commands = vec![
         SlashCommand::builtin("help", "Help"),
         SlashCommand::builtin("diagnostics", "Diagnostics"),

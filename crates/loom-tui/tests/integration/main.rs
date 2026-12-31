@@ -32,6 +32,7 @@ mod app_tree;
 mod app_ui_descriptors;
 mod approval_guard_and_ask_user;
 mod attachment_safety;
+mod audit_commands_and_guards;
 mod command_complete_and_wait_state;
 mod composer;
 mod diff;

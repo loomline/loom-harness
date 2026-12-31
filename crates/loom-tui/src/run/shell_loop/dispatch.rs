@@ -489,8 +489,9 @@ impl Runner<'_> {
                         prompt_id,
                         content,
                         behavior,
+                        record_history,
                     } => {
-                        if let Some(store) = &self.options.history_store {
+                        if record_history && let Some(store) = &self.options.history_store {
                             let mut text = String::new();
                             for block in &content {
                                 if let loom_protocol::PromptContent::Text { text: part } = block {
@@ -511,6 +512,7 @@ impl Runner<'_> {
                                 prompt_id,
                                 content,
                                 behavior,
+                                record_history,
                             },
                         )?;
                     }

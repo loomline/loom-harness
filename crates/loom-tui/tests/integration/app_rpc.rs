@@ -176,7 +176,10 @@ fn reloaded_replaces_transcript_metadata_and_reopens_pending() {
     snap.messages = vec![entry("new", user_message("reloaded text"))];
     snap.pending_interactions = vec![approval("int-r")];
 
-    let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(load_result(snap))));
+    let effects = state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(load_result(snap)),
+    });
     assert_eq!(effects, vec![Effect::RefreshCommands, Effect::LoadModels]);
     let text = render(&mut state);
     assert!(text.contains("reloaded text"), "{text}");
@@ -200,7 +203,10 @@ fn reloaded_replaces_transcript_metadata_and_reopens_pending() {
 #[test]
 fn reloaded_error_is_reported() {
     let mut state = new_state();
-    state.apply_rpc(RpcOutcome::Reloaded(Err(transport_error())));
+    state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: SESSION.to_string(),
+        result: Err(transport_error()),
+    });
     assert!(render(&mut state).contains("reload session: transport error: closed"));
 }
 
@@ -218,7 +224,10 @@ fn refreshed_keeps_transcript_and_updates_metadata() {
     snap.messages = vec![entry("new", user_message("not shown"))];
     snap.pending_interactions = vec![approval("int-unused")];
 
-    let effects = state.apply_rpc(RpcOutcome::Refreshed(Ok(load_result(snap))));
+    let effects = state.apply_rpc(RpcOutcome::Refreshed {
+        session_id: SESSION.to_string(),
+        result: Ok(load_result(snap)),
+    });
     assert!(effects.is_empty());
     let text = render(&mut state);
     assert!(text.contains("keep me"), "{text}");
@@ -234,7 +243,10 @@ fn refreshed_keeps_transcript_and_updates_metadata() {
 #[test]
 fn refreshed_error_is_reported() {
     let mut state = new_state();
-    state.apply_rpc(RpcOutcome::Refreshed(Err(rpc_error())));
+    state.apply_rpc(RpcOutcome::Refreshed {
+        session_id: SESSION.to_string(),
+        result: Err(rpc_error()),
+    });
     assert!(render(&mut state).contains("refresh snapshot: rpc error (-32000): boom"));
 }
 
@@ -246,11 +258,17 @@ fn stale_reload_and_refresh_for_another_session_are_ignored() {
     other.info.model = Some("other-model".to_string());
     other.info.context = None;
 
-    state.apply_rpc(RpcOutcome::Refreshed(Ok(load_result(other.clone()))));
+    state.apply_rpc(RpcOutcome::Refreshed {
+        session_id: SESSION.to_string(),
+        result: Ok(load_result(other.clone())),
+    });
     assert_eq!(state.info.model.as_deref(), Some("claude-sonnet"));
     assert_eq!(state.context.as_ref().map(|c| c.prompt_tokens), Some(100));
 
-    let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(load_result(other))));
+    let effects = state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(load_result(other)),
+    });
     assert!(effects.is_empty());
     assert_eq!(state.session_id, SESSION);
     assert!(!render(&mut state).contains("other session"));
@@ -260,6 +278,7 @@ fn stale_reload_and_refresh_for_another_session_are_ignored() {
 fn prompt_ok_is_silent_and_error_is_reported() {
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id: 1,
         result: Ok(SessionPromptResult {
             turn_id: Some("turn-1".to_string()),
@@ -272,6 +291,7 @@ fn prompt_ok_is_silent_and_error_is_reported() {
 
     let mut state = new_state();
     state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id: 1,
         result: Err(rpc_error()),
     });
@@ -282,16 +302,24 @@ fn prompt_ok_is_silent_and_error_is_reported() {
 fn sessions_result_fills_open_picker() {
     let mut state = new_state();
     run_slash(&mut state, "/sessions");
-    if let Some(Modal::SessionPicker { selected, .. }) = state.modals.top_mut() {
-        *selected = 2;
-    }
+    let load_id = match state.modals.top_mut() {
+        Some(Modal::SessionPicker {
+            selected, load_id, ..
+        }) => {
+            *selected = 2;
+            *load_id
+        }
+        other => panic!("expected session picker, got {other:?}"),
+    };
     let entries = vec![
         session_entry("session-2", Some("Second")),
         session_entry("session-3", None),
     ];
-    let effects = state.apply_rpc(RpcOutcome::Sessions(Ok(SessionListResult {
-        sessions: entries,
-    })));
+    let effects = state.apply_rpc(RpcOutcome::Sessions {
+        session_id: SESSION.to_string(),
+        request_id: load_id,
+        result: Ok(SessionListResult { sessions: entries }),
+    });
     assert!(effects.is_empty());
     match state.modals.top() {
         Some(Modal::SessionPicker {
@@ -308,9 +336,13 @@ fn sessions_result_fills_open_picker() {
     let mut state = new_state();
     assert!(
         state
-            .apply_rpc(RpcOutcome::Sessions(Ok(SessionListResult {
-                sessions: Vec::new()
-            })))
+            .apply_rpc(RpcOutcome::Sessions {
+                session_id: SESSION.to_string(),
+                request_id: 1,
+                result: Ok(SessionListResult {
+                    sessions: Vec::new()
+                }),
+            })
             .is_empty()
     );
     assert!(state.modals.is_empty());
@@ -319,7 +351,16 @@ fn sessions_result_fills_open_picker() {
 #[test]
 fn sessions_error_is_reported() {
     let mut state = new_state();
-    state.apply_rpc(RpcOutcome::Sessions(Err(rpc_error())));
+    run_slash(&mut state, "/sessions");
+    let load_id = match state.modals.top() {
+        Some(Modal::SessionPicker { load_id, .. }) => *load_id,
+        other => panic!("expected session picker, got {other:?}"),
+    };
+    state.apply_rpc(RpcOutcome::Sessions {
+        session_id: SESSION.to_string(),
+        request_id: load_id,
+        result: Err(rpc_error()),
+    });
     assert!(render(&mut state).contains("list sessions: rpc error (-32000): boom"));
 }
 
@@ -484,6 +525,7 @@ fn delete_result(session_id: &str) -> Result<SessionDeleteResult, ClientError> {
 fn deleting_current_session_opens_new_session() {
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::Deleted {
+        origin_session_id: SESSION.to_string(),
         session_id: SESSION.to_string(),
         result: delete_result(SESSION),
     });
@@ -501,19 +543,25 @@ fn deleting_other_session_refreshes_open_picker_or_does_nothing() {
     state.modals.push(Modal::SessionPicker {
         entries: vec![session_entry("other", Some("Other"))],
         loading: false,
+        load_id: 0,
         filter: Composer::new(),
         selected: 0,
         mode: PickerMode::Browse,
         current_session: Some(SESSION.to_string()),
     });
     let effects = state.apply_rpc(RpcOutcome::Deleted {
+        origin_session_id: SESSION.to_string(),
         session_id: "other".to_string(),
         result: delete_result("other"),
     });
-    assert_eq!(effects, vec![Effect::LoadSessions]);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::LoadSessions { request_id }] if *request_id > 0
+    ));
 
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::Deleted {
+        origin_session_id: SESSION.to_string(),
         session_id: "other".to_string(),
         result: delete_result("other"),
     });
@@ -524,6 +572,7 @@ fn deleting_other_session_refreshes_open_picker_or_does_nothing() {
 fn deleting_error_is_reported() {
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::Deleted {
+        origin_session_id: SESSION.to_string(),
         session_id: "other".to_string(),
         result: Err(rpc_error()),
     });
@@ -652,16 +701,22 @@ fn command_run_output_action_drives_submit_to_model_vs_display() {
     });
     assert!(matches!(
         effects.as_slice(),
-        [Effect::Prompt {
-            content,
-            behavior: StreamingBehavior::FollowUp,
-            ..
-        }] if content == &[PromptContent::Text {
+        [
+            Effect::Prompt {
+                content,
+                behavior: StreamingBehavior::FollowUp,
+                record_history: false,
+                ..
+            },
+            Effect::RefreshSnapshot,
+            Effect::RefreshCommands,
+            Effect::LoadModels,
+        ] if content == &[PromptContent::Text {
             text: "Please review the latest diff".to_string()
         }]
     ));
 
-    // Empty/whitespace SubmitToModel output is skipped rather than submitted.
+    // Empty/whitespace SubmitToModel output skips prompting but refreshes metadata.
     let empty_submit = state.apply_rpc(RpcOutcome::CommandRun {
         session_id: SESSION.to_string(),
         name: "review".to_string(),
@@ -671,7 +726,14 @@ fn command_run_output_action_drives_submit_to_model_vs_display() {
             output_action: CommandOutputAction::SubmitToModel,
         }),
     });
-    assert!(empty_submit.is_empty());
+    assert_eq!(
+        empty_submit,
+        vec![
+            Effect::RefreshSnapshot,
+            Effect::RefreshCommands,
+            Effect::LoadModels,
+        ]
+    );
 
     state.running = true;
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
@@ -685,11 +747,17 @@ fn command_run_output_action_drives_submit_to_model_vs_display() {
     });
     assert!(matches!(
         effects.as_slice(),
-        [Effect::Prompt {
-            content,
-            behavior: StreamingBehavior::Steer,
-            ..
-        }] if content == &[PromptContent::Text {
+        [
+            Effect::Prompt {
+                content,
+                behavior: StreamingBehavior::Steer,
+                record_history: false,
+                ..
+            },
+            Effect::RefreshSnapshot,
+            Effect::RefreshCommands,
+            Effect::LoadModels,
+        ] if content == &[PromptContent::Text {
             text: "Summarize today's changes".to_string()
         }]
     ));
@@ -738,11 +806,17 @@ fn hidden_submit_to_model_command_submits_output_to_model() {
     });
     assert!(matches!(
         effects.as_slice(),
-        [Effect::Prompt {
-            content,
-            behavior: StreamingBehavior::FollowUp,
-            ..
-        }] if content == &[PromptContent::Text {
+        [
+            Effect::Prompt {
+                content,
+                behavior: StreamingBehavior::FollowUp,
+                record_history: false,
+                ..
+            },
+            Effect::RefreshSnapshot,
+            Effect::RefreshCommands,
+            Effect::LoadModels,
+        ] if content == &[PromptContent::Text {
             text: "Generated prompt body".to_string(),
         }]
     ));

@@ -378,8 +378,10 @@ pub(super) fn permission_mode_key(
             return ModalKeyOutcome::None;
         };
         let descriptor = descriptors.iter().find(|d| d.id == *mode);
-        if descriptor.is_some_and(|d| d.disabled_reason.is_some()) {
-            return ModalKeyOutcome::None;
+        if let Some(reason) = descriptor.and_then(|d| d.disabled_reason.as_deref()) {
+            return ModalKeyOutcome::Warning(format!(
+                "permission mode `{mode}` is disabled: {reason}"
+            ));
         }
         let is_high_risk = descriptor.is_some_and(|d| d.risk == Some(PermissionModeRisk::High));
         if is_high_risk && current != Some(mode.as_str()) {

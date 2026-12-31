@@ -119,9 +119,12 @@ fn opened(session_id: &str, seq: u64) -> RpcOutcome {
 }
 
 fn reloaded(session_id: &str, seq: u64) -> RpcOutcome {
-    RpcOutcome::Reloaded(Ok(SessionLoadResult {
-        snapshot: snapshot(session_id, seq),
-    }))
+    RpcOutcome::Reloaded {
+        session_id: session_id.to_string(),
+        result: Ok(SessionLoadResult {
+            snapshot: snapshot(session_id, seq),
+        }),
+    }
 }
 
 fn extension_ui_show(session_id: &str, request_id: &str) -> ClientEvent {

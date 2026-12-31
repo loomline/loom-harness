@@ -213,9 +213,12 @@ async fn same_session_switch_buffers_extension_ui_show_update_and_close_in_order
     let applied = shell
         .apply_tab_rpc(
             1,
-            RpcOutcome::Reloaded(Ok(SessionLoadResult {
-                snapshot: snapshot("sess-a", 1, 2),
-            })),
+            RpcOutcome::Reloaded {
+                session_id: "sess-a".to_string(),
+                result: Ok(SessionLoadResult {
+                    snapshot: snapshot("sess-a", 1, 2),
+                }),
+            },
         )
         .expect("tab applied");
     assert!(applied.effects.iter().all(|effect| {
@@ -236,9 +239,12 @@ async fn same_session_switch_buffers_extension_ui_show_update_and_close_in_order
 
     let _ = shell.apply_tab_rpc(
         1,
-        RpcOutcome::Reloaded(Ok(SessionLoadResult {
-            snapshot: snapshot("sess-a", 1, 3),
-        })),
+        RpcOutcome::Reloaded {
+            session_id: "sess-a".to_string(),
+            result: Ok(SessionLoadResult {
+                snapshot: snapshot("sess-a", 1, 3),
+            }),
+        },
     );
     assert!(!shell.tabs[0].state.modals.has_extension_ui("req-ephemeral"));
 }

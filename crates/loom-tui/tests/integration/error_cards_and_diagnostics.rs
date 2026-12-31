@@ -465,11 +465,12 @@ fn protocol_diagnostics_prune_by_origin_regardless_of_source() {
     let mut next_snap = base_snapshot();
     next_snap.seq = 3;
     next_snap.diagnostics = vec![snap.diagnostics[1].clone()];
-    state.apply_rpc(loom_tui::app::RpcOutcome::Refreshed(Ok(
-        loom_app_client::SessionLoadResult {
+    state.apply_rpc(loom_tui::app::RpcOutcome::Refreshed {
+        session_id: next_snap.session_id.clone(),
+        result: Ok(loom_app_client::SessionLoadResult {
             snapshot: next_snap,
-        },
-    )));
+        }),
+    });
     assert!(!state.diagnostics.contains_key("ext:broken"));
     assert!(state.diagnostics.contains_key("runtime:warn"));
     assert!(state.diagnostics.contains_key(&client_key));
@@ -523,10 +524,11 @@ fn session_switch_and_reload_reset_stale_metrics_and_preserve_reveal_mode() {
     });
     assert_eq!(state.transcript.reveal_mode(), StreamingRevealMode::Instant);
 
-    state.apply_rpc(RpcOutcome::Reloaded(Ok(
-        loom_app_client::SessionLoadResult {
+    state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: "sess-new".to_string(),
+        result: Ok(loom_app_client::SessionLoadResult {
             snapshot: same_snap,
-        },
-    )));
+        }),
+    });
     assert_eq!(state.transcript.reveal_mode(), StreamingRevealMode::Instant);
 }

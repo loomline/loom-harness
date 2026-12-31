@@ -261,11 +261,16 @@ fn display_switches_and_validates_mode() {
 fn sessions_opens_picker_and_loads() {
     let mut state = new_state();
     let effects = run_slash(&mut state, "/sessions");
-    assert_eq!(effects, vec![Effect::LoadSessions]);
+    let expected_load_id = match effects.as_slice() {
+        [Effect::LoadSessions { request_id }] => *request_id,
+        other => panic!("expected LoadSessions, got {other:?}"),
+    };
+    assert!(expected_load_id > 0);
     match state.modals.top() {
         Some(Modal::SessionPicker {
             entries,
             loading,
+            load_id,
             filter,
             selected,
             mode,
@@ -273,6 +278,7 @@ fn sessions_opens_picker_and_loads() {
         }) => {
             assert!(entries.is_empty());
             assert!(*loading);
+            assert_eq!(*load_id, expected_load_id);
             assert!(filter.is_empty());
             assert_eq!(*selected, 0);
             assert!(matches!(mode, PickerMode::Browse));
@@ -836,7 +842,18 @@ fn submit_to_model_command_output_scrolls_transcript_to_bottom() {
             output_action: loom_app_client::CommandOutputAction::SubmitToModel,
         }),
     });
-    assert!(matches!(effects.as_slice(), [Effect::Prompt { .. }]));
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            Effect::Prompt {
+                record_history: false,
+                ..
+            },
+            Effect::RefreshSnapshot,
+            Effect::RefreshCommands,
+            Effect::LoadModels,
+        ]
+    ));
     assert!(state.transcript.is_following());
     assert!(!state.transcript.has_unseen_output());
 }

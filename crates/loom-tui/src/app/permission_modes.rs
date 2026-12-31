@@ -8,14 +8,30 @@ use loom_app_client::{
 
 use crate::transcript::NoticeLevel;
 
+use super::effects::Effect;
 use super::modals::Modal;
 use super::state::AppState;
+
+/// Stashed approval resolution waiting for a quick-switch `SetPermissionMode`
+/// RPC to commit before emitting `ResolveInteraction` on the control lane.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PendingQuickSwitchApproval {
+    pub(crate) session_id: String,
+    pub(crate) interaction: PendingInteraction,
+    pub(crate) resolution: loom_app_client::InteractionResolution,
+}
 
 impl AppState {
     pub(crate) fn apply_permission_mode_set_outcome(
         &mut self,
+        session_id: &str,
         result: Result<String, ClientError>,
-    ) {
+    ) -> Vec<Effect> {
+        let pending = self
+            .pending_quick_switch
+            .iter()
+            .position(|item| item.session_id == session_id)
+            .map(|idx| self.pending_quick_switch.remove(idx));
         match result {
             Ok(mode) => {
                 self.info.permission_mode = Some(mode.clone());
@@ -26,8 +42,33 @@ impl AppState {
                     format!("Permission mode set to {label} ({mode})")
                 };
                 self.transcript.push_notice(message, NoticeLevel::Dim);
+                if let Some(pending) = pending {
+                    let interaction = pending.interaction;
+                    return vec![Effect::ResolveInteraction {
+                        interaction_id: interaction.id,
+                        session_id: interaction.session_id,
+                        invocation_id: interaction.invocation_id,
+                        operation_id: interaction.operation_id,
+                        attempt: interaction.attempt,
+                        argument_digest: interaction.argument_digest,
+                        resolution: pending.resolution,
+                    }];
+                }
+                Vec::new()
             }
-            Err(error) => self.report_error("set permission mode", &error),
+            Err(error) => {
+                self.report_error("set permission mode", &error);
+                if let Some(pending) = pending {
+                    let still_pending = self.pending.get(&pending.interaction.id).is_some()
+                        || self
+                            .child_pending_approvals
+                            .contains_key(&pending.interaction.id);
+                    if still_pending {
+                        self.requeue_interaction_front(&pending.interaction);
+                    }
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -240,6 +281,20 @@ pub(crate) fn quick_switch_target<'a>(
     })
 }
 
+/// Effective selectable permission mode ids: uses `permission_modes` when
+/// non-empty, otherwise falls back to advertised `permission_mode_descriptors` ids.
+pub(crate) fn effective_mode_ids(capabilities: &ServerCapabilities) -> Vec<String> {
+    if !capabilities.permission_modes.is_empty() {
+        capabilities.permission_modes.clone()
+    } else {
+        capabilities
+            .permission_mode_descriptors
+            .iter()
+            .map(|d| d.id.clone())
+            .collect()
+    }
+}
+
 /// Build a high-risk confirmation modal for direct `/mode <arg>` invocations,
 /// matching the exact confirmation UX used by picker selection.
 pub(crate) fn high_risk_confirmation_modal(
@@ -248,11 +303,7 @@ pub(crate) fn high_risk_confirmation_modal(
     target_id: &str,
 ) -> Modal {
     let descriptors = capabilities.permission_mode_descriptors.clone();
-    let modes = if capabilities.permission_modes.is_empty() {
-        descriptors.iter().map(|d| d.id.clone()).collect()
-    } else {
-        capabilities.permission_modes.clone()
-    };
+    let modes = effective_mode_ids(capabilities);
     let selected = modes
         .iter()
         .position(|candidate| candidate == target_id)

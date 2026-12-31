@@ -96,62 +96,89 @@ fn board_modal_renders_new_divider_adjacency_follow_search_mark_read_and_post() 
     let mut app = collab_app();
     app.composer.set_text("/board");
     let effects = app.handle_term(enter());
-    assert!(matches!(effects.as_slice(), [Effect::LoadBoards]));
+    let (board_modal_id, board_list_req) = match effects.as_slice() {
+        [
+            Effect::LoadBoards {
+                modal_id,
+                request_id,
+            },
+        ] => (*modal_id, *request_id),
+        other => panic!("expected LoadBoards, got {other:?}"),
+    };
     assert!(matches!(app.modals.top(), Some(Modal::Board(_))));
 
-    let effects = app.apply_rpc(RpcOutcome::BoardList(Ok(BoardListResult {
-        boards: vec![BoardSummary {
-            board_id: "team-a".to_string(),
-            scope_id: "scope-1".to_string(),
-            title: "Team A".to_string(),
-            latest_seq: 2,
-            unread_count: 1,
-        }],
-    })));
-    assert!(matches!(effects.as_slice(), [Effect::LoadBoardRead(_)]));
+    let effects = app.apply_rpc(RpcOutcome::BoardList {
+        session_id: "s-main".to_string(),
+        modal_id: board_modal_id,
+        request_id: board_list_req,
+        result: Ok(BoardListResult {
+            boards: vec![BoardSummary {
+                board_id: "team-a".to_string(),
+                scope_id: "scope-1".to_string(),
+                title: "Team A".to_string(),
+                latest_seq: 2,
+                unread_count: 1,
+            }],
+        }),
+    });
+    let read_req = match effects.as_slice() {
+        [
+            Effect::LoadBoardRead {
+                modal_id,
+                request_id,
+                ..
+            },
+        ] if *modal_id == board_modal_id => *request_id,
+        other => panic!("expected LoadBoardRead, got {other:?}"),
+    };
 
-    let _ = app.apply_rpc(RpcOutcome::BoardRead(Ok(BoardReadResult {
-        board_id: "team-a".to_string(),
-        posts: vec![
-            BoardPostDto {
-                seq: 1,
-                post_id: "p1".to_string(),
-                board_id: "team-a".to_string(),
-                sender: "alpha".to_string(),
-                recipients: vec!["beta".to_string()],
-                mentions: vec!["@beta".to_string()],
-                body: "First status @beta".to_string(),
-                reply_to: None,
-                created_at_ms: 1000,
-            },
-            BoardPostDto {
-                seq: 2,
-                post_id: "p2".to_string(),
-                board_id: "team-a".to_string(),
-                sender: "beta".to_string(),
-                recipients: vec!["alpha".to_string()],
-                mentions: vec!["@alpha".to_string()],
-                body: "Second reply @alpha".to_string(),
-                reply_to: Some(1),
-                created_at_ms: 2000,
-            },
-        ],
-        unread_from_seq: Some(2),
-        unread_count: 1,
-        latest_seq: 2,
-        adjacency: vec![
-            BoardAdjacencyEdgeDto {
-                from: "alpha".to_string(),
-                to: "beta".to_string(),
-                count: 2,
-            },
-            BoardAdjacencyEdgeDto {
-                from: "beta".to_string(),
-                to: "alpha".to_string(),
-                count: 1,
-            },
-        ],
-    })));
+    let _ = app.apply_rpc(RpcOutcome::BoardRead {
+        session_id: "s-main".to_string(),
+        modal_id: board_modal_id,
+        request_id: read_req,
+        result: Ok(BoardReadResult {
+            board_id: "team-a".to_string(),
+            posts: vec![
+                BoardPostDto {
+                    seq: 1,
+                    post_id: "p1".to_string(),
+                    board_id: "team-a".to_string(),
+                    sender: "alpha".to_string(),
+                    recipients: vec!["beta".to_string()],
+                    mentions: vec!["@beta".to_string()],
+                    body: "First status @beta".to_string(),
+                    reply_to: None,
+                    created_at_ms: 1000,
+                },
+                BoardPostDto {
+                    seq: 2,
+                    post_id: "p2".to_string(),
+                    board_id: "team-a".to_string(),
+                    sender: "beta".to_string(),
+                    recipients: vec!["alpha".to_string()],
+                    mentions: vec!["@alpha".to_string()],
+                    body: "Second reply @alpha".to_string(),
+                    reply_to: Some(1),
+                    created_at_ms: 2000,
+                },
+            ],
+            unread_from_seq: Some(2),
+            unread_count: 1,
+            latest_seq: 2,
+            adjacency: vec![
+                BoardAdjacencyEdgeDto {
+                    from: "alpha".to_string(),
+                    to: "beta".to_string(),
+                    count: 2,
+                },
+                BoardAdjacencyEdgeDto {
+                    from: "beta".to_string(),
+                    to: "alpha".to_string(),
+                    count: 1,
+                },
+            ],
+        }),
+    });
 
     let rendered = modal_text(&mut app);
     assert!(
@@ -207,7 +234,7 @@ fn board_modal_renders_new_divider_adjacency_follow_search_mark_read_and_post() 
     let effects = app.handle_term(enter());
     assert!(matches!(
         effects.as_slice(),
-        [Effect::LoadBoardRead(params)] if params.sender.as_deref() == Some("alpha")
+        [Effect::LoadBoardRead { params, .. }] if params.sender.as_deref() == Some("alpha")
     ));
 
     // Search via '/'.
@@ -216,7 +243,7 @@ fn board_modal_renders_new_divider_adjacency_follow_search_mark_read_and_post() 
     let effects = app.handle_term(enter());
     assert!(matches!(
         effects.as_slice(),
-        [Effect::LoadBoardRead(params)] if params.query.as_deref() == Some("Live")
+        [Effect::LoadBoardRead { params, .. }] if params.query.as_deref() == Some("Live")
     ));
 
     // Mark read via 'm'.
@@ -227,9 +254,12 @@ fn board_modal_renders_new_divider_adjacency_follow_search_mark_read_and_post() 
             board_id,
             member_id,
             last_read_seq: 3,
-        }] if board_id == "team-a" && member_id == "user"
+            modal_id,
+        }] if board_id == "team-a" && member_id == "user" && *modal_id == board_modal_id
     ));
     let _ = app.apply_rpc(RpcOutcome::BoardMarkedRead {
+        session_id: "s-main".to_string(),
+        modal_id: board_modal_id,
         board_id: "team-a".to_string(),
         result: Ok(BoardMarkReadResult { last_read_seq: 3 }),
     });
@@ -242,7 +272,7 @@ fn board_modal_renders_new_divider_adjacency_follow_search_mark_read_and_post() 
     let effects = app.handle_term(key('c'));
     assert!(matches!(
         effects.as_slice(),
-        [Effect::LoadBoardRead(params)] if params.sender.is_none() && params.query.is_none()
+        [Effect::LoadBoardRead { params, .. }] if params.sender.is_none() && params.query.is_none()
     ));
 
     // Compose and post via 'p'.
@@ -254,19 +284,23 @@ fn board_modal_renders_new_divider_adjacency_follow_search_mark_read_and_post() 
         [Effect::BoardPost { board_id, body, .. }]
             if board_id == "team-a" && body == "All done @beta"
     ));
-    let _ = app.apply_rpc(RpcOutcome::BoardPosted(Ok(BoardPostResult {
-        post: BoardPostDto {
-            seq: 4,
-            post_id: "p4".to_string(),
-            board_id: "team-a".to_string(),
-            sender: "user".to_string(),
-            recipients: vec!["beta".to_string()],
-            mentions: vec!["@beta".to_string()],
-            body: "All done @beta".to_string(),
-            reply_to: None,
-            created_at_ms: 4000,
-        },
-    })));
+    let _ = app.apply_rpc(RpcOutcome::BoardPosted {
+        session_id: "s-main".to_string(),
+        modal_id: board_modal_id,
+        result: Ok(BoardPostResult {
+            post: BoardPostDto {
+                seq: 4,
+                post_id: "p4".to_string(),
+                board_id: "team-a".to_string(),
+                sender: "user".to_string(),
+                recipients: vec!["beta".to_string()],
+                mentions: vec!["@beta".to_string()],
+                body: "All done @beta".to_string(),
+                reply_to: None,
+                created_at_ms: 4000,
+            },
+        }),
+    });
     if let Some(Modal::Board(state)) = app.modals.top() {
         assert!(state.posts.iter().any(|p| p.seq == 4));
     }
@@ -277,10 +311,16 @@ fn artifact_modal_lists_named_artifacts_and_previews_content() {
     let mut app = collab_app();
     app.composer.set_text("/artifacts");
     let effects = app.handle_term(enter());
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::LoadArtifacts { scope_id: None }]
-    ));
+    let (art_modal_id, art_list_req) = match effects.as_slice() {
+        [
+            Effect::LoadArtifacts {
+                scope_id: None,
+                modal_id,
+                request_id,
+            },
+        ] => (*modal_id, *request_id),
+        other => panic!("expected LoadArtifacts, got {other:?}"),
+    };
     assert!(matches!(app.modals.top(), Some(Modal::Artifacts(_))));
 
     let entry = NamedArtifactEntry {
@@ -295,21 +335,33 @@ fn artifact_modal_lists_named_artifacts_and_previews_content() {
         author: Some("worker-1".to_string()),
         created_at_ms: 5000,
     };
-    let effects = app.apply_rpc(RpcOutcome::ArtifactList(Ok(ArtifactListResult {
-        artifacts: vec![entry.clone()],
-    })));
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::LoadArtifactPreview {
-            entry: preview_entry,
-            artifact_ref: None,
-            offset: 0,
-            append: false,
-        }] if preview_entry.id == "ms-1"
-    ));
+    let effects = app.apply_rpc(RpcOutcome::ArtifactList {
+        session_id: "s-main".to_string(),
+        modal_id: art_modal_id,
+        request_id: art_list_req,
+        result: Ok(ArtifactListResult {
+            artifacts: vec![entry.clone()],
+        }),
+    });
+    let preview_req = match effects.as_slice() {
+        [
+            Effect::LoadArtifactPreview {
+                entry: preview_entry,
+                artifact_ref: None,
+                offset: 0,
+                append: false,
+                modal_id,
+                request_id,
+            },
+        ] if preview_entry.id == "ms-1" && *modal_id == art_modal_id => *request_id,
+        other => panic!("expected LoadArtifactPreview, got {other:?}"),
+    };
 
     let body = "Milestone v2 checks all pass.";
     let _ = app.apply_rpc(RpcOutcome::ArtifactPreview {
+        session_id: "s-main".to_string(),
+        modal_id: art_modal_id,
+        request_id: preview_req,
         artifact_id: entry.artifact_id.clone(),
         result: Ok(ArtifactReadResult {
             data_base64: encode_base64(body.as_bytes()),
@@ -405,6 +457,7 @@ fn truncated_tool_output_preserves_artifact_ref_and_opens_preview_modal() {
                 artifact_ref: Some(r),
                 offset: 0,
                 append: false,
+                ..
             } if entry.artifact_id == "art-trunc-1" && r.as_ref() == &expected_ref
         )),
         "expected LoadArtifactPreview with exact artifact_ref, got {effects:?}"
@@ -439,6 +492,7 @@ fn truncated_tool_output_preserves_artifact_ref_and_opens_preview_modal() {
                 artifact_ref: Some(r),
                 offset: 0,
                 append: false,
+                ..
             } if entry.artifact_id == valid_sha
                 && r.location.is_empty()
                 && r.bytes == 900

@@ -57,6 +57,7 @@ pub enum RpcEffect {
         prompt_id: u64,
         content: Vec<PromptContent>,
         behavior: StreamingBehavior,
+        record_history: bool,
     },
     PromptTarget {
         prompt_id: u64,
@@ -94,7 +95,9 @@ pub enum RpcEffect {
         name: String,
     },
     DeleteSession(String),
-    LoadSessions,
+    LoadSessions {
+        request_id: u64,
+    },
     LoadSubsessions {
         parent_session_id: String,
     },
@@ -107,27 +110,40 @@ pub enum RpcEffect {
         command: String,
         prefix: String,
     },
-    LoadBoards,
-    LoadBoardRead(BoardReadParams),
+    LoadBoards {
+        modal_id: u64,
+        request_id: u64,
+    },
+    LoadBoardRead {
+        params: BoardReadParams,
+        modal_id: u64,
+        request_id: u64,
+    },
     BoardPost {
         board_id: String,
         sender: Option<String>,
         body: String,
         reply_to: Option<u64>,
+        modal_id: u64,
     },
     BoardMarkRead {
         board_id: String,
         member_id: String,
         last_read_seq: u64,
+        modal_id: u64,
     },
     LoadArtifacts {
         scope_id: Option<String>,
+        modal_id: u64,
+        request_id: u64,
     },
     LoadArtifactPreview {
         entry: NamedArtifactEntry,
         artifact_ref: Option<Box<ArtifactRef>>,
         offset: u64,
         append: bool,
+        modal_id: u64,
+        request_id: u64,
     },
     TaskList {
         session_id: String,
@@ -238,10 +254,12 @@ impl Effect {
                 prompt_id,
                 content,
                 behavior,
+                record_history,
             } => ClassifiedEffect::Rpc(RpcEffect::Prompt {
                 prompt_id,
                 content,
                 behavior,
+                record_history,
             }),
             Self::PromptTarget {
                 prompt_id,
@@ -297,7 +315,9 @@ impl Effect {
             Self::DeleteSession(session_id) => {
                 ClassifiedEffect::Rpc(RpcEffect::DeleteSession(session_id))
             }
-            Self::LoadSessions => ClassifiedEffect::Rpc(RpcEffect::LoadSessions),
+            Self::LoadSessions { request_id } => {
+                ClassifiedEffect::Rpc(RpcEffect::LoadSessions { request_id })
+            }
             Self::LoadSubsessions { parent_session_id } => {
                 ClassifiedEffect::Rpc(RpcEffect::LoadSubsessions { parent_session_id })
             }
@@ -313,41 +333,69 @@ impl Effect {
                 command,
                 prefix,
             }),
-            Self::LoadBoards => ClassifiedEffect::Rpc(RpcEffect::LoadBoards),
-            Self::LoadBoardRead(params) => ClassifiedEffect::Rpc(RpcEffect::LoadBoardRead(params)),
+            Self::LoadBoards {
+                modal_id,
+                request_id,
+            } => ClassifiedEffect::Rpc(RpcEffect::LoadBoards {
+                modal_id,
+                request_id,
+            }),
+            Self::LoadBoardRead {
+                params,
+                modal_id,
+                request_id,
+            } => ClassifiedEffect::Rpc(RpcEffect::LoadBoardRead {
+                params,
+                modal_id,
+                request_id,
+            }),
             Self::BoardPost {
                 board_id,
                 sender,
                 body,
                 reply_to,
+                modal_id,
             } => ClassifiedEffect::Rpc(RpcEffect::BoardPost {
                 board_id,
                 sender,
                 body,
                 reply_to,
+                modal_id,
             }),
             Self::BoardMarkRead {
                 board_id,
                 member_id,
                 last_read_seq,
+                modal_id,
             } => ClassifiedEffect::Rpc(RpcEffect::BoardMarkRead {
                 board_id,
                 member_id,
                 last_read_seq,
+                modal_id,
             }),
-            Self::LoadArtifacts { scope_id } => {
-                ClassifiedEffect::Rpc(RpcEffect::LoadArtifacts { scope_id })
-            }
+            Self::LoadArtifacts {
+                scope_id,
+                modal_id,
+                request_id,
+            } => ClassifiedEffect::Rpc(RpcEffect::LoadArtifacts {
+                scope_id,
+                modal_id,
+                request_id,
+            }),
             Self::LoadArtifactPreview {
                 entry,
                 artifact_ref,
                 offset,
                 append,
+                modal_id,
+                request_id,
             } => ClassifiedEffect::Rpc(RpcEffect::LoadArtifactPreview {
                 entry,
                 artifact_ref,
                 offset,
                 append,
+                modal_id,
+                request_id,
             }),
             Self::TaskList { session_id } => {
                 ClassifiedEffect::Rpc(RpcEffect::TaskList { session_id })

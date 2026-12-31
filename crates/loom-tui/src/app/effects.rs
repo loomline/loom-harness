@@ -156,6 +156,8 @@ pub enum Effect {
         content: Vec<PromptContent>,
         /// Steering or follow-up behavior on the wire.
         behavior: StreamingBehavior,
+        /// Whether the runner should persist the prompt text into input history.
+        record_history: bool,
     },
     /// Send a direct message to a specific child session without posting to
     /// the parent transcript. Report [`RpcOutcome::Prompt`].
@@ -236,7 +238,10 @@ pub enum Effect {
     /// Delete a session via `session/delete`. Report [`RpcOutcome::Deleted`].
     DeleteSession(String),
     /// List sessions via `session/list`. Report [`RpcOutcome::Sessions`].
-    LoadSessions,
+    LoadSessions {
+        /// Generation id matching the active session picker load.
+        request_id: u64,
+    },
     /// List child sessions filtered by `parent_session_id`. Report
     /// [`RpcOutcome::Subsessions`].
     LoadSubsessions {
@@ -262,9 +267,21 @@ pub enum Effect {
         prefix: String,
     },
     /// List collaboration boards visible to the active session via `board/list`.
-    LoadBoards,
+    LoadBoards {
+        /// Owning board modal generation id.
+        modal_id: u64,
+        /// Request sequence id within the modal.
+        request_id: u64,
+    },
     /// Read posts, unread markers, and mention adjacency via `board/read`.
-    LoadBoardRead(BoardReadParams),
+    LoadBoardRead {
+        /// Parameters passed to `board/read`.
+        params: BoardReadParams,
+        /// Owning board modal generation id.
+        modal_id: u64,
+        /// Request sequence id within the modal.
+        request_id: u64,
+    },
     /// Append a post to a collaboration board via `board/post`.
     BoardPost {
         /// Target board id.
@@ -275,6 +292,8 @@ pub enum Effect {
         body: String,
         /// Optional parent post sequence number.
         reply_to: Option<u64>,
+        /// Owning board modal generation id.
+        modal_id: u64,
     },
     /// Persist a member's read cursor via `board/mark_read`.
     BoardMarkRead {
@@ -284,11 +303,17 @@ pub enum Effect {
         member_id: String,
         /// Latest read sequence number.
         last_read_seq: u64,
+        /// Owning board modal generation id.
+        modal_id: u64,
     },
     /// List indexed named artifacts via `artifact/list`.
     LoadArtifacts {
         /// Optional scope filter.
         scope_id: Option<String>,
+        /// Owning artifact modal generation id.
+        modal_id: u64,
+        /// Request sequence id within the modal.
+        request_id: u64,
     },
     /// Read preview bytes for a named artifact or truncated tool output via `artifact/read`.
     LoadArtifactPreview {
@@ -301,6 +326,10 @@ pub enum Effect {
         offset: u64,
         /// When true, append decoded bytes onto the existing preview buffer.
         append: bool,
+        /// Owning artifact modal generation id.
+        modal_id: u64,
+        /// Request sequence id within the modal.
+        request_id: u64,
     },
     /// Focus the pending child approval modal for an optional child session id.
     /// Handled synchronously by `AppState` when emitted from a modal.

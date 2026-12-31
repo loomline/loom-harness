@@ -212,9 +212,12 @@ fn tasks_seed_across_all_snapshot_paths_and_sort_running_first() {
 
     // 4. apply_reloaded
     let reload_run = task("t-reload-run", "reload", "running", false);
-    let _ = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
-        snapshot: snapshot_with_tasks("root-2", 8, vec![done, reload_run]),
-    })));
+    let _ = state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: "root-2".to_string(),
+        result: Ok(SessionLoadResult {
+            snapshot: snapshot_with_tasks("root-2", 8, vec![done, reload_run]),
+        }),
+    });
     assert_eq!(state.tasks[0].id, "t-reload-run");
     assert_eq!(state.tasks[1].id, "t-done");
 }

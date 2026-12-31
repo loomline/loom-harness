@@ -25,17 +25,23 @@ fn commands_changed_event_triggers_refresh_commands_without_advancing_cursor() {
 #[test]
 fn extensions_reloaded_emits_refresh_commands_and_updates_commands() {
     let mut state = new_state();
-    let effects = state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
-        reloaded: false,
-        diagnostics: Vec::new(),
-    })));
+    let effects = state.apply_rpc(RpcOutcome::ExtensionsReloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(ExtensionReloadResult {
+            reloaded: false,
+            diagnostics: Vec::new(),
+        }),
+    });
     assert!(effects.is_empty());
     assert!(render(&mut state).contains("extensions unchanged"));
 
-    let effects = state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
-        reloaded: true,
-        diagnostics: Vec::new(),
-    })));
+    let effects = state.apply_rpc(RpcOutcome::ExtensionsReloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(ExtensionReloadResult {
+            reloaded: true,
+            diagnostics: Vec::new(),
+        }),
+    });
     assert_eq!(effects, vec![Effect::RefreshCommands, Effect::LoadModels]);
     assert!(render(&mut state).contains("extensions reloaded"));
 
@@ -72,28 +78,33 @@ fn extensions_reloaded_emits_refresh_commands_and_updates_commands() {
     // Without advertised command/list, reload skips command refresh.
     let mut no_cmd_list = new_state();
     no_cmd_list.set_capabilities(ServerCapabilities::default());
-    let effects =
-        no_cmd_list.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
+    let effects = no_cmd_list.apply_rpc(RpcOutcome::ExtensionsReloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(ExtensionReloadResult {
             reloaded: true,
             diagnostics: Vec::new(),
-        })));
+        }),
+    });
     assert!(effects.is_empty());
 }
 
 #[test]
 fn extensions_outcomes_open_info_or_notice() {
     let mut state = new_state();
-    let effects = state.apply_rpc(RpcOutcome::Extensions(Ok(ExtensionListResult {
-        generation: 3,
-        extensions: vec![ExtensionInfo {
-            name: "lint".to_string(),
-            version: "1.2.0".to_string(),
-            source: Some("local".to_string()),
-            api_version: Some("1".to_string()),
-            capabilities: vec!["commands".to_string()],
-            errors: vec!["missing hook".to_string()],
-        }],
-    })));
+    let effects = state.apply_rpc(RpcOutcome::Extensions {
+        session_id: SESSION.to_string(),
+        result: Ok(ExtensionListResult {
+            generation: 3,
+            extensions: vec![ExtensionInfo {
+                name: "lint".to_string(),
+                version: "1.2.0".to_string(),
+                source: Some("local".to_string()),
+                api_version: Some("1".to_string()),
+                capabilities: vec!["commands".to_string()],
+                errors: vec!["missing hook".to_string()],
+            }],
+        }),
+    });
     assert!(effects.is_empty());
     match state.modals.top() {
         Some(Modal::Info { title, body, .. }) => {
@@ -107,14 +118,20 @@ fn extensions_outcomes_open_info_or_notice() {
     }
 
     let mut state = new_state();
-    state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
-        reloaded: true,
-        diagnostics: Vec::new(),
-    })));
+    state.apply_rpc(RpcOutcome::ExtensionsReloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(ExtensionReloadResult {
+            reloaded: true,
+            diagnostics: Vec::new(),
+        }),
+    });
     assert!(render(&mut state).contains("extensions reloaded"));
 
     let mut state = new_state();
-    state.apply_rpc(RpcOutcome::Extensions(Err(rpc_error())));
+    state.apply_rpc(RpcOutcome::Extensions {
+        session_id: SESSION.to_string(),
+        result: Err(rpc_error()),
+    });
     assert!(render(&mut state).contains("list extensions: rpc error (-32000): boom"));
 }
 
@@ -147,6 +164,7 @@ fn attachment_success_adds_chip_and_error_is_reported() {
 fn generic_error_outcome_reports_and_sets_hint_only_when_disconnected() {
     let mut state = new_state();
     state.apply_rpc(RpcOutcome::Error {
+        session_id: None,
         context: "upload",
         error: transport_error(),
     });
@@ -155,6 +173,7 @@ fn generic_error_outcome_reports_and_sets_hint_only_when_disconnected() {
 
     let mut state = new_state();
     state.apply_rpc(RpcOutcome::Error {
+        session_id: None,
         context: "upload",
         error: ClientError::Disconnected,
     });
@@ -170,6 +189,7 @@ fn client_error_converts_to_generic_outcome() {
     assert_eq!(
         outcome,
         RpcOutcome::Error {
+            session_id: None,
             context: "client error",
             error: rpc_error(),
         }
@@ -198,10 +218,13 @@ fn activity_busy_predicate() {
 #[test]
 fn extensions_reloaded_resync_reload_and_command_run_refresh_models() {
     let mut state = new_state();
-    let effects = state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
-        reloaded: true,
-        diagnostics: Vec::new(),
-    })));
+    let effects = state.apply_rpc(RpcOutcome::ExtensionsReloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(ExtensionReloadResult {
+            reloaded: true,
+            diagnostics: Vec::new(),
+        }),
+    });
     assert!(effects.contains(&Effect::RefreshCommands));
     assert!(effects.contains(&Effect::LoadModels));
 
@@ -216,9 +239,10 @@ fn extensions_reloaded_resync_reload_and_command_run_refresh_models() {
     assert!(effects.contains(&Effect::RefreshCommands));
     assert!(effects.contains(&Effect::LoadModels));
 
-    let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
-        snapshot: snap,
-    })));
+    let effects = state.apply_rpc(RpcOutcome::Reloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult { snapshot: snap }),
+    });
     assert!(effects.contains(&Effect::RefreshCommands));
     assert!(effects.contains(&Effect::LoadModels));
 
@@ -233,9 +257,12 @@ fn extensions_reloaded_resync_reload_and_command_run_refresh_models() {
 
     let mut no_models = new_state();
     no_models.set_capabilities(ServerCapabilities::default());
-    let effects = no_models.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
-        reloaded: true,
-        diagnostics: Vec::new(),
-    })));
+    let effects = no_models.apply_rpc(RpcOutcome::ExtensionsReloaded {
+        session_id: SESSION.to_string(),
+        result: Ok(ExtensionReloadResult {
+            reloaded: true,
+            diagnostics: Vec::new(),
+        }),
+    });
     assert!(!effects.contains(&Effect::LoadModels));
 }

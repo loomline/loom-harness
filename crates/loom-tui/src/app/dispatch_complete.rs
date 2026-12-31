@@ -48,12 +48,16 @@ impl AppState {
             }
             return effects;
         }
+        if !self.method_supported(loom_app_client::methods::FILES_SEARCH) {
+            let effects = self.file_search.reset();
+            return self.filter_file_search_cancel(effects);
+        }
         if let Some(token) =
             crate::file_search::detect_file_token(self.composer.atoms(), self.composer.cursor())
         {
             let mut effects = self.file_search.reopen(token, self.spinner_tick);
             effects.extend(self.sync_mentions());
-            return effects;
+            return self.filter_file_search_cancel(effects);
         }
         if let Some(token) = crate::file_search::detect_unprefixed_path_token_atoms(
             self.composer.atoms(),
@@ -61,11 +65,31 @@ impl AppState {
         ) {
             self.command_completion.reset();
             self.triggers.reset();
-            return self
+            let effects = self
                 .file_search
                 .trigger_unprefixed(token, self.spinner_tick);
+            return self.filter_file_search_cancel(effects);
         }
         Vec::new()
+    }
+
+    pub(super) fn apply_modal_effect_list(&mut self, incoming: Vec<Effect>) -> Vec<Effect> {
+        let mut out = Vec::new();
+        for effect in incoming {
+            match effect {
+                Effect::ToggleSidePanel(target) => {
+                    out.extend(self.open_side_panel_for(target, true));
+                }
+                Effect::OpenSidePanel(target) => {
+                    out.extend(self.open_side_panel_for(target, false));
+                }
+                Effect::DismissSubsession(target) => {
+                    self.dismiss_subsession(&target);
+                }
+                other => out.push(other),
+            }
+        }
+        out
     }
 
     pub(super) fn accept_unprefixed_path_completion(&mut self) -> Vec<Effect> {

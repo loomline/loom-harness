@@ -397,6 +397,7 @@ fn session_picker_empty_loading_pagination_filtering_and_threading() {
     state.modals.push(Modal::SessionPicker {
         entries: Vec::new(),
         loading: true,
+        load_id: 0,
         filter: Composer::new(),
         selected: 0,
         mode: PickerMode::Browse,
@@ -405,9 +406,11 @@ fn session_picker_empty_loading_pagination_filtering_and_threading() {
     assert!(render_text(&mut state, 80, 14).contains("loading..."));
 
     // Error stops loading spinner and shows "no sessions" instead of fake loading.
-    state.apply_rpc(RpcOutcome::Sessions(Err(
-        loom_app_client::ClientError::Protocol("boom".to_string()),
-    )));
+    state.apply_rpc(RpcOutcome::Sessions {
+        session_id: SESSION.to_string(),
+        request_id: 0,
+        result: Err(loom_app_client::ClientError::Protocol("boom".to_string())),
+    });
     let empty_text = render_text(&mut state, 80, 14);
     assert!(empty_text.contains("no sessions"));
     assert!(!empty_text.contains("loading..."));
@@ -468,6 +471,7 @@ fn session_picker_empty_loading_pagination_filtering_and_threading() {
     state.modals.push(Modal::SessionPicker {
         entries,
         loading: false,
+        load_id: 0,
         filter: Composer::new(),
         selected: 0,
         mode: PickerMode::Browse,
@@ -513,6 +517,7 @@ fn session_picker_empty_loading_pagination_filtering_and_threading() {
     state.modals.push(Modal::SessionPicker {
         entries: many,
         loading: false,
+        load_id: 0,
         filter: Composer::new(),
         selected: 0,
         mode: PickerMode::Browse,
@@ -544,7 +549,10 @@ fn session_picker_empty_loading_pagination_filtering_and_threading() {
 fn resume_alias_opens_session_picker_with_prefilled_filter() {
     let mut state = new_state();
     let effects = run_slash(&mut state, "/resume alpha");
-    assert_eq!(effects, vec![Effect::LoadSessions]);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::LoadSessions { request_id }] if *request_id > 0
+    ));
     match state.modals.top() {
         Some(Modal::SessionPicker {
             loading, filter, ..
@@ -912,6 +920,7 @@ fn rename_success_refreshes_open_session_picker() {
     state.modals.push(Modal::SessionPicker {
         entries: Vec::new(),
         loading: false,
+        load_id: 0,
         filter: Composer::new(),
         selected: 0,
         mode: PickerMode::Browse,
@@ -922,7 +931,10 @@ fn rename_success_refreshes_open_session_picker() {
         label: "rename",
         result: Ok(()),
     });
-    assert_eq!(effects, vec![Effect::LoadSessions]);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::LoadSessions { request_id }] if *request_id > 0
+    ));
 
     // Without an open picker, a rename mutation stays quiet.
     let mut state = new_state();

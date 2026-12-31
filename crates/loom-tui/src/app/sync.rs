@@ -84,6 +84,7 @@ impl AppState {
         self.pending_resync = false;
         self.attachments.clear();
         self.pending_prompts.clear();
+        self.pending_quick_switch.clear();
         self.composer.set_text("");
         self.vim.after_submit();
         self.palette.reset();
@@ -195,6 +196,7 @@ impl AppState {
             self.attachments.clear();
             self.child_pending_approvals.clear();
             self.pending_prompts.clear();
+            self.pending_quick_switch.clear();
             self.search.reset();
             self.search_resume = None;
             self.clear_selection();
@@ -348,6 +350,7 @@ impl AppState {
             effects.extend(self.reconcile_pending_extension_ui(&snapshot.pending_extension_ui));
         } else {
             self.attachments.clear();
+            self.pending_quick_switch.clear();
             self.modals.clear();
             self.interaction_queue.clear();
             self.pending = PendingInteractions::from_snapshot(snapshot);

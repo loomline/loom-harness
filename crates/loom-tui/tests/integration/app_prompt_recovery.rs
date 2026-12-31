@@ -58,6 +58,7 @@ fn prompt_failure_restores_draft_text_and_attachments_when_composer_empty() {
     assert!(state.attachments.is_empty());
 
     state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id,
         result: Err(rpc_error()),
     });
@@ -83,6 +84,7 @@ fn prompt_failure_preserves_new_composer_draft_and_restores_attachments() {
     state.attachments.push(chip("second.png"));
 
     state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id,
         result: Err(rpc_error()),
     });
@@ -121,6 +123,7 @@ fn prompt_failure_from_previous_session_does_not_overwrite_new_session() {
     type_text(&mut state, "new session draft");
 
     state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id,
         result: Err(rpc_error()),
     });
@@ -143,8 +146,15 @@ fn command_run_submit_does_not_pop_user_prompt_draft() {
         }),
     });
     let cmd_id = match cmd_effects.as_slice() {
-        [Effect::Prompt { prompt_id, .. }] => *prompt_id,
-        other => panic!("expected Prompt, got {other:?}"),
+        [
+            Effect::Prompt {
+                prompt_id,
+                record_history: false,
+                ..
+            },
+            rest @ ..,
+        ] if rest.contains(&Effect::RefreshSnapshot) => *prompt_id,
+        other => panic!("expected Prompt + refresh effects, got {other:?}"),
     };
 
     // Then user submits their own prompt with text and an attachment.
@@ -152,12 +162,19 @@ fn command_run_submit_does_not_pop_user_prompt_draft() {
     type_text(&mut state, "user prompt");
     let user_effects = press(&mut state, key(KeyCode::Enter));
     let user_id = match user_effects.as_slice() {
-        [Effect::Prompt { prompt_id, .. }] => *prompt_id,
+        [
+            Effect::Prompt {
+                prompt_id,
+                record_history: true,
+                ..
+            },
+        ] => *prompt_id,
         other => panic!("expected Prompt, got {other:?}"),
     };
 
     // The command-run prompt succeeds first; the user prompt fails second.
     state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id: cmd_id,
         result: Ok(SessionPromptResult {
             turn_id: Some("t1".to_string()),
@@ -165,6 +182,7 @@ fn command_run_submit_does_not_pop_user_prompt_draft() {
         }),
     });
     state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id: user_id,
         result: Err(rpc_error()),
     });
@@ -200,6 +218,7 @@ fn dm_prompt_failure_restores_mention_atom_and_attachments() {
     assert!(state.attachments.is_empty());
 
     state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id,
         result: Err(rpc_error()),
     });
@@ -289,11 +308,16 @@ fn command_run_submit_while_running_falls_back_to_follow_up_without_steering_cap
     });
     assert!(matches!(
         effects.as_slice(),
-        [Effect::Prompt {
-            content,
-            behavior: StreamingBehavior::FollowUp,
-            ..
-        }] if content == &[PromptContent::Text { text: "Summarize".to_string() }]
+        [
+            Effect::Prompt {
+                content,
+                behavior: StreamingBehavior::FollowUp,
+                record_history: false,
+                ..
+            },
+            rest @ ..,
+        ] if content == &[PromptContent::Text { text: "Summarize".to_string() }]
+            && rest.contains(&Effect::RefreshSnapshot)
     ));
 }
 
@@ -301,6 +325,7 @@ fn command_run_submit_while_running_falls_back_to_follow_up_without_steering_cap
 fn prompt_ok_queued_sets_status_hint() {
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id: 1,
         result: Ok(SessionPromptResult {
             turn_id: None,
@@ -355,6 +380,7 @@ fn out_of_order_prompt_error_restores_only_matching_prompt_draft() {
 
     // Deliver Prompt 2's failure out of order before Prompt 1's success.
     state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id: second_id,
         result: Err(rpc_error()),
     });
@@ -364,6 +390,7 @@ fn out_of_order_prompt_error_restores_only_matching_prompt_draft() {
 
     // Prompt 1's Ok leaves Prompt 2's restored draft untouched.
     state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id: first_id,
         result: Ok(SessionPromptResult {
             turn_id: Some("t1".to_string()),
@@ -376,6 +403,7 @@ fn out_of_order_prompt_error_restores_only_matching_prompt_draft() {
 
     // A duplicate failure for already-completed Prompt 1 is ignored.
     state.apply_rpc(RpcOutcome::Prompt {
+        session_id: SESSION.to_string(),
         prompt_id: first_id,
         result: Err(rpc_error()),
     });

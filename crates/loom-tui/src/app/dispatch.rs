@@ -109,30 +109,19 @@ impl AppState {
             )
         {
             let target_id = target_desc.id.clone();
-            let interaction_id = interaction.id.clone();
-            let session_id = interaction.session_id.clone();
-            let invocation_id = interaction.invocation_id.clone();
-            let operation_id = interaction.operation_id.clone();
-            let attempt = interaction.attempt;
-            let argument_digest = interaction.argument_digest.clone();
+            let pending = super::permission_modes::PendingQuickSwitchApproval {
+                session_id: self.session_id.clone(),
+                interaction: interaction.clone(),
+                resolution: loom_app_client::InteractionResolution::approved_with_scope(
+                    loom_app_client::GrantScope::Once,
+                ),
+            };
+            self.pending_quick_switch.push(pending);
             if let Some(modal) = self.modals.pop() {
                 self.cleanup_closed_modal(&modal);
             }
             self.advance_interaction_queue();
-            return DispatchOutcome::Handled(vec![
-                Effect::SetPermissionMode(target_id),
-                Effect::ResolveInteraction {
-                    session_id,
-                    interaction_id,
-                    resolution: loom_app_client::InteractionResolution::approved_with_scope(
-                        loom_app_client::GrantScope::Once,
-                    ),
-                    invocation_id,
-                    operation_id,
-                    attempt,
-                    argument_digest,
-                },
-            ]);
+            return DispatchOutcome::Handled(vec![Effect::SetPermissionMode(target_id)]);
         }
         let width = self.modal_content_width();
         let approval_recorder = self.capabilities.approval_recorder;
@@ -143,29 +132,38 @@ impl AppState {
             };
             modal.handle_key_at(key, action, width, approval_recorder, now)
         };
-        let settings_effects = self.apply_pending_settings_changes();
+        let is_tree_modal = matches!(
+            self.modals.top(),
+            Some(super::modals::Modal::TreePicker { .. })
+        );
+        let mut settings_effects = self.apply_pending_settings_changes();
         match outcome {
             ModalKeyOutcome::None => DispatchOutcome::Handled(settings_effects),
             ModalKeyOutcome::Effect(effect) => {
-                let mut effects = settings_effects;
-                match effect {
-                    Effect::ToggleSidePanel(target) => {
-                        effects.extend(self.open_side_panel_for(target, true));
-                        DispatchOutcome::Handled(effects)
-                    }
-                    Effect::OpenSidePanel(target) => {
-                        effects.extend(self.open_side_panel_for(target, false));
-                        DispatchOutcome::Handled(effects)
-                    }
-                    Effect::DismissSubsession(target) => {
-                        self.dismiss_subsession(&target);
-                        DispatchOutcome::Handled(effects)
-                    }
-                    other => {
-                        effects.push(other);
-                        DispatchOutcome::Handled(effects)
-                    }
+                if self.read_only
+                    && is_tree_modal
+                    && matches!(effect, Effect::SwitchLeaf { .. } | Effect::Fork(_))
+                {
+                    let action_label = if matches!(effect, Effect::Fork(_)) {
+                        "fork"
+                    } else {
+                        "switch leaf"
+                    };
+                    settings_effects.extend(self.reject_read_only(action_label));
+                    return DispatchOutcome::Handled(settings_effects);
                 }
+                settings_effects.extend(self.apply_modal_effect_list(vec![effect]));
+                DispatchOutcome::Handled(settings_effects)
+            }
+            ModalKeyOutcome::Effects(more) => {
+                settings_effects.extend(self.apply_modal_effect_list(more));
+                DispatchOutcome::Handled(settings_effects)
+            }
+            ModalKeyOutcome::Warning(message) => {
+                self.status_hint = Some(message.clone());
+                self.transcript
+                    .push_notice(message, crate::transcript::NoticeLevel::Warning);
+                DispatchOutcome::Handled(settings_effects)
             }
             ModalKeyOutcome::Minimize => {
                 if let Some(modal) = self.modals.pop() {

@@ -357,6 +357,7 @@ fn build_modal(
         Modal::SessionPicker {
             entries,
             loading,
+            load_id: _,
             filter,
             selected,
             mode,

@@ -28,7 +28,10 @@ pub(crate) async fn attach_clipboard_image(
     let image = match read {
         Ok(Ok(Some(image))) => image,
         Ok(Ok(None)) => {
-            return RpcOutcome::StatusHint("no image in clipboard".to_string());
+            return RpcOutcome::StatusHint {
+                session_id: session_id.to_string(),
+                hint: "no image in clipboard".to_string(),
+            };
         }
         Ok(Err(message)) => {
             return RpcOutcome::Attachment {
