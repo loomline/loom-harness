@@ -99,8 +99,8 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   send `JournalCommand::Shutdown` before dropping `tx` in `JournalFile::close`.
 - **TUI hygiene, terminal lifecycle & editor invariants `[hits: 3]`**:
   Block unmodified printable chars from plugin `KeybindingHint` entries and use `resolve_without_extension_hints` in search/Vim insert; advance whitespace via `char_indices()` + `ch.len_utf8()`. Gate `PasteBurst` out of pager/select modes, clear expired `InlineReflowState.due`/`scrollbar_timer_armed` on non-Fullscreen/mode switch, never pop below `committed_cell_count`, hydrate offscreen cells (`ensure_cell_range`) before copy/select, and enforce `read_only` before input-prefix dispatch. Close/drain/drop `rx` BEFORE `handle.join()` in `UnixStdinStream::stop_reader()`, cap `paste_buf` and discard oversized OSC/DCS/APC until BEL/ST, keep `open_external_url` strictly `http(s)://`-only, neutralize `Osc9` `4;`/`9;` prefixes, avoid hardcoded app IDs in `encode_osc7501`, preserve `transcript_pager_active` across `restore()`/`reenter()`, and avoid `EnableMouseCapture` (`?1003h`) on non-Windows. Commit `/settings` mode switches only in `Runner` (never eagerly), keep all `UiPreferences` synced across `AppState`/`apply_preferences`/`snapshot_preferences`/`/tree`, route every Vim/paste/escape-flush mutation through `Composer::edit_editor` (clearing `insert_capture` on Readline/`Alt+Backspace`), pass live render `width` into `ScrollTarget::resolve_line`, merge `older.tool_images` in `prepend_messages`, bound math recursion/base64 before decode, and enforce `0o700`/`0o600` + `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `is_file()` + `Read::take` on clipboard/editor temp files.
-- **Session tree labels, `session/list` & fail-closed RPC flags `[hits: 1]`**:
-  Store entry labels under `ENTRY_LABEL_KEY_PREFIX` (`entry_label:`, never `bookmark:`), expose `SessionTreeNode.user_label` separately from preview `label`, exclude `"session_metadata"` in `is_internal_plumbing_kind`, guard both live and cold `session/set_label` with `is_deleting` + atomic `store.commit_batch(..., expected_revision, ...)`, and fail closed on unsupported `session/list` `scope`/invalid `sort` (capping query/scan bytes to active-path visible `Message` text) and unsupported `save_as_default: true` before loading/mutating sessions.
+- **Session metadata, labels, idempotency & mutability guards `[hits: 2]`**:
+  Store entry labels under `ENTRY_LABEL_KEY_PREFIX` (`entry_label:`, never `bookmark:`), expose `SessionTreeNode.user_label` separately from preview `label`, exclude `"session_metadata"` in `is_internal_plumbing_kind`, guard both live and cold `session/set_label`/`session/set_name` with `is_deleting` + atomic `store.commit_batch(..., expected_revision, ...)`, and fail closed on unsupported `session/list` `scope`/invalid `sort` (capping query/scan bytes to active-path visible `Message` text) and unsupported `save_as_default: true` before loading/mutating sessions. Refresh live `SessionInfo.name` from branch-aware `SessionMetadata` (`session`/`name`) on `switch_leaf`/snapshot/`command_run`, check `ServerIdempotencyCache` across cold/live transitions and post-lock, coalesce concurrent `session/delete` retries with token-owned `DeletingGuard`, prioritize `is_killed()` over `!interactive` in `ensure_cold_mutable`, and guard `board/*`, `task/*`, `attachment/begin`, and `session/continue` (plus `compacting`/`branch_op_cancel`/closed states).
 - **App-server steer/snapshot/reload parity `[hits: 1]`**:
   Clear tracked steers in `RuntimeState::queued_inputs` on turn completion even when `residual_steers` is empty; read lock-free `cached_active_work()` (not stale `state.active_work`) when `backend.try_lock()` fails in `snapshot_locked`; compare `SubagentHost::ptr_eq` in `register_parent` so reloaded parents reinstall approval bubbling and lifecycle observers; clear `scope_options` during Tier 4 erasure.
 - **Harness boundaries & `PlanExtension` hygiene `[hits: 1]`**:
@@ -128,7 +128,7 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   `set_mode_atomic` + `SessionInfo` updates, sync `RuntimeSession.permission_mode`
   on rebuild/switch, pass live `state.mode` to overlays, and delegate
   `permission_mode_switch_handle` on wrapper backends (`CodingSessionBackend`).
-- **Branch ops, child steer media & TUI reconnect fencing `[hits: 2]`**:
+- **Branch ops, child steer media & TUI reconnect fencing `[hits: 3]`**:
   Reject `session/compact` and `session/unsubscribe` while `branch_op_cancel`
   is set; avoid eager `emit_user_message_locked` on wake steers; authorize
   `MediaSource::Artifact` handles against `caller_session_id` via
@@ -138,7 +138,11 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   publish `EffectScheduler::set_connection_gen` before inserting replacement
   clients; buffer `ExtensionUiUpdate`/`Close` in `PendingOpenBuffers`; carry
   `session_id` on every `RpcOutcome` and preserve approval correlation fields
-  on quick-switch actions.
+  on quick-switch actions (correlating `PendingQuickSwitchApproval` 1:1 via
+  `quick_switch_id`, routing quick-switch `SetPermissionMode` on the control
+  lane, and pruning on `InteractionResolved`); enforce `read_only` across slash
+  commands, keybindings, and modal effects; gate all `file_search` cancel paths
+  without blocking `TRIGGER_LIST`.
 - **`EmbeddingBuilder` single-store precedence `[hits: 1]`**:
   Honor `options.extensions_disabled` and pre-populated `options.extension_host`
   in `EmbeddingBuilder::session_options` and `derived_capabilities` whenever
