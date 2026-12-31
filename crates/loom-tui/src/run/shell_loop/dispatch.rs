@@ -526,51 +526,13 @@ impl Runner<'_> {
     }
 
     fn apply_set_terminal_mode(&mut self, tab_id: u64, mode: TerminalMode) -> Result<(), TuiError> {
-        let blocked = match self.shell.active_tab() {
-            Some(tab) => {
-                !tab.state.modals.is_empty()
-                    || tab.state.running
-                    || tab.state.transcript.has_unfinalized_cells()
-            }
-            None => true,
-        };
-        let owner = self
-            .shell
-            .tab_index_by_id(tab_id)
-            .and_then(|index| self.shell.tabs.get_mut(index));
-        if blocked {
-            if let Some(tab) = owner {
-                tab.state.status_hint =
-                    Some("cannot switch display mode during a dialog or active turn".to_string());
-            }
-            self.coalescer.request_immediate(self.start.elapsed());
-            return Ok(());
-        }
-        match self.session.set_mode(mode) {
-            Ok(()) => {
-                let terminal_mode = self.session.mode();
-                for tab in &mut self.shell.tabs {
-                    tab.state.terminal_mode = terminal_mode;
-                    tab.state.clear_selection();
-                }
-                if let Some(tab) = self
-                    .shell
-                    .tab_index_by_id(tab_id)
-                    .and_then(|index| self.shell.tabs.get_mut(index))
-                {
-                    tab.state.status_hint = None;
-                }
-            }
-            Err(error) => {
-                if let Some(tab) = self
-                    .shell
-                    .tab_index_by_id(tab_id)
-                    .and_then(|index| self.shell.tabs.get_mut(index))
-                {
-                    tab.state.status_hint = Some(format!("failed to switch display mode: {error}"));
-                }
-            }
-        }
+        let session = &mut self.session;
+        apply_terminal_mode_change_with(&mut self.shell, tab_id, mode, |target| {
+            session
+                .set_mode(target)
+                .map(|()| session.mode())
+                .map_err(|e| e.to_string())
+        });
         self.coalescer.request_immediate(self.start.elapsed());
         Ok(())
     }
@@ -761,5 +723,223 @@ impl Runner<'_> {
             }
             _ => {}
         }
+    }
+}
+
+pub(super) fn apply_terminal_mode_change_with<F>(
+    shell: &mut crate::run::shell::Shell,
+    tab_id: u64,
+    mode: TerminalMode,
+    set_mode: F,
+) where
+    F: FnOnce(TerminalMode) -> Result<TerminalMode, String>,
+{
+    let blocked = match shell.active_tab() {
+        Some(tab) => {
+            !tab.state
+                .modals
+                .iter()
+                .all(|m| matches!(m, Modal::Settings(_)))
+                || tab.state.running
+                || tab.state.transcript.has_unfinalized_cells()
+        }
+        None => true,
+    };
+    if blocked {
+        if let Some(tab) = shell
+            .tab_index_by_id(tab_id)
+            .and_then(|index| shell.tabs.get_mut(index))
+        {
+            tab.state.status_hint =
+                Some("cannot switch display mode during a dialog or active turn".to_string());
+            tab.state.sync_settings_display_mode();
+        }
+        return;
+    }
+    match set_mode(mode) {
+        Ok(terminal_mode) => {
+            for tab in &mut shell.tabs {
+                tab.state.terminal_mode = terminal_mode;
+                tab.state.scrollbar_timer_armed = false;
+                tab.state.scrollbar_rect = None;
+                tab.state.scrollbar_hover = false;
+                tab.state.scrollbar_dragging = false;
+                tab.state.clear_selection();
+                tab.state.sync_settings_display_mode();
+            }
+            if let Some(tab) = shell
+                .tab_index_by_id(tab_id)
+                .and_then(|index| shell.tabs.get_mut(index))
+            {
+                tab.state.mark_preferences_dirty();
+                tab.state.status_hint = Some(format!("display mode: {}", terminal_mode.as_str()));
+            }
+        }
+        Err(error) => {
+            if let Some(tab) = shell
+                .tab_index_by_id(tab_id)
+                .and_then(|index| shell.tabs.get_mut(index))
+            {
+                tab.state.status_hint = Some(format!("failed to switch display mode: {error}"));
+                tab.state.sync_settings_display_mode();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{AppState, SettingId, SettingsModalState};
+    use crate::run::shell::{Shell, Tab};
+    use loom_app_client::{SessionInfo, SessionStatus, Snapshot};
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+
+    fn test_shell() -> (Shell, u64) {
+        let mut state = AppState::from_snapshot(&Snapshot {
+            session_id: "s-mode".to_string(),
+            log_epoch: 1,
+            seq: 0,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        });
+        state.terminal_mode = TerminalMode::Fullscreen;
+        let tab = Tab {
+            id: 1,
+            connection_id: "c1".to_string(),
+            state,
+            unread: false,
+            errored: false,
+            disconnected: false,
+            resubscribing: false,
+            pending_switches: 0,
+            buffered_events: Default::default(),
+            copy_requests: VecDeque::new(),
+        };
+        let shell = Shell::new(Vec::new(), vec![tab]);
+        let id = shell.tabs[0].id;
+        (shell, id)
+    }
+
+    fn settings_display_value(state: &AppState) -> String {
+        state
+            .modals
+            .iter()
+            .find_map(|m| match m {
+                Modal::Settings(s) => s
+                    .items
+                    .iter()
+                    .find(|i| i.id == SettingId::DisplayMode)
+                    .map(|i| i.value.clone()),
+                _ => None,
+            })
+            .expect("settings modal present")
+    }
+
+    #[test]
+    fn settings_display_mode_switch_never_diverges_from_session_mode() {
+        let (mut shell, tab_id) = test_shell();
+        let session_mode = Cell::new(TerminalMode::Fullscreen);
+
+        // Open /settings and toggle DisplayMode to inline.
+        let settings_modal = SettingsModalState::from_app_state(&shell.tabs[0].state);
+        shell.tabs[0]
+            .state
+            .modals
+            .push(Modal::Settings(settings_modal));
+        shell.tabs[0].state.scrollbar_timer_armed = true;
+        shell.tabs[0].state.scrollbar_rect = Some(ratatui::layout::Rect::new(79, 0, 1, 10));
+        shell.tabs[0].state.scrollbar_hover = true;
+        shell.tabs[0].state.scrollbar_dragging = true;
+        if let Some(Modal::Settings(modal)) = shell.tabs[0].state.modals.top_mut() {
+            modal.cycle_selected(true);
+        }
+        let effects = shell.tabs[0].state.apply_pending_settings_changes();
+        assert_eq!(effects, vec![Effect::SetTerminalMode(TerminalMode::Inline)]);
+        // Before runner applies effect, AppState still matches session mode.
+        assert_eq!(shell.tabs[0].state.terminal_mode, session_mode.get());
+        assert!(!shell.tabs[0].state.take_preferences_dirty());
+
+        // Allowed path: only Modal::Settings is open -> switch succeeds & clears scrollbar state.
+        apply_terminal_mode_change_with(&mut shell, tab_id, TerminalMode::Inline, |target| {
+            session_mode.set(target);
+            Ok(session_mode.get())
+        });
+        assert_eq!(shell.tabs[0].state.terminal_mode, TerminalMode::Inline);
+        assert_eq!(session_mode.get(), TerminalMode::Inline);
+        assert_eq!(settings_display_value(&shell.tabs[0].state), "inline");
+        assert!(shell.tabs[0].state.take_preferences_dirty());
+        assert!(!shell.tabs[0].state.scrollbar_timer_armed);
+        assert_eq!(shell.tabs[0].state.scrollbar_rect, None);
+        assert!(!shell.tabs[0].state.scrollbar_hover);
+        assert!(!shell.tabs[0].state.scrollbar_dragging);
+
+        // Failure path: session.set_mode errors -> state & modal stay synced with session mode.
+        if let Some(Modal::Settings(modal)) = shell.tabs[0].state.modals.top_mut() {
+            modal.cycle_selected(true);
+        }
+        let _ = shell.tabs[0].state.apply_pending_settings_changes();
+        apply_terminal_mode_change_with(&mut shell, tab_id, TerminalMode::Fullscreen, |_| {
+            Err("tty busy".to_string())
+        });
+        assert_eq!(shell.tabs[0].state.terminal_mode, TerminalMode::Inline);
+        assert_eq!(session_mode.get(), TerminalMode::Inline);
+        assert_eq!(settings_display_value(&shell.tabs[0].state), "inline");
+        assert!(!shell.tabs[0].state.take_preferences_dirty());
+
+        // Blocked path: active turn blocks switch and reverts modal display value.
+        shell.tabs[0].state.running = true;
+        if let Some(Modal::Settings(modal)) = shell.tabs[0].state.modals.top_mut() {
+            modal.cycle_selected(true);
+        }
+        let _ = shell.tabs[0].state.apply_pending_settings_changes();
+        apply_terminal_mode_change_with(&mut shell, tab_id, TerminalMode::Fullscreen, |target| {
+            session_mode.set(target);
+            Ok(target)
+        });
+        assert_eq!(shell.tabs[0].state.terminal_mode, TerminalMode::Inline);
+        assert_eq!(session_mode.get(), TerminalMode::Inline);
+        assert_eq!(settings_display_value(&shell.tabs[0].state), "inline");
+        assert!(!shell.tabs[0].state.take_preferences_dirty());
+
+        // Blocked path: another modal stacked above Settings also blocks switch.
+        shell.tabs[0].state.running = false;
+        shell.tabs[0].state.modals.push(Modal::Info {
+            title: "Notice".to_string(),
+            body: "blocking modal".to_string(),
+            scroll: 0,
+        });
+        apply_terminal_mode_change_with(&mut shell, tab_id, TerminalMode::Fullscreen, |target| {
+            session_mode.set(target);
+            Ok(target)
+        });
+        assert_eq!(shell.tabs[0].state.terminal_mode, TerminalMode::Inline);
+        assert_eq!(session_mode.get(), TerminalMode::Inline);
+        assert_eq!(settings_display_value(&shell.tabs[0].state), "inline");
     }
 }

@@ -117,7 +117,7 @@ pub(super) struct ScrollTarget {
 }
 
 impl ScrollTarget {
-    pub(super) fn resolve_line(&self, lines: &[ratatui::text::Line<'_>]) -> usize {
+    pub(super) fn resolve_line(&self, lines: &[ratatui::text::Line<'_>], width: usize) -> usize {
         let max_line = lines.len().saturating_sub(1);
         let line_index = match &self.hint {
             ScrollLineHint::Line(index) => *index,
@@ -128,6 +128,7 @@ impl ScrollTarget {
                 fallback_line,
             } => crate::view::search::rendered_match_line(
                 lines,
+                Some(width),
                 query,
                 *case_sensitive,
                 *ordinal_in_cell,

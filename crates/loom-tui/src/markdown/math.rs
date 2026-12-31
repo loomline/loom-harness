@@ -20,6 +20,9 @@ pub const MAX_MATH_SPAN_BYTES: usize = 4096;
 /// Maximum recursive nesting depth when parsing LaTeX expressions.
 const MAX_PARSE_DEPTH: usize = 16;
 
+/// Maximum recursive nesting depth when rendering parsed LaTeX nodes.
+const MAX_RENDER_DEPTH: usize = MAX_PARSE_DEPTH * 2;
+
 /// Kind of delimited LaTeX math span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MathKind {
@@ -576,6 +579,14 @@ impl<'a> Parser<'a> {
 
     fn parse_script_arg(&mut self) -> Vec<Node> {
         self.skip_spaces();
+        if self.depth >= MAX_PARSE_DEPTH {
+            let rest: String = self.chars.by_ref().collect();
+            return if rest.is_empty() {
+                Vec::new()
+            } else {
+                vec![Node::Text(rest)]
+            };
+        }
         match self.chars.peek().copied() {
             Some('{') => {
                 self.chars.next();
@@ -586,8 +597,10 @@ impl<'a> Parser<'a> {
             }
             Some('\\') => {
                 self.chars.next();
+                self.depth += 1;
                 let mut nodes = Vec::new();
                 self.parse_command(&mut nodes);
+                self.depth -= 1;
                 nodes
             }
             Some(ch) => {
@@ -612,6 +625,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_command(&mut self, out: &mut Vec<Node>) {
+        if self.depth >= MAX_PARSE_DEPTH {
+            let rest: String = self.chars.by_ref().collect();
+            if !rest.is_empty() {
+                out.push(Node::Text(format!("\\{rest}")));
+            }
+            return;
+        }
         let Some(first) = self.chars.peek().copied() else {
             return;
         };
@@ -648,8 +668,10 @@ impl<'a> Parser<'a> {
 
         match name.as_str() {
             "frac" | "dfrac" | "tfrac" => {
+                self.depth += 1;
                 let num = self.parse_group_arg();
                 let den = self.parse_group_arg();
+                self.depth -= 1;
                 out.push(Node::Frac(num, den));
             }
             "sqrt" => {
@@ -667,7 +689,9 @@ impl<'a> Parser<'a> {
                     }
                     index_text = Some(idx);
                 }
+                self.depth += 1;
                 let inner = self.parse_group_arg();
+                self.depth -= 1;
                 if let Some(idx) = index_text {
                     let sup = to_superscript(&idx).unwrap_or_else(|| format!("^({idx})"));
                     out.push(Node::Raw(sup));
@@ -717,14 +741,30 @@ fn needs_parens(text: &str) -> bool {
         .any(|c| matches!(c, ' ' | '+' | '-' | '/' | '=' | '±' | '∓'))
 }
 
-fn render_inline_nodes(nodes: &[Node]) -> String {
+fn sanitize_plain_math(latex: &str) -> String {
+    let trimmed = latex.trim();
+    let mut out = String::with_capacity(trimmed.len().min(MAX_MATH_SPAN_BYTES));
+    for ch in trimmed.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn render_inline_nodes(nodes: &[Node], depth: usize) -> String {
+    if depth >= MAX_RENDER_DEPTH {
+        return String::new();
+    }
     let mut out = String::new();
     for node in nodes {
         match node {
             Node::Text(text) | Node::Raw(text) => out.push_str(text),
-            Node::Group(inner) => out.push_str(&render_inline_nodes(inner)),
+            Node::Group(inner) => out.push_str(&render_inline_nodes(inner, depth + 1)),
             Node::Sup(inner) => {
-                let rendered = render_inline_nodes(inner);
+                let rendered = render_inline_nodes(inner, depth + 1);
                 if let Some(sup) = to_superscript(&rendered) {
                     out.push_str(&sup);
                 } else if !rendered.is_empty() {
@@ -734,7 +774,7 @@ fn render_inline_nodes(nodes: &[Node]) -> String {
                 }
             }
             Node::Sub(inner) => {
-                let rendered = render_inline_nodes(inner);
+                let rendered = render_inline_nodes(inner, depth + 1);
                 if let Some(sub) = to_subscript(&rendered) {
                     out.push_str(&sub);
                 } else if !rendered.is_empty() {
@@ -744,8 +784,8 @@ fn render_inline_nodes(nodes: &[Node]) -> String {
                 }
             }
             Node::Frac(num, den) => {
-                let n = render_inline_nodes(num);
-                let d = render_inline_nodes(den);
+                let n = render_inline_nodes(num, depth + 1);
+                let d = render_inline_nodes(den, depth + 1);
                 if needs_parens(&n) {
                     out.push('(');
                     out.push_str(&n);
@@ -763,7 +803,7 @@ fn render_inline_nodes(nodes: &[Node]) -> String {
                 }
             }
             Node::Sqrt(inner) => {
-                let s = render_inline_nodes(inner);
+                let s = render_inline_nodes(inner, depth + 1);
                 out.push('√');
                 if s.chars().count() == 1 {
                     out.push_str(&s);
@@ -843,7 +883,10 @@ impl MathBox {
     }
 }
 
-fn render_display_nodes(nodes: &[Node], max_width: usize) -> MathBox {
+fn render_display_nodes(nodes: &[Node], max_width: usize, depth: usize) -> MathBox {
+    if depth >= MAX_RENDER_DEPTH {
+        return MathBox::from_inline(String::new());
+    }
     let mut boxes = Vec::new();
     for node in nodes {
         match node {
@@ -851,16 +894,17 @@ fn render_display_nodes(nodes: &[Node], max_width: usize) -> MathBox {
                 boxes.push(MathBox::from_inline(text.clone()));
             }
             Node::Group(inner) => {
-                boxes.push(render_display_nodes(inner, max_width));
+                boxes.push(render_display_nodes(inner, max_width, depth + 1));
             }
             Node::Sup(_) | Node::Sub(_) | Node::Sqrt(_) => {
                 boxes.push(MathBox::from_inline(render_inline_nodes(
                     std::slice::from_ref(node),
+                    depth + 1,
                 )));
             }
             Node::Frac(num, den) => {
-                let nbox = render_display_nodes(num, max_width);
-                let dbox = render_display_nodes(den, max_width);
+                let nbox = render_display_nodes(num, max_width, depth + 1);
+                let dbox = render_display_nodes(den, max_width, depth + 1);
                 let bar_width = nbox.width.max(dbox.width).max(1);
                 if bar_width <= max_width {
                     let mut lines = Vec::with_capacity(nbox.lines.len() + 1 + dbox.lines.len());
@@ -880,6 +924,7 @@ fn render_display_nodes(nodes: &[Node], max_width: usize) -> MathBox {
                 } else {
                     boxes.push(MathBox::from_inline(render_inline_nodes(
                         std::slice::from_ref(node),
+                        depth + 1,
                     )));
                 }
             }
@@ -890,8 +935,11 @@ fn render_display_nodes(nodes: &[Node], max_width: usize) -> MathBox {
 
 /// Render an inline LaTeX expression to a single-line Unicode string.
 pub fn render_inline_math(latex: &str) -> String {
+    if latex.len() > MAX_MATH_SPAN_BYTES {
+        return sanitize_plain_math(latex);
+    }
     let nodes = Parser::new(latex.trim()).parse_seq(false);
-    render_inline_nodes(&nodes).replace('\n', " ")
+    render_inline_nodes(&nodes, 0).replace('\n', " ")
 }
 
 /// Render a display LaTeX expression into 2D Unicode lines fitting `width`.
@@ -899,6 +947,14 @@ pub fn render_inline_math(latex: &str) -> String {
 /// Fractions render stacked with a horizontal rule bar when they fit within
 /// `width`; wider expressions fall back to compact inline notation.
 pub fn render_display_math(latex: &str, width: usize) -> Vec<String> {
+    if latex.len() > MAX_MATH_SPAN_BYTES {
+        let plain = sanitize_plain_math(latex);
+        return if plain.is_empty() {
+            Vec::new()
+        } else {
+            vec![plain]
+        };
+    }
     let width = width.max(1);
     let trimmed = latex.trim();
     if trimmed.is_empty() {
@@ -911,13 +967,13 @@ pub fn render_display_math(latex: &str, width: usize) -> Vec<String> {
             continue;
         }
         let nodes = Parser::new(&seg).parse_seq(false);
-        let rendered = render_display_nodes(&nodes, width);
+        let rendered = render_display_nodes(&nodes, width, 0);
         if rendered.width <= width {
             for line in rendered.lines {
                 out.push(line.trim_end().to_string());
             }
         } else {
-            out.push(render_inline_nodes(&nodes).replace('\n', " "));
+            out.push(render_inline_nodes(&nodes, 0).replace('\n', " "));
         }
     }
     out

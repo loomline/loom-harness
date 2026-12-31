@@ -73,6 +73,27 @@ pub enum SettingId {
     NotifyMode,
 }
 
+impl SettingId {
+    /// Human-readable label for status hints and displays.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DisplayMode => "display mode",
+            Self::DiffLayout => "diff layout",
+            Self::StreamingReveal => "streaming reveal",
+            Self::Scrollbar => "scrollbar",
+            Self::ThemePairInfo => "theme pair",
+            Self::MermaidMode => "mermaid",
+            Self::InlineImages => "inline images",
+            Self::LinkUrls => "link URLs",
+            Self::VimMode => "vim",
+            Self::ExpandTools => "expand tools",
+            Self::ShowThinking => "show thinking",
+            Self::TreeDefaultFilter => "tree default filter",
+            Self::NotifyMode => "notifications",
+        }
+    }
+}
+
 /// Live change emitted when the user toggles or cycles a setting row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingChange {
@@ -176,12 +197,15 @@ impl SettingsModalState {
         } else {
             "auto"
         };
+        let light = app.light_theme.as_deref().unwrap_or("light");
+        let dark = app.dark_theme.as_deref().unwrap_or("dark");
         let theme_pair = app
             .theme_name
             .as_deref()
             .filter(|name| !name.trim().is_empty())
-            .map(|name| format!("active: {name} (light / dark)"))
-            .unwrap_or_else(|| "light / dark".to_string());
+            .map(|name| format!("active: {name} ({light} / {dark})"))
+            .unwrap_or_else(|| format!("{light} / {dark}"));
+        let link_urls = if app.show_link_urls { "always" } else { "auto" };
         Self {
             items: build_items(
                 app.terminal_mode.as_str(),
@@ -189,13 +213,13 @@ impl SettingsModalState {
                 app.transcript.reveal_mode().as_str(),
                 scrollbar,
                 &theme_pair,
-                "off",
-                "on",
-                "auto",
+                app.mermaid_mode.as_str(),
+                on_off(app.show_inline_images),
+                link_urls,
                 on_off(app.vim.enabled()),
                 on_off(app.options.tools_expanded),
                 on_off(app.options.thinking_visible),
-                "default",
+                super::preferences::tree_filter_as_str(app.tree_default_filter),
                 notify,
             ),
             filter: Composer::new(),
@@ -526,6 +550,22 @@ impl AppState {
         effects
     }
 
+    /// Synchronize any open `/settings` modal's Display Mode row with the
+    /// live [`Self::terminal_mode`] after the runner applies or rejects a switch.
+    pub(crate) fn sync_settings_display_mode(&mut self) {
+        let value = self.terminal_mode.as_str().to_string();
+        for modal in self.modals.iter_mut() {
+            if let Modal::Settings(settings) = modal
+                && let Some(item) = settings
+                    .items
+                    .iter_mut()
+                    .find(|i| i.id == SettingId::DisplayMode)
+            {
+                item.value = value.clone();
+            }
+        }
+    }
+
     /// Apply a single [`SettingChange`] directly to this [`AppState`] and mark
     /// `preferences_dirty = true`.
     pub fn apply_setting_change(&mut self, change: &SettingChange) -> Option<Effect> {
@@ -533,10 +573,9 @@ impl AppState {
         let mut effect = None;
         match change.id {
             SettingId::DisplayMode => {
+                // Defer mutating `terminal_mode` and `preferences_dirty` until
+                // the runner confirms `TerminalSession::set_mode` succeeded.
                 if let Some(mode) = TerminalMode::parse(val) {
-                    self.terminal_mode = mode;
-                    self.mark_preferences_dirty();
-                    self.status_hint = Some(format!("display mode: {}", mode.as_str()));
                     effect = Some(Effect::SetTerminalMode(mode));
                 }
             }
@@ -560,6 +599,9 @@ impl AppState {
             SettingId::Scrollbar => {
                 let always = val.eq_ignore_ascii_case("always");
                 self.always_show_scrollbar = always;
+                if always {
+                    self.scrollbar_timer_armed = false;
+                }
                 self.mark_preferences_dirty();
                 self.status_hint = Some(format!(
                     "scrollbar: {}",
@@ -577,12 +619,14 @@ impl AppState {
             SettingId::ExpandTools => {
                 let expanded = val.eq_ignore_ascii_case("on");
                 self.options.tools_expanded = expanded;
+                self.transcript.clear_tool_overrides();
                 self.mark_preferences_dirty();
                 self.status_hint = Some(format!("expand tools: {}", on_off(expanded)));
             }
             SettingId::ShowThinking => {
                 let visible = val.eq_ignore_ascii_case("on");
                 self.options.thinking_visible = visible;
+                self.transcript.clear_thinking_overrides();
                 self.mark_preferences_dirty();
                 self.status_hint = Some(format!("show thinking: {}", on_off(visible)));
             }
@@ -606,12 +650,41 @@ impl AppState {
                 self.mark_preferences_dirty();
                 self.status_hint = Some(format!("notifications: {val}"));
             }
-            SettingId::MermaidMode
-            | SettingId::InlineImages
-            | SettingId::LinkUrls
-            | SettingId::TreeDefaultFilter => {
+            SettingId::MermaidMode => {
+                if let Some(mode) = crate::markdown::MermaidRenderMode::parse(val) {
+                    let next = self.markdown_transforms().clone().with_mermaid(mode);
+                    self.set_markdown_transforms(next);
+                    self.mermaid_mode = mode;
+                    self.mark_preferences_dirty();
+                    self.status_hint = Some(format!("{}: {}", change.id.label(), mode.as_str()));
+                }
+            }
+            SettingId::InlineImages => {
+                let enabled = val.eq_ignore_ascii_case("on");
+                self.show_inline_images = enabled;
                 self.mark_preferences_dirty();
-                self.status_hint = Some(format!("{:?}: {val}", change.id));
+                self.status_hint = Some(format!("{}: {}", change.id.label(), on_off(enabled)));
+            }
+            SettingId::LinkUrls => {
+                let always = val.eq_ignore_ascii_case("always");
+                self.show_link_urls = always;
+                self.mark_preferences_dirty();
+                self.status_hint = Some(format!(
+                    "{}: {}",
+                    change.id.label(),
+                    if always { "always" } else { "auto" }
+                ));
+            }
+            SettingId::TreeDefaultFilter => {
+                if let Some(filter) = super::preferences::parse_tree_filter(val) {
+                    self.tree_default_filter = filter;
+                    self.mark_preferences_dirty();
+                    self.status_hint = Some(format!(
+                        "{}: {}",
+                        change.id.label(),
+                        super::preferences::tree_filter_as_str(filter)
+                    ));
+                }
             }
         }
         effect
@@ -828,7 +901,8 @@ mod tests {
 
         let effects = state.apply_pending_settings_changes();
         assert_eq!(effects, vec![Effect::SetTerminalMode(TerminalMode::Inline)]);
-        assert_eq!(state.terminal_mode, TerminalMode::Inline);
+        // DisplayMode stays unchanged until the runner confirms `set_mode`.
+        assert_eq!(state.terminal_mode, TerminalMode::Fullscreen);
         assert!(state.always_show_scrollbar);
         assert!(state.take_preferences_dirty());
 
@@ -851,5 +925,185 @@ mod tests {
         });
         assert_eq!(state.notification_settings.mode, NotificationMode::Off);
         assert!(state.take_preferences_dirty());
+    }
+
+    #[test]
+    fn media_and_tree_settings_persist_across_reopen_with_human_labels() {
+        use crate::app::TreeFilterMode;
+        use crate::markdown::MermaidRenderMode;
+
+        let mut state = test_state();
+        state.light_theme = Some("day".to_string());
+        state.dark_theme = Some("night".to_string());
+        state.apply_setting_change(&SettingChange {
+            id: SettingId::MermaidMode,
+            value: "streaming".to_string(),
+        });
+        assert_eq!(state.status_hint.as_deref(), Some("mermaid: streaming"));
+        assert_eq!(state.mermaid_mode, MermaidRenderMode::Streaming);
+        assert_eq!(
+            state.markdown_transforms().mermaid_mode(),
+            MermaidRenderMode::Streaming
+        );
+
+        state.apply_setting_change(&SettingChange {
+            id: SettingId::InlineImages,
+            value: "off".to_string(),
+        });
+        assert_eq!(state.status_hint.as_deref(), Some("inline images: off"));
+        assert!(!state.show_inline_images);
+
+        state.apply_setting_change(&SettingChange {
+            id: SettingId::LinkUrls,
+            value: "always".to_string(),
+        });
+        assert_eq!(state.status_hint.as_deref(), Some("link URLs: always"));
+        assert!(state.show_link_urls);
+
+        state.apply_setting_change(&SettingChange {
+            id: SettingId::TreeDefaultFilter,
+            value: "no-tools".to_string(),
+        });
+        assert_eq!(
+            state.status_hint.as_deref(),
+            Some("tree default filter: no-tools")
+        );
+        assert_eq!(state.tree_default_filter, TreeFilterMode::NoTools);
+
+        state.modals.clear();
+        state.submit_command("/settings");
+        let modal = match state.modals.top() {
+            Some(Modal::Settings(m)) => m,
+            other => panic!("expected Modal::Settings, got {other:?}"),
+        };
+        let get = |id: SettingId| {
+            modal
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap()
+                .value
+                .as_str()
+        };
+        assert_eq!(get(SettingId::ThemePairInfo), "day / night");
+        assert_eq!(get(SettingId::MermaidMode), "streaming");
+        assert_eq!(get(SettingId::InlineImages), "off");
+        assert_eq!(get(SettingId::LinkUrls), "always");
+        assert_eq!(get(SettingId::TreeDefaultFilter), "no-tools");
+    }
+
+    #[test]
+    fn expand_tools_and_show_thinking_settings_clear_per_cell_overrides() {
+        use crate::theme::Theme;
+        use loom_app_client::{ContentBlock, Message, Role, SnapshotMessage};
+
+        let mut state = test_state();
+        let snap = Snapshot {
+            session_id: "s-settings".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: vec![
+                SnapshotMessage {
+                    entry_id: None,
+                    message: Message::new(
+                        Role::Assistant,
+                        vec![
+                            ContentBlock::Thinking {
+                                thinking: "first line\nDEEP_THOUGHT_MARKER".to_string(),
+                                signature: None,
+                            },
+                            ContentBlock::ToolCall {
+                                id: "t1".to_string(),
+                                name: "read".to_string(),
+                                arguments: serde_json::json!({}),
+                                arguments_error: None,
+                            },
+                        ],
+                    ),
+                },
+                SnapshotMessage {
+                    entry_id: None,
+                    message: Message::tool_results(vec![ContentBlock::ToolResult {
+                        tool_call_id: "t1".to_string(),
+                        tool_name: Some("read".to_string()),
+                        content: vec![ContentBlock::Text {
+                            text: (0..20)
+                                .map(|i| format!("line {i}"))
+                                .chain(std::iter::once("TOOL_BODY_MARKER".to_string()))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        }],
+                        is_error: false,
+                        synthetic: false,
+                        failure: None,
+                    }]),
+                },
+            ],
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        state.transcript.replace_snapshot(&snap);
+
+        // Pin per-cell overrides to expanded while global options are off.
+        let cell_ids: Vec<_> = state.transcript.cells().iter().map(|c| c.id()).collect();
+        for id in &cell_ids {
+            let _ = state.transcript.toggle_cell_expanded(*id, state.options);
+        }
+        let render_text = |s: &mut AppState| {
+            let rows = s.transcript.render_rows(80, 40, &Theme::dark(), s.options);
+            rows.into_iter()
+                .map(|r| {
+                    r.line
+                        .spans
+                        .into_iter()
+                        .map(|sp| sp.content.into_owned())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let before = render_text(&mut state);
+        assert!(before.contains("DEEP_THOUGHT_MARKER"), "{before}");
+        assert!(before.contains("TOOL_BODY_MARKER"), "{before}");
+
+        // Toggling global settings off must clear per-cell overrides so both hide.
+        state.options.tools_expanded = true;
+        state.options.thinking_visible = true;
+        state.apply_setting_change(&SettingChange {
+            id: SettingId::ExpandTools,
+            value: "off".to_string(),
+        });
+        state.apply_setting_change(&SettingChange {
+            id: SettingId::ShowThinking,
+            value: "off".to_string(),
+        });
+        assert!(!state.options.tools_expanded);
+        assert!(!state.options.thinking_visible);
+        let after = render_text(&mut state);
+        assert!(!after.contains("DEEP_THOUGHT_MARKER"), "{after}");
+        assert!(!after.contains("TOOL_BODY_MARKER"), "{after}");
     }
 }

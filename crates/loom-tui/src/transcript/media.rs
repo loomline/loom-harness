@@ -14,7 +14,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use loom_app_client::{ContentBlock, MediaKind, MediaSource};
 
-use crate::term::sixel::{decode_image_bytes, encode_png};
+use crate::term::sixel::{MAX_IMAGE_INPUT_BYTES, decode_image_bytes, encode_png};
+
+/// Maximum Base64 payload bytes accepted before whitespace stripping or decode.
+pub const MAX_BASE64_IMAGE_BYTES: usize = (MAX_IMAGE_INPUT_BYTES / 3 + 1) * 4 + 4096;
 
 /// Default maximum number of decoded tool images retained in memory.
 pub const DEFAULT_MAX_TOOL_IMAGES: usize = 64;
@@ -90,10 +93,14 @@ pub fn extract_tool_image_refs(content: &[ContentBlock]) -> Vec<ToolImageRef> {
             continue;
         };
         let tool_source = match source {
-            MediaSource::Base64 { data } if !data.is_empty() => ToolImageSource::Base64 {
-                media_type: media_type.clone(),
-                data: data.clone(),
-            },
+            MediaSource::Base64 { data }
+                if !data.is_empty() && data.len() <= MAX_BASE64_IMAGE_BYTES =>
+            {
+                ToolImageSource::Base64 {
+                    media_type: media_type.clone(),
+                    data: data.clone(),
+                }
+            }
             MediaSource::Artifact(artifact) if !artifact.id.is_empty() => {
                 ToolImageSource::Artifact {
                     artifact_ref: artifact.id.clone(),
@@ -344,7 +351,7 @@ fn cache_key(source: &ToolImageSource) -> String {
 
 fn decode_base64_payload(data: &str) -> Option<Vec<u8>> {
     let trimmed = data.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > MAX_BASE64_IMAGE_BYTES {
         return None;
     }
     if let Ok(bytes) = BASE64_STANDARD.decode(trimmed) {
@@ -666,5 +673,31 @@ mod tests {
             .expect("base64 tool image should decode");
         assert_eq!((decoded.width, decoded.height), (8, 8));
         assert!(transcript.tool_images("unknown").is_empty());
+    }
+
+    #[test]
+    fn oversized_base64_payload_is_rejected_before_clone_or_decode() {
+        let oversized = "A".repeat(MAX_BASE64_IMAGE_BYTES + 1);
+        let content = vec![ContentBlock::Media {
+            kind: MediaKind::Image,
+            media_type: "image/png".to_string(),
+            source: MediaSource::Base64 {
+                data: oversized.clone(),
+            },
+            name: Some("huge.png".to_string()),
+        }];
+        assert!(extract_tool_image_refs(&content).is_empty());
+        assert!(decode_base64_payload(&oversized).is_none());
+
+        let mut cache = TranscriptImageCache::with_defaults();
+        let direct = ToolImageRef {
+            name: Some("huge.png".to_string()),
+            source: ToolImageSource::Base64 {
+                media_type: "image/png".to_string(),
+                data: oversized,
+            },
+        };
+        assert!(cache.resolve(&direct).is_none());
+        assert!(cache.is_empty());
     }
 }

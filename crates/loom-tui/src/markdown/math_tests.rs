@@ -107,3 +107,57 @@ fn enforces_max_math_span_bytes() {
     let huge = format!("${}$", "x".repeat(MAX_MATH_SPAN_BYTES + 10));
     assert!(scan_math(&huge).spans.is_empty());
 }
+
+#[test]
+fn guards_braceless_recursive_commands_against_stack_overflow() {
+    let nested_frac = r"\frac".repeat(2000);
+    let nested_sqrt = r"\sqrt".repeat(2000);
+    let parsed_frac = Parser::new(&nested_frac).parse_seq(false);
+    let parsed_sqrt = Parser::new(&nested_sqrt).parse_seq(false);
+    assert!(!render_inline_nodes(&parsed_frac, 0).is_empty());
+    assert!(!render_inline_nodes(&parsed_sqrt, 0).is_empty());
+    assert!(!render_display_nodes(&parsed_frac, 40, 0).lines.is_empty());
+    assert!(!render_display_nodes(&parsed_sqrt, 40, 0).lines.is_empty());
+
+    // Inputs just under MAX_MATH_SPAN_BYTES still enter the parser directly.
+    let bounded_frac = r"\frac".repeat(800);
+    let bounded_sqrt = r"\sqrt".repeat(800);
+    assert!(bounded_frac.len() <= MAX_MATH_SPAN_BYTES);
+    assert!(bounded_sqrt.len() <= MAX_MATH_SPAN_BYTES);
+    let _ = render_inline_math(&bounded_frac);
+    let _ = render_inline_math(&bounded_sqrt);
+    let _ = render_display_math(&bounded_frac, 40);
+    let _ = render_display_math(&bounded_sqrt, 40);
+}
+
+#[test]
+fn direct_render_caps_oversized_math_and_sanitizes_control_chars() {
+    let oversized = format!(
+        "a\x1b[31m\nb\r\t{}",
+        r"\frac{1}{2}".repeat(MAX_MATH_SPAN_BYTES / 8)
+    );
+    assert!(oversized.len() > MAX_MATH_SPAN_BYTES);
+
+    let inline = render_inline_math(&oversized);
+    assert!(!inline.contains('\x1b'));
+    assert!(!inline.contains('\n'));
+    assert!(!inline.contains('\r'));
+    assert!(!inline.contains('\t'));
+    assert!(inline.starts_with("a[31m b  \\frac{1}{2}"));
+
+    let display = render_display_math(&oversized, 40);
+    assert_eq!(display.len(), 1);
+    assert!(!display[0].contains('\x1b'));
+    assert!(!display[0].contains('\n'));
+    assert!(display[0].starts_with("a[31m b  \\frac{1}{2}"));
+}
+
+#[test]
+fn render_depth_cap_stops_deep_ast_recursion() {
+    let mut node = Node::Text("x".to_string());
+    for _ in 0..(MAX_RENDER_DEPTH + 20) {
+        node = Node::Group(vec![node]);
+    }
+    let _ = render_inline_nodes(std::slice::from_ref(&node), 0);
+    let _ = render_display_nodes(std::slice::from_ref(&node), 40, 0);
+}

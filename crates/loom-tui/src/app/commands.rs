@@ -635,7 +635,7 @@ impl AppState {
                         tree: None,
                         selected: 0,
                         collapsed: BTreeSet::new(),
-                        filter_mode: super::tree::TreeFilterMode::default(),
+                        filter_mode: self.tree_default_filter,
                         filter: Composer::new(),
                         searching: false,
                         error: None,

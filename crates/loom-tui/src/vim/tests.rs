@@ -980,3 +980,87 @@ fn yank_and_put_preserve_paste_and_mention_atoms() {
     assert!(matches!(editor.atoms()[4], Atom::Paste(_)));
     assert!(matches!(editor.atoms()[6], Atom::Mention { .. }));
 }
+
+#[test]
+fn insert_capture_clears_on_readline_shortcuts() {
+    let cases = [
+        (
+            "alt-backspace",
+            KeyStroke::new(KeyCode::Backspace, KeyModifiers::ALT),
+        ),
+        ("alt-d", KeyStroke::alt('d')),
+        ("alt-b", KeyStroke::alt('b')),
+        ("alt-f", KeyStroke::alt('f')),
+        ("ctrl-a", KeyStroke::ctrl('a')),
+        ("ctrl-e", KeyStroke::ctrl('e')),
+        (
+            "ctrl-left",
+            KeyStroke::new(KeyCode::Left, KeyModifiers::CONTROL),
+        ),
+        (
+            "ctrl-right",
+            KeyStroke::new(KeyCode::Right, KeyModifiers::CONTROL),
+        ),
+    ];
+    for (name, shortcut) in cases {
+        let mut state = new_state();
+        let mut editor = new_editor("pre post");
+        editor.set_cursor(4);
+        press_normal(&mut state, &mut editor, 'i');
+        insert_text(&mut state, &mut editor, "xyz");
+        let _ = state.handle_insert_key(shortcut, &mut editor, 80);
+        escape(&mut state, &mut editor);
+        let after_escape = editor.expanded_text();
+        press_normal(&mut state, &mut editor, '.');
+        assert_eq!(
+            editor.expanded_text(),
+            after_escape,
+            "shortcut {name} should clear insert_capture before dot repeat"
+        );
+    }
+
+    // Alt+Y yank-pop also clears insert_capture.
+    let mut state = new_state();
+    let mut editor = new_editor("one two");
+    editor.set_cursor(editor.atoms().len());
+    assert!(editor.kill_prev_word());
+    press_normal(&mut state, &mut editor, 'A');
+    insert_text(&mut state, &mut editor, "abc");
+    let _ = state.handle_insert_key(KeyStroke::ctrl('y'), &mut editor, 80);
+    let _ = state.handle_insert_key(KeyStroke::alt('y'), &mut editor, 80);
+    escape(&mut state, &mut editor);
+    let after_escape = editor.expanded_text();
+    press_normal(&mut state, &mut editor, '.');
+    assert_eq!(editor.expanded_text(), after_escape);
+}
+
+#[test]
+fn s_shift_s_and_shift_c_report_edited_true_when_buffer_changes() {
+    let mut state = new_state();
+    let mut editor = new_editor("abc");
+    assert!(
+        state
+            .handle_normal_key(KeyStroke::char('s'), &mut editor)
+            .edited
+    );
+    assert_eq!(state.mode(), VimMode::Insert);
+
+    let mut state = new_state();
+    let mut editor = new_editor("abc def");
+    assert!(
+        state
+            .handle_normal_key(KeyStroke::char('S'), &mut editor)
+            .edited
+    );
+    assert_eq!(state.mode(), VimMode::Insert);
+
+    let mut state = new_state();
+    let mut editor = new_editor("abcdef");
+    editor.set_cursor(2);
+    assert!(
+        state
+            .handle_normal_key(KeyStroke::char('C'), &mut editor)
+            .edited
+    );
+    assert_eq!(state.mode(), VimMode::Insert);
+}

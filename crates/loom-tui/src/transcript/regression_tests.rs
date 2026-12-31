@@ -466,3 +466,96 @@ fn custom_item_body_renders_as_markdown() {
     );
     let _ = (UiRenderKind::Entry, NoticeLevel::Dim);
 }
+
+#[test]
+fn scroll_to_cell_match_uses_live_render_width_before_first_render_and_on_resize() {
+    let theme = Theme::dark();
+    let opts = RenderOptions::default();
+
+    // Case 1: before first render (viewport.width == 0), live width 40 keeps
+    // short hard newlines from forming a false wrap match on line 0.
+    let hard_newline_text = "alpha\nbeta\n\n\n\n\n\n\n\n\nalpha beta";
+    let mut fresh = Transcript::from_snapshot(&base_snapshot(
+        SessionStatus::Idle,
+        vec![Message::user(hard_newline_text)],
+    ));
+    assert_eq!(fresh.viewport_width(), 0);
+    let cell_id = fresh.cells()[0].id();
+    fresh.scroll_to_cell_match(cell_id, "alpha beta".to_string(), false, 0, 0);
+    let rows = fresh.render_rows(40, 3, &theme, opts);
+    let joined: String = rows
+        .iter()
+        .map(|row| {
+            row.line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("alpha beta"),
+        "expected real match at live width 40, got:\n{joined}"
+    );
+
+    // Case 2: resize narrow (10) -> wide (40); stale width 10 would treat
+    // "› alpha" + "beta" as a wrap break and jump to line 0 instead of line 10.
+    let mut narrow_to_wide = Transcript::from_snapshot(&base_snapshot(
+        SessionStatus::Idle,
+        vec![Message::user(hard_newline_text)],
+    ));
+    let _ = narrow_to_wide.render_rows(10, 3, &theme, opts);
+    assert_eq!(narrow_to_wide.viewport_width(), 10);
+    let cell_id = narrow_to_wide.cells()[0].id();
+    narrow_to_wide.scroll_to_cell_match(cell_id, "alpha beta".to_string(), false, 0, 0);
+    let rows = narrow_to_wide.render_rows(40, 3, &theme, opts);
+    let joined: String = rows
+        .iter()
+        .map(|row| {
+            row.line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("alpha beta"),
+        "expected narrow->wide resize to resolve real match at width 40, got:\n{joined}"
+    );
+
+    // Case 3: resize wide (40) -> narrow (10); stale width 40 would treat the
+    // wrapped "› hello" / "  world" boundary as a hard break and fall back to
+    // the end of the cell.
+    let wrapped_text = "hello world\n\n\n\n\n\n\n\n\n\nend";
+    let mut wide_to_narrow = Transcript::from_snapshot(&base_snapshot(
+        SessionStatus::Idle,
+        vec![Message::user(wrapped_text)],
+    ));
+    let _ = wide_to_narrow.render_rows(40, 3, &theme, opts);
+    assert_eq!(wide_to_narrow.viewport_width(), 40);
+    let cell_id = wide_to_narrow.cells()[0].id();
+    wide_to_narrow.scroll_to_cell_match(cell_id, "hello world".to_string(), false, 0, 99);
+    let rows = wide_to_narrow.render_rows(10, 3, &theme, opts);
+    let joined: String = rows
+        .iter()
+        .map(|row| {
+            row.line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("hello") && joined.contains("world"),
+        "expected wide->narrow resize to resolve wrapped match at width 10, got:\n{joined}"
+    );
+    assert!(
+        !joined.contains("end"),
+        "must not fall back to bottom of cell on wide->narrow resize:\n{joined}"
+    );
+}

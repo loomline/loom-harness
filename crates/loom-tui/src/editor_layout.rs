@@ -96,7 +96,13 @@ fn cell_has_cjk(cell: &LayoutCell) -> bool {
 /// Find the cell index at which to start a new row when appending a non-blank,
 /// non-CJK cell would overflow `width`. Keeps whitespace on the ending row and
 /// avoids moving an entire row (which would emit an empty row).
-fn soft_wrap_split_index(row: &[LayoutCell], next_is_ws: bool, next_is_cjk: bool) -> Option<usize> {
+fn soft_wrap_split_index(
+    row: &[LayoutCell],
+    next_width: usize,
+    width: usize,
+    next_is_ws: bool,
+    next_is_cjk: bool,
+) -> Option<usize> {
     if row.is_empty() {
         return None;
     }
@@ -111,7 +117,11 @@ fn soft_wrap_split_index(row: &[LayoutCell], next_is_ws: bool, next_is_cjk: bool
         if cell_is_whitespace(&row[idx]) || cell_has_cjk(&row[idx]) {
             let split = idx + 1;
             if split > 0 && split < row.len() {
-                return Some(split);
+                let moved_width: usize = row[split..].iter().map(|cell| cell.width).sum();
+                if moved_width + next_width <= width {
+                    return Some(split);
+                }
+                return Some(row.len());
             }
             break;
         }
@@ -153,7 +163,16 @@ pub(super) fn compute_layout(atoms: &[Atom], width: usize) -> EditorLayout {
                 let is_ws = text.chars().all(char::is_whitespace);
                 let is_cjk = text.chars().any(is_cjk_char);
                 if !rows[row].is_empty() && col + cell_width > width {
-                    wrap_before_cell(&mut rows, &mut row, &mut col, &mut starts, is_ws, is_cjk);
+                    wrap_before_cell(
+                        &mut rows,
+                        &mut row,
+                        &mut col,
+                        &mut starts,
+                        cell_width,
+                        width,
+                        is_ws,
+                        is_cjk,
+                    );
                 }
                 starts.push((row, col));
                 rows[row].push(LayoutCell {
@@ -187,7 +206,16 @@ pub(super) fn compute_layout(atoms: &[Atom], width: usize) -> EditorLayout {
                 if !rows[row].is_empty() && col + cell_width > width {
                     // Mention atoms are indivisible; wrap at the preceding
                     // boundary if one exists, otherwise right before the atom.
-                    wrap_before_cell(&mut rows, &mut row, &mut col, &mut starts, false, false);
+                    wrap_before_cell(
+                        &mut rows,
+                        &mut row,
+                        &mut col,
+                        &mut starts,
+                        cell_width,
+                        width,
+                        false,
+                        false,
+                    );
                 }
                 starts.push((row, col));
                 rows[row].push(LayoutCell {
@@ -213,15 +241,18 @@ pub(super) fn compute_layout(atoms: &[Atom], width: usize) -> EditorLayout {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_before_cell(
     rows: &mut Vec<Vec<LayoutCell>>,
     row: &mut usize,
     col: &mut usize,
     starts: &mut [(usize, usize)],
+    next_width: usize,
+    width: usize,
     next_is_ws: bool,
     next_is_cjk: bool,
 ) {
-    let split = soft_wrap_split_index(&rows[*row], next_is_ws, next_is_cjk);
+    let split = soft_wrap_split_index(&rows[*row], next_width, width, next_is_ws, next_is_cjk);
     let moved = match split {
         Some(idx) if idx < rows[*row].len() => rows[*row].split_off(idx),
         _ => Vec::new(),

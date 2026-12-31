@@ -86,14 +86,15 @@ impl VimState {
         }
         let before_len = editor.atoms().len();
         let before_cursor = editor.cursor();
-        let deleted_atom_text = if key.code == KeyCode::Backspace && !ctrl && before_cursor > 0 {
-            editor
-                .atoms()
-                .get(before_cursor - 1)
-                .map(|atom| atom_expanded_text(atom).to_string())
-        } else {
-            None
-        };
+        let deleted_atom_text =
+            if key.code == KeyCode::Backspace && !ctrl && !alt && before_cursor > 0 {
+                editor
+                    .atoms()
+                    .get(before_cursor - 1)
+                    .map(|atom| atom_expanded_text(atom).to_string())
+            } else {
+                None
+            };
         let handled = editor.handle_edit_key(key, width);
         if !handled {
             return false;
@@ -107,7 +108,7 @@ impl VimState {
                         .push_str(&sanitize_text(&ch.to_string()));
                 }
             }
-            KeyCode::Backspace if !ctrl => {
+            KeyCode::Backspace if !ctrl && !alt => {
                 let deleted = editor.atoms().len() < before_len;
                 if deleted {
                     if let Some(suffix) = deleted_atom_text
@@ -117,6 +118,14 @@ impl VimState {
                     } else {
                         self.insert_capture.clear();
                     }
+                }
+            }
+            KeyCode::Backspace if alt => {
+                self.insert_capture.clear();
+            }
+            KeyCode::Char(ch) if alt && !ctrl => {
+                if matches!(ch.to_ascii_lowercase(), 'd' | 'b' | 'f' | 'y') {
+                    self.insert_capture.clear();
                 }
             }
             KeyCode::Delete if !ctrl => {
@@ -129,9 +138,7 @@ impl VimState {
             | KeyCode::Up
             | KeyCode::Down
             | KeyCode::Home
-            | KeyCode::End
-                if !ctrl =>
-            {
+            | KeyCode::End => {
                 if editor.cursor() != before_cursor {
                     self.insert_capture.clear();
                 }
@@ -139,7 +146,7 @@ impl VimState {
             KeyCode::Char(_) if ctrl => {
                 if let KeyCode::Char(ch) = key.code {
                     let lower = ch.to_ascii_lowercase();
-                    if matches!(lower, 'z' | 'k' | 'u' | 'w') {
+                    if matches!(lower, 'z' | 'k' | 'u' | 'w' | 'a' | 'e') {
                         self.insert_capture.clear();
                     } else if lower == 'y' {
                         let killed = editor.kill_buffer().to_string();

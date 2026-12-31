@@ -205,7 +205,10 @@ impl AppState {
         {
             return vec![Effect::AttachFile { path }];
         }
-        self.vim.prepare_paste(self.composer.editor_mut());
+        {
+            let (vim, composer) = (&mut self.vim, &mut self.composer);
+            composer.edit_editor(|editor| vim.prepare_paste(editor));
+        }
         self.composer.insert_str(text);
         self.vim.note_paste(self.composer.editor_mut(), text);
         self.sync_palette();

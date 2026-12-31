@@ -105,6 +105,18 @@ pub struct AppState {
     pub themes: Vec<ThemeDescriptor>,
     /// Optional configured theme name matched case-insensitively against [`Self::themes`].
     pub theme_name: Option<String>,
+    /// Preferred theme name for light terminal backgrounds.
+    pub light_theme: Option<String>,
+    /// Preferred theme name for dark terminal backgrounds.
+    pub dark_theme: Option<String>,
+    /// Mermaid diagram rendering mode (defaults to `Off` to match `MarkdownTransformPipeline::new()`).
+    pub mermaid_mode: crate::markdown::MermaidRenderMode,
+    /// Whether inline raster images are shown when supported by the terminal.
+    pub show_inline_images: bool,
+    /// Whether link URLs are always rendered inline.
+    pub show_link_urls: bool,
+    /// Default filter mode for the session tree picker.
+    pub tree_default_filter: super::TreeFilterMode,
     /// Optional workspace root shown in the header.
     pub workspace: Option<String>,
     /// Scrollable transcript document.
@@ -381,6 +393,12 @@ impl AppState {
             ui_resources: snapshot.ui_resources.clone(),
             themes: snapshot.themes.clone(),
             theme_name: None,
+            light_theme: None,
+            dark_theme: None,
+            mermaid_mode: crate::markdown::MermaidRenderMode::Off,
+            show_inline_images: true,
+            show_link_urls: false,
+            tree_default_filter: super::TreeFilterMode::Default,
             workspace: None,
             transcript,
             side_panel: None,
@@ -645,6 +663,7 @@ impl AppState {
         &mut self,
         transforms: crate::markdown::MarkdownTransformPipeline,
     ) {
+        self.mermaid_mode = transforms.mermaid_mode();
         self.transcript.set_markdown_transforms(transforms);
     }
 

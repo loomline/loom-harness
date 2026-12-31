@@ -24,11 +24,16 @@ impl AppState {
     /// Like [`Self::handle_tick`], also reporting whether smooth reveal emitted
     /// new transcript text on this tick.
     pub(crate) fn handle_tick_reporting_reveal(&mut self) -> (Vec<Effect>, bool) {
+        self.handle_tick_at(std::time::Instant::now())
+    }
+
+    /// Like [`Self::handle_tick_reporting_reveal`] with an explicit clock
+    /// instant for deterministic timeout testing.
+    pub(crate) fn handle_tick_at(&mut self, now: std::time::Instant) -> (Vec<Effect>, bool) {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
         if !self.background {
             self.transcript.set_spinner_tick(self.spinner_tick);
         }
-        let now = std::time::Instant::now();
         let reveal_changed = if self.background {
             false
         } else {
@@ -49,10 +54,11 @@ impl AppState {
                 *guard_until = None;
             }
         }
-        if self
-            .vim
-            .flush_expired_escape(self.composer.editor_mut(), now)
-        {
+        let flushed = {
+            let (vim, composer) = (&mut self.vim, &mut self.composer);
+            composer.edit_editor(|editor| vim.flush_expired_escape(editor, now))
+        };
+        if flushed {
             self.sync_palette();
             effects.extend(self.sync_mentions());
         }

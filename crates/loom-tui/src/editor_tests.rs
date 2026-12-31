@@ -440,3 +440,41 @@ fn atom_at_visual_pos_maps_wrapped_cjk_empty_and_past_eol_clicks() {
     // Out-of-range row clamps to last row.
     assert_eq!(composer.atom_at_visual_pos(8, 99, 0), 13);
 }
+
+#[test]
+fn soft_wrap_hard_breaks_instead_of_overflowing_width_with_wide_cells() {
+    use crate::width::display_width;
+
+    let mut emoji = Editor::new();
+    emoji.set_text(" 1234😀");
+    let elayout = emoji.layout(5);
+    for row in &elayout.rows {
+        let w: usize = row.cells.iter().map(|c| display_width(&c.text)).sum();
+        assert!(w <= 5, "row width {w} exceeded 5: {row:?}");
+    }
+    let erows: Vec<String> = elayout
+        .rows
+        .iter()
+        .map(|row| row.cells.iter().map(|c| c.text.as_str()).collect())
+        .collect();
+    assert_eq!(erows, vec![" 1234", "😀"]);
+
+    let mut mentioned = Editor::new();
+    mentioned.insert_str(" 12");
+    let at = mentioned.cursor();
+    mentioned.replace_range_with_mention(
+        at,
+        at,
+        MentionAtom {
+            kind: TriggerKind::Subsession,
+            id: "w1".to_string(),
+            label: "abc".to_string(),
+            insert_text: "@abc".to_string(),
+        },
+    );
+    let mlayout = mentioned.layout(5);
+    for row in &mlayout.rows {
+        let w: usize = row.cells.iter().map(|c| display_width(&c.text)).sum();
+        assert!(w <= 5, "row width {w} exceeded 5: {row:?}");
+    }
+}

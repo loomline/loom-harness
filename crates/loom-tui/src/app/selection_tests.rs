@@ -661,3 +661,46 @@ fn stationary_click_tracks_unmodified_transcript_release_only() {
     });
     assert_eq!(state.take_stationary_click(), None);
 }
+
+#[test]
+fn leaving_fullscreen_clears_scrollbar_timer_and_prevents_busy_spin() {
+    let mut state = populated_state(60);
+    let now = Instant::now();
+    let expired = now + SCROLLBAR_IDLE_TIMEOUT + Duration::from_millis(10);
+    state.scrollbar_last_active = Some(now);
+    state.scrollbar_timer_armed = true;
+    state.scrollbar_rect = Some(Rect::new(79, 0, 1, 10));
+    assert_eq!(
+        state.next_ui_timer_deadline(),
+        Some(now + SCROLLBAR_IDLE_TIMEOUT)
+    );
+
+    // Switch to Inline while timer is still armed.
+    state.terminal_mode = TerminalMode::Inline;
+    assert_eq!(state.next_ui_timer_deadline(), None);
+    assert!(state.prune_expired_scrollbar(now));
+    assert!(!state.scrollbar_timer_armed);
+    assert_eq!(state.scrollbar_rect, None);
+    assert!(!state.prune_expired_scrollbar(expired));
+    assert_eq!(state.next_ui_timer_deadline(), None);
+
+    // In Fullscreen, once idle timeout elapses, prune clears the armed flag.
+    state.terminal_mode = TerminalMode::Fullscreen;
+    state.scrollbar_rect = Some(Rect::new(79, 0, 1, 10));
+    state.scrollbar_last_active = Some(now);
+    state.scrollbar_timer_armed = true;
+    assert!(!state.prune_expired_scrollbar(now));
+    assert!(state.scrollbar_timer_armed);
+    assert!(state.prune_expired_scrollbar(expired));
+    assert!(!state.scrollbar_timer_armed);
+    assert_eq!(state.next_ui_timer_deadline(), None);
+    assert!(!state.prune_expired_scrollbar(expired));
+
+    // Always-visible or hovered scrollbar never schedules an auto-hide deadline.
+    state.scrollbar_timer_armed = true;
+    state.always_show_scrollbar = true;
+    assert_eq!(state.next_ui_timer_deadline(), None);
+    state.always_show_scrollbar = false;
+    state.scrollbar_hover = true;
+    assert_eq!(state.next_ui_timer_deadline(), None);
+}

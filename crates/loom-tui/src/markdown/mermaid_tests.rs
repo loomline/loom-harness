@@ -147,3 +147,15 @@ fn unsupported_mermaid_transform_emits_notice_and_source_fence() {
     );
     assert!(out.contains("```mermaid\ngantt"), "{out}");
 }
+
+#[test]
+fn sequence_diagram_rejects_more_than_max_messages() {
+    let mut seq = String::from("sequenceDiagram\n  participant A\n  participant B\n");
+    for i in 0..=128 {
+        seq.push_str(&format!("  A->>B: msg {i}\n"));
+    }
+    assert_eq!(
+        render_mermaid(&seq, 80),
+        MermaidRender::Fallback("too many messages")
+    );
+}

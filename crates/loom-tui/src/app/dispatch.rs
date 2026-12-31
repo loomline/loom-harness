@@ -514,7 +514,7 @@ impl AppState {
     fn dispatch_vim_insert_key(&mut self, key: KeyStroke) -> DispatchOutcome {
         let prepare = {
             let (vim, composer) = (&mut self.vim, &mut self.composer);
-            vim.prepare_insert_key(key, composer.editor_mut())
+            composer.edit_editor(|editor| vim.prepare_insert_key(key, editor))
         };
         match prepare {
             InsertPrepare::Buffered => return DispatchOutcome::Handled(Vec::new()),
@@ -529,7 +529,7 @@ impl AppState {
         if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
             {
                 let (vim, composer) = (&mut self.vim, &mut self.composer);
-                vim.insert_newline(composer.editor_mut());
+                composer.edit_editor(|editor| vim.insert_newline(editor));
             }
             self.sync_palette();
             let effects = self.sync_mentions();
@@ -559,7 +559,7 @@ impl AppState {
         let width = self.composer_width();
         let handled = {
             let (vim, composer) = (&mut self.vim, &mut self.composer);
-            vim.handle_insert_key(key, composer.editor_mut(), width)
+            composer.edit_editor(|editor| vim.handle_insert_key(key, editor, width))
         };
         let mut effects = Vec::new();
         if handled {
@@ -573,7 +573,7 @@ impl AppState {
     fn handle_vim_normal_edit(&mut self, key: KeyStroke) -> (bool, Vec<Effect>) {
         let handled = {
             let (vim, composer) = (&mut self.vim, &mut self.composer);
-            vim.handle_normal_key(key, composer.editor_mut()).handled
+            composer.edit_editor(|editor| vim.handle_normal_key(key, editor).handled)
         };
         let mut effects = Vec::new();
         if handled {
@@ -671,7 +671,7 @@ impl AppState {
             Action::Newline => {
                 if self.vim.enabled() && self.vim.mode() == VimMode::Insert {
                     let (vim, composer) = (&mut self.vim, &mut self.composer);
-                    vim.insert_newline(composer.editor_mut());
+                    composer.edit_editor(|editor| vim.insert_newline(editor));
                 } else {
                     self.composer.newline();
                     self.vim.note_non_vim_edit(self.composer.editor_mut());
@@ -796,18 +796,20 @@ impl AppState {
                 }
             }
             Action::HistorySearch => self.open_history_search(),
+            Action::RemoveLastAttachment if self.composer.is_empty() => {
+                self.remove_last_attachment();
+                Vec::new()
+            }
             Action::RemoveLastAttachment => {
-                if !self.composer.is_empty() {
-                    if self.composer.kill_prev_word() {
-                        self.record_composer_key_at(Instant::now());
-                        self.vim.reconcile(self.composer.editor_mut());
-                        self.sync_palette();
-                        self.sync_mentions()
-                    } else {
-                        Vec::new()
-                    }
+                let alt_bs = KeyStroke::new(KeyCode::Backspace, KeyModifiers::ALT);
+                if self.vim.enabled() && self.vim.mode() == VimMode::Insert {
+                    self.handle_vim_insert_edit(alt_bs).1
+                } else if self.composer.kill_prev_word() {
+                    self.record_composer_key_at(Instant::now());
+                    self.vim.note_non_vim_edit(self.composer.editor_mut());
+                    self.sync_palette();
+                    self.sync_mentions()
                 } else {
-                    self.remove_last_attachment();
                     Vec::new()
                 }
             }

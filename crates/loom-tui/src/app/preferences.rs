@@ -9,11 +9,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::diff::DiffLayout;
+use crate::markdown::MermaidRenderMode;
 use crate::term::{InlineReflowMode, TerminalMode};
 use crate::theme::ThemePair;
 use crate::transcript::StreamingRevealMode;
 
 use super::state::AppState;
+use super::tree::TreeFilterMode;
 
 /// Canonical values accepted for [`UiPreferences::mermaid_mode`].
 pub const VALID_MERMAID_MODES: &[&str] = &["off", "on", "streaming"];
@@ -21,6 +23,29 @@ pub const VALID_MERMAID_MODES: &[&str] = &["off", "on", "streaming"];
 /// Canonical values accepted for [`UiPreferences::tree_default_filter`].
 pub const VALID_TREE_DEFAULT_FILTERS: &[&str] =
     &["default", "no-tools", "user-only", "labeled", "all"];
+
+/// Canonical preference/settings string for a [`TreeFilterMode`].
+pub(crate) fn tree_filter_as_str(mode: TreeFilterMode) -> &'static str {
+    match mode {
+        TreeFilterMode::Default => "default",
+        TreeFilterMode::NoTools => "no-tools",
+        TreeFilterMode::UserOnly => "user-only",
+        TreeFilterMode::LabeledOnly => "labeled",
+        TreeFilterMode::All => "all",
+    }
+}
+
+/// Parse a preference/settings string into a [`TreeFilterMode`].
+pub(crate) fn parse_tree_filter(value: &str) -> Option<TreeFilterMode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "default" => Some(TreeFilterMode::Default),
+        "no-tools" => Some(TreeFilterMode::NoTools),
+        "user-only" | "user" => Some(TreeFilterMode::UserOnly),
+        "labeled" | "labeled-only" => Some(TreeFilterMode::LabeledOnly),
+        "all" => Some(TreeFilterMode::All),
+        _ => None,
+    }
+}
 
 /// Serializable bundle of user-selectable local TUI preferences.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,14 +108,13 @@ impl AppState {
             inline_reflow: Some(self.inline_reflow_mode.as_str().to_string()),
             verbose: Some(self.options.thinking_visible && self.options.tools_expanded),
             reveal_mode: Some(self.transcript.reveal_mode().as_str().to_string()),
-            // Backed once AppState gains storage for theme pair and media prefs.
-            light_theme: None,
-            dark_theme: None,
-            mermaid_mode: None,
-            show_inline_images: None,
+            light_theme: self.light_theme.clone(),
+            dark_theme: self.dark_theme.clone(),
+            mermaid_mode: Some(self.mermaid_mode.as_str().to_string()),
+            show_inline_images: Some(self.show_inline_images),
             always_show_scrollbar: Some(self.always_show_scrollbar),
-            show_link_urls: None,
-            tree_default_filter: None,
+            show_link_urls: Some(self.show_link_urls),
+            tree_default_filter: Some(tree_filter_as_str(self.tree_default_filter).to_string()),
         }
     }
 
@@ -132,6 +156,38 @@ impl AppState {
         }
         if let Some(always) = prefs.always_show_scrollbar {
             self.always_show_scrollbar = always;
+        }
+        if let Some(light) = prefs.light_theme.as_deref()
+            && !light.trim().is_empty()
+        {
+            self.light_theme = Some(light.trim().to_string());
+        }
+        if let Some(dark) = prefs.dark_theme.as_deref()
+            && !dark.trim().is_empty()
+        {
+            self.dark_theme = Some(dark.trim().to_string());
+        }
+        if let Some(mode) = prefs
+            .mermaid_mode
+            .as_deref()
+            .and_then(MermaidRenderMode::parse)
+        {
+            let next = self.markdown_transforms().clone().with_mermaid(mode);
+            self.set_markdown_transforms(next);
+            self.mermaid_mode = mode;
+        }
+        if let Some(show) = prefs.show_inline_images {
+            self.show_inline_images = show;
+        }
+        if let Some(show) = prefs.show_link_urls {
+            self.show_link_urls = show;
+        }
+        if let Some(filter) = prefs
+            .tree_default_filter
+            .as_deref()
+            .and_then(parse_tree_filter)
+        {
+            self.tree_default_filter = filter;
         }
     }
 
@@ -196,8 +252,13 @@ mod tests {
             inline_reflow: Some("nonmux".to_string()),
             verbose: Some(true),
             reveal_mode: Some("instant".to_string()),
+            light_theme: Some("solarized-light".to_string()),
+            dark_theme: Some("tokyo-night".to_string()),
+            mermaid_mode: Some("streaming".to_string()),
+            show_inline_images: Some(false),
             always_show_scrollbar: Some(true),
-            ..UiPreferences::default()
+            show_link_urls: Some(true),
+            tree_default_filter: Some("user-only".to_string()),
         });
         assert!(state.vim.enabled());
         assert_eq!(state.theme_name.as_deref(), Some("light"));
@@ -207,7 +268,17 @@ mod tests {
         assert!(state.options.thinking_visible);
         assert!(state.options.tools_expanded);
         assert_eq!(state.transcript.reveal_mode(), StreamingRevealMode::Instant);
+        assert_eq!(state.light_theme.as_deref(), Some("solarized-light"));
+        assert_eq!(state.dark_theme.as_deref(), Some("tokyo-night"));
+        assert_eq!(state.mermaid_mode, MermaidRenderMode::Streaming);
+        assert_eq!(
+            state.markdown_transforms().mermaid_mode(),
+            MermaidRenderMode::Streaming
+        );
+        assert!(!state.show_inline_images);
         assert!(state.always_show_scrollbar);
+        assert!(state.show_link_urls);
+        assert_eq!(state.tree_default_filter, TreeFilterMode::UserOnly);
 
         let snap = state.snapshot_preferences();
         assert_eq!(snap.vim, Some(true));
@@ -217,19 +288,29 @@ mod tests {
         assert_eq!(snap.inline_reflow.as_deref(), Some("nonmux"));
         assert_eq!(snap.verbose, Some(true));
         assert_eq!(snap.reveal_mode.as_deref(), Some("instant"));
+        assert_eq!(snap.light_theme.as_deref(), Some("solarized-light"));
+        assert_eq!(snap.dark_theme.as_deref(), Some("tokyo-night"));
+        assert_eq!(snap.mermaid_mode.as_deref(), Some("streaming"));
+        assert_eq!(snap.show_inline_images, Some(false));
         assert_eq!(snap.always_show_scrollbar, Some(true));
+        assert_eq!(snap.show_link_urls, Some(true));
+        assert_eq!(snap.tree_default_filter.as_deref(), Some("user-only"));
 
         state.apply_preferences(&UiPreferences {
             diff_layout: Some("invalid".to_string()),
             terminal_mode: Some("bogus".to_string()),
             inline_reflow: Some("maybe".to_string()),
             reveal_mode: Some("unknown".to_string()),
+            mermaid_mode: Some("invalid".to_string()),
+            tree_default_filter: Some("bogus".to_string()),
             ..UiPreferences::default()
         });
         assert_eq!(state.options.diff_layout, DiffLayout::Split);
         assert_eq!(state.terminal_mode, TerminalMode::Inline);
         assert_eq!(state.inline_reflow_mode, InlineReflowMode::NonMux);
         assert_eq!(state.transcript.reveal_mode(), StreamingRevealMode::Instant);
+        assert_eq!(state.mermaid_mode, MermaidRenderMode::Streaming);
+        assert_eq!(state.tree_default_filter, TreeFilterMode::UserOnly);
         assert!(state.always_show_scrollbar);
     }
 

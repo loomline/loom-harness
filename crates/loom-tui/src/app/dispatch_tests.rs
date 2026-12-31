@@ -405,3 +405,123 @@ fn palette_page_up_and_page_down_jump_by_page_clamped() {
     let _ = state.handle_key(KeyStroke::new(KeyCode::PageUp, KeyModifiers::NONE));
     assert_eq!(state.palette.selected_index(), 0);
 }
+
+#[test]
+fn vim_edits_after_history_recall_exit_history_browsing() {
+    // Normal-mode edit exits history browsing.
+    let mut state = test_state(Vec::new());
+    state.vim.set_enabled(true);
+    state.composer.push_history("older prompt");
+    state.composer.push_history("latest prompt");
+    assert!(state.composer.history_prev());
+    assert_eq!(state.composer.history_index(), Some(1));
+    state.composer.editor_mut().set_cursor(0);
+    state.handle_key(KeyStroke::char('x'));
+    assert_eq!(state.composer.expanded_text(), "atest prompt");
+    assert_eq!(state.composer.history_index(), None);
+    state.handle_key(KeyStroke::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(state.composer.expanded_text(), "atest prompt");
+
+    // Insert-mode edit exits history browsing.
+    let mut state = test_state(Vec::new());
+    state.vim.set_enabled(true);
+    state.composer.push_history("older prompt");
+    state.composer.push_history("latest prompt");
+    assert!(state.composer.history_prev());
+    assert_eq!(state.composer.history_index(), Some(1));
+    state.handle_key(KeyStroke::char('A'));
+    state.handle_key(KeyStroke::char('!'));
+    assert_eq!(state.composer.expanded_text(), "latest prompt!");
+    assert_eq!(state.composer.history_index(), None);
+    state.handle_key(KeyStroke::new(KeyCode::Esc, KeyModifiers::NONE));
+    state.handle_key(KeyStroke::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(state.composer.expanded_text(), "latest prompt!");
+
+    // Insert-mode Enter exits history browsing.
+    let mut state = test_state(Vec::new());
+    state.vim.set_enabled(true);
+    state.composer.push_history("latest prompt");
+    assert!(state.composer.history_prev());
+    assert_eq!(state.composer.history_index(), Some(0));
+    state.handle_key(KeyStroke::char('A'));
+    state.handle_key(KeyStroke::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(state.composer.expanded_text(), "latest prompt\n");
+    assert_eq!(state.composer.history_index(), None);
+}
+
+#[test]
+fn alt_backspace_in_vim_insert_clears_repeat_capture_and_exits_history() {
+    let mut state = test_state(Vec::new());
+    state.vim.set_enabled(true);
+    state.handle_key(KeyStroke::char('i'));
+    assert_eq!(state.vim.mode(), VimMode::Insert);
+    for ch in "hello world".chars() {
+        state.handle_key(KeyStroke::char(ch));
+    }
+    assert_eq!(state.composer.expanded_text(), "hello world");
+
+    state.handle_key(KeyStroke::new(KeyCode::Backspace, KeyModifiers::ALT));
+    assert_eq!(state.composer.expanded_text(), "hello ");
+
+    state.handle_key(KeyStroke::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(state.vim.mode(), VimMode::Normal);
+    state.handle_key(KeyStroke::char('.'));
+    assert_eq!(state.composer.expanded_text(), "hello ");
+
+    // After history recall, Alt+Backspace in Vim Insert exits history browsing.
+    state.composer.push_history("first second");
+    state.composer.clear();
+    state.handle_key(KeyStroke::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(state.composer.history_index(), Some(0));
+    state.handle_key(KeyStroke::char('A'));
+    state.handle_key(KeyStroke::new(KeyCode::Backspace, KeyModifiers::ALT));
+    assert_eq!(state.composer.expanded_text(), "first ");
+    assert_eq!(state.composer.history_index(), None);
+}
+
+#[test]
+fn expired_escape_flush_exits_history_browsing() {
+    let mut state = test_state(Vec::new());
+    state.vim.set_settings(
+        crate::vim::VimSettings::enabled(true).with_escape_sequence(Some("jj".to_string())),
+    );
+    state.composer.push_history("older prompt");
+    state.composer.push_history("latest prompt");
+
+    state.handle_key(KeyStroke::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(state.composer.history_index(), Some(1));
+    assert_eq!(state.composer.expanded_text(), "latest prompt");
+
+    state.handle_key(KeyStroke::char('A'));
+    assert_eq!(state.vim.mode(), VimMode::Insert);
+    state.handle_key(KeyStroke::char('j'));
+    assert!(state.vim.has_escape_pending());
+
+    let _ = state.handle_tick_at(Instant::now() + Duration::from_millis(300));
+    assert_eq!(state.composer.expanded_text(), "latest promptj");
+    assert_eq!(state.composer.history_index(), None);
+
+    state.handle_key(KeyStroke::new(KeyCode::Esc, KeyModifiers::NONE));
+    state.handle_key(KeyStroke::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(state.composer.expanded_text(), "latest promptj");
+}
+
+#[test]
+fn empty_paste_flushing_pending_escape_exits_history_browsing() {
+    let mut state = test_state(Vec::new());
+    state.vim.set_settings(
+        crate::vim::VimSettings::enabled(true).with_escape_sequence(Some("jj".to_string())),
+    );
+    state.composer.push_history("older prompt");
+    state.composer.push_history("latest prompt");
+
+    state.handle_key(KeyStroke::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(state.composer.history_index(), Some(1));
+    state.handle_key(KeyStroke::char('A'));
+    state.handle_key(KeyStroke::char('j'));
+    assert!(state.vim.has_escape_pending());
+
+    let _ = state.handle_paste("");
+    assert_eq!(state.composer.expanded_text(), "latest promptj");
+    assert_eq!(state.composer.history_index(), None);
+}

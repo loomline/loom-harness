@@ -163,7 +163,7 @@ impl Transcript {
             if let Some(target) = self.pending_scroll.as_ref()
                 && cell.id() == target.cell_id
             {
-                let row = cell_start + target.resolve_line(cell.cached_lines());
+                let row = cell_start + target.resolve_line(cell.cached_lines(), width);
                 target_row = Some(if target.before {
                     row.saturating_sub(1)
                 } else {
@@ -344,7 +344,8 @@ impl Transcript {
             let (total, spans) = self.compute_cell_spans();
             let (cell_start, cell_end) = spans[target_idx];
             if cell_end > cell_start {
-                let row = cell_start + target.resolve_line(self.cells[target_idx].cached_lines());
+                let row =
+                    cell_start + target.resolve_line(self.cells[target_idx].cached_lines(), width);
                 let resolved = if target.before {
                     row.saturating_sub(1)
                 } else {
@@ -433,8 +434,8 @@ impl Transcript {
                 let (total, spans) = self.compute_cell_spans();
                 let (cell_start, cell_end) = spans[target_idx];
                 if cell_end > cell_start {
-                    let row =
-                        cell_start + target.resolve_line(self.cells[target_idx].cached_lines());
+                    let row = cell_start
+                        + target.resolve_line(self.cells[target_idx].cached_lines(), width);
                     let resolved = if target.before {
                         row.saturating_sub(1)
                     } else {

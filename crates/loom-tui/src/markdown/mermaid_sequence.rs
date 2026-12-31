@@ -6,6 +6,8 @@ use crate::width::display_width;
 
 use super::{MAX_NODES, MermaidRender, chars_to_string, set_char, write_str};
 
+const MAX_SEQUENCE_MESSAGES: usize = 128;
+
 #[derive(Debug, Clone)]
 struct SeqParticipant {
     #[allow(dead_code)]
@@ -117,6 +119,9 @@ pub(super) fn render_sequence_diagram(source: &str, max_width: usize) -> Mermaid
             continue;
         }
         if let Some((from_id, to_id, dashed, text)) = parse_seq_message(line) {
+            if messages.len() >= MAX_SEQUENCE_MESSAGES {
+                return MermaidRender::Fallback("too many messages");
+            }
             let Some(from) = upsert_participant(&mut participants, &mut index, from_id, None)
             else {
                 return MermaidRender::Fallback("too wide");

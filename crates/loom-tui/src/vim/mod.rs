@@ -752,16 +752,14 @@ impl VimState {
                 let register = self.selected_register.take();
                 let target = ChangeTarget::ForwardChars { count };
                 self.reset_pending();
-                self.apply_operator(editor, Operator::Change, target, register, true);
-                false
+                self.apply_operator(editor, Operator::Change, target, register, true)
             }
             'S' => {
                 let count = self.count.take().unwrap_or(1).max(1);
                 let register = self.selected_register.take();
                 let target = ChangeTarget::Line { count };
                 self.reset_pending();
-                self.apply_operator(editor, Operator::Change, target, register, true);
-                false
+                self.apply_operator(editor, Operator::Change, target, register, true)
             }
             'D' => {
                 let count = self.count.take().unwrap_or(1).max(1);
@@ -781,8 +779,7 @@ impl VimState {
                     count,
                 };
                 self.reset_pending();
-                self.apply_operator(editor, Operator::Change, target, register, true);
-                false
+                self.apply_operator(editor, Operator::Change, target, register, true)
             }
             'Y' => {
                 let count = self.count.take().unwrap_or(1).max(1);

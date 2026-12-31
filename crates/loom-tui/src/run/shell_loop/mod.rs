@@ -595,7 +595,8 @@ impl Runner<'_> {
                     let changed = self.shell.active_tab_mut().is_some_and(|tab| {
                         let scrolled = tab.state.tick_drag_autoscroll(now_wall);
                         let flash = tab.state.prune_expired_flash(now_wall);
-                        scrolled || flash || tab.state.scrollbar_timer_armed
+                        let sb = tab.state.prune_expired_scrollbar(now_wall);
+                        scrolled || flash || sb
                     });
                     if changed {
                         self.coalescer.request_immediate(self.start.elapsed());

@@ -198,7 +198,7 @@ impl Transcript {
             if let Some(target) = self.pending_scroll.as_ref()
                 && cell.id() == target.cell_id
             {
-                let row = cell_start + target.resolve_line(lines);
+                let row = cell_start + target.resolve_line(lines, width);
                 target_row = Some(if target.before {
                     row.saturating_sub(1)
                 } else {

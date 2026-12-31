@@ -154,11 +154,12 @@ pub(crate) fn highlight_rows(rows: &mut [TranscriptRow], state: &AppState, theme
 /// output or hidden thinking).
 pub(crate) fn rendered_match_line(
     lines: &[Line<'_>],
+    wrap_width: Option<usize>,
     query: &str,
     case_sensitive: bool,
     ordinal_in_cell: usize,
 ) -> Option<usize> {
-    let matches = find_matches_across_lines(lines, query, case_sensitive, None);
+    let matches = find_matches_across_lines(lines, query, case_sensitive, wrap_width);
     matches
         .get(ordinal_in_cell)
         .and_then(|slices| slices.first().map(|(line_idx, ..)| *line_idx))
@@ -428,8 +429,14 @@ mod tests {
     #[test]
     fn wrapped_match_preserves_subsequent_ordinals_and_avoids_whole_cell_highlight() {
         let lines = vec![Line::from("xxhell"), Line::from("o yy hello")];
-        assert_eq!(rendered_match_line(&lines, "hello", false, 0), Some(0));
-        assert_eq!(rendered_match_line(&lines, "hello", false, 1), Some(1));
+        assert_eq!(
+            rendered_match_line(&lines, None, "hello", false, 0),
+            Some(0)
+        );
+        assert_eq!(
+            rendered_match_line(&lines, None, "hello", false, 1),
+            Some(1)
+        );
 
         let theme = Theme::dark();
         let mut state = state_with_text("xxhello hello", 8);
@@ -477,5 +484,9 @@ mod tests {
         let lines = vec![Line::from("a"), Line::from("b"), Line::from("ab")];
         let matches = find_matches_across_lines(&lines, "ab", false, Some(40));
         assert_eq!(matches, vec![vec![(2, 0, 2)]]);
+        assert_eq!(
+            rendered_match_line(&lines, Some(40), "ab", false, 0),
+            Some(2)
+        );
     }
 }

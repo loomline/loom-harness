@@ -159,6 +159,25 @@ impl AppState {
         }
     }
 
+    /// Disarm the scrollbar auto-hide timer when leaving fullscreen or after
+    /// the scrollbar idle timeout expires. Returns `true` when state changed
+    /// and a redraw is warranted.
+    pub fn prune_expired_scrollbar(&mut self, now: Instant) -> bool {
+        if !self.scrollbar_timer_armed {
+            return false;
+        }
+        if self.terminal_mode != crate::term::TerminalMode::Fullscreen {
+            self.scrollbar_timer_armed = false;
+            self.scrollbar_rect = None;
+            return true;
+        }
+        if !self.is_scrollbar_visible(now) {
+            self.scrollbar_timer_armed = false;
+            return true;
+        }
+        false
+    }
+
     /// Whether the main transcript scrollbar should be drawn at `now`.
     pub fn is_scrollbar_visible(&self, now: Instant) -> bool {
         if self.scrollbar_rect.is_none() {
@@ -222,7 +241,11 @@ impl AppState {
         if let Some(flash) = &self.flash {
             consider(flash.expires_at);
         }
-        if self.scrollbar_timer_armed
+        if self.terminal_mode == crate::term::TerminalMode::Fullscreen
+            && self.scrollbar_timer_armed
+            && !self.always_show_scrollbar
+            && !self.scrollbar_hover
+            && !self.scrollbar_dragging
             && let Some(at) = self.scrollbar_last_active
         {
             consider(at + SCROLLBAR_IDLE_TIMEOUT);

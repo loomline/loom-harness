@@ -43,6 +43,10 @@ impl Transcript {
             older.push_snapshot_message(message);
         }
         let older_cells = std::mem::take(&mut older.cells);
+        for (call_id, imgs) in older.tool_images {
+            // Preserve newer live results when the same call_id appears in both.
+            self.tool_images.entry(call_id).or_insert(imgs);
+        }
         let mut kept: Vec<Cell> = Vec::with_capacity(older_cells.len());
         let mut merged_any = false;
         for mut cell in older_cells {
@@ -360,4 +364,72 @@ fn merge_tool_cell(
         renderers,
         descriptors,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_app_client::{ContentBlock, MediaKind, MediaSource};
+
+    fn tool_image_msg(call_id: &str, data: &str, name: &str) -> SnapshotMessage {
+        SnapshotMessage {
+            entry_id: Some(format!("e-{call_id}-{name}")),
+            message: Message::tool_results(vec![ContentBlock::tool_result(
+                call_id,
+                Some("screenshot".to_string()),
+                vec![ContentBlock::Media {
+                    kind: MediaKind::Image,
+                    media_type: "image/png".to_string(),
+                    source: MediaSource::Base64 {
+                        data: data.to_string(),
+                    },
+                    name: Some(name.to_string()),
+                }],
+                false,
+            )]),
+        }
+    }
+
+    #[test]
+    fn prepend_snapshot_messages_preserves_older_tool_images_without_overwriting_newer() {
+        let mut transcript = Transcript::new();
+        let newer = tool_image_msg("call-shared", "bmV3", "new.png");
+        transcript.push_snapshot_message(&newer.message);
+
+        let older_unique = tool_image_msg("call-old", "b2xk", "old.png");
+        let older_shared = tool_image_msg("call-shared", "b2xkLXNoYXJlZA==", "old-shared.png");
+        transcript.prepend_snapshot_messages(&[older_unique, older_shared]);
+
+        assert_eq!(transcript.tool_images("call-old").len(), 1);
+        assert_eq!(
+            transcript.tool_images("call-old")[0].name.as_deref(),
+            Some("old.png")
+        );
+        assert_eq!(transcript.tool_images("call-shared").len(), 1);
+        assert_eq!(
+            transcript.tool_images("call-shared")[0].name.as_deref(),
+            Some("new.png")
+        );
+    }
+
+    #[test]
+    fn prepend_snapshot_messages_preserves_tool_images_when_all_cells_merge() {
+        let mut transcript = Transcript::new();
+        let call = Message::assistant(vec![ContentBlock::tool_call(
+            "call-merge",
+            "screenshot",
+            serde_json::json!({}),
+        )]);
+        transcript.push_snapshot_message(&call);
+        assert!(transcript.tool_images("call-merge").is_empty());
+
+        let older_result = tool_image_msg("call-merge", "b2xk", "merged.png");
+        transcript.prepend_snapshot_messages(&[older_result]);
+
+        assert_eq!(transcript.tool_images("call-merge").len(), 1);
+        assert_eq!(
+            transcript.tool_images("call-merge")[0].name.as_deref(),
+            Some("merged.png")
+        );
+    }
 }

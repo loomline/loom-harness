@@ -175,6 +175,15 @@ impl Composer {
         handled
     }
 
+    /// Run a closure directly against the underlying editor, exiting history
+    /// browsing if buffer content changes.
+    pub fn edit_editor<R>(&mut self, f: impl FnOnce(&mut Editor) -> R) -> R {
+        let before = self.snapshot_if_browsing();
+        let result = f(&mut self.editor);
+        self.exit_history_if_changed(before);
+        result
+    }
+
     /// Render the composer at `width` with `theme`.
     pub fn render(&self, width: usize, theme: &Theme) -> ComposerRender {
         self.editor.render(width, theme)
