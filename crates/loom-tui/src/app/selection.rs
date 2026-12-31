@@ -72,6 +72,7 @@ impl AppState {
         if text.is_empty() {
             return Vec::new();
         }
+        self.show_flash("Copied!", false);
         vec![Effect::CopySelection(text)]
     }
 
@@ -115,6 +116,7 @@ impl AppState {
             if !text.is_empty() {
                 self.disarm_quit();
                 self.status_hint = Some("copied selection".to_string());
+                self.show_flash("Copied!", false);
                 return DispatchOutcome::Handled(vec![Effect::CopySelection(text)]);
             }
             return DispatchOutcome::Handled(Vec::new());

@@ -150,6 +150,10 @@ pub enum OverlayKind {
     FileSearch,
     /// Topmost modal dialog.
     Modal,
+    /// Auto-hide transcript scrollbar rail.
+    Scrollbar,
+    /// Transient bottom-right flash notice (such as `"Copied!"`).
+    Flash,
 }
 
 /// Overlay region drawn above the base regions.
@@ -175,6 +179,10 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         state.record_transcript_view(area.x, area.y, 0, 0, Vec::new());
         state.record_side_panel_view(None);
         state.record_tab_bar_view(None);
+        state.scrollbar_rect = None;
+        state.scrollbar_timer_armed = false;
+        state.composer_text_rect = None;
+        state.composer_scroll_offset = 0;
         return Scene {
             area,
             base_style: theme.base,
@@ -450,7 +458,44 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         );
         empty_transcript_scene(transcript_area, state)
     };
+    let now = std::time::Instant::now();
     let mut overlays = Vec::new();
+    let viewport_rows = transcript.area.height as usize;
+    let scrollable = transcript.total_rows > viewport_rows
+        && transcript.area.width >= 2
+        && transcript.area.height >= 1;
+    let scrollbar_rect = scrollable.then(|| {
+        Rect::new(
+            transcript.area.x + transcript.area.width - 1,
+            transcript.area.y,
+            1,
+            transcript.area.height,
+        )
+    });
+    state.scrollbar_rect = scrollbar_rect;
+    state.scrollbar_timer_armed = false;
+    if let Some(sb_rect) = scrollbar_rect
+        && state.is_scrollbar_visible(now)
+    {
+        let lines = super::chrome::render_scrollbar_column(
+            sb_rect,
+            transcript.total_rows,
+            viewport_rows,
+            transcript.top,
+            state.scrollbar_hover || state.scrollbar_dragging,
+            theme,
+        );
+        if !lines.is_empty() {
+            state.scrollbar_timer_armed =
+                !state.always_show_scrollbar && !state.scrollbar_hover && !state.scrollbar_dragging;
+            overlays.push(SceneOverlay {
+                kind: OverlayKind::Scrollbar,
+                area: sb_rect,
+                clear: false,
+                lines,
+            });
+        }
+    }
     let mut palette_shown = false;
     if !modal_open && let Some(palette) = compose_palette(area, layout.transcript, state, theme) {
         palette_shown = true;
@@ -538,7 +583,10 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
 
     // Suppress raster welcome images whenever any modal, palette, popup, or
     // overlay is open so graphics protocols never occlude overlay UI.
-    let allow_welcome_image = state.use_welcome_image && !modal_open && overlays.is_empty();
+    let has_popup_overlay = overlays
+        .iter()
+        .any(|overlay| !matches!(overlay.kind, OverlayKind::Scrollbar | OverlayKind::Flash));
+    let allow_welcome_image = state.use_welcome_image && !modal_open && !has_popup_overlay;
     state.welcome_image_placement = None;
     let welcome = if transcript_area.height > 0 && super::welcome::should_show_welcome(state) {
         let diag_count = state.warning_or_error_diagnostic_count();
@@ -630,11 +678,14 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     });
 
     let mut composer_cursor = None;
+    let mut composer_text_rect = None;
+    let mut composer_scroll_offset = 0usize;
     let composer = layout.composer.map(|rect| {
         let inner = box_inner(rect);
         let mut inner_lines = Vec::new();
         let mut hidden_above = 0usize;
         if inner.width > 0 && inner.height > 0 {
+            composer_text_rect = Some(inner);
             let cursor_row = composer_render.cursor_row as usize;
             let (offset, rows) = composer_window(
                 composer_render.lines.len(),
@@ -642,6 +693,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                 inner.height as usize,
             );
             hidden_above = offset;
+            composer_scroll_offset = offset;
             if rows > 0 && offset < composer_render.lines.len() {
                 let end = (offset + rows).min(composer_render.lines.len());
                 inner_lines = composer_render.lines[offset..end].to_vec();
@@ -666,6 +718,9 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         );
         SceneRegion { area: rect, lines }
     });
+
+    state.composer_text_rect = composer_text_rect;
+    state.composer_scroll_offset = composer_scroll_offset;
 
     let composer_visible = composer.is_some();
     let mut footer_cursor = None;
@@ -696,6 +751,34 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             .as_ref()
             .map(|r| (r.area.x, r.area.y, r.area.width, r.area.height)),
     );
+
+    if let Some(flash) = state
+        .flash
+        .as_ref()
+        .filter(|notice| now < notice.expires_at)
+    {
+        let anchor_bottom_y = layout
+            .composer
+            .or(layout.attachments)
+            .or(layout.queued_inputs)
+            .or(layout.footer)
+            .map(|r| r.y)
+            .unwrap_or(area.y.saturating_add(area.height));
+        if let Some((pill_rect, pill_lines)) = super::chrome::render_flash_pill(
+            area,
+            anchor_bottom_y,
+            &flash.text,
+            flash.is_error,
+            theme,
+        ) {
+            overlays.push(SceneOverlay {
+                kind: OverlayKind::Flash,
+                area: pill_rect,
+                clear: true,
+                lines: pill_lines,
+            });
+        }
+    }
 
     let cursor = if modal_open {
         modal_cursor

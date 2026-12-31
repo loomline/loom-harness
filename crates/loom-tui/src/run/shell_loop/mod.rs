@@ -4,13 +4,13 @@ mod dispatch;
 mod scheduler;
 #[cfg(test)]
 mod scheduler_tests;
+mod term_input;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{EventStream as TermEventStream, KeyCode, KeyModifiers};
-use futures::StreamExt;
+use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::{
     AppClient, ClientError, ClientEvent, EventStream as ClientEventStream, ExtensionUiAction,
     SessionSubscribeResult,
@@ -21,20 +21,22 @@ use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval_at, sleep_until};
 
 use crate::action::Action;
-use crate::app::{OpenedSession, RpcEffect, RpcOutcome, SessionTarget};
+use crate::app::{Activity, OpenedSession, RpcEffect, RpcOutcome, SessionTarget};
 use crate::error::TuiError;
 use crate::frame::FrameCoalescer;
-use crate::input::{KeyStroke, TermInput, convert_event};
+use crate::input::{KeyStroke, TermInput};
 use crate::mouse::MouseSettings;
 use crate::paste_burst::{PasteBurst, PasteBurstAction};
+use crate::term::stdin_buffer::RawTermEvent;
 use crate::term::{TerminalMode, TerminalSession};
-use crate::theme::Theme;
+use crate::theme::{Background, Theme, ThemeMode};
 
 use super::shell::{Shell, ShellEventResult, TabEffects, UnsubscribeOutcome};
 use super::{
     FRAME_INTERVAL, RunOptions, TICK_INTERVAL, WORKER_SHUTDOWN_TIMEOUT, drain_copy_requests,
 };
 pub(super) use scheduler::EffectScheduler;
+use term_input::TermInputStream;
 
 const CLOSING_SESSION_TEXT: &str = "Closing session... press Ctrl+C or Ctrl+D to exit";
 const INLINE_RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
@@ -291,10 +293,11 @@ impl InlineReflowState {
 pub(crate) async fn run_shell_loop(
     session: &mut TerminalSession,
     shell: Shell,
-    theme: &Theme,
+    theme: &mut Theme,
     options: RunOptions,
     mouse_settings: MouseSettings,
     streams: Vec<(String, ClientEventStream)>,
+    replayed_input: &[u8],
 ) -> (Result<(), TuiError>, Option<String>, bool) {
     let (rpc_tx, rpc_rx) = mpsc::unbounded_channel::<OutcomeEnvelope>();
     let (shell_tx, shell_rx) = mpsc::unbounded_channel::<ShellOutcome>();
@@ -318,7 +321,7 @@ pub(crate) async fn run_shell_loop(
     }
 
     let initial_width = session.size().ok().map(|(w, _)| w);
-    let mut term_events = TermEventStream::new();
+    let mut term_events = TermInputStream::open(replayed_input);
     let mut runner = Runner {
         session,
         theme,
@@ -361,6 +364,7 @@ pub(crate) async fn run_shell_loop(
         .active_tab()
         .map(|tab| tab.state.session_id.clone());
     let exited_fullscreen = runner.session.mode() == TerminalMode::Fullscreen;
+    runner.term_events.drain_on_exit();
 
     runner.shutdown_sessions().await;
     abort_tasks(&mut runner.search_tasks).await;
@@ -423,7 +427,7 @@ pub(super) async fn resolve_shutdown_requests(
 
 pub(super) struct Runner<'a> {
     pub(super) session: &'a mut TerminalSession,
-    pub(super) theme: &'a Theme,
+    pub(super) theme: &'a mut Theme,
     pub(super) shell: Shell,
     pub(super) options: RunOptions,
     pub(super) mouse_settings: MouseSettings,
@@ -435,7 +439,7 @@ pub(super) struct Runner<'a> {
     pub(super) event_tx: mpsc::UnboundedSender<(String, ClientEvent)>,
     pub(super) event_rx: mpsc::UnboundedReceiver<(String, ClientEvent)>,
     pub(super) events_open: bool,
-    pub(super) term_events: &'a mut TermEventStream,
+    pub(super) term_events: &'a mut TermInputStream,
     pub(super) clients: Arc<RwLock<HashMap<String, AppClient>>>,
     pub(super) forwarders: JoinSet<()>,
     pub(super) search_tasks: JoinSet<()>,
@@ -484,6 +488,14 @@ impl Runner<'_> {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 tokio::time::Instant::now() + remaining
             });
+            let ui_timer_target = self
+                .shell
+                .active_tab()
+                .and_then(|tab| tab.state.next_ui_timer_deadline())
+                .map(|deadline| {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::Instant::now() + remaining
+                });
 
             tokio::select! {
                 sig = shutdown_signals.wait() => match sig {
@@ -506,32 +518,43 @@ impl Runner<'_> {
                 },
                 term = self.term_events.next() => {
                     match term {
-                        Some(Ok(event)) => {
-                            if let Some(input) = convert_event(event) {
-                                let debounce = should_debounce_resize(self.session.mode(), &input);
-                                let resize_width = match input {
-                                    TermInput::Resize { width, .. } => Some(width),
-                                    _ => None,
-                                };
-                                self.handle_term(input)?;
-                                let elapsed = self.start.elapsed();
-                                if let Some(w) = resize_width
-                                    && self.session.mode() == TerminalMode::Inline
-                                {
-                                    let enabled = self.shell.active_tab().is_some_and(|tab| {
-                                        tab.state
-                                            .inline_reflow_mode
-                                            .should_reflow(self.session.capability_profile())
-                                    });
-                                    self.inline_reflow.note_resize(w, elapsed, enabled);
-                                }
-                                if debounce {
-                                    self.inline_resize.schedule(elapsed);
-                                } else {
-                                    self.coalescer.request_immediate(elapsed);
-                                }
+                        Some(Ok(RawTermEvent::Input(input))) => {
+                            let debounce = should_debounce_resize(self.session.mode(), &input);
+                            let resize_width = match input {
+                                TermInput::Resize { width, .. } => Some(width),
+                                _ => None,
+                            };
+                            self.handle_term(input)?;
+                            let elapsed = self.start.elapsed();
+                            if let Some(w) = resize_width
+                                && self.session.mode() == TerminalMode::Inline
+                            {
+                                let enabled = self.shell.active_tab().is_some_and(|tab| {
+                                    tab.state
+                                        .inline_reflow_mode
+                                        .should_reflow(self.session.capability_profile())
+                                });
+                                self.inline_reflow.note_resize(w, elapsed, enabled);
+                            }
+                            if debounce {
+                                self.inline_resize.schedule(elapsed);
+                            } else {
+                                self.coalescer.request_immediate(elapsed);
                             }
                         }
+                        Some(Ok(RawTermEvent::ColorSchemeChanged(bg))) => {
+                            if self.options.theme_mode == ThemeMode::Auto {
+                                let base = match bg {
+                                    Background::Dark => Theme::dark(),
+                                    Background::Light => Theme::light(),
+                                };
+                                *self.theme = base.adapt_for_color_depth(
+                                    self.session.capability_profile().color_depth,
+                                );
+                                self.coalescer.request_immediate(self.start.elapsed());
+                            }
+                        }
+                        Some(Ok(RawTermEvent::PaletteColor(_))) => {}
                         Some(Err(_)) | None => break Ok(()),
                     }
                 }
@@ -567,6 +590,17 @@ impl Runner<'_> {
                     self.flush_due_paste_burst()?;
                     self.coalescer.request_immediate(self.start.elapsed());
                 }
+                _ = wait_for_frame(ui_timer_target) => {
+                    let now_wall = Instant::now();
+                    let changed = self.shell.active_tab_mut().is_some_and(|tab| {
+                        let scrolled = tab.state.tick_drag_autoscroll(now_wall);
+                        let flash = tab.state.prune_expired_flash(now_wall);
+                        scrolled || flash || tab.state.scrollbar_timer_armed
+                    });
+                    if changed {
+                        self.coalescer.request_immediate(self.start.elapsed());
+                    }
+                }
                 _ = ticker.tick() => self.handle_tick()?,
             }
 
@@ -577,6 +611,8 @@ impl Runner<'_> {
             self.flush_preferences_if_dirty();
             if let Some(tab) = self.shell.active_tab() {
                 self.session.emit_program_status(&tab.state)?;
+                let busy = tab.state.activity != Activity::Idle || tab.state.running;
+                self.session.emit_progress(busy)?;
             }
             self.shell.refresh_tab_bar();
             let mut reflow_drew = false;

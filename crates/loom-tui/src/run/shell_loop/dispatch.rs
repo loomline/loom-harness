@@ -16,6 +16,14 @@ use super::super::effects::{failure_outcome, open_session};
 use super::super::shell::{Tab, UnsubscribeTask, build_state_from_opened, execute_unsubscribe};
 use super::{EffectRequest, OutcomeEnvelope, Runner, ShellOutcome};
 
+#[path = "dispatch_external_editor.rs"]
+mod external_editor;
+
+use external_editor::{
+    EXTERNAL_EDITOR_SCROLLBACK_LINES, apply_external_editor_target, external_editor_target,
+    recent_transcript_lines, write_scrollback_snapshot,
+};
+
 impl Runner<'_> {
     pub(super) fn handle_close_action(&mut self) -> Result<(), TuiError> {
         if self.shell.tabs.is_empty() {
@@ -347,7 +355,10 @@ impl Runner<'_> {
                         self.coalescer.request_immediate(self.start.elapsed());
                     }
                     RunnerEffect::Suspend => {
-                        self.session.suspend()?;
+                        self.term_events.pause();
+                        let res = self.session.suspend();
+                        self.term_events.resume();
+                        res?;
                         let (width, height) = self.session.size()?;
                         for tab in &mut self.shell.tabs {
                             tab.state.set_viewport(width as usize, height as usize);
@@ -355,7 +366,10 @@ impl Runner<'_> {
                         self.coalescer.request_immediate(self.start.elapsed());
                     }
                     RunnerEffect::OpenExternalEditor => {
-                        self.open_external_editor(tab_id)?;
+                        self.term_events.pause();
+                        let res = self.open_external_editor(tab_id);
+                        self.term_events.resume();
+                        res?;
                     }
                     RunnerEffect::CopySelection(text) => {
                         self.shell.tabs[index].copy_requests.push_back(text);
@@ -562,11 +576,27 @@ impl Runner<'_> {
     }
 
     fn open_external_editor(&mut self, tab_id: u64) -> Result<(), TuiError> {
-        let initial = match self.shell.tab_index_by_id(tab_id) {
-            Some(index) => self.shell.tabs[index].state.composer.expanded_text(),
+        let (initial, target, scrollback_lines) = match self.shell.tab_index_by_id(tab_id) {
+            Some(index) => {
+                let state = &self.shell.tabs[index].state;
+                let (initial, target) = external_editor_target(state);
+                let scrollback_lines = if self.session.mode() == TerminalMode::Fullscreen {
+                    recent_transcript_lines(
+                        state.transcript.cells(),
+                        EXTERNAL_EDITOR_SCROLLBACK_LINES,
+                    )
+                } else {
+                    Vec::new()
+                };
+                (initial, target, scrollback_lines)
+            }
             None => return Ok(()),
         };
         self.session.restore()?;
+        if !scrollback_lines.is_empty() {
+            let mut stdout = std::io::stdout();
+            let _ = write_scrollback_snapshot(&scrollback_lines, &mut stdout);
+        }
         let outcome = crate::external_editor::edit_text_from_env(&initial);
         let reentered = self.session.reenter();
         let size = self.session.size();
@@ -579,9 +609,9 @@ impl Runner<'_> {
         size?;
         let result = outcome.map_err(|error| format!("external editor: {error}"));
         let effects = match self.shell.tab_index_by_id(tab_id) {
-            Some(index) => self.shell.tabs[index]
-                .state
-                .apply_external_editor_result(result),
+            Some(index) => {
+                apply_external_editor_target(&mut self.shell.tabs[index].state, target, result)
+            }
             None => Vec::new(),
         };
         if !effects.is_empty() {

@@ -67,6 +67,17 @@ pub(crate) struct PendingPrompt {
     pub(crate) draft: Option<PendingPromptDraft>,
 }
 
+/// Transient bottom-right status pill (for example `"Copied!"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlashNotice {
+    /// Message displayed inside the pill.
+    pub text: String,
+    /// When true, renders with error emphasis instead of success emphasis.
+    pub is_error: bool,
+    /// Instant at which the notice expires and is pruned.
+    pub expires_at: std::time::Instant,
+}
+
 /// Complete synchronous state of the terminal application.
 ///
 /// Rendering reads the public fields directly; input, session events, and RPC
@@ -275,8 +286,36 @@ pub struct AppState {
     pub ask_user_drafts: BTreeMap<String, String>,
     /// Last left-button click used for double/triple-click detection.
     pub(crate) last_click: Option<ClickState>,
-    /// Last wheel scroll timestamp, direction (`true` = up), and accel streak.
-    pub(crate) last_wheel: Option<(std::time::Instant, bool, u8)>,
+    /// Last main-transcript wheel timestamp, direction (`true` = up), and accel streak.
+    pub(crate) last_wheel_main: Option<(std::time::Instant, bool, u8)>,
+    /// Last side-panel wheel timestamp, direction (`true` = up), and accel streak.
+    pub(crate) last_wheel_side: Option<(std::time::Instant, bool, u8)>,
+    /// Hit-test column for the main transcript scrollbar when scrollable.
+    pub scrollbar_rect: Option<Rect>,
+    /// Whether the user is actively dragging the transcript scrollbar thumb.
+    pub scrollbar_dragging: bool,
+    /// Whether the pointer is hovering over the transcript scrollbar column.
+    pub scrollbar_hover: bool,
+    /// Last instant when the scrollbar was scrolled or hovered.
+    pub scrollbar_last_active: Option<std::time::Instant>,
+    /// Keep the transcript scrollbar visible instead of auto-hiding when idle.
+    pub always_show_scrollbar: bool,
+    /// True when the last composed scene rendered the scrollbar due to idle timer.
+    pub(crate) scrollbar_timer_armed: bool,
+    /// Pending edge auto-scroll timer while dragging a selection outside the viewport.
+    pub(crate) drag_edge_scroll: Option<super::mouse::DragEdgeScroll>,
+    /// Transient bottom-right flash pill (for example `"Copied!"`).
+    pub flash: Option<FlashNotice>,
+    /// Inner text rect of the composer recorded by the last composed scene.
+    pub composer_text_rect: Option<Rect>,
+    /// Top visual row offset currently scrolled into view inside the composer.
+    pub composer_scroll_offset: usize,
+    /// Left-button press coordinate used to detect stationary clicks.
+    pub(crate) mouse_down_pos: Option<(u16, u16)>,
+    /// Whether the pointer moved since the current left-button press.
+    pub(crate) mouse_dragged: bool,
+    /// Unconsumed stationary unmodified left-click position for hyperlink hit-testing.
+    pub(crate) pending_stationary_click: Option<(u16, u16)>,
     /// Whether this tab is in the background.
     pub(crate) background: bool,
     /// Tab bar summary attached by the shell runner when more than one tab
@@ -440,7 +479,21 @@ impl AppState {
             last_key_input_at: None,
             ask_user_drafts: BTreeMap::new(),
             last_click: None,
-            last_wheel: None,
+            last_wheel_main: None,
+            last_wheel_side: None,
+            scrollbar_rect: None,
+            scrollbar_dragging: false,
+            scrollbar_hover: false,
+            scrollbar_last_active: None,
+            always_show_scrollbar: false,
+            scrollbar_timer_armed: false,
+            drag_edge_scroll: None,
+            flash: None,
+            composer_text_rect: None,
+            composer_scroll_offset: 0,
+            mouse_down_pos: None,
+            mouse_dragged: false,
+            pending_stationary_click: None,
             background: false,
             tab_bar: None,
             tab_bar_view: None,
@@ -818,6 +871,7 @@ impl AppState {
         self.selection.clear();
         self.select_mode.exit();
         self.last_click = None;
+        self.drag_edge_scroll = None;
     }
 
     /// Render options derived from the current visibility toggles.

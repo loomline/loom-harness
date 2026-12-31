@@ -617,12 +617,27 @@ pub async fn run_tui_shell(
             )));
         }
     }
-    let profile = CapabilityProfile::detect();
-    let theme = resolve_theme(
-        options.theme_mode,
-        &|key| std::env::var(key).ok(),
-        std::io::stdin().is_terminal(),
-    )
+    let mut profile = CapabilityProfile::detect();
+    let probe = if profile.is_tty {
+        crate::term::probe::probe_terminal_startup(crate::term::probe::STARTUP_PROBE_TIMEOUT, false)
+    } else {
+        crate::term::probe::StartupProbeResult::default()
+    };
+    profile.apply_probe(&probe);
+    let mut theme = if options.theme_mode == ThemeMode::Auto
+        && let Some(bg_rgb) = probe.bg_rgb
+    {
+        match crate::term::classify_background(bg_rgb) {
+            crate::theme::Background::Dark => crate::theme::Theme::dark(),
+            crate::theme::Background::Light => crate::theme::Theme::light(),
+        }
+    } else {
+        resolve_theme(
+            options.theme_mode,
+            &|key| std::env::var(key).ok(),
+            std::io::stdin().is_terminal(),
+        )
+    }
     .adapt_for_color_depth(profile.color_depth);
     let resolved = resolve_notifications(&options.notifications, &profile);
     let resolved_mouse = resolve_mouse(&options.mouse, &resolved.profile);
@@ -707,10 +722,11 @@ pub async fn run_tui_shell(
     let (result, exit_session_id, exited_fullscreen) = run_shell_loop(
         &mut session,
         shell,
-        &theme,
+        &mut theme,
         options,
         resolved_mouse.settings,
         streams,
+        &probe.replayed_input,
     )
     .await;
     drop(session);

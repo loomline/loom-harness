@@ -5,9 +5,10 @@
 //! inline renderer without depending on a ratatui `Frame`.
 
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::theme::Theme;
 use crate::width::{display_width, truncate_to_width};
 
 /// Inner content area of a bordered box with one column of horizontal padding.
@@ -190,4 +191,169 @@ fn clipped_spans(line: &Line<'static>, width: usize) -> Vec<Span<'static>> {
         spans.push(Span::raw(" ".repeat(width - used)));
     }
     spans
+}
+
+/// Compute `(thumb_start, thumb_len)` in rows for a vertical scrollbar track.
+///
+/// Returns `None` when the document fits in the viewport or `track_height` is
+/// zero. Rounds thumb position to the nearest row so top maps to `0` and
+/// bottom maps to `track_height - thumb_len`.
+pub(crate) fn scrollbar_thumb_metrics(
+    total_rows: usize,
+    viewport_rows: usize,
+    scroll_offset: usize,
+    track_height: usize,
+) -> Option<(usize, usize)> {
+    if track_height == 0 || viewport_rows == 0 || total_rows <= viewport_rows {
+        return None;
+    }
+    let max_offset = total_rows - viewport_rows;
+    let clamped_offset = scroll_offset.min(max_offset);
+    let thumb_len = ((viewport_rows as u128 * track_height as u128) / total_rows as u128)
+        .max(1)
+        .min(track_height as u128) as usize;
+    let max_thumb_start = track_height - thumb_len;
+    let thumb_start = if max_thumb_start == 0 {
+        0
+    } else {
+        ((clamped_offset as u128 * max_thumb_start as u128 + (max_offset as u128 / 2))
+            / max_offset as u128) as usize
+    };
+    Some((thumb_start.min(max_thumb_start), thumb_len))
+}
+
+/// Render a 1-column right-edge scrollbar rail occupying `area.height` rows.
+///
+/// Returns an empty vector when `total_rows <= viewport_rows` or `area` is
+/// empty.
+pub(crate) fn render_scrollbar_column(
+    area: Rect,
+    total_rows: usize,
+    viewport_rows: usize,
+    scroll_offset: usize,
+    hovered_or_dragging: bool,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if area.width == 0 || area.height == 0 {
+        return Vec::new();
+    }
+    let track_height = area.height as usize;
+    let Some((thumb_start, thumb_len)) =
+        scrollbar_thumb_metrics(total_rows, viewport_rows, scroll_offset, track_height)
+    else {
+        return Vec::new();
+    };
+    let track_glyph = "▕";
+    let thumb_glyph = if hovered_or_dragging { "█" } else { "┃" };
+    let track_style = theme.dim;
+    let thumb_style = if hovered_or_dragging {
+        theme.accent
+    } else {
+        theme.border
+    };
+    let mut lines = Vec::with_capacity(track_height);
+    for row in 0..track_height {
+        let in_thumb = row >= thumb_start && row < thumb_start + thumb_len;
+        let (glyph, style) = if in_thumb {
+            (thumb_glyph, thumb_style)
+        } else {
+            (track_glyph, track_style)
+        };
+        lines.push(Line::from(Span::styled(glyph, style)));
+    }
+    lines
+}
+
+/// Render a compact transient flash pill anchored in the bottom-right corner
+/// just above `anchor_bottom_y` inside `bounds`.
+pub(crate) fn render_flash_pill(
+    bounds: Rect,
+    anchor_bottom_y: u16,
+    text: &str,
+    is_error: bool,
+    theme: &Theme,
+) -> Option<(Rect, Vec<Line<'static>>)> {
+    if bounds.width < 4 || bounds.height == 0 || text.is_empty() {
+        return None;
+    }
+    let padded = format!(" {text} ");
+    let max_w = bounds.width as usize;
+    let shown = if display_width(&padded) > max_w {
+        format!(" {} ", truncate_to_width(text, max_w.saturating_sub(2)))
+    } else {
+        padded
+    };
+    let pill_w = (display_width(&shown) as u16).min(bounds.width);
+    if pill_w == 0 {
+        return None;
+    }
+    let y = anchor_bottom_y
+        .saturating_sub(1)
+        .clamp(bounds.y, bounds.y + bounds.height.saturating_sub(1));
+    let x = bounds.x + bounds.width - pill_w;
+    let accent = if is_error { theme.error } else { theme.success };
+    let pill_style = theme.base.patch(accent).add_modifier(Modifier::REVERSED);
+    Some((
+        Rect::new(x, y, pill_w, 1),
+        vec![Line::from(Span::styled(shown, pill_style))],
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrollbar_thumb_hides_when_content_fits_and_tracks_top_middle_bottom() {
+        assert_eq!(scrollbar_thumb_metrics(10, 10, 0, 10), None);
+        assert_eq!(scrollbar_thumb_metrics(5, 10, 0, 10), None);
+        assert_eq!(scrollbar_thumb_metrics(100, 20, 0, 0), None);
+        assert_eq!(scrollbar_thumb_metrics(100, 0, 0, 10), None);
+
+        // 20/100 of 10-row track => thumb_len = 2, max_thumb_start = 8.
+        assert_eq!(scrollbar_thumb_metrics(100, 20, 0, 10), Some((0, 2)));
+        assert_eq!(scrollbar_thumb_metrics(100, 20, 40, 10), Some((4, 2)));
+        assert_eq!(scrollbar_thumb_metrics(100, 20, 80, 10), Some((8, 2)));
+        // Over-scrolled offsets clamp cleanly to bottom.
+        assert_eq!(scrollbar_thumb_metrics(100, 20, 999, 10), Some((8, 2)));
+    }
+
+    #[test]
+    fn scrollbar_column_uses_distinct_thumb_glyphs_for_idle_vs_active() {
+        let theme = Theme::dark();
+        let rect = Rect::new(79, 2, 1, 5);
+        assert!(render_scrollbar_column(rect, 5, 5, 0, false, &theme).is_empty());
+
+        let idle = render_scrollbar_column(rect, 50, 10, 0, false, &theme);
+        assert_eq!(idle.len(), 5);
+        assert_eq!(idle[0].spans[0].content.as_ref(), "┃");
+        assert_eq!(idle[4].spans[0].content.as_ref(), "▕");
+
+        let active = render_scrollbar_column(rect, 50, 10, 40, true, &theme);
+        assert_eq!(active.len(), 5);
+        assert_eq!(active[0].spans[0].content.as_ref(), "▕");
+        assert_eq!(active[4].spans[0].content.as_ref(), "█");
+        assert_eq!(active[4].spans[0].style, theme.accent);
+    }
+
+    #[test]
+    fn flash_pill_anchors_bottom_right_and_truncates_narrow_bounds() {
+        let theme = Theme::dark();
+        let (rect, lines) =
+            render_flash_pill(Rect::new(0, 0, 40, 20), 16, "Copied!", false, &theme).unwrap();
+        assert_eq!(rect, Rect::new(31, 15, 9, 1));
+        assert_eq!(lines[0].spans[0].content.as_ref(), " Copied! ");
+        assert_eq!(lines[0].spans[0].style.fg, theme.success.fg);
+
+        let (err_rect, err_lines) =
+            render_flash_pill(Rect::new(0, 0, 40, 20), 16, "Failed", true, &theme).unwrap();
+        assert_eq!(err_rect.y, 15);
+        assert_eq!(err_lines[0].spans[0].style.fg, theme.error.fg);
+
+        let (narrow_rect, _) =
+            render_flash_pill(Rect::new(0, 0, 6, 10), 5, "Copied!", false, &theme).unwrap();
+        assert!(narrow_rect.width <= 6);
+        assert!(render_flash_pill(Rect::new(0, 0, 3, 10), 5, "Copied!", false, &theme).is_none());
+        assert!(render_flash_pill(Rect::new(0, 0, 20, 10), 5, "", false, &theme).is_none());
+    }
 }
