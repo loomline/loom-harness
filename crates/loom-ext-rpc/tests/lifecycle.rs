@@ -203,7 +203,12 @@ async fn startup_error_response_fails_closed_and_reaps_child() {
         &["--init-mode", "fail", "--pid-file", &pid_arg],
     );
     let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(STANDARD_CAPS),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert_eq!(generation.load_errors().len(), 1);
@@ -227,7 +232,12 @@ async fn startup_exit_fails_closed_and_reaps_child() {
         &["--init-mode", "exit", "--pid-file", &pid_arg],
     );
     let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(STANDARD_CAPS),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert_eq!(generation.load_errors().len(), 1);
@@ -259,7 +269,12 @@ async fn startup_timeout_fails_closed_and_reaps_child() {
     );
     let started = Instant::now();
     let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(STANDARD_CAPS),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     let elapsed = started.elapsed();
@@ -295,7 +310,12 @@ async fn startup_malformed_and_invalid_results_fail_closed_and_reap() {
             &["--init-mode", mode, "--pid-file", &pid_arg],
         );
         let generation = adapter
-            .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+            .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![spec],
+                caps(STANDARD_CAPS),
+                Arc::new(NoopRouter),
+            ))
             .await
             .unwrap();
         assert_eq!(generation.load_errors().len(), 1, "mode {mode}");
@@ -340,7 +360,12 @@ async fn spawn_rejects_empty_command_and_missing_binary() {
             consented_capabilities: None,
         };
         let generation = adapter
-            .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+            .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![spec],
+                caps(STANDARD_CAPS),
+                Arc::new(NoopRouter),
+            ))
             .await
             .unwrap();
         assert_eq!(generation.load_errors().len(), 1, "case {id}");

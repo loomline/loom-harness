@@ -38,7 +38,12 @@ async fn initialize_params_and_capabilities_are_forwarded_to_child() {
     host_caps.insert("optional:granted".to_string());
 
     let generation = adapter
-        .load_generation(7, &[spec], &host_caps, Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            7,
+            vec![spec],
+            host_caps.clone(),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert!(
@@ -126,7 +131,12 @@ async fn config_validation_fails_closed_before_spawn() {
         spec.config = config;
 
         let generation = adapter
-            .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+            .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![spec],
+                caps(STANDARD_CAPS),
+                Arc::new(NoopRouter),
+            ))
             .await
             .unwrap();
         assert_eq!(generation.load_errors().len(), 1, "case {label}");
@@ -149,7 +159,12 @@ async fn invalid_manifest_and_incompatible_api_version_fail_before_spawn() {
     let pid_arg = pid_path.to_string_lossy().into_owned();
     let spec = v2_spec("bad name", STANDARD_CAPS, &["--pid-file", &pid_arg]);
     let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(STANDARD_CAPS),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert_eq!(generation.load_errors().len(), 1);
@@ -165,7 +180,12 @@ async fn invalid_manifest_and_incompatible_api_version_fail_before_spawn() {
     );
     spec.manifest.api_version = ABI_API_VERSION + 1;
     let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(STANDARD_CAPS),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert_eq!(generation.load_errors().len(), 1);
@@ -194,7 +214,12 @@ async fn missing_or_unconsented_capability_fails_before_spawn() {
         &["--pid-file", &pid_arg],
     );
     let generation = adapter
-        .load_generation(1, &[spec], &caps(&[TOOL_REGISTER]), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(&[TOOL_REGISTER]),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert_eq!(generation.load_errors().len(), 1);
@@ -215,7 +240,12 @@ async fn missing_or_unconsented_capability_fails_before_spawn() {
     );
     spec.consented_capabilities = Some(caps(&[TOOL_REGISTER]));
     let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(STANDARD_CAPS),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert_eq!(generation.load_errors().len(), 1);
@@ -295,7 +325,12 @@ async fn missing_capability_for_advertised_contributions_fails_closed_and_reaps(
             &["--pid-file", &pid_arg],
         );
         let generation = adapter
-            .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+            .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![spec],
+                caps(STANDARD_CAPS),
+                Arc::new(NoopRouter),
+            ))
             .await
             .unwrap();
         assert_eq!(generation.load_errors().len(), 1, "case {label}");
@@ -321,39 +356,44 @@ async fn lifecycle_and_bus_events_are_dispatched_with_topic_filtering() {
     let adapter = RpcRuntimeAdapter::new().with_default_scope(scope.clone());
     let spec = v2_spec("fixture-events", STANDARD_CAPS, &[]);
     let generation = adapter
-        .load_generation(3, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            3,
+            vec![spec],
+            caps(STANDARD_CAPS),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert!(generation.load_errors().is_empty());
 
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::Initial,
                 session_id: Some(scope.session_id.clone()),
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
     generation
-        .dispatch_bus(BusEnvelope {
+        .dispatch_bus(loom_ext::abi::BusDispatchRequest::new(BusEnvelope {
             topic: "test.topic".to_string(),
             payload: json!({"msg": "delivered"}),
             sender: "peer".to_string(),
             generation: 3,
             scope: scope.clone(),
-        })
+        }))
         .await
         .unwrap();
     generation
-        .dispatch_bus(BusEnvelope {
+        .dispatch_bus(loom_ext::abi::BusDispatchRequest::new(BusEnvelope {
             topic: "other.topic".to_string(),
             payload: json!({"msg": "filtered"}),
             sender: "peer".to_string(),
             generation: 3,
             scope,
-        })
+        }))
         .await
         .unwrap();
 

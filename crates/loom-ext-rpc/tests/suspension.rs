@@ -106,7 +106,12 @@ async fn rpc_tool_returns_structured_suspend_and_forwards_resume_context() {
     ]);
     let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
     let loaded_gen = adapter
-        .load_generation(9, &[spec], &host_caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            9,
+            vec![spec],
+            host_caps.clone(),
+            router,
+        ))
         .await
         .unwrap();
     assert!(

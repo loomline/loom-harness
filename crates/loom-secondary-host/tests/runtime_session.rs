@@ -554,23 +554,13 @@ struct RecordingCompactionHandler {
 impl loom_compaction::CompactionHandler for RecordingCompactionHandler {
     async fn compact(
         &self,
-        trigger: loom_core::CompactionTrigger,
+        request: loom_compaction::CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, loom_core::LoomError> {
-        self.compact_with_options_and_cancel(trigger, None, &CancellationToken::new())
-            .await
-    }
-
-    async fn compact_with_options_and_cancel(
-        &self,
-        trigger: loom_core::CompactionTrigger,
-        instructions: Option<&str>,
-        _cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Message>>, loom_core::LoomError> {
-        self.triggers.lock().unwrap().push(trigger);
+        self.triggers.lock().unwrap().push(request.trigger);
         self.instructions
             .lock()
             .unwrap()
-            .push(instructions.map(str::to_string));
+            .push(request.instructions.map(str::to_string));
         Ok(None)
     }
 }

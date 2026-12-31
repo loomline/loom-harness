@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::executor::block_on;
-use loom_compaction::{CompactionHandler, CompactionMiddleware};
+use loom_compaction::{CompactionHandler, CompactionMiddleware, CompactionRequest};
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionTrigger, ContentBlock,
     ErrorKind, LoomError, Message, Middleware, MiddlewareContext, MiddlewareRegistry, ModelEvent,
@@ -63,9 +63,12 @@ impl RecordingHandler {
 
 #[async_trait]
 impl CompactionHandler for RecordingHandler {
-    async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
-        self.triggers.lock().unwrap().push(trigger.clone());
-        match trigger {
+    async fn compact(
+        &self,
+        request: CompactionRequest<'_>,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        self.triggers.lock().unwrap().push(request.trigger.clone());
+        match request.trigger {
             CompactionTrigger::Overflow { .. } => Ok(self.overflow_replacement.clone()),
             CompactionTrigger::Threshold { .. } | CompactionTrigger::Manual => Ok(None),
         }

@@ -62,12 +62,12 @@ async fn rpc_before_settle_and_command_complete_enforce_contracts() {
     let scope = AbiExecutionScope::root("sess-rpc");
     let caps = BTreeSet::from([COMMAND_REGISTER.to_string(), HOOK_REGISTER.to_string()]);
     let loaded = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             1,
-            &[spec("rpc-settle-complete", "settle-complete")],
-            &caps,
+            vec![spec("rpc-settle-complete", "settle-complete")],
+            caps.clone(),
             Arc::new(NoServices),
-        )
+        ))
         .await
         .expect("load rpc extension");
     let contributions = loaded.contributions();
@@ -121,12 +121,12 @@ async fn rpc_before_settle_and_command_complete_enforce_contracts() {
     let _ = loaded.shutdown(Duration::from_millis(500)).await;
 
     let blank_gen = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             2,
-            &[spec("rpc-settle-blank", "settle-blank-reason")],
-            &caps,
+            vec![spec("rpc-settle-blank", "settle-blank-reason")],
+            caps.clone(),
             Arc::new(NoServices),
-        )
+        ))
         .await
         .expect("load blank-reason rpc extension");
     let blank_hook = &blank_gen.contributions().hooks().next().expect("hook").hook;

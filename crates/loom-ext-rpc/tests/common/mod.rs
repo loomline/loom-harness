@@ -111,7 +111,12 @@ pub async fn load(
     let router = Arc::new(NoopRouter);
     let spec = v2_spec(id, STANDARD_CAPS, extra_args);
     let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(STANDARD_CAPS),
+            router,
+        ))
         .await
         .expect("load_generation should succeed");
     assert!(

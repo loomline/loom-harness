@@ -158,7 +158,12 @@ async fn capabilities_and_discovery_cover_loose_packages_and_failures() {
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
     let generation = adapter
-        .load_generation(1, &discovered.specs, &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router,
+        ))
         .await
         .unwrap();
     let names: Vec<String> = generation
@@ -280,7 +285,12 @@ async fn runtime_registrations_require_operation_capability_tokens() {
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
     let generation = adapter
-        .load_generation(1, &discovered.specs, &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router,
+        ))
         .await
         .unwrap();
     let contrib = generation.contributions();
@@ -350,7 +360,12 @@ async fn register_mcp_server_succeeds_with_explicit_grant_and_rejects_bad_config
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
     let generation = adapter
-        .load_generation(1, &discovered.specs, &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router,
+        ))
         .await
         .unwrap();
     let entries: Vec<_> = generation.contributions().mcp_servers().collect();
@@ -435,7 +450,12 @@ async fn middleware_points_enforce_data_plane_capabilities_in_lua() {
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
     let generation = adapter
-        .load_generation(1, &discovered.specs, &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router,
+        ))
         .await
         .unwrap();
     for (dir_name, _, _, expected_cap) in cases {

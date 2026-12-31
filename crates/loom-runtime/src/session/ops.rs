@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use loom_compaction::CompactionHandler;
+use loom_compaction::{CompactionHandler, CompactionRequest};
 #[cfg(feature = "mcp")]
 use loom_core::ErrorKind;
 use loom_core::{
@@ -654,7 +654,9 @@ impl RuntimeSession {
                 )
             };
         let replaced = match handler
-            .compact_with_options_and_cancel(trigger, instructions.as_deref(), &cancel)
+            .compact(
+                CompactionRequest::new(trigger, &cancel).with_instructions(instructions.as_deref()),
+            )
             .await
         {
             Ok(replaced) => replaced,

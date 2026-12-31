@@ -455,7 +455,12 @@ async fn secondary_host_native_and_rpc_conformance_is_byte_identical() {
     let native_adapter = StaticRustAdapter::new();
     native_adapter.register(Arc::new(SecondaryConformanceExt));
     let native_gen = native_adapter
-        .load_generation(1, &native_adapter.extension_specs(), &caps, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            native_adapter.extension_specs(),
+            caps.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(native_gen.load_errors().is_empty());
@@ -519,7 +524,12 @@ async fn secondary_host_native_and_rpc_conformance_is_byte_identical() {
         consented_capabilities: None,
     };
     let rpc_gen = RpcRuntimeAdapter::new()
-        .load_generation(1, &[rpc_spec], &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![rpc_spec],
+            caps,
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -559,10 +569,7 @@ async fn support_matrix_rejects_unsupported_capability_before_load() {
         }
         async fn load_generation(
             &self,
-            _gen: u64,
-            _specs: &[ExtensionLoadSpec],
-            _caps: &BTreeSet<String>,
-            _router: Arc<dyn HostServiceRouter>,
+            _request: loom_ext::abi::LoadGenerationRequest,
         ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
             panic!("load_generation must not run when support_matrix rejects capability");
         }

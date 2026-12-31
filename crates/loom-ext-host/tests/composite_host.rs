@@ -242,10 +242,13 @@ impl AdapterGeneration for ScopeTrackingGeneration {
         &[]
     }
 
-    fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
+    fn scoped_contributions(
+        &self,
+        request: loom_ext::abi::ScopedContributionsRequest,
+    ) -> ExtensionContributionSet {
         let mut set = ExtensionContributionSet::new();
         set.push(ExtensionContribution::new(
-            format!("scoped-{}", scope.session_id),
+            format!("scoped-{}", request.scope.session_id),
             ExtensionOrigin::extension("tracker"),
         ));
         set
@@ -257,13 +260,15 @@ impl AdapterGeneration for ScopeTrackingGeneration {
 
     async fn dispatch_lifecycle(
         &self,
-        _event: LifecycleEvent,
-        _scope: AbiExecutionScope,
+        _request: loom_ext::abi::LifecycleDispatchRequest,
     ) -> Result<(), LoomError> {
         Ok(())
     }
 
-    async fn dispatch_bus(&self, _envelope: loom_ext::abi::BusEnvelope) -> Result<(), LoomError> {
+    async fn dispatch_bus(
+        &self,
+        _request: loom_ext::abi::BusDispatchRequest,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
@@ -290,10 +295,7 @@ impl RuntimeAdapter for ScopeTrackingAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        _specs: &[ExtensionLoadSpec],
-        _host_capabilities: &BTreeSet<String>,
-        _router: Arc<dyn HostServiceRouter>,
+        request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         let mut c = ExtensionContributionSet::new();
         c.push(ExtensionContribution::new(
@@ -301,7 +303,7 @@ impl RuntimeAdapter for ScopeTrackingAdapter {
             ExtensionOrigin::extension("tracker"),
         ));
         Ok(Box::new(ScopeTrackingGeneration {
-            generation,
+            generation: request.generation,
             contributions: c,
             runtime_errors: Mutex::new(vec![ExtensionLoadError::new(
                 "tracker",
@@ -465,4 +467,421 @@ fn runtime_types_defaults_merge_and_serde() {
             serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         assert_eq!(rt, req);
     }
+}
+
+#[tokio::test]
+async fn partitioned_adapter_preserves_scope_and_leases_across_all_methods() {
+    use loom_ext::abi::{
+        BusDispatchRequest, CallLease, LifecycleDispatchRequest, LoadGenerationRequest,
+        ScopedContributionsRequest, SessionStartReason,
+    };
+    use loom_ext_host::PartitionedRuntimeAdapter;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Recorded {
+        load_scopes: Mutex<Vec<Option<AbiExecutionScope>>>,
+        load_leases: Mutex<Vec<BTreeMap<String, CallLease>>>,
+        scoped_leases: Mutex<Vec<(AbiExecutionScope, BTreeMap<String, CallLease>)>>,
+        lifecycle_leases: Mutex<Vec<(AbiExecutionScope, BTreeMap<String, CallLease>)>>,
+        bus_leases: Mutex<Vec<(AbiExecutionScope, BTreeMap<String, CallLease>)>>,
+    }
+
+    struct CaptureGen {
+        generation: u64,
+        contributions: ExtensionContributionSet,
+        recorded: Arc<Recorded>,
+    }
+
+    #[async_trait]
+    impl AdapterGeneration for CaptureGen {
+        fn generation(&self) -> u64 {
+            self.generation
+        }
+        fn contributions(&self) -> &ExtensionContributionSet {
+            &self.contributions
+        }
+        fn load_errors(&self) -> &[ExtensionLoadError] {
+            &[]
+        }
+        fn scoped_contributions(
+            &self,
+            request: ScopedContributionsRequest,
+        ) -> ExtensionContributionSet {
+            self.recorded
+                .scoped_leases
+                .lock()
+                .unwrap()
+                .push((request.scope, request.leases));
+            self.contributions.clone()
+        }
+        async fn dispatch_lifecycle(
+            &self,
+            request: LifecycleDispatchRequest,
+        ) -> Result<(), LoomError> {
+            self.recorded
+                .lifecycle_leases
+                .lock()
+                .unwrap()
+                .push((request.scope, request.leases));
+            Ok(())
+        }
+        async fn dispatch_bus(&self, request: BusDispatchRequest) -> Result<(), LoomError> {
+            self.recorded
+                .bus_leases
+                .lock()
+                .unwrap()
+                .push((request.envelope.scope, request.leases));
+            Ok(())
+        }
+        async fn shutdown(&self, _grace: Duration) -> Result<(), LoomError> {
+            Ok(())
+        }
+    }
+
+    struct CaptureAdapter {
+        recorded: Arc<Recorded>,
+    }
+
+    #[async_trait]
+    impl RuntimeAdapter for CaptureAdapter {
+        fn runtime_kind(&self) -> &str {
+            "native"
+        }
+        async fn preview(
+            &self,
+            _specs: &[ExtensionLoadSpec],
+            _host_capabilities: &BTreeSet<String>,
+        ) -> Result<AdapterPreview, LoomError> {
+            Ok(AdapterPreview::default())
+        }
+        async fn load_generation(
+            &self,
+            request: LoadGenerationRequest,
+        ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+            self.recorded
+                .load_scopes
+                .lock()
+                .unwrap()
+                .push(request.scope);
+            self.recorded
+                .load_leases
+                .lock()
+                .unwrap()
+                .push(request.leases);
+            let mut contributions = ExtensionContributionSet::new();
+            for spec in &request.specs {
+                contributions.push(ExtensionContribution::new(&spec.id, spec.origin.clone()));
+            }
+            Ok(Box::new(CaptureGen {
+                generation: request.generation,
+                contributions,
+                recorded: self.recorded.clone(),
+            }))
+        }
+    }
+
+    let primary_rec = Arc::new(Recorded::default());
+    let secondary_rec = Arc::new(Recorded::default());
+    let partitioned = PartitionedRuntimeAdapter::new(
+        BTreeSet::from(["ext-a".to_string()]),
+        Arc::new(CaptureAdapter {
+            recorded: primary_rec.clone(),
+        }),
+        Arc::new(CaptureAdapter {
+            recorded: secondary_rec.clone(),
+        }),
+    );
+
+    let scope = AbiExecutionScope::root("sess-part");
+    let leases = BTreeMap::from([
+        ("ext-a".to_string(), CallLease::new("lease-a")),
+        ("ext-b".to_string(), CallLease::new("lease-b")),
+    ]);
+    let spec_a = ExtensionLoadSpec {
+        id: "ext-a".to_string(),
+        origin: ExtensionOrigin::extension("ext-a"),
+        manifest: make_manifest("ext-a", "native", &[]),
+        root_dir: None,
+        config: json!({}),
+        consented_capabilities: None,
+    };
+    let spec_b = ExtensionLoadSpec {
+        id: "ext-b".to_string(),
+        origin: ExtensionOrigin::extension("ext-b"),
+        manifest: make_manifest("ext-b", "native", &[]),
+        root_dir: None,
+        config: json!({}),
+        consented_capabilities: None,
+    };
+    let router = Arc::new(loom_ext_host::ScopedServiceRouter::new());
+    let generation = partitioned
+        .load_generation(
+            LoadGenerationRequest::new(5, vec![spec_a, spec_b], BTreeSet::new(), router)
+                .with_scope(scope.clone())
+                .with_leases(leases.clone()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *primary_rec.load_scopes.lock().unwrap(),
+        vec![Some(scope.clone())]
+    );
+    assert_eq!(
+        *secondary_rec.load_scopes.lock().unwrap(),
+        vec![Some(scope.clone())]
+    );
+    assert_eq!(
+        *primary_rec.load_leases.lock().unwrap(),
+        vec![leases.clone()]
+    );
+    assert_eq!(
+        *secondary_rec.load_leases.lock().unwrap(),
+        vec![leases.clone()]
+    );
+
+    let _ = generation.scoped_contributions(
+        ScopedContributionsRequest::new(scope.clone()).with_leases(leases.clone()),
+    );
+    generation
+        .dispatch_lifecycle(
+            LifecycleDispatchRequest::new(
+                LifecycleEvent::SessionStart {
+                    reason: SessionStartReason::Initial,
+                    session_id: Some("sess-part".to_string()),
+                },
+                scope.clone(),
+            )
+            .with_leases(leases.clone()),
+        )
+        .await
+        .unwrap();
+    generation
+        .dispatch_bus(
+            BusDispatchRequest::new(loom_ext::abi::BusEnvelope {
+                topic: "t".to_string(),
+                payload: json!({}),
+                sender: "host".to_string(),
+                generation: 5,
+                scope: scope.clone(),
+            })
+            .with_leases(leases.clone()),
+        )
+        .await
+        .unwrap();
+
+    for rec in [&primary_rec, &secondary_rec] {
+        assert_eq!(
+            *rec.scoped_leases.lock().unwrap(),
+            vec![(scope.clone(), leases.clone())]
+        );
+        assert_eq!(
+            *rec.lifecycle_leases.lock().unwrap(),
+            vec![(scope.clone(), leases.clone())]
+        );
+        assert_eq!(
+            *rec.bus_leases.lock().unwrap(),
+            vec![(scope.clone(), leases.clone())]
+        );
+    }
+}
+
+#[tokio::test]
+async fn static_generation_dispatch_uses_generation_leases_when_empty_and_isolates_omitted() {
+    use loom_ext::abi::{
+        BusDispatchRequest, BusEnvelope, CallLeaseClaims, LifecycleDispatchRequest,
+        LoadGenerationRequest, SERVICE_SESSION_LOG, ServiceCall, ServiceError, ServiceHandler,
+        SessionStartReason,
+    };
+    use std::collections::BTreeMap;
+
+    type SeenLease = (String, Option<String>);
+
+    struct RecordingService {
+        seen: Arc<Mutex<Vec<SeenLease>>>,
+    }
+
+    #[async_trait]
+    impl ServiceHandler for RecordingService {
+        fn service_name(&self) -> &str {
+            SERVICE_SESSION_LOG
+        }
+        fn required_capability(&self, _method: &str) -> Option<&str> {
+            None
+        }
+        async fn invoke(&self, call: ServiceCall) -> Result<serde_json::Value, ServiceError> {
+            self.seen.lock().unwrap().push((
+                call.extension_id,
+                call.lease.map(|l| l.as_str().to_string()),
+            ));
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    struct ProbeExt {
+        id: String,
+    }
+
+    #[async_trait]
+    impl NativeExtension for ProbeExt {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn origin(&self) -> ExtensionOrigin {
+            ExtensionOrigin::extension(&self.id)
+        }
+        fn manifest(&self) -> AbiManifest {
+            make_manifest(&self.id, "native", &["session:write"])
+        }
+        fn build_contributions(
+            &self,
+            _router: Arc<dyn HostServiceRouter>,
+        ) -> Result<ExtensionContribution, LoomError> {
+            Ok(ExtensionContribution::new(&self.id, self.origin()))
+        }
+        async fn on_lifecycle(
+            &self,
+            _event: LifecycleEvent,
+            scope: AbiExecutionScope,
+            generation: u64,
+            router: Arc<dyn HostServiceRouter>,
+        ) -> Result<(), LoomError> {
+            let _ = router
+                .invoke(ServiceCall {
+                    extension_id: self.id.clone(),
+                    generation,
+                    scope,
+                    cancel: loom_core::CancellationToken::new(),
+                    service: SERVICE_SESSION_LOG.to_string(),
+                    method: "ping".to_string(),
+                    params: json!({}),
+                    lease: None,
+                })
+                .await;
+            Ok(())
+        }
+        async fn on_bus(
+            &self,
+            envelope: BusEnvelope,
+            router: Arc<dyn HostServiceRouter>,
+        ) -> Result<(), LoomError> {
+            let _ = router
+                .invoke(ServiceCall {
+                    extension_id: self.id.clone(),
+                    generation: envelope.generation,
+                    scope: envelope.scope,
+                    cancel: loom_core::CancellationToken::new(),
+                    service: SERVICE_SESSION_LOG.to_string(),
+                    method: "ping".to_string(),
+                    params: json!({}),
+                    lease: None,
+                })
+                .await;
+            Ok(())
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let router = Arc::new(loom_ext_host::ScopedServiceRouter::new());
+    router.register_service(Arc::new(RecordingService { seen: seen.clone() }));
+    router.set_require_call_leases(true);
+    let caps = BTreeSet::from(["session:write".to_string()]);
+    router.sync_generation(
+        9,
+        std::collections::HashMap::from([
+            ("ext-a".to_string(), caps.clone()),
+            ("ext-b".to_string(), caps.clone()),
+        ]),
+    );
+
+    let adapter = StaticRustAdapter::new()
+        .with_extension(Arc::new(ProbeExt {
+            id: "ext-a".to_string(),
+        }))
+        .with_extension(Arc::new(ProbeExt {
+            id: "ext-b".to_string(),
+        }));
+    let loaded = adapter
+        .load_generation(LoadGenerationRequest::new(
+            9,
+            adapter.extension_specs(),
+            caps,
+            router.clone(),
+        ))
+        .await
+        .unwrap();
+
+    let scope = AbiExecutionScope::root("sess-static-leases");
+    let mint = |ext: &str, op: &str| {
+        router.leases().mint(
+            CallLeaseClaims {
+                extension_id: ext.to_string(),
+                generation: 9,
+                session_id: scope.session_id.clone(),
+                invocation_id: format!("{op}:{ext}"),
+                operation_id: Some(op.to_string()),
+                scope: scope.clone(),
+            },
+            None,
+            loom_core::CancellationToken::new(),
+        )
+    };
+    let gen_a = mint("ext-a", "gen");
+    let gen_b = mint("ext-b", "gen");
+    let explicit_a = mint("ext-a", "explicit");
+    loaded.set_generation_leases(&BTreeMap::from([
+        ("ext-a".to_string(), gen_a.clone()),
+        ("ext-b".to_string(), gen_b.clone()),
+    ]));
+
+    // Empty leases fall back to generation leases.
+    loaded
+        .dispatch_lifecycle(LifecycleDispatchRequest::new(
+            LifecycleEvent::SessionStart {
+                reason: SessionStartReason::Initial,
+                session_id: Some("sess-static-leases".to_string()),
+            },
+            scope.clone(),
+        ))
+        .await
+        .unwrap();
+    let fallback_seen = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(fallback_seen.len(), 2);
+    assert!(fallback_seen.contains(&("ext-a".to_string(), Some(gen_a.as_str().to_string()))));
+    assert!(fallback_seen.contains(&("ext-b".to_string(), Some(gen_b.as_str().to_string()))));
+
+    // Non-empty explicit map only authorizes ext-a; ext-b must NOT escalate to gen_b.
+    let explicit_map = BTreeMap::from([("ext-a".to_string(), explicit_a.clone())]);
+    loaded
+        .dispatch_lifecycle(
+            LifecycleDispatchRequest::new(LifecycleEvent::AgentStart, scope.clone())
+                .with_leases(explicit_map.clone()),
+        )
+        .await
+        .unwrap();
+    let lc_seen = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(
+        lc_seen,
+        vec![("ext-a".to_string(), Some(explicit_a.as_str().to_string()))]
+    );
+
+    loaded
+        .dispatch_bus(
+            BusDispatchRequest::new(BusEnvelope {
+                topic: "ping".to_string(),
+                payload: json!({}),
+                sender: "host".to_string(),
+                generation: 9,
+                scope,
+            })
+            .with_leases(explicit_map),
+        )
+        .await
+        .unwrap();
+    let bus_seen = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(
+        bus_seen,
+        vec![("ext-a".to_string(), Some(explicit_a.as_str().to_string()))]
+    );
 }

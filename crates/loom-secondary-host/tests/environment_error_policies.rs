@@ -16,8 +16,8 @@ use loom_core::{
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview,
-    BusEnvelope, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, ExtensionOrigin,
-    HostServiceRouter, LifecycleEvent, RuntimeAdapter, SessionStartReason,
+    ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, ExtensionOrigin,
+    RuntimeAdapter, SessionStartReason,
 };
 use loom_ext_host::{CompositeExtensionHost, InMemoryExtensionSource};
 use loom_runtime::{
@@ -328,13 +328,15 @@ impl AdapterGeneration for DiagnosticErrorGeneration {
 
     async fn dispatch_lifecycle(
         &self,
-        _event: LifecycleEvent,
-        _scope: AbiExecutionScope,
+        _request: loom_ext::abi::LifecycleDispatchRequest,
     ) -> Result<(), LoomError> {
         Ok(())
     }
 
-    async fn dispatch_bus(&self, _envelope: BusEnvelope) -> Result<(), LoomError> {
+    async fn dispatch_bus(
+        &self,
+        _request: loom_ext::abi::BusDispatchRequest,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
@@ -367,13 +369,10 @@ impl RuntimeAdapter for DiagnosticErrorAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        _specs: &[ExtensionLoadSpec],
-        _host_capabilities: &BTreeSet<String>,
-        _router: Arc<dyn HostServiceRouter>,
+        request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         Ok(Box::new(DiagnosticErrorGeneration {
-            generation,
+            generation: request.generation,
             contributions: ExtensionContributionSet::new(),
             load_errors: self.load_errors.clone(),
             runtime_errors: self.runtime_errors.clone(),

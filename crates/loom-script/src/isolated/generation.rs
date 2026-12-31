@@ -7,8 +7,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{CancellationToken, LoomError};
 use loom_ext::abi::{
-    AbiExecutionScope, AdapterGeneration, BusEnvelope, CallLease, ExtensionContributionSet,
-    ExtensionLoadError, LifecycleEvent, SERVICE_INPUT_ADMISSION, ServiceCall, ServiceError,
+    AbiExecutionScope, AdapterGeneration, BusDispatchRequest, CallLease, ExtensionContributionSet,
+    ExtensionLoadError, LifecycleDispatchRequest, LifecycleEvent, SERVICE_INPUT_ADMISSION,
+    ScopedContributionsRequest, ServiceCall, ServiceError,
 };
 use serde_json::{Map, Value as JsonValue, json};
 
@@ -46,10 +47,10 @@ impl LuaAdapterGeneration {
     fn resolve_lease(
         &self,
         extension_id: &str,
-        explicit: Option<&BTreeMap<String, CallLease>>,
+        explicit: &BTreeMap<String, CallLease>,
     ) -> Option<CallLease> {
-        if let Some(map) = explicit {
-            return map.get(extension_id).cloned();
+        if !explicit.is_empty() {
+            return explicit.get(extension_id).cloned();
         }
         self.generation_leases
             .lock()
@@ -73,35 +74,14 @@ impl AdapterGeneration for LuaAdapterGeneration {
         &self.load_errors
     }
 
-    fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
-        let mut set = ExtensionContributionSet::new();
-        for entry in &self.vms {
-            set.push(entry.build_contribution(scope.clone()));
-        }
-        set
-    }
-
-    fn with_call_lease(
+    fn scoped_contributions(
         &self,
-        scope: AbiExecutionScope,
-        lease: CallLease,
+        request: ScopedContributionsRequest,
     ) -> ExtensionContributionSet {
         let mut set = ExtensionContributionSet::new();
         for entry in &self.vms {
-            set.push(entry.build_contribution_with_lease(scope.clone(), Some(lease.clone())));
-        }
-        set
-    }
-
-    fn with_call_leases(
-        &self,
-        scope: AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> ExtensionContributionSet {
-        let mut set = ExtensionContributionSet::new();
-        for entry in &self.vms {
-            let lease = leases.get(&entry.extension_id).cloned();
-            set.push(entry.build_contribution_with_lease(scope.clone(), lease));
+            let lease = request.leases.get(&entry.extension_id).cloned();
+            set.push(entry.build_contribution_with_lease(request.scope.clone(), lease));
         }
         set
     }
@@ -127,51 +107,12 @@ impl AdapterGeneration for LuaAdapterGeneration {
         errors
     }
 
-    async fn dispatch_lifecycle(
-        &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
-    ) -> Result<(), LoomError> {
-        self.dispatch_lifecycle_inner(event, scope, None).await
-    }
-
-    async fn dispatch_lifecycle_with_leases(
-        &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<(), LoomError> {
-        self.dispatch_lifecycle_inner(event, scope, Some(leases))
-            .await
-    }
-
-    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
-        self.dispatch_bus_inner(envelope, None).await
-    }
-
-    async fn dispatch_bus_with_leases(
-        &self,
-        envelope: BusEnvelope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<(), LoomError> {
-        self.dispatch_bus_inner(envelope, Some(leases)).await
-    }
-
-    async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
-        for entry in &self.vms {
-            entry.vm.shutdown(grace).await;
-        }
-        Ok(())
-    }
-}
-
-impl LuaAdapterGeneration {
-    async fn dispatch_lifecycle_inner(
-        &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
-        leases: Option<&BTreeMap<String, CallLease>>,
-    ) -> Result<(), LoomError> {
+    async fn dispatch_lifecycle(&self, request: LifecycleDispatchRequest) -> Result<(), LoomError> {
+        let LifecycleDispatchRequest {
+            event,
+            scope,
+            leases,
+        } = request;
         let (kind, base_payload) = lifecycle_to_payload(&event);
         let clear_ephemeral = matches!(
             event,
@@ -181,7 +122,7 @@ impl LuaAdapterGeneration {
             }
         );
         for entry in &self.vms {
-            let lease = self.resolve_lease(&entry.extension_id, leases);
+            let lease = self.resolve_lease(&entry.extension_id, &leases);
             if clear_ephemeral {
                 let _ = entry.vm.clear_ephemeral();
             }
@@ -242,11 +183,8 @@ impl LuaAdapterGeneration {
         Ok(())
     }
 
-    async fn dispatch_bus_inner(
-        &self,
-        envelope: BusEnvelope,
-        leases: Option<&BTreeMap<String, CallLease>>,
-    ) -> Result<(), LoomError> {
+    async fn dispatch_bus(&self, request: BusDispatchRequest) -> Result<(), LoomError> {
+        let BusDispatchRequest { envelope, leases } = request;
         let mut payload = Map::new();
         apply_scope_payload(&mut payload, &envelope.scope);
         payload.insert("type".to_string(), json!("bus"));
@@ -256,7 +194,7 @@ impl LuaAdapterGeneration {
         payload.insert("generation".to_string(), json!(envelope.generation));
         let payload = JsonValue::Object(payload);
         for entry in &self.vms {
-            let lease = self.resolve_lease(&entry.extension_id, leases);
+            let lease = self.resolve_lease(&entry.extension_id, &leases);
             for (topic, key) in &entry.bus {
                 if topic != &envelope.topic {
                     continue;
@@ -275,6 +213,13 @@ impl LuaAdapterGeneration {
                     entry.vm.record_error(format!("hook:bus:{topic}: {error}"));
                 }
             }
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
+        for entry in &self.vms {
+            entry.vm.shutdown(grace).await;
         }
         Ok(())
     }

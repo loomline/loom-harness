@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use loom_core::{CancellationToken, ErrorKind, LoomError};
 use loom_ext::abi::{
-    AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview, BusEnvelope,
-    CallLeaseClaims, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
-    ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter, LifecycleEvent, RuntimeAdapter,
-    ServiceCall, ServiceError, ServiceHandler, SessionStartReason,
+    AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview, CallLeaseClaims,
+    ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
+    ExtensionOrigin, HostServiceRouter, RuntimeAdapter, ServiceCall, ServiceError, ServiceHandler,
+    SessionStartReason,
 };
 use loom_ext_host::{
     CompositeExtensionHost, FailOnAnyErrorPolicy, InMemoryExtensionSource, NativeExtension,
@@ -272,13 +272,15 @@ impl AdapterGeneration for FlakyGeneration {
 
     async fn dispatch_lifecycle(
         &self,
-        _event: LifecycleEvent,
-        _scope: AbiExecutionScope,
+        _request: loom_ext::abi::LifecycleDispatchRequest,
     ) -> Result<(), LoomError> {
         Ok(())
     }
 
-    async fn dispatch_bus(&self, _envelope: BusEnvelope) -> Result<(), LoomError> {
+    async fn dispatch_bus(
+        &self,
+        _request: loom_ext::abi::BusDispatchRequest,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
@@ -303,17 +305,14 @@ impl RuntimeAdapter for FlakyAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        _host_capabilities: &BTreeSet<String>,
-        _router: Arc<dyn HostServiceRouter>,
+        request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         if self.fail_load.load(Ordering::Acquire) {
             return Err(LoomError::config("candidate load exploded"));
         }
         let mut contributions = ExtensionContributionSet::new();
         let mut load_errors = Vec::new();
-        for spec in specs {
+        for spec in &request.specs {
             if self.return_load_error.load(Ordering::Acquire) {
                 load_errors.push(ExtensionLoadError::new(
                     &spec.id,
@@ -322,12 +321,12 @@ impl RuntimeAdapter for FlakyAdapter {
                 ));
             } else {
                 let mut contrib = ExtensionContribution::new(&spec.id, spec.origin.clone());
-                contrib.push_custom_slot("marker", json!({ "gen": generation }));
+                contrib.push_custom_slot("marker", json!({ "gen": request.generation }));
                 contributions.push(contrib);
             }
         }
         Ok(Box::new(FlakyGeneration {
-            generation,
+            generation: request.generation,
             contributions,
             load_errors,
         }))

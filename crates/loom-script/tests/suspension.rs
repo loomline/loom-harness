@@ -102,12 +102,12 @@ loom.register_tool({
     let host_caps = BTreeSet::from([TOOL_REGISTER.to_string()]);
     let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
     let loaded_gen = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             42,
-            &[lua_spec("wizard-ext", tmp.path(), script)],
-            &host_caps,
+            vec![lua_spec("wizard-ext", tmp.path(), script)],
+            host_caps.clone(),
             router,
-        )
+        ))
         .await
         .unwrap();
     assert!(

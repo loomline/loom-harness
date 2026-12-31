@@ -698,7 +698,12 @@ async fn scoped_contributions_isolate_leases_for_provider_mutation_discovery_and
         CAP_PROBE.to_string(),
     ]);
     let loaded = adapter
-        .load_generation(7, &[ext_spec], &caps, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            7,
+            vec![ext_spec],
+            caps.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     let root_claims = loom_ext::abi::CallLeaseClaims {
@@ -717,7 +722,9 @@ async fn scoped_contributions_isolate_leases_for_provider_mutation_discovery_and
     router.sync_generation(7, std::collections::HashMap::from([(ext.id.clone(), caps)]));
     loaded.set_generation_leases(&gen_leases);
 
-    let omitted = loaded.with_call_leases(sub_scope.clone(), &std::collections::BTreeMap::new());
+    let omitted = loaded.scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(
+        sub_scope.clone(),
+    ));
     let o_provider = omitted.providers().next().unwrap().provider.clone();
     let o_ev = o_provider
         .stream(loom_core::ModelRequest::default())
@@ -856,7 +863,12 @@ async fn lease_scoped_wrappers_delegate_all_tool_metadata_and_middleware_retry_f
     };
 
     let loaded = adapter
-        .load_generation(11, &[ext_spec], &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            11,
+            vec![ext_spec],
+            caps,
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -864,10 +876,9 @@ async fn lease_scoped_wrappers_delegate_all_tool_metadata_and_middleware_retry_f
         "{:?}",
         loaded.load_errors()
     );
-    let scoped = loaded.with_call_leases(
+    let scoped = loaded.scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(
         AbiExecutionScope::root("sess-delegation"),
-        &std::collections::BTreeMap::new(),
-    );
+    ));
 
     let wrapped_tool = scoped.tools().next().expect("wrapped tool").tool.clone();
     loom_testing::assert_tool_delegates_all(&probe, wrapped_tool.as_ref());

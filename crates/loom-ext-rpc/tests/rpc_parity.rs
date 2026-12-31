@@ -141,7 +141,12 @@ async fn handshake_rejects_unsupported_middleware_point() {
     let adapter = RpcRuntimeAdapter::new();
     let spec = parity_spec("rpc-bad-mw", "unsupported-mw-point");
     let generation = adapter
-        .load_generation(1, &[spec], &caps(CAPS), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(CAPS),
+            router,
+        ))
         .await
         .unwrap();
     assert_eq!(generation.load_errors().len(), 1);
@@ -167,7 +172,12 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
         RpcRuntimeAdapter::new().with_default_scope(AbiExecutionScope::root("wrong-root"));
     let spec = parity_spec("rpc-parity", "parity");
     let generation = adapter
-        .load_generation(5, &[spec], &caps(CAPS), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            5,
+            vec![spec],
+            caps(CAPS),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -176,7 +186,10 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
         generation.load_errors()
     );
 
-    let leased = generation.with_call_lease(scope.clone(), lease);
+    let leased = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(scope.clone())
+            .with_lease("rpc-parity", lease),
+    );
     let echo_lease = leased
         .tools()
         .find(|t| t.tool.name() == "echo_lease")
@@ -668,7 +681,12 @@ async fn rpc_supports_providers_subagents_session_mutations_compaction_and_hook_
     assert!(matrix.unsupported_capabilities.is_empty());
 
     let generation = adapter
-        .load_generation(1, &[spec], &caps(full_caps), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(full_caps),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -811,12 +829,12 @@ for line in sys.stdin:
 
     // Missing `mcp:register` fails initialize validation.
     let denied = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             1,
-            &[make_spec("rpc-mcp-denied", vec![])],
-            &caps(&[loom_ext::abi::MCP_REGISTER]),
+            vec![make_spec("rpc-mcp-denied", vec![])],
+            caps(&[loom_ext::abi::MCP_REGISTER]),
             router.clone(),
-        )
+        ))
         .await
         .unwrap();
     assert!(
@@ -832,15 +850,15 @@ for line in sys.stdin:
 
     // Granted `mcp:register` populates `contribution.mcp_servers`.
     let allowed = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             2,
-            &[make_spec(
+            vec![make_spec(
                 "rpc-mcp-allowed",
                 vec![loom_ext::abi::MCP_REGISTER.to_string()],
             )],
-            &caps(&[loom_ext::abi::MCP_REGISTER]),
+            caps(&[loom_ext::abi::MCP_REGISTER]),
             router,
-        )
+        ))
         .await
         .unwrap();
     assert!(
@@ -934,15 +952,15 @@ for line in sys.stdin:
 
     // Without prompt:modify, on_event must NOT subscribe to PromptAssemble.
     let gen_no_prompt = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             1,
-            &[make_spec(
+            vec![make_spec(
                 "rpc-no-prompt",
                 vec![loom_ext::abi::HOOK_REGISTER.to_string()],
             )],
-            &caps(&[loom_ext::abi::HOOK_REGISTER]),
+            caps(&[loom_ext::abi::HOOK_REGISTER]),
             router.clone(),
-        )
+        ))
         .await
         .unwrap();
     assert!(gen_no_prompt.load_errors().is_empty());
@@ -1015,18 +1033,18 @@ for line in sys.stdin:
 
     // With prompt:modify, on_event MUST subscribe to PromptAssemble.
     let gen_with_prompt = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             2,
-            &[make_spec(
+            vec![make_spec(
                 "rpc-with-prompt",
                 vec![
                     loom_ext::abi::HOOK_REGISTER.to_string(),
                     loom_ext::abi::PROMPT_MODIFY.to_string(),
                 ],
             )],
-            &caps(&[loom_ext::abi::HOOK_REGISTER, loom_ext::abi::PROMPT_MODIFY]),
+            caps(&[loom_ext::abi::HOOK_REGISTER, loom_ext::abi::PROMPT_MODIFY]),
             router,
-        )
+        ))
         .await
         .unwrap();
     assert!(gen_with_prompt.load_errors().is_empty());

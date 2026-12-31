@@ -152,7 +152,12 @@ async fn post_load_registrations_and_shutdown_generation_are_rejected() {
     let router = Arc::new(RecordingRouter::default());
     let adapter = LuaRuntimeAdapter::new();
     let gen1 = adapter
-        .load_generation(1, &discovered.specs, &caps, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(gen1.load_errors().is_empty(), "{:?}", gen1.load_errors());

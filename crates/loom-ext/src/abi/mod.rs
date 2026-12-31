@@ -32,9 +32,10 @@ pub mod wire;
 mod tests;
 
 pub use adapter::{
-    AdapterGeneration, AdapterPreview, BusEnvelope, ExtensionLoadError, ExtensionLoadSpec,
-    ExtensionRuntimeInfo, LifecycleEvent, MiddlewareKind, RuntimeAdapter, RuntimeSupportMatrix,
-    SessionShutdownReason, SessionStartReason,
+    AdapterGeneration, AdapterPreview, BusDispatchRequest, BusEnvelope, ExtensionLoadError,
+    ExtensionLoadSpec, ExtensionRuntimeInfo, LifecycleDispatchRequest, LifecycleEvent,
+    LoadGenerationRequest, MiddlewareKind, RuntimeAdapter, RuntimeSupportMatrix,
+    ScopedContributionsRequest, SessionShutdownReason, SessionStartReason,
 };
 pub use capability::{
     ARTIFACTS_READ, ARTIFACTS_WRITE, BOARD_READ, BOARD_WRITE, BUS_DRAIN, CACHE_READ, CACHE_WRITE,

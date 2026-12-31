@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,9 +8,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{ErrorKind, LoomError};
 use loom_ext::abi::{
-    AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope, CallLease,
-    ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, HostServiceRouter,
-    LifecycleEvent, RuntimeAdapter, SessionStartReason,
+    AbiExecutionScope, AdapterGeneration, AdapterPreview, ExtensionContributionSet,
+    ExtensionLoadError, ExtensionLoadSpec, LifecycleEvent, RuntimeAdapter, SessionStartReason,
 };
 use loom_ext_host::{NativeExtension, StaticRustAdapter};
 use loom_runtime::{ExtensionSourceContext, ExtensionSourceOutput, RuntimeExtensionSource};
@@ -185,20 +184,13 @@ impl AdapterGeneration for RecordingGeneration {
         self.inner.load_errors()
     }
 
-    fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
-        lock(&self.log).push(format!("scoped:{}", scope.session_id));
-        lock(&self.scopes).push(scope.clone());
-        self.inner.scoped_contributions(scope)
-    }
-
-    fn with_call_leases(
+    fn scoped_contributions(
         &self,
-        scope: AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
+        request: loom_ext::abi::ScopedContributionsRequest,
     ) -> ExtensionContributionSet {
-        lock(&self.log).push(format!("scoped:{}", scope.session_id));
-        lock(&self.scopes).push(scope.clone());
-        self.inner.with_call_leases(scope, leases)
+        lock(&self.log).push(format!("scoped:{}", request.scope.session_id));
+        lock(&self.scopes).push(request.scope.clone());
+        self.inner.scoped_contributions(request)
     }
 
     fn take_runtime_errors(&self) -> Vec<ExtensionLoadError> {
@@ -207,10 +199,9 @@ impl AdapterGeneration for RecordingGeneration {
 
     async fn dispatch_lifecycle(
         &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
+        request: loom_ext::abi::LifecycleDispatchRequest,
     ) -> Result<(), LoomError> {
-        let label = match &event {
+        let label = match &request.event {
             LifecycleEvent::SessionStart { reason, .. } => format!("session_start:{reason:?}"),
             LifecycleEvent::SessionShutdown { reason } => format!("session_shutdown:{reason:?}"),
             LifecycleEvent::AgentSettled { .. } => "agent_settled".to_string(),
@@ -218,7 +209,7 @@ impl AdapterGeneration for RecordingGeneration {
         };
         lock(&self.log).push(label);
         if matches!(
-            event,
+            request.event,
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::Switch,
                 ..
@@ -227,47 +218,14 @@ impl AdapterGeneration for RecordingGeneration {
         {
             return Err(LoomError::new(ErrorKind::InvalidRequest, msg));
         }
-        self.inner.dispatch_lifecycle(event, scope).await
+        self.inner.dispatch_lifecycle(request).await
     }
 
-    async fn dispatch_lifecycle_with_leases(
+    async fn dispatch_bus(
         &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
+        request: loom_ext::abi::BusDispatchRequest,
     ) -> Result<(), LoomError> {
-        let label = match &event {
-            LifecycleEvent::SessionStart { reason, .. } => format!("session_start:{reason:?}"),
-            LifecycleEvent::SessionShutdown { reason } => format!("session_shutdown:{reason:?}"),
-            LifecycleEvent::AgentSettled { .. } => "agent_settled".to_string(),
-            other => format!("{other:?}"),
-        };
-        lock(&self.log).push(label);
-        if matches!(
-            event,
-            LifecycleEvent::SessionStart {
-                reason: SessionStartReason::Switch,
-                ..
-            }
-        ) && let Some(msg) = lock(&self.start_error).clone()
-        {
-            return Err(LoomError::new(ErrorKind::InvalidRequest, msg));
-        }
-        self.inner
-            .dispatch_lifecycle_with_leases(event, scope, leases)
-            .await
-    }
-
-    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
-        self.inner.dispatch_bus(envelope).await
-    }
-
-    async fn dispatch_bus_with_leases(
-        &self,
-        envelope: BusEnvelope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<(), LoomError> {
-        self.inner.dispatch_bus_with_leases(envelope, leases).await
+        self.inner.dispatch_bus(request).await
     }
 
     async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
@@ -309,59 +267,17 @@ impl RuntimeAdapter for RecordingAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
+        request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         self.load_calls.fetch_add(1, Ordering::SeqCst);
-        lock(&self.log).push(format!("load_generation:{generation}"));
-        lock(&self.capabilities_seen).push(host_capabilities.clone());
+        lock(&self.log).push(format!("load_generation:{}", request.generation));
+        lock(&self.capabilities_seen).push(request.host_capabilities.clone());
         let exts = lock(&self.extensions).clone();
         let mut static_adapter = StaticRustAdapter::new();
         for ext in exts {
             static_adapter = static_adapter.with_extension(ext);
         }
-        let inner = static_adapter
-            .load_generation(generation, specs, host_capabilities, router)
-            .await?;
-        let runtime_errors = std::mem::take(&mut *lock(&self.runtime_errors));
-        Ok(Box::new(RecordingGeneration {
-            inner,
-            log: Arc::clone(&self.log),
-            scopes: Arc::clone(&self.scopes),
-            start_error: Arc::clone(&self.start_error),
-            runtime_errors: Mutex::new(runtime_errors),
-        }))
-    }
-
-    async fn load_generation_with_leases(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        scope: &AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_calls.fetch_add(1, Ordering::SeqCst);
-        lock(&self.log).push(format!("load_generation:{generation}"));
-        lock(&self.capabilities_seen).push(host_capabilities.clone());
-        let exts = lock(&self.extensions).clone();
-        let mut static_adapter = StaticRustAdapter::new();
-        for ext in exts {
-            static_adapter = static_adapter.with_extension(ext);
-        }
-        let inner = static_adapter
-            .load_generation_with_leases(
-                generation,
-                specs,
-                host_capabilities,
-                router,
-                scope,
-                leases,
-            )
-            .await?;
+        let inner = static_adapter.load_generation(request).await?;
         let runtime_errors = std::mem::take(&mut *lock(&self.runtime_errors));
         Ok(Box::new(RecordingGeneration {
             inner,

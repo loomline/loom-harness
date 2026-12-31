@@ -14,9 +14,8 @@ use loom_core::{
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview,
-    BusEnvelope, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
-    ExtensionLoadSpec, ExtensionOrigin, HostCapabilities, HostServiceRouter, LifecycleEvent,
-    RuntimeAdapter, RuntimeSupportMatrix,
+    ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
+    ExtensionOrigin, HostCapabilities, RuntimeAdapter, RuntimeSupportMatrix,
 };
 use loom_ext_host::{CompositeExtensionHost, InMemoryExtensionSource};
 use loom_runtime::{
@@ -56,19 +55,24 @@ impl AdapterGeneration for EmptyGen {
         &[]
     }
 
-    fn scoped_contributions(&self, _scope: AbiExecutionScope) -> ExtensionContributionSet {
+    fn scoped_contributions(
+        &self,
+        _request: loom_ext::abi::ScopedContributionsRequest,
+    ) -> ExtensionContributionSet {
         self.set.clone()
     }
 
     async fn dispatch_lifecycle(
         &self,
-        _event: LifecycleEvent,
-        _scope: AbiExecutionScope,
+        _request: loom_ext::abi::LifecycleDispatchRequest,
     ) -> Result<(), loom_core::LoomError> {
         Ok(())
     }
 
-    async fn dispatch_bus(&self, _envelope: BusEnvelope) -> Result<(), loom_core::LoomError> {
+    async fn dispatch_bus(
+        &self,
+        _request: loom_ext::abi::BusDispatchRequest,
+    ) -> Result<(), loom_core::LoomError> {
         Ok(())
     }
 
@@ -99,19 +103,19 @@ impl RuntimeAdapter for FakeAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        _host_capabilities: &BTreeSet<String>,
-        _router: Arc<dyn HostServiceRouter>,
+        request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, loom_core::LoomError> {
         let mut set = ExtensionContributionSet::new();
-        for spec in specs {
+        for spec in &request.specs {
             set.push(ExtensionContribution::new(
                 spec.id.clone(),
                 spec.origin.clone(),
             ));
         }
-        Ok(Box::new(EmptyGen { generation, set }))
+        Ok(Box::new(EmptyGen {
+            generation: request.generation,
+            set,
+        }))
     }
 }
 

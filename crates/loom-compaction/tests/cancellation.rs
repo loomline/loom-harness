@@ -3,11 +3,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::executor::block_on;
-use loom_compaction::{CompactionHandler, CompactionMiddleware};
+use loom_compaction::{CompactionHandler, CompactionMiddleware, CompactionRequest};
 use loom_core::{
-    CancellationToken, CompactionTrigger, ContentBlock, ExecutionControl, ExecutionRef, LoomError,
-    Message, Middleware, MiddlewareContext, MiddlewarePoint, ModelEvent, ModelRequest, ModelStream,
-    Next,
+    CancellationToken, ContentBlock, ExecutionControl, ExecutionRef, LoomError, Message,
+    Middleware, MiddlewareContext, MiddlewarePoint, ModelEvent, ModelRequest, ModelStream, Next,
 };
 
 async fn call_mw(
@@ -30,17 +29,9 @@ struct RecordingHandler {
 impl CompactionHandler for RecordingHandler {
     async fn compact(
         &self,
-        _trigger: CompactionTrigger,
+        request: CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
-        panic!("middleware must call the cancellation-aware method");
-    }
-
-    async fn compact_with_cancel(
-        &self,
-        _trigger: CompactionTrigger,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Message>>, LoomError> {
-        *self.seen.lock().unwrap() = Some(cancel.clone());
+        *self.seen.lock().unwrap() = Some(request.cancel.clone());
         Ok(None)
     }
 }
@@ -102,17 +93,9 @@ struct CancellingHandler;
 impl CompactionHandler for CancellingHandler {
     async fn compact(
         &self,
-        _trigger: CompactionTrigger,
+        request: CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
-        Err(LoomError::cancel())
-    }
-
-    async fn compact_with_cancel(
-        &self,
-        _trigger: CompactionTrigger,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Message>>, LoomError> {
-        cancel.cancel();
+        request.cancel.cancel();
         Err(LoomError::cancel())
     }
 }
@@ -215,17 +198,9 @@ struct PostCommitCancellingHandler;
 impl CompactionHandler for PostCommitCancellingHandler {
     async fn compact(
         &self,
-        _trigger: CompactionTrigger,
+        request: CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
-        Ok(Some(vec![Message::user("committed summary")]))
-    }
-
-    async fn compact_with_cancel(
-        &self,
-        _trigger: CompactionTrigger,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Message>>, LoomError> {
-        cancel.cancel();
+        request.cancel.cancel();
         Ok(Some(vec![Message::user("committed summary")]))
     }
 }
@@ -789,14 +764,7 @@ fn mid_compact_after_external_cancellation_completes_cleanly_with_and_without_re
     impl CompactionHandler for SucceedingHandler {
         async fn compact(
             &self,
-            _trigger: CompactionTrigger,
-        ) -> Result<Option<Vec<Message>>, LoomError> {
-            Ok(Some(vec![Message::user("committed summary")]))
-        }
-        async fn compact_with_cancel(
-            &self,
-            _trigger: CompactionTrigger,
-            _cancel: &CancellationToken,
+            _request: CompactionRequest<'_>,
         ) -> Result<Option<Vec<Message>>, LoomError> {
             Ok(Some(vec![Message::user("committed summary")]))
         }

@@ -12,10 +12,9 @@ use async_trait::async_trait;
 use loom_core::{CancellationToken, ErrorKind, LoomError};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview,
-    BusEnvelope, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
-    ExtensionLoadSpec, ExtensionOrigin, HostCapabilities, HostServiceRouter, LifecycleEvent,
-    ResourceContribution, ResourceKind, RuntimeAdapter, SERVICE_UI, SKILL_REGISTER, ServiceCall,
-    UI_REQUEST,
+    ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
+    ExtensionOrigin, HostCapabilities, HostServiceRouter, ResourceContribution, ResourceKind,
+    RuntimeAdapter, SERVICE_UI, SKILL_REGISTER, ServiceCall, UI_REQUEST,
 };
 use loom_ext_host::{
     CompositeExtensionHost, InMemoryExtensionSource, NativeExtension, StaticRustAdapter,
@@ -99,12 +98,14 @@ impl AdapterGeneration for SecondaryGen {
     }
     async fn dispatch_lifecycle(
         &self,
-        _event: LifecycleEvent,
-        _scope: AbiExecutionScope,
+        _request: loom_ext::abi::LifecycleDispatchRequest,
     ) -> Result<(), LoomError> {
         Ok(())
     }
-    async fn dispatch_bus(&self, _envelope: BusEnvelope) -> Result<(), LoomError> {
+    async fn dispatch_bus(
+        &self,
+        _request: loom_ext::abi::BusDispatchRequest,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
     async fn shutdown(&self, _grace: Duration) -> Result<(), LoomError> {
@@ -144,52 +145,16 @@ impl RuntimeAdapter for SecondaryUiSkillAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
+        request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation_with_scope(
-            generation,
-            specs,
-            host_capabilities,
-            router,
-            &AbiExecutionScope::root("fallback"),
-        )
-        .await
-    }
-
-    async fn load_generation_with_scope(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        scope: &AbiExecutionScope,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation_with_leases(
-            generation,
-            specs,
-            host_capabilities,
-            router,
-            scope,
-            &std::collections::BTreeMap::new(),
-        )
-        .await
-    }
-
-    async fn load_generation_with_leases(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        scope: &AbiExecutionScope,
-        leases: &std::collections::BTreeMap<String, loom_ext::abi::CallLease>,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        let scope = request
+            .scope
+            .unwrap_or_else(|| AbiExecutionScope::root("fallback"));
+        let generation = request.generation;
         let label = self.label.lock().unwrap().clone();
-        for spec in specs {
-            router
+        for spec in &request.specs {
+            request
+                .router
                 .invoke(ServiceCall {
                     service: SERVICE_UI.to_string(),
                     method: "set_descriptor".to_string(),
@@ -206,12 +171,14 @@ impl RuntimeAdapter for SecondaryUiSkillAdapter {
                     generation,
                     scope: scope.clone(),
                     cancel: CancellationToken::new(),
-                    lease: leases.get(&spec.id).cloned(),
+                    lease: request.leases.get(&spec.id).cloned(),
                 })
                 .await
                 .map_err(|err| LoomError::config(format!("ui write failed: {err}")))?;
         }
-        let preview = self.preview(specs, host_capabilities).await?;
+        let preview = self
+            .preview(&request.specs, &request.host_capabilities)
+            .await?;
         Ok(Box::new(SecondaryGen {
             generation,
             contributions: preview.contributions,

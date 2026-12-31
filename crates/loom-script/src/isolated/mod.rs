@@ -20,7 +20,7 @@ mod rpc;
 mod stream;
 mod vm;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,9 +31,9 @@ use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, COMPACTION_REGISTER,
     CONTEXT_READ, CallLease, CapabilityGrant, ExtensionContribution, ExtensionContributionSet,
     ExtensionLoadError, ExtensionLoadSpec, ExtensionOrigin, HookContribution, HostCapabilities,
-    HostServiceRouter, MiddlewareKind, NamedMiddleware, PROMPT_MODIFY, ProviderContribution,
-    ResourceContribution, RichCommandSpec, RpcMethodContribution, RuntimeAdapter,
-    RuntimeSupportMatrix, ServiceCall, ServiceError, ToolContribution,
+    HostServiceRouter, LoadGenerationRequest, MiddlewareKind, NamedMiddleware, PROMPT_MODIFY,
+    ProviderContribution, ResourceContribution, RichCommandSpec, RpcMethodContribution,
+    RuntimeAdapter, RuntimeSupportMatrix, ServiceCall, ServiceError, ToolContribution,
 };
 use serde_json::Value as JsonValue;
 
@@ -705,77 +705,20 @@ impl RuntimeAdapter for LuaRuntimeAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation_inner(generation, specs, host_capabilities, router, None, None)
-            .await
-    }
-
-    async fn load_generation_with_scope(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        scope: &AbiExecutionScope,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation_inner(
-            generation,
-            specs,
-            host_capabilities,
-            router,
-            Some(scope),
-            None,
-        )
-        .await
-    }
-
-    async fn load_generation_with_leases(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        scope: &AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation_inner(
-            generation,
-            specs,
-            host_capabilities,
-            router,
-            Some(scope),
-            Some(leases),
-        )
-        .await
-    }
-}
-
-impl LuaRuntimeAdapter {
-    async fn load_generation_inner(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        load_scope: Option<&AbiExecutionScope>,
-        setup_leases: Option<&BTreeMap<String, CallLease>>,
+        request: LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         let mut contributions = ExtensionContributionSet::new();
         let mut load_errors = Vec::new();
         let mut vms = Vec::new();
-        for spec in specs {
-            let setup_lease = setup_leases.and_then(|map| map.get(&spec.id).cloned());
+        for spec in &request.specs {
+            let setup_lease = request.leases.get(&spec.id).cloned();
             match self
                 .load_one(
-                    generation,
+                    request.generation,
                     spec,
-                    host_capabilities,
-                    Arc::clone(&router),
-                    load_scope,
+                    &request.host_capabilities,
+                    Arc::clone(&request.router),
+                    request.scope.as_ref(),
                     setup_lease,
                 )
                 .await
@@ -790,7 +733,7 @@ impl LuaRuntimeAdapter {
             }
         }
         Ok(Box::new(LuaAdapterGeneration::new(
-            generation,
+            request.generation,
             contributions,
             load_errors,
             vms,

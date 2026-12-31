@@ -9,11 +9,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_artifacts::BlobStore;
-use loom_compaction::CompactionHandler;
+use loom_compaction::{CompactionHandler, CompactionRequest};
 use loom_core::{
-    CancellationToken, CompactionTrigger, HookRegistry, LoomError, Message, Middleware,
-    MiddlewareContext, ModelRequest, ModelStream, Next, PermissionBroker, PermissionMode, Tool,
-    ToolOrigin,
+    HookRegistry, LoomError, Message, Middleware, MiddlewareContext, ModelRequest, ModelStream,
+    Next, PermissionBroker, PermissionMode, Tool, ToolOrigin,
 };
 use loom_ext::abi::BackgroundWorkSummary;
 use loom_providers::ModelCatalog;
@@ -111,25 +110,9 @@ struct DynamicCompactionHandler {
 
 #[async_trait]
 impl CompactionHandler for DynamicCompactionHandler {
-    async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_options_and_cancel(trigger, None, &CancellationToken::new())
-            .await
-    }
-
-    async fn compact_with_cancel(
+    async fn compact(
         &self,
-        trigger: CompactionTrigger,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_options_and_cancel(trigger, None, cancel)
-            .await
-    }
-
-    async fn compact_with_options_and_cancel(
-        &self,
-        trigger: CompactionTrigger,
-        instructions: Option<&str>,
-        cancel: &CancellationToken,
+        request: CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
         let config = self.state.config();
         let resolved = self.state.resolved();
@@ -150,9 +133,7 @@ impl CompactionHandler for DynamicCompactionHandler {
         )
         .with_middlewares(self.state.middleware_registry())
         .with_hooks(self.state.hook_registry());
-        handler
-            .compact_with_options_and_cancel(trigger, instructions, cancel)
-            .await
+        handler.compact(request).await
     }
 
     fn should_compact_threshold(&self, estimated_tokens: usize) -> bool {

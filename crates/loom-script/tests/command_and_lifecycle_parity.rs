@@ -103,7 +103,12 @@ end)
 
     let adapter = LuaRuntimeAdapter::new();
     let loaded_gen = adapter
-        .load_generation(1, &[spec], &caps, Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps.clone(),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert!(
@@ -132,32 +137,32 @@ end)
 
     let scope = AbiExecutionScope::root("s-lua");
     loaded_gen
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::TaskSpawned {
                 task_id: "t1".to_string(),
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
     loaded_gen
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::TaskProgress {
                 task_id: "t1".to_string(),
                 detail: json!({ "pct": 50 }),
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
     loaded_gen
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::TaskEnded {
                 task_id: "t1".to_string(),
                 status: "completed".to_string(),
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
 

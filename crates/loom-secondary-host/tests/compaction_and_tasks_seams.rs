@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use loom_compaction::CompactionHandler;
-use loom_core::{CancellationToken, CompactionTrigger, LoomError, Message, ModelEvent};
+use loom_core::{CancellationToken, LoomError, Message, ModelEvent};
 use loom_ext::abi::{
     AbiCompactionHandler, AbiCompactionRequest, AbiCompactionResult, AbiExecutionScope,
     COMPACTION_REGISTER, CallLeaseClaims, ExtensionContribution, ExtensionOrigin,
@@ -96,7 +96,7 @@ struct HostOverrideCompaction {
 impl CompactionHandler for HostOverrideCompaction {
     async fn compact(
         &self,
-        _trigger: CompactionTrigger,
+        _request: loom_compaction::CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Some(vec![Message::user("host-compacted")]))
@@ -388,7 +388,7 @@ impl loom_ext::abi::AdapterGeneration for BypassingAdapterGeneration {
 
     fn scoped_contributions(
         &self,
-        _scope: AbiExecutionScope,
+        _request: loom_ext::abi::ScopedContributionsRequest,
     ) -> loom_ext::abi::ExtensionContributionSet {
         self.contributions.clone()
     }
@@ -399,14 +399,16 @@ impl loom_ext::abi::AdapterGeneration for BypassingAdapterGeneration {
 
     async fn dispatch_lifecycle(
         &self,
-        _event: loom_ext::abi::LifecycleEvent,
-        _scope: AbiExecutionScope,
+        _request: loom_ext::abi::LifecycleDispatchRequest,
     ) -> Result<(), LoomError> {
         self.lifecycle_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    async fn dispatch_bus(&self, _envelope: loom_ext::abi::BusEnvelope) -> Result<(), LoomError> {
+    async fn dispatch_bus(
+        &self,
+        _request: loom_ext::abi::BusDispatchRequest,
+    ) -> Result<(), LoomError> {
         self.bus_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -454,10 +456,7 @@ impl loom_ext::abi::RuntimeAdapter for BypassingRuntimeAdapter {
 
     async fn load_generation(
         &self,
-        _generation: u64,
-        _specs: &[loom_ext::abi::ExtensionLoadSpec],
-        _host_capabilities: &std::collections::BTreeSet<String>,
-        _router: Arc<dyn HostServiceRouter>,
+        _request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn loom_ext::abi::AdapterGeneration>, LoomError> {
         let mut contributions = loom_ext::abi::ExtensionContributionSet::new();
         contributions.entries.push(self.contribution.clone());
@@ -638,10 +637,7 @@ async fn untrusted_project_extension_cannot_hijack_or_override_higher_trust_comp
         }
         async fn load_generation(
             &self,
-            _generation: u64,
-            _specs: &[loom_ext::abi::ExtensionLoadSpec],
-            _host_capabilities: &std::collections::BTreeSet<String>,
-            _router: Arc<dyn HostServiceRouter>,
+            _request: loom_ext::abi::LoadGenerationRequest,
         ) -> Result<Box<dyn loom_ext::abi::AdapterGeneration>, LoomError> {
             Ok(Box::new(BypassingAdapterGeneration {
                 contributions: self.set.clone(),

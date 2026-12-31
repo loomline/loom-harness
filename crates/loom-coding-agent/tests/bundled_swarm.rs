@@ -607,7 +607,12 @@ async fn swarm_lua_mechanics_groups_ratio_watchdog_model_switch_and_conflict_kil
     let router_dyn: Arc<dyn HostServiceRouter> = router.clone();
     let generation = Arc::new(
         adapter
-            .load_generation(1, &[spec], &caps, router_dyn)
+            .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![spec],
+                caps,
+                router_dyn,
+            ))
             .await
             .unwrap(),
     );
@@ -622,14 +627,18 @@ async fn swarm_lua_mechanics_groups_ratio_watchdog_model_switch_and_conflict_kil
         let weak_gen = weak_gen.clone();
         Box::pin(async move {
             if let Some(gen_arc) = weak_gen.upgrade() {
-                let _ = gen_arc.dispatch_lifecycle(event, scope).await;
+                let _ = gen_arc
+                    .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(event, scope))
+                    .await;
             }
         })
     });
     timer_service.set_sink(Some(sink));
 
     let scope = AbiExecutionScope::root("sess-swarm-1");
-    let contributions = generation.scoped_contributions(scope.clone());
+    let contributions = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(scope.clone()),
+    );
     let swarm_tool = contributions
         .entries
         .iter()
@@ -694,7 +703,7 @@ async fn swarm_lua_mechanics_groups_ratio_watchdog_model_switch_and_conflict_kil
         .await
         .unwrap();
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::BoardPosted {
                 board_id: board_id.clone(),
                 seq: worker_post.seq,
@@ -702,7 +711,7 @@ async fn swarm_lua_mechanics_groups_ratio_watchdog_model_switch_and_conflict_kil
                 mentions: vec![],
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
 
@@ -865,12 +874,17 @@ async fn swarm_verifier_ratio_respects_configurable_range_2_to_4() {
         };
         let adapter = LuaRuntimeAdapter::new();
         let generation = adapter
-            .load_generation(1, &[spec], &caps, router)
+            .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![spec],
+                caps,
+                router,
+            ))
             .await
             .unwrap();
         let scope = AbiExecutionScope::root(format!("sess-ratio-{ratio}"));
         let tool = generation
-            .scoped_contributions(scope)
+            .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(scope))
             .entries
             .iter()
             .flat_map(|item| item.tools.iter())

@@ -98,12 +98,12 @@ end, { stage = -10 })
 
     let host_caps: BTreeSet<String> = [HOOK_REGISTER.to_string()].into_iter().collect();
     let generation = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             1,
-            &[gate_spec, transform_spec],
-            &host_caps,
+            vec![gate_spec, transform_spec],
+            host_caps.clone(),
             Arc::new(NoopRouter),
-        )
+        ))
         .await
         .expect("load generation");
     assert!(
@@ -113,7 +113,9 @@ end, { stage = -10 })
     );
 
     let scope = AbiExecutionScope::root("lua-voice");
-    let contributions = generation.scoped_contributions(scope.clone());
+    let contributions = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(scope.clone()),
+    );
 
     let mut gate_subs: Vec<_> = contributions
         .custom_points()
@@ -204,12 +206,12 @@ end)
     let adapter = LuaRuntimeAdapter::new();
     let host_caps: BTreeSet<String> = [HOOK_REGISTER.to_string()].into_iter().collect();
     let generation = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             1,
-            &[reserved, missing_cap],
-            &host_caps,
+            vec![reserved, missing_cap],
+            host_caps.clone(),
             Arc::new(NoopRouter),
-        )
+        ))
         .await
         .expect("load returns per-extension errors");
     assert_eq!(

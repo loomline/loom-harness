@@ -1,7 +1,7 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use loom_compaction::CompactionHandler;
+use loom_compaction::{CompactionHandler, CompactionRequest};
 use loom_core::{
     CancellationToken, CompactionTrigger, HookRegistry, LoomError, Message, MiddlewareRegistry,
 };
@@ -116,26 +116,15 @@ impl CodingCompactionHandler {
 
 #[async_trait]
 impl CompactionHandler for CodingCompactionHandler {
-    async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_options_and_cancel(trigger, None, &CancellationToken::new())
-            .await
-    }
-
-    async fn compact_with_cancel(
+    async fn compact(
         &self,
-        trigger: CompactionTrigger,
-        cancel: &CancellationToken,
+        request: CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_options_and_cancel(trigger, None, cancel)
-            .await
-    }
-
-    async fn compact_with_options_and_cancel(
-        &self,
-        trigger: CompactionTrigger,
-        instructions: Option<&str>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Message>>, LoomError> {
+        let CompactionRequest {
+            trigger,
+            instructions,
+            cancel,
+        } = request;
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }

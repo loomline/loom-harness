@@ -180,7 +180,12 @@ loom.register_middleware({
     let router = Arc::new(LeaseCapturingRouter::new());
     let adapter = LuaRuntimeAdapter::new().with_callback_timeout(Duration::from_secs(5));
     let generation = adapter
-        .load_generation(1, &[spec], &caps, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -190,7 +195,10 @@ loom.register_middleware({
     );
 
     let lease = CallLease::new("lua-lease-token-1");
-    let leased = generation.with_call_lease(AbiExecutionScope::root("lua-s1"), lease.clone());
+    let leased = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(AbiExecutionScope::root("lua-s1"))
+            .with_lease("lua-parity", lease.clone()),
+    );
 
     // CallLease propagates into Lua service invocations.
     let tool = leased

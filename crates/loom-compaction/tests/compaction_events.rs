@@ -9,8 +9,8 @@ use serde_json::json;
 
 use loom_compaction::{
     AUDIO_TOKEN_ESTIMATE, CHARS_PER_TOKEN_ESTIMATE, CompactionHandler, CompactionMiddleware,
-    FILE_TOKEN_ESTIMATE, IMAGE_TOKEN_ESTIMATE, VIDEO_TOKEN_ESTIMATE, estimate_request_tokens,
-    media_token_estimate,
+    CompactionRequest, FILE_TOKEN_ESTIMATE, IMAGE_TOKEN_ESTIMATE, VIDEO_TOKEN_ESTIMATE,
+    estimate_request_tokens, media_token_estimate,
 };
 
 use loom_core::{
@@ -48,8 +48,11 @@ impl ScriptedHandler {
 
 #[async_trait]
 impl CompactionHandler for ScriptedHandler {
-    async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
-        self.triggers.lock().unwrap().push(trigger);
+    async fn compact(
+        &self,
+        request: CompactionRequest<'_>,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        self.triggers.lock().unwrap().push(request.trigger);
         match self.behaviors.lock().unwrap().pop_front() {
             Some(Behavior::Replace(messages)) => Ok(Some(messages)),
             Some(Behavior::Nothing) => Ok(None),
@@ -500,7 +503,7 @@ fn below_threshold_precheck_suppresses_compaction_notices() {
     impl CompactionHandler for BelowThresholdHandler {
         async fn compact(
             &self,
-            _trigger: CompactionTrigger,
+            _request: CompactionRequest<'_>,
         ) -> Result<Option<Vec<Message>>, LoomError> {
             self.compact_calls.fetch_add(1, Ordering::SeqCst);
             Ok(None)

@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, CompactionHandler, estimate_messages_tokens};
 use loom_core::{
-    AgentEndReason, CancellationToken, CompactionTrigger, ContentBlock, ContextItem, ContextTrust,
-    Hook, IdentityRequestProjector, LoomError, Message, MessageProvenance, ModelEvent,
-    ProjectionInput, RequestContext, RequestProjector, Role, SearchOutcome, StopReason, Tool,
-    ToolContext, ToolResult, Toolkit, Usage,
+    AgentEndReason, CancellationToken, ContentBlock, ContextItem, ContextTrust, Hook,
+    IdentityRequestProjector, LoomError, Message, MessageProvenance, ModelEvent, ProjectionInput,
+    RequestContext, RequestProjector, Role, SearchOutcome, StopReason, Tool, ToolContext,
+    ToolResult, Toolkit, Usage,
 };
 use loom_runtime::{
     CompactionSettings, ContextHandleRef, ContextReport, ContextReportObserver, ContextToolsConfig,
@@ -193,7 +193,7 @@ struct CustomCompactionHandler {
 impl CompactionHandler for CustomCompactionHandler {
     async fn compact(
         &self,
-        _trigger: CompactionTrigger,
+        _request: loom_compaction::CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(None)

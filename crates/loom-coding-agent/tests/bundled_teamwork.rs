@@ -506,7 +506,12 @@ async fn load_teamwork_adapter(
     let router_dyn: Arc<dyn HostServiceRouter> = router;
     let generation: Arc<dyn loom_ext::abi::AdapterGeneration> = Arc::from(
         adapter
-            .load_generation(1, &[spec], &caps, router_dyn)
+            .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![spec],
+                caps,
+                router_dyn,
+            ))
             .await
             .unwrap(),
     );
@@ -536,7 +541,9 @@ async fn teamwork_two_phase_ownership_milestones_handoff_and_templates() {
         .await;
 
     let root_scope = AbiExecutionScope::root("sess-teamwork-1");
-    let contributions = generation.scoped_contributions(root_scope.clone());
+    let contributions = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(root_scope.clone()),
+    );
     let teamwork_tool = contributions
         .entries
         .iter()
@@ -686,7 +693,9 @@ async fn teamwork_two_phase_ownership_milestones_handoff_and_templates() {
     let mut worker_a_scope = AbiExecutionScope::root("sess-teamwork-1");
     worker_a_scope.agent_id = Some("worker-a".to_string());
     let hook_a = generation
-        .scoped_contributions(worker_a_scope)
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(
+            worker_a_scope,
+        ))
         .entries
         .iter()
         .flat_map(|e| e.hooks.iter())
@@ -698,7 +707,9 @@ async fn teamwork_two_phase_ownership_milestones_handoff_and_templates() {
     let mut worker_b_scope = AbiExecutionScope::root("sess-teamwork-1");
     worker_b_scope.agent_id = Some("worker-b".to_string());
     let hook_b = generation
-        .scoped_contributions(worker_b_scope)
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(
+            worker_b_scope,
+        ))
         .entries
         .iter()
         .flat_map(|e| e.hooks.iter())
@@ -910,7 +921,8 @@ async fn teamwork_allows_write_capable_bash_when_enabled() {
     .await;
 
     let root_scope = AbiExecutionScope::root("sess-teamwork-2");
-    let contributions = generation.scoped_contributions(root_scope);
+    let contributions =
+        generation.scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(root_scope));
     let teamwork_tool = contributions
         .entries
         .iter()
@@ -957,7 +969,7 @@ async fn teamwork_allows_write_capable_bash_when_enabled() {
     let mut scope_x = AbiExecutionScope::root("sess-teamwork-2");
     scope_x.agent_id = Some("worker-x".to_string());
     let hook_x = generation
-        .scoped_contributions(scope_x)
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(scope_x))
         .entries
         .iter()
         .flat_map(|e| e.hooks.iter())

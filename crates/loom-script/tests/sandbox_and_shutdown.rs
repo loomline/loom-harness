@@ -165,7 +165,12 @@ loom.register_tool({
         calls: AtomicUsize::new(0),
     });
     let generation = LuaRuntimeAdapter::new()
-        .load_generation(1, &[spec], &caps(&[TOOL_REGISTER]), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(&[TOOL_REGISTER]),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -243,7 +248,12 @@ loom.register_tool({
         let generation = Arc::new(
             LuaRuntimeAdapter::new()
                 .with_callback_timeout(Duration::from_secs(30))
-                .load_generation(1, &[spec], &caps(&[TOOL_REGISTER, UI_REQUEST]), router)
+                .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                    1,
+                    vec![spec],
+                    caps(&[TOOL_REGISTER, UI_REQUEST]),
+                    router,
+                ))
                 .await
                 .unwrap(),
         );
@@ -317,12 +327,12 @@ end)
         results: Mutex::new(Vec::new()),
     });
     let generation = LuaRuntimeAdapter::new()
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             1,
-            &[spec_a, spec_b],
-            &caps(&[EVENT_SUBSCRIBE, HOOK_REGISTER]),
+            vec![spec_a, spec_b],
+            caps(&[EVENT_SUBSCRIBE, HOOK_REGISTER]),
             Arc::clone(&router) as Arc<dyn HostServiceRouter>,
-        )
+        ))
         .await
         .unwrap();
     assert!(
@@ -332,14 +342,14 @@ end)
     );
 
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::AgentSettled {
                 branch: None,
                 reason: None,
                 error: None,
             },
             AbiExecutionScope::root("sess-refusal"),
-        )
+        ))
         .await
         .unwrap();
 
@@ -395,12 +405,12 @@ loom.register_middleware({{
         let generation = Arc::new(
             LuaRuntimeAdapter::new()
                 .with_callback_timeout(Duration::from_secs(30))
-                .load_generation(
+                .load_generation(loom_ext::abi::LoadGenerationRequest::new(
                     1,
-                    &[spec],
-                    &caps(&[MIDDLEWARE_REGISTER, req_cap, UI_REQUEST]),
+                    vec![spec],
+                    caps(&[MIDDLEWARE_REGISTER, req_cap, UI_REQUEST]),
                     router,
-                )
+                ))
                 .await
                 .unwrap(),
         );
@@ -538,7 +548,12 @@ loom.register_tool({{
         calls: AtomicUsize::new(0),
     });
     let generation = LuaRuntimeAdapter::new()
-        .load_generation(1, &[spec], &caps(&[TOOL_REGISTER]), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(&[TOOL_REGISTER]),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -599,7 +614,12 @@ loom.register_tool({
         calls: AtomicUsize::new(0),
     });
     let gen2 = LuaRuntimeAdapter::new()
-        .load_generation(1, &[spec2], &caps(&[TOOL_REGISTER]), router2)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec2],
+            caps(&[TOOL_REGISTER]),
+            router2,
+        ))
         .await
         .unwrap();
     let tool2 = gen2.contributions().tools().next().unwrap().tool.clone();
@@ -673,7 +693,12 @@ loom.register_tool({
     let generation = Arc::new(
         LuaRuntimeAdapter::new()
             .with_callback_timeout(Duration::from_secs(30))
-            .load_generation(1, &[spec], &caps(&[TOOL_REGISTER]), router)
+            .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![spec],
+                caps(&[TOOL_REGISTER]),
+                router,
+            ))
             .await
             .unwrap(),
     );
@@ -775,12 +800,12 @@ end)
         seen: Mutex::new(Vec::new()),
     });
     let generation = LuaRuntimeAdapter::new()
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             1,
-            &[spec],
-            &caps(&[EVENT_SUBSCRIBE]),
+            vec![spec],
+            caps(&[EVENT_SUBSCRIBE]),
             Arc::clone(&router) as Arc<dyn HostServiceRouter>,
-        )
+        ))
         .await
         .unwrap();
     assert!(
@@ -793,23 +818,23 @@ end)
     generation.set_generation_leases(&leases);
 
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::Initial,
                 session_id: Some("sess-gen".to_string()),
             },
             AbiExecutionScope::root("sess-gen"),
-        )
+        ))
         .await
         .unwrap();
     generation
-        .dispatch_bus(BusEnvelope {
+        .dispatch_bus(loom_ext::abi::BusDispatchRequest::new(BusEnvelope {
             topic: "demo/ping".to_string(),
             payload: json!({ "n": 1 }),
             sender: "host".to_string(),
             generation: 1,
             scope: AbiExecutionScope::root("sess-gen"),
-        })
+        }))
         .await
         .unwrap();
 

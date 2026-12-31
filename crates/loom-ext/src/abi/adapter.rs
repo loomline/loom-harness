@@ -352,6 +352,131 @@ pub struct BusEnvelope {
     pub scope: AbiExecutionScope,
 }
 
+/// Parameter object for [`AdapterGeneration::scoped_contributions`].
+#[derive(Debug, Clone)]
+pub struct ScopedContributionsRequest {
+    pub scope: AbiExecutionScope,
+    /// Per-extension leases bound to the returned contributions. Unlike
+    /// lifecycle and bus dispatch, an empty map never falls back to leases
+    /// installed via [`AdapterGeneration::set_generation_leases`].
+    pub leases: BTreeMap<String, CallLease>,
+}
+
+impl ScopedContributionsRequest {
+    pub fn new(scope: AbiExecutionScope) -> Self {
+        Self {
+            scope,
+            leases: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_lease(mut self, extension_id: impl Into<String>, lease: CallLease) -> Self {
+        self.leases.insert(extension_id.into(), lease);
+        self
+    }
+
+    pub fn with_leases(mut self, leases: BTreeMap<String, CallLease>) -> Self {
+        self.leases = leases;
+        self
+    }
+}
+
+/// Parameter object for [`AdapterGeneration::dispatch_lifecycle`].
+#[derive(Debug, Clone)]
+pub struct LifecycleDispatchRequest {
+    pub event: LifecycleEvent,
+    pub scope: AbiExecutionScope,
+    /// Per-extension leases for this dispatch. When empty, adapters may fall
+    /// back to leases installed via [`AdapterGeneration::set_generation_leases`].
+    /// When non-empty, only leases present in this map are applied (extensions
+    /// omitted from the map receive no lease).
+    pub leases: BTreeMap<String, CallLease>,
+}
+
+impl LifecycleDispatchRequest {
+    pub fn new(event: LifecycleEvent, scope: AbiExecutionScope) -> Self {
+        Self {
+            event,
+            scope,
+            leases: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_leases(mut self, leases: BTreeMap<String, CallLease>) -> Self {
+        self.leases = leases;
+        self
+    }
+}
+
+/// Parameter object for [`AdapterGeneration::dispatch_bus`].
+#[derive(Debug, Clone)]
+pub struct BusDispatchRequest {
+    pub envelope: BusEnvelope,
+    /// Per-extension leases for this dispatch. When empty, adapters may fall
+    /// back to leases installed via [`AdapterGeneration::set_generation_leases`].
+    /// When non-empty, only leases present in this map are applied (extensions
+    /// omitted from the map receive no lease).
+    pub leases: BTreeMap<String, CallLease>,
+}
+
+impl BusDispatchRequest {
+    pub fn new(envelope: BusEnvelope) -> Self {
+        Self {
+            envelope,
+            leases: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_leases(mut self, leases: BTreeMap<String, CallLease>) -> Self {
+        self.leases = leases;
+        self
+    }
+}
+
+/// Parameter object for [`RuntimeAdapter::load_generation`].
+#[derive(Clone)]
+pub struct LoadGenerationRequest {
+    pub generation: u64,
+    pub specs: Vec<ExtensionLoadSpec>,
+    pub host_capabilities: BTreeSet<String>,
+    pub router: Arc<dyn HostServiceRouter>,
+    /// Optional host execution scope so top-level setup calls (such as
+    /// `append_entry` or UI descriptors) target the real session instead of a
+    /// placeholder extension scope.
+    pub scope: Option<AbiExecutionScope>,
+    /// Optional host-minted per-extension setup [`CallLease`] tokens valid for
+    /// the duration of load-time initialization.
+    pub leases: BTreeMap<String, CallLease>,
+}
+
+impl LoadGenerationRequest {
+    pub fn new(
+        generation: u64,
+        specs: Vec<ExtensionLoadSpec>,
+        host_capabilities: BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Self {
+        Self {
+            generation,
+            specs,
+            host_capabilities,
+            router,
+            scope: None,
+            leases: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_scope(mut self, scope: AbiExecutionScope) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
+    pub fn with_leases(mut self, leases: BTreeMap<String, CallLease>) -> Self {
+        self.leases = leases;
+        self
+    }
+}
+
 /// Live generation owned by one runtime adapter.
 #[async_trait]
 pub trait AdapterGeneration: Send + Sync {
@@ -361,24 +486,11 @@ pub trait AdapterGeneration: Send + Sync {
 
     fn load_errors(&self) -> &[ExtensionLoadError];
 
-    fn scoped_contributions(&self, _scope: AbiExecutionScope) -> ExtensionContributionSet {
+    fn scoped_contributions(
+        &self,
+        _request: ScopedContributionsRequest,
+    ) -> ExtensionContributionSet {
         self.contributions().clone()
-    }
-
-    fn with_call_lease(
-        &self,
-        scope: AbiExecutionScope,
-        _lease: CallLease,
-    ) -> ExtensionContributionSet {
-        self.scoped_contributions(scope)
-    }
-
-    fn with_call_leases(
-        &self,
-        scope: AbiExecutionScope,
-        _leases: &BTreeMap<String, CallLease>,
-    ) -> ExtensionContributionSet {
-        self.scoped_contributions(scope)
     }
 
     /// Installs long-lived generation-scoped leases on adapters that keep a
@@ -392,30 +504,9 @@ pub trait AdapterGeneration: Send + Sync {
         Vec::new()
     }
 
-    async fn dispatch_lifecycle(
-        &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
-    ) -> Result<(), LoomError>;
+    async fn dispatch_lifecycle(&self, request: LifecycleDispatchRequest) -> Result<(), LoomError>;
 
-    async fn dispatch_lifecycle_with_leases(
-        &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
-        _leases: &BTreeMap<String, CallLease>,
-    ) -> Result<(), LoomError> {
-        self.dispatch_lifecycle(event, scope).await
-    }
-
-    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError>;
-
-    async fn dispatch_bus_with_leases(
-        &self,
-        envelope: BusEnvelope,
-        _leases: &BTreeMap<String, CallLease>,
-    ) -> Result<(), LoomError> {
-        self.dispatch_bus(envelope).await
-    }
+    async fn dispatch_bus(&self, request: BusDispatchRequest) -> Result<(), LoomError>;
 
     async fn shutdown(&self, grace: Duration) -> Result<(), LoomError>;
 }
@@ -440,42 +531,10 @@ pub trait RuntimeAdapter: Send + Sync {
         host_capabilities: &BTreeSet<String>,
     ) -> Result<AdapterPreview, LoomError>;
 
-    /// Loads `specs` into generation `generation` wired to `router`.
+    /// Loads the requested generation wired to `request.router`, optionally
+    /// targeting `request.scope` and binding per-extension setup `request.leases`.
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
+        request: LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError>;
-
-    /// Loads `specs` with the host's initial session execution scope so
-    /// top-level script setup calls (such as `append_entry` or UI descriptors)
-    /// target the real session instead of a placeholder extension scope.
-    async fn load_generation_with_scope(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        _scope: &AbiExecutionScope,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation(generation, specs, host_capabilities, router)
-            .await
-    }
-
-    /// Loads `specs` with host-minted per-extension setup [`CallLease`] tokens
-    /// valid for the duration of load-time initialization.
-    async fn load_generation_with_leases(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        scope: &AbiExecutionScope,
-        _leases: &BTreeMap<String, CallLease>,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation_with_scope(generation, specs, host_capabilities, router, scope)
-            .await
-    }
 }

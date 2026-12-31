@@ -5,7 +5,7 @@ use loom_coding_agent::artifacts::{FileBlobStore, sha256_hex};
 use loom_coding_agent::compaction::{CodingCompactionHandler, latest_relevant_usage};
 use loom_coding_agent::config::{CompactionSettings, Config, ModelOverride};
 use loom_coding_agent::session::{CodingSession, ProviderSummarizer};
-use loom_compaction::CompactionHandler;
+use loom_compaction::{CompactionHandler, CompactionRequest};
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, CompactionTrigger, ContentBlock, LoomError,
     Message, ModelEvent, ModelParams, Role, Usage,
@@ -519,7 +519,10 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
         failing_summarizer,
     );
     let error = failing_handler
-        .compact(CompactionTrigger::Overflow { attempt: 1 })
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Overflow { attempt: 1 },
+            &CancellationToken::new(),
+        ))
         .await
         .unwrap_err();
     assert_eq!(error.kind, loom_core::ErrorKind::Upstream);
@@ -550,7 +553,10 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
     let handler = CodingCompactionHandler::new(store.clone(), id.clone(), config, summarizer);
     assert_eq!(handler.config().keep_turns, 1);
     let replacement = handler
-        .compact(CompactionTrigger::Overflow { attempt: 1 })
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Overflow { attempt: 1 },
+            &CancellationToken::new(),
+        ))
         .await
         .unwrap()
         .expect("compaction occurred");

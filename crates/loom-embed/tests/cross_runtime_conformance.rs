@@ -714,7 +714,12 @@ async fn native_lua_and_rpc_conformance_matrix_is_byte_identical() {
     let native_adapter = StaticRustAdapter::new();
     native_adapter.register(native_ext as Arc<dyn NativeExtension>);
     let native_gen = native_adapter
-        .load_generation(1, &[native_spec], &caps, Arc::clone(&router))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![native_spec],
+            caps.clone(),
+            Arc::clone(&router),
+        ))
         .await
         .expect("native load_generation");
     assert!(
@@ -748,7 +753,12 @@ async fn native_lua_and_rpc_conformance_matrix_is_byte_identical() {
     };
     let lua_adapter = LuaRuntimeAdapter::new().with_callback_timeout(Duration::from_secs(5));
     let lua_gen = lua_adapter
-        .load_generation(1, &[lua_spec], &caps, Arc::clone(&router))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![lua_spec],
+            caps.clone(),
+            Arc::clone(&router),
+        ))
         .await
         .expect("lua load_generation");
     assert!(
@@ -789,7 +799,12 @@ async fn native_lua_and_rpc_conformance_matrix_is_byte_identical() {
     };
     let rpc_adapter = RpcRuntimeAdapter::new();
     let rpc_gen = rpc_adapter
-        .load_generation(1, &[rpc_spec], &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![rpc_spec],
+            caps,
+            router,
+        ))
         .await
         .expect("rpc load_generation");
     assert!(

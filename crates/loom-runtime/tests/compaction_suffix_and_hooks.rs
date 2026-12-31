@@ -2,10 +2,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use loom_compaction::CompactionHandler;
+use loom_compaction::{CompactionHandler, CompactionRequest};
 use loom_core::{
-    CompactionTrigger, Hook, HookRegistry, LoomError, Message, Middleware, MiddlewareContext,
-    MiddlewareRegistry, Next,
+    CancellationToken, CompactionTrigger, Hook, HookRegistry, LoomError, Message, Middleware,
+    MiddlewareContext, MiddlewareRegistry, Next,
 };
 use loom_runtime::session::compaction::{MiddlewareRegistryResolver, RuntimeCompactionHandler};
 use loom_session::{CompactionConfig, EntryKind, SessionStore, Summarizer};
@@ -168,7 +168,10 @@ async fn runtime_compaction_middleware_onion_wraps_claimed_summary_hook() {
     .with_middlewares(resolver);
 
     let replaced = handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Manual,
+            &CancellationToken::new(),
+        ))
         .await
         .unwrap()
         .expect("compaction should produce replacement messages");
@@ -238,7 +241,10 @@ async fn runtime_compaction_middleware_onion_wraps_claimed_summary_hook() {
     .with_middlewares(Arc::new(move || fb_mws.clone()));
 
     fb_handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Manual,
+            &CancellationToken::new(),
+        ))
         .await
         .unwrap()
         .expect("fallback compaction should succeed");
@@ -293,7 +299,10 @@ async fn runtime_compaction_middleware_onion_wraps_claimed_summary_hook() {
     .with_middlewares(Arc::new(move || sc_mws.clone()));
 
     sc_handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Manual,
+            &CancellationToken::new(),
+        ))
         .await
         .unwrap()
         .expect("short-circuit compaction should succeed");
@@ -315,7 +324,7 @@ mod extension_compaction_suffix_tests {
 
     use async_trait::async_trait;
     use loom_artifacts::BlobStore;
-    use loom_compaction::CompactionHandler;
+    use loom_compaction::{CompactionHandler, CompactionRequest};
     use loom_core::{
         AgentEndReason, CancellationToken, CompactionTrigger, ContentBlock, LoomError, MediaKind,
         MediaSource, Message, ModelEvent, Role,
@@ -517,7 +526,10 @@ mod extension_compaction_suffix_tests {
         );
 
         let immediate = adapter
-            .compact(CompactionTrigger::Manual)
+            .compact(CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &CancellationToken::new(),
+            ))
             .await
             .unwrap()
             .expect("extension compaction must return replacement messages");
@@ -717,7 +729,10 @@ mod extension_compaction_suffix_tests {
             Arc::new(move || AbiExecutionScope::root(s1_id.clone())),
         );
         let replaced = full_adapter
-            .compact(CompactionTrigger::Manual)
+            .compact(CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &CancellationToken::new(),
+            ))
             .await
             .unwrap()
             .expect("full replacement must succeed");
@@ -780,7 +795,10 @@ mod extension_compaction_suffix_tests {
             Arc::new(move || AbiExecutionScope::root(s2_id.clone())),
         );
         let first_pass = prefixed_adapter
-            .compact(CompactionTrigger::Manual)
+            .compact(CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &CancellationToken::new(),
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -798,7 +816,10 @@ mod extension_compaction_suffix_tests {
             Arc::new(move || AbiExecutionScope::root(s2_id_second.clone())),
         );
         let second_pass = resummarize_adapter
-            .compact(CompactionTrigger::Manual)
+            .compact(CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &CancellationToken::new(),
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -875,7 +896,10 @@ mod extension_compaction_suffix_tests {
             Arc::new(move || AbiExecutionScope::root(s3_id.clone())),
         );
         let err = bad_adapter
-            .compact(CompactionTrigger::Manual)
+            .compact(CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &CancellationToken::new(),
+            ))
             .await
             .unwrap_err();
         assert!(
@@ -908,7 +932,10 @@ mod extension_compaction_suffix_tests {
         );
         assert_eq!(
             noop_adapter
-                .compact(CompactionTrigger::Manual)
+                .compact(CompactionRequest::new(
+                    CompactionTrigger::Manual,
+                    &CancellationToken::new()
+                ))
                 .await
                 .unwrap(),
             None

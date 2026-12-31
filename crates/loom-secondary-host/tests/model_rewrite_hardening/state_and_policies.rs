@@ -34,9 +34,9 @@ async fn rejected_rewrite_does_not_poison_prompt_snapshot_or_trigger_overflow_co
     impl CompactionHandler for CountingCompactionHandler {
         async fn compact(
             &self,
-            trigger: CompactionTrigger,
+            request: loom_compaction::CompactionRequest<'_>,
         ) -> Result<Option<Vec<Message>>, LoomError> {
-            match trigger {
+            match request.trigger {
                 CompactionTrigger::Threshold { estimated_tokens } if estimated_tokens < 4_000 => {
                     Ok(None)
                 }

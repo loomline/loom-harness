@@ -280,7 +280,7 @@ async fn fork_with_cancel_aborts_blocking_summarizer() {
 #[tokio::test]
 async fn coding_compaction_handler_completes_committed_compaction_on_post_commit_cancel() {
     use loom_coding_agent::compaction::CodingCompactionHandler;
-    use loom_compaction::CompactionHandler;
+    use loom_compaction::{CompactionHandler, CompactionRequest};
     use loom_core::CompactionTrigger;
     use loom_session::{CompactionConfig, Session, SessionEntry, SessionStore, SessionSummary};
     use loom_testing::MemorySessionStore;
@@ -375,7 +375,7 @@ async fn coding_compaction_handler_completes_committed_compaction_on_post_commit
     *store.armed.lock().unwrap() = Some(cancel.clone());
 
     let projected = handler
-        .compact_with_cancel(CompactionTrigger::Manual, &cancel)
+        .compact(CompactionRequest::new(CompactionTrigger::Manual, &cancel))
         .await
         .expect("committed CodingCompactionHandler compaction must return Ok on post-commit cancel")
         .expect("compacted projection must be returned");

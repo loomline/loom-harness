@@ -1,5 +1,5 @@
 //! Task-local lease scoping wrappers returned by
-//! [`StaticAdapterGeneration::with_call_leases`](crate::StaticAdapterGeneration).
+//! [`StaticAdapterGeneration::scoped_contributions`](crate::StaticAdapterGeneration).
 //!
 //! Each wrapper binds a call's immutable lease snapshot onto a task-local slot
 //! for the duration of that call so concurrent scopes and custom-point

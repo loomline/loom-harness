@@ -7,11 +7,11 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::executor::block_on;
-use loom_compaction::{CompactionHandler, CompactionMiddleware};
+use loom_compaction::{CompactionHandler, CompactionMiddleware, CompactionRequest};
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionOutcome, CompactionTrigger,
-    HookEvent, HookRegistry, LoomError, Message, ModelEvent, ModelProvider, ModelRequest,
-    RetryConfig, RetryMiddleware,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionOutcome, HookEvent,
+    HookRegistry, LoomError, Message, ModelEvent, ModelProvider, ModelRequest, RetryConfig,
+    RetryMiddleware,
 };
 
 struct YieldPolls {
@@ -67,20 +67,13 @@ fn non_cancelled_async_compact_after_completes_before_reprojected_provider_call(
     impl CompactionHandler for CompactOnceHandler {
         async fn compact(
             &self,
-            _trigger: CompactionTrigger,
+            _request: CompactionRequest<'_>,
         ) -> Result<Option<Vec<Message>>, LoomError> {
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 Ok(Some(vec![Message::user("compacted transcript")]))
             } else {
                 Ok(None)
             }
-        }
-        async fn compact_with_cancel(
-            &self,
-            trigger: CompactionTrigger,
-            _cancel: &CancellationToken,
-        ) -> Result<Option<Vec<Message>>, LoomError> {
-            self.compact(trigger).await
         }
     }
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use loom_compaction::CompactionHandler;
+use loom_compaction::{CompactionHandler, CompactionRequest};
 use loom_core::{
     AgentEndReason, CancellationToken, CompactionTrigger, LoomError, ModelEvent, PermissionMode,
 };
@@ -31,7 +31,7 @@ struct CountingCompactionHandler {
 impl CompactionHandler for CountingCompactionHandler {
     async fn compact(
         &self,
-        _trigger: CompactionTrigger,
+        _request: CompactionRequest<'_>,
     ) -> Result<Option<Vec<loom_core::Message>>, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(None)
@@ -293,7 +293,7 @@ async fn run_command_expands_skill_with_directory_and_args() {
 async fn post_commit_compaction_cancellation_completes_cleanly_without_compact_failed() {
     use std::sync::Mutex;
 
-    use loom_compaction::CompactionHandler;
+    use loom_compaction::{CompactionHandler, CompactionRequest};
     use loom_core::{Hook, HookEvent, Message};
     use loom_resources::{BoundedSkillLoadCache, SkillCacheKey, SkillLoadCache};
     use loom_runtime::RuntimeCompactionHandler;
@@ -465,7 +465,7 @@ async fn post_commit_compaction_cancellation_completes_cleanly_without_compact_f
     let cancel = CancellationToken::new();
     wrapped_store.arm(cancel.clone());
     let projected = handler
-        .compact_with_cancel(CompactionTrigger::Manual, &cancel)
+        .compact(CompactionRequest::new(CompactionTrigger::Manual, &cancel))
         .await
         .expect("post-commit cancellation must complete committed compaction cleanly")
         .expect("compacted projection must be returned");
@@ -573,4 +573,92 @@ async fn post_commit_compaction_cancellation_completes_cleanly_without_compact_f
                 loom_core::ContentBlock::Text { text } if text.contains("compaction summary")
             )))
     );
+}
+
+#[tokio::test]
+async fn cache_clearing_compaction_handler_forwards_request_and_threshold() {
+    use loom_compaction::CompactionRequest;
+    use loom_resources::{BoundedSkillLoadCache, SkillCacheKey, SkillLoadCache};
+    use loom_runtime::CacheClearingCompactionHandler;
+
+    struct CaptureCompaction {
+        seen_trigger: std::sync::Mutex<Option<CompactionTrigger>>,
+        seen_instructions: std::sync::Mutex<Option<String>>,
+        seen_cancelled: std::sync::Mutex<Option<bool>>,
+        return_some: std::sync::atomic::AtomicBool,
+        threshold_result: bool,
+    }
+
+    #[async_trait]
+    impl CompactionHandler for CaptureCompaction {
+        async fn compact(
+            &self,
+            request: CompactionRequest<'_>,
+        ) -> Result<Option<Vec<loom_core::Message>>, LoomError> {
+            *self.seen_trigger.lock().unwrap() = Some(request.trigger);
+            *self.seen_instructions.lock().unwrap() = request.instructions.map(str::to_string);
+            *self.seen_cancelled.lock().unwrap() = Some(request.cancel.is_cancelled());
+            if self.return_some.load(Ordering::SeqCst) {
+                Ok(Some(vec![loom_core::Message::user("summary")]))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn should_compact_threshold(&self, estimated_tokens: usize) -> bool {
+            self.threshold_result && estimated_tokens > 10
+        }
+    }
+
+    let inner = Arc::new(CaptureCompaction {
+        seen_trigger: std::sync::Mutex::new(None),
+        seen_instructions: std::sync::Mutex::new(None),
+        seen_cancelled: std::sync::Mutex::new(None),
+        return_some: std::sync::atomic::AtomicBool::new(false),
+        threshold_result: true,
+    });
+    let cache = Arc::new(BoundedSkillLoadCache::new());
+    let key = SkillCacheKey::new("demo", "digest", 0, 100);
+    cache.record(key.clone());
+    let wrapper = CacheClearingCompactionHandler::new(inner.clone(), cache.clone());
+
+    assert!(!wrapper.should_compact_threshold(5));
+    assert!(wrapper.should_compact_threshold(42));
+
+    let cancel = CancellationToken::new();
+    let none_out = wrapper
+        .compact(
+            CompactionRequest::new(CompactionTrigger::Manual, &cancel)
+                .with_instructions(Some("keep errors")),
+        )
+        .await
+        .unwrap();
+    assert!(none_out.is_none());
+    assert!(cache.contains(&key));
+    assert_eq!(
+        *inner.seen_trigger.lock().unwrap(),
+        Some(CompactionTrigger::Manual)
+    );
+    assert_eq!(
+        inner.seen_instructions.lock().unwrap().as_deref(),
+        Some("keep errors")
+    );
+    assert_eq!(*inner.seen_cancelled.lock().unwrap(), Some(false));
+
+    inner.return_some.store(true, Ordering::SeqCst);
+    cancel.cancel();
+    let some_out = wrapper
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Overflow { attempt: 2 },
+            &cancel,
+        ))
+        .await
+        .unwrap();
+    assert!(some_out.is_some());
+    assert!(!cache.contains(&key));
+    assert_eq!(
+        *inner.seen_trigger.lock().unwrap(),
+        Some(CompactionTrigger::Overflow { attempt: 2 })
+    );
+    assert_eq!(*inner.seen_cancelled.lock().unwrap(), Some(true));
 }

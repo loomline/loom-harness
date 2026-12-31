@@ -115,9 +115,13 @@ async fn compaction_preserves_open_tool_span_with_notifications_and_avoids_false
     .with_request_projector(Arc::clone(&projector))
     .with_thrash_state(Arc::clone(&thrash));
 
+    let cancel = loom_core::CancellationToken::new();
     for _ in 0..2 {
         let projected = handler
-            .compact(CompactionTrigger::Manual)
+            .compact(loom_compaction::CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &cancel,
+            ))
             .await
             .expect("80% utilization compaction must not trip thrashing")
             .expect("compaction produced replacement transcript");
@@ -142,18 +146,27 @@ async fn compaction_preserves_open_tool_span_with_notifications_and_avoids_false
 
     assert!(
         failing_handler
-            .compact(CompactionTrigger::Manual)
+            .compact(loom_compaction::CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &cancel,
+            ))
             .await
             .is_ok()
     );
     assert!(
         failing_handler
-            .compact(CompactionTrigger::Manual)
+            .compact(loom_compaction::CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &cancel,
+            ))
             .await
             .is_ok()
     );
     let err = failing_handler
-        .compact(CompactionTrigger::Manual)
+        .compact(loom_compaction::CompactionRequest::new(
+            CompactionTrigger::Manual,
+            &cancel,
+        ))
         .await
         .expect_err("consecutive >= input_limit compactions must trip thrash");
     assert_eq!(err.kind, ErrorKind::CompactionThrashing);

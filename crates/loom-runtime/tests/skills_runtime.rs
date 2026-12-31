@@ -524,7 +524,7 @@ struct StubCompactionHandler;
 impl loom_compaction::CompactionHandler for StubCompactionHandler {
     async fn compact(
         &self,
-        _trigger: loom_core::CompactionTrigger,
+        _request: loom_compaction::CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
         Ok(Some(Vec::new()))
     }

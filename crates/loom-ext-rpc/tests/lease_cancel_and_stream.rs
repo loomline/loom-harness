@@ -178,13 +178,15 @@ async fn rpc_extension_leases_cover_initialize_lifecycle_and_bus_and_features() 
 
     let adapter = RpcRuntimeAdapter::new();
     let generation = adapter
-        .load_generation_with_leases(
-            3,
-            &[hardening_spec()],
-            &host_caps,
-            Arc::clone(&router) as Arc<dyn HostServiceRouter>,
-            &scope,
-            &setup_leases,
+        .load_generation(
+            loom_ext::abi::LoadGenerationRequest::new(
+                3,
+                vec![hardening_spec()],
+                host_caps.clone(),
+                Arc::clone(&router) as Arc<dyn HostServiceRouter>,
+            )
+            .with_scope(scope.clone())
+            .with_leases(setup_leases.clone()),
         )
         .await
         .expect("load_generation_with_leases should succeed");
@@ -202,13 +204,15 @@ async fn rpc_extension_leases_cover_initialize_lifecycle_and_bus_and_features() 
         router.register_lease("lease-lifecycle", "rpc-hardening", 3, "sess-rpc-lease");
     let lifecycle_leases = BTreeMap::from([("rpc-hardening".to_string(), lifecycle_lease)]);
     generation
-        .dispatch_lifecycle_with_leases(
-            LifecycleEvent::SessionStart {
-                reason: SessionStartReason::Initial,
-                session_id: Some("sess-rpc-lease".to_string()),
-            },
-            scope.clone(),
-            &lifecycle_leases,
+        .dispatch_lifecycle(
+            loom_ext::abi::LifecycleDispatchRequest::new(
+                LifecycleEvent::SessionStart {
+                    reason: SessionStartReason::Initial,
+                    session_id: Some("sess-rpc-lease".to_string()),
+                },
+                scope.clone(),
+            )
+            .with_leases(lifecycle_leases.clone()),
         )
         .await
         .unwrap();
@@ -216,15 +220,15 @@ async fn rpc_extension_leases_cover_initialize_lifecycle_and_bus_and_features() 
     let bus_lease = router.register_lease("lease-bus", "rpc-hardening", 3, "sess-rpc-lease");
     let bus_leases = BTreeMap::from([("rpc-hardening".to_string(), bus_lease)]);
     generation
-        .dispatch_bus_with_leases(
-            BusEnvelope {
+        .dispatch_bus(
+            loom_ext::abi::BusDispatchRequest::new(BusEnvelope {
                 topic: "demo/ping".to_string(),
                 payload: json!({ "ok": true }),
                 sender: "host".to_string(),
                 generation: 3,
                 scope: scope.clone(),
-            },
-            &bus_leases,
+            })
+            .with_leases(bus_leases.clone()),
         )
         .await
         .unwrap();
@@ -252,7 +256,10 @@ async fn rpc_extension_leases_cover_initialize_lifecycle_and_bus_and_features() 
         "missing bus_ping: {seen:?}"
     );
 
-    let contribs = generation.with_call_leases(scope.clone(), &gen_leases);
+    let contribs = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(scope.clone())
+            .with_leases(gen_leases.clone()),
+    );
 
     // 1. Parent cancellation aborts in-flight inbound service/invoke.
     let blocking_tool = contribs
@@ -468,26 +475,28 @@ async fn concurrent_dual_session_provider_streams_do_not_collide_on_call_id() {
     let scope_a = AbiExecutionScope::root("sess-a");
     let scope_b = AbiExecutionScope::root("sess-b");
     let generation = RpcRuntimeAdapter::new()
-        .load_generation_with_leases(
-            1,
-            &[hardening_spec()],
-            &host_caps,
-            Arc::clone(&router) as Arc<dyn HostServiceRouter>,
-            &scope_a,
-            &BTreeMap::new(),
+        .load_generation(
+            loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![hardening_spec()],
+                host_caps.clone(),
+                Arc::clone(&router) as Arc<dyn HostServiceRouter>,
+            )
+            .with_scope(scope_a.clone())
+            .with_leases(BTreeMap::new()),
         )
         .await
         .unwrap();
 
     let prov_a = generation
-        .scoped_contributions(scope_a)
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(scope_a))
         .providers()
         .next()
         .unwrap()
         .provider
         .clone();
     let prov_b = generation
-        .scoped_contributions(scope_b)
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(scope_b))
         .providers()
         .next()
         .unwrap()
@@ -572,27 +581,32 @@ async fn bus_deliver_retains_notification_scope_across_sessions() {
         router.register_lease("lease-bus-other", "rpc-hardening", 7, "sess-other");
 
     let generation = RpcRuntimeAdapter::new()
-        .load_generation_with_leases(
-            7,
-            &[hardening_spec()],
-            &host_caps,
-            Arc::clone(&router) as Arc<dyn HostServiceRouter>,
-            &primary_scope,
-            &BTreeMap::from([("rpc-hardening".to_string(), init_lease)]),
+        .load_generation(
+            loom_ext::abi::LoadGenerationRequest::new(
+                7,
+                vec![hardening_spec()],
+                host_caps.clone(),
+                Arc::clone(&router) as Arc<dyn HostServiceRouter>,
+            )
+            .with_scope(primary_scope.clone())
+            .with_leases(BTreeMap::from([("rpc-hardening".to_string(), init_lease)])),
         )
         .await
         .unwrap();
 
     generation
-        .dispatch_bus_with_leases(
-            BusEnvelope {
+        .dispatch_bus(
+            loom_ext::abi::BusDispatchRequest::new(BusEnvelope {
                 topic: "demo/ping".to_string(),
                 payload: json!({ "ok": true }),
                 sender: "host".to_string(),
                 generation: 7,
                 scope: other_scope,
-            },
-            &BTreeMap::from([("rpc-hardening".to_string(), other_bus_lease)]),
+            })
+            .with_leases(BTreeMap::from([(
+                "rpc-hardening".to_string(),
+                other_bus_lease,
+            )])),
         )
         .await
         .unwrap();
@@ -673,19 +687,25 @@ async fn concurrent_dual_session_tool_and_hook_calls_with_same_provider_call_id_
     });
     let host_caps: BTreeSet<String> = CAPS.iter().map(|s| (*s).to_string()).collect();
     let generation = RpcRuntimeAdapter::new()
-        .load_generation_with_scope(
-            11,
-            &[hardening_spec()],
-            &host_caps,
-            Arc::clone(&router) as Arc<dyn HostServiceRouter>,
-            &AbiExecutionScope::root("sess-init"),
+        .load_generation(
+            loom_ext::abi::LoadGenerationRequest::new(
+                11,
+                vec![hardening_spec()],
+                host_caps.clone(),
+                Arc::clone(&router) as Arc<dyn HostServiceRouter>,
+            )
+            .with_scope(AbiExecutionScope::root("sess-init")),
         )
         .await
         .unwrap();
 
     // 1. Concurrent dual-session RpcAbiTool calls with identical provider call_id.
-    let contrib_a = generation.scoped_contributions(AbiExecutionScope::root("sess-tool-a"));
-    let contrib_b = generation.scoped_contributions(AbiExecutionScope::root("sess-tool-b"));
+    let contrib_a = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(AbiExecutionScope::root("sess-tool-a")),
+    );
+    let contrib_b = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(AbiExecutionScope::root("sess-tool-b")),
+    );
     let tool_a = contrib_a
         .tools()
         .find(|t| t.tool.name() == "invoke_blocking")
@@ -732,14 +752,18 @@ async fn concurrent_dual_session_tool_and_hook_calls_with_same_provider_call_id_
     router.entered.store(0, Ordering::SeqCst);
     router.seen_sessions.lock().unwrap().clear();
     let hook_a = generation
-        .scoped_contributions(AbiExecutionScope::root("sess-hook-a"))
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(
+            AbiExecutionScope::root("sess-hook-a"),
+        ))
         .hooks()
         .next()
         .unwrap()
         .hook
         .clone();
     let hook_b = generation
-        .scoped_contributions(AbiExecutionScope::root("sess-hook-b"))
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(
+            AbiExecutionScope::root("sess-hook-b"),
+        ))
         .hooks()
         .next()
         .unwrap()

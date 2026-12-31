@@ -132,7 +132,12 @@ end)
     });
     let adapter = LuaRuntimeAdapter::new().with_callback_timeout(Duration::from_millis(120));
     let generation = adapter
-        .load_generation(1, &discovered.specs, &cap_set, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            cap_set.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -163,12 +168,12 @@ end)
     );
 
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::SessionShutdown {
                 reason: SessionShutdownReason::Shutdown,
             },
             loom_ext::abi::AbiExecutionScope::root("sess-1"),
-        )
+        ))
         .await
         .unwrap();
     let entries = router.entries.lock().unwrap().clone();
@@ -251,7 +256,12 @@ loom.register_tool{
     });
     let adapter = LuaRuntimeAdapter::new().with_callback_timeout(Duration::from_millis(120));
     let generation = adapter
-        .load_generation(1, &discovered.specs, &cap_set, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            cap_set.clone(),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -364,7 +374,12 @@ loom.register_tool{
     });
     let adapter = LuaRuntimeAdapter::new();
     let generation = adapter
-        .load_generation(1, &discovered.specs, &cap_set, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            cap_set.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(

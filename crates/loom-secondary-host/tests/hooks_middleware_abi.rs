@@ -370,10 +370,7 @@ impl RuntimeAdapter for FlakyAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        granted_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
+        request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         if self.fail_load.load(Ordering::SeqCst) {
             return Err(LoomError::new(
@@ -381,9 +378,7 @@ impl RuntimeAdapter for FlakyAdapter {
                 "simulated candidate load failure",
             ));
         }
-        self.inner
-            .load_generation(generation, specs, granted_capabilities, router)
-            .await
+        self.inner.load_generation(request).await
     }
 }
 

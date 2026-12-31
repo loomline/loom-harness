@@ -18,7 +18,8 @@ use std::time::Duration;
 use loom_core::LoomError;
 use loom_ext::abi::{
     AbiExecutionScope, AdapterGeneration, AdapterPreview, ExtensionContributionSet,
-    ExtensionLoadError, ExtensionLoadSpec, HostCapabilities, LifecycleEvent, SessionShutdownReason,
+    ExtensionLoadError, ExtensionLoadSpec, HostCapabilities, LifecycleDispatchRequest,
+    LifecycleEvent, LoadGenerationRequest, ScopedContributionsRequest, SessionShutdownReason,
     SessionStartReason,
 };
 use tokio::sync::OwnedMutexGuard;
@@ -222,7 +223,9 @@ impl PreparedReload {
         }
         let mut combined = ExtensionContributionSet::new();
         for adapter in &self.adapters {
-            combined.merge(adapter.with_call_leases(scope.clone(), &leases));
+            combined.merge(adapter.scoped_contributions(
+                ScopedContributionsRequest::new(scope.clone()).with_leases(leases.clone()),
+            ));
         }
         filter_accepted_contributions(
             &mut combined,
@@ -323,7 +326,7 @@ impl CompositeExtensionHost {
         let reload_guard = self.reload_lock.clone().lock_owned().await;
 
         // Discover and partition ONCE while outgoing stays active.
-        // Avoid calling `adapter.preview(...)` before `load_generation_with_leases`
+        // Avoid calling `adapter.preview(...)` before `load_generation`
         // so scripting VMs and RPC subprocesses are spawned once per reload.
         let discovered = source.discover().await?;
         let spec_by_id: HashMap<String, ExtensionLoadSpec> = discovered
@@ -384,13 +387,15 @@ impl CompositeExtensionHost {
             let (_setup_guards, setup_leases) =
                 self.mint_guarded_leases(next_generation, spec_ids.iter(), scope, "load_setup");
             let loaded = match adapter
-                .load_generation_with_leases(
-                    next_generation,
-                    specs,
-                    &effective_host_caps,
-                    self.router.clone(),
-                    scope,
-                    &setup_leases,
+                .load_generation(
+                    LoadGenerationRequest::new(
+                        next_generation,
+                        specs.clone(),
+                        effective_host_caps.clone(),
+                        self.router.clone(),
+                    )
+                    .with_scope(scope.clone())
+                    .with_leases(setup_leases),
                 )
                 .await
             {
@@ -549,8 +554,12 @@ impl CompositeExtensionHost {
         if !new_adapters.is_empty() && !extension_leases.is_empty() {
             let mut leased_contributions = ExtensionContributionSet::new();
             for adapter in &new_adapters {
-                leased_contributions
-                    .merge(adapter.with_call_leases(scope.clone(), &extension_leases));
+                leased_contributions.merge(
+                    adapter.scoped_contributions(
+                        ScopedContributionsRequest::new(scope.clone())
+                            .with_leases(extension_leases.clone()),
+                    ),
+                );
             }
             filter_accepted_contributions(
                 &mut leased_contributions,
@@ -713,13 +722,15 @@ impl CompositeExtensionHost {
         );
         for adapter in &new_active.adapters {
             if let Err(err) = adapter
-                .dispatch_lifecycle_with_leases(
-                    LifecycleEvent::SessionStart {
-                        reason: prepared.reason,
-                        session_id: Some(prepared.scope.session_id.clone()),
-                    },
-                    prepared.scope.clone(),
-                    &start_leases,
+                .dispatch_lifecycle(
+                    LifecycleDispatchRequest::new(
+                        LifecycleEvent::SessionStart {
+                            reason: prepared.reason,
+                            session_id: Some(prepared.scope.session_id.clone()),
+                        },
+                        prepared.scope.clone(),
+                    )
+                    .with_leases(start_leases.clone()),
                 )
                 .await
             {

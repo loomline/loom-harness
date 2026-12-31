@@ -55,7 +55,12 @@ async fn load_workspace(dir: &Path) -> Box<dyn AdapterGeneration> {
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
     adapter
-        .load_generation(1, &discovered.specs, &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router,
+        ))
         .await
         .unwrap()
 }
@@ -357,7 +362,8 @@ loom.register_tool{
         },
         host_metadata: BTreeMap::new(),
     };
-    let scoped = generation.scoped_contributions(scope);
+    let scoped =
+        generation.scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(scope));
     let scoped_listed: Vec<(String, ExtensionOrigin)> = scoped
         .tools()
         .map(|contrib| (contrib.tool.name().to_string(), contrib.origin.clone()))

@@ -110,7 +110,12 @@ async fn load_with_configs(
     );
     let adapter = LuaRuntimeAdapter::new();
     let generation = adapter
-        .load_generation(1, &discovered.specs, &cap_set, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            cap_set.clone(),
+            router,
+        ))
         .await
         .unwrap();
     (discovered, generation)
@@ -480,13 +485,13 @@ end }
     assert!(generation.load_errors().is_empty());
 
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::Initial,
                 session_id: Some("sess-event".to_string()),
             },
             scope("sess-scope", "agent-a"),
-        )
+        ))
         .await
         .unwrap();
     let initial = router.entries();
@@ -504,18 +509,20 @@ end }
         })
     );
 
-    let scoped = generation.scoped_contributions(scope("sess-scope", "agent-a"));
+    let scoped = generation.scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(
+        scope("sess-scope", "agent-a"),
+    ));
     let result = call_tool_in_set(&scoped, "probe").await;
     assert_eq!(text_result(&result), "sess-scope:agent-a:sess-scope");
 
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::Reload,
                 session_id: Some("sess-2".to_string()),
             },
             scope("sess-b", "agent-b"),
-        )
+        ))
         .await
         .unwrap();
     let entries = router.entries();

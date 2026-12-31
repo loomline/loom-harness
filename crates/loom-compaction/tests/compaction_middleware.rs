@@ -7,7 +7,8 @@ use loom_testing::ScriptedProvider;
 use serde_json::json;
 
 use loom_compaction::{
-    CompactionHandler, CompactionMiddleware, TokenEstimator, estimate_request_tokens,
+    CompactionHandler, CompactionMiddleware, CompactionRequest, TokenEstimator,
+    estimate_request_tokens,
 };
 
 use loom_core::{
@@ -78,9 +79,12 @@ impl TestHandler {
 
 #[async_trait]
 impl CompactionHandler for TestHandler {
-    async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
-        self.triggers.lock().unwrap().push(trigger.clone());
-        let action = match trigger {
+    async fn compact(
+        &self,
+        request: CompactionRequest<'_>,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        self.triggers.lock().unwrap().push(request.trigger.clone());
+        let action = match request.trigger {
             CompactionTrigger::Threshold { .. } | CompactionTrigger::Manual => &self.threshold,
             CompactionTrigger::Overflow { .. } => &self.overflow,
         };
@@ -703,7 +707,7 @@ fn retry_over_compaction_retains_context_replaced_and_updates_agent_transcript()
     impl CompactionHandler for OnceCompactHandler {
         async fn compact(
             &self,
-            _trigger: CompactionTrigger,
+            _request: CompactionRequest<'_>,
         ) -> Result<Option<Vec<Message>>, LoomError> {
             if self.compacted.swap(true, Ordering::SeqCst) {
                 Ok(None)

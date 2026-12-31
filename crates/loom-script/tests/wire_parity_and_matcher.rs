@@ -80,7 +80,12 @@ async fn lua_rejects_host_only_compaction_and_system_prompt_middleware() {
         let script = format!("loom.register_middleware({{ {point} = function(x) return x end }})");
         let (spec, caps) = lua_spec(&dir, &script);
         let generation = LuaRuntimeAdapter::new()
-            .load_generation(1, &[spec], &caps, Arc::new(NoopRouter))
+            .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![spec],
+                caps.clone(),
+                Arc::new(NoopRouter),
+            ))
             .await
             .unwrap();
         assert_eq!(
@@ -108,7 +113,12 @@ loom.register_middleware({
 "#;
     let (spec, caps) = lua_spec(&dir, script);
     let generation = LuaRuntimeAdapter::new()
-        .load_generation(1, &[spec], &caps, Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps.clone(),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert!(
@@ -117,9 +127,9 @@ loom.register_middleware({
         generation.load_errors()
     );
     let mw = generation
-        .with_call_lease(
-            AbiExecutionScope::root("s1"),
-            loom_ext::abi::CallLease::new("lease-1"),
+        .scoped_contributions(
+            loom_ext::abi::ScopedContributionsRequest::new(AbiExecutionScope::root("s1"))
+                .with_lease("wire-test", loom_ext::abi::CallLease::new("lease-1")),
         )
         .middlewares()
         .next()
@@ -166,7 +176,12 @@ end, {
 "#;
     let (spec, caps) = lua_spec(&dir, script);
     let generation = LuaRuntimeAdapter::new()
-        .load_generation(1, &[spec], &caps, Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps.clone(),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert!(
@@ -174,9 +189,9 @@ end, {
         "{:?}",
         generation.load_errors()
     );
-    let contrib = generation.with_call_lease(
-        AbiExecutionScope::root("s1"),
-        loom_ext::abi::CallLease::new("lease-1"),
+    let contrib = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(AbiExecutionScope::root("s1"))
+            .with_lease("wire-test", loom_ext::abi::CallLease::new("lease-1")),
     );
     let mut registry = HookRegistry::new();
     for hook in contrib.hooks() {

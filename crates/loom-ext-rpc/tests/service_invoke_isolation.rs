@@ -120,7 +120,12 @@ async fn service_invoke_fails_closed_on_missing_wrong_or_expired_call_lease() {
     let host_caps = standard_caps();
     let router = Arc::new(StrictRecordingRouter::new());
     let generation = RpcRuntimeAdapter::new()
-        .load_generation(1, &[v2_spec("v2-strict")], &host_caps, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![v2_spec("v2-strict")],
+            host_caps.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -129,7 +134,9 @@ async fn service_invoke_fails_closed_on_missing_wrong_or_expired_call_lease() {
         generation.load_errors()
     );
     let tool = generation
-        .with_call_lease(scope, lease)
+        .scoped_contributions(
+            loom_ext::abi::ScopedContributionsRequest::new(scope).with_lease("v2-strict", lease),
+        )
         .tools()
         .find(|t| t.tool.name() == "call_service")
         .unwrap()
@@ -298,7 +305,12 @@ async fn concurrent_sessions_and_overlapping_same_session_calls_never_cross_cont
     });
     let host_caps = standard_caps();
     let generation = RpcRuntimeAdapter::new()
-        .load_generation(1, &[v2_spec("v2-overlap")], &host_caps, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![v2_spec("v2-overlap")],
+            host_caps.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -311,14 +323,20 @@ async fn concurrent_sessions_and_overlapping_same_session_calls_never_cross_cont
     // (depth 1). Each must observe its own host_call_id, never deepest-active-call.
     let scope_same = AbiExecutionScope::root("sess-same");
     let root_tool = generation
-        .with_call_lease(scope_same.clone(), CallLease::new("lease-root"))
+        .scoped_contributions(
+            loom_ext::abi::ScopedContributionsRequest::new(scope_same.clone())
+                .with_lease("v2-overlap", CallLease::new("lease-root")),
+        )
         .tools()
         .find(|t| t.tool.name() == "call_service")
         .unwrap()
         .tool
         .clone();
     let nested_tool = generation
-        .with_call_lease(scope_same, CallLease::new("lease-nested"))
+        .scoped_contributions(
+            loom_ext::abi::ScopedContributionsRequest::new(scope_same)
+                .with_lease("v2-overlap", CallLease::new("lease-nested")),
+        )
         .tools()
         .find(|t| t.tool.name() == "call_service")
         .unwrap()
@@ -384,13 +402,18 @@ async fn concurrent_sessions_and_overlapping_same_session_calls_never_cross_cont
         calls: Mutex::new(Vec::new()),
     });
     let gen_dual = RpcRuntimeAdapter::new()
-        .load_generation(2, &[v2_spec("v2-dual")], &host_caps, router_dual)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            2,
+            vec![v2_spec("v2-dual")],
+            host_caps.clone(),
+            router_dual,
+        ))
         .await
         .unwrap();
     let tool_a = gen_dual
-        .with_call_lease(
-            AbiExecutionScope::root("sess-a"),
-            CallLease::new("lease-sess-a"),
+        .scoped_contributions(
+            loom_ext::abi::ScopedContributionsRequest::new(AbiExecutionScope::root("sess-a"))
+                .with_lease("v2-dual", CallLease::new("lease-sess-a")),
         )
         .tools()
         .find(|t| t.tool.name() == "call_service")
@@ -398,9 +421,9 @@ async fn concurrent_sessions_and_overlapping_same_session_calls_never_cross_cont
         .tool
         .clone();
     let tool_b = gen_dual
-        .with_call_lease(
-            AbiExecutionScope::root("sess-b"),
-            CallLease::new("lease-sess-b"),
+        .scoped_contributions(
+            loom_ext::abi::ScopedContributionsRequest::new(AbiExecutionScope::root("sess-b"))
+                .with_lease("v2-dual", CallLease::new("lease-sess-b")),
         )
         .tools()
         .find(|t| t.tool.name() == "call_service")

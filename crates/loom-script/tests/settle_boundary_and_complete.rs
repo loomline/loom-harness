@@ -80,12 +80,12 @@ loom.on("before_settle", function(event)
 end)
 "#;
     let loaded = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             1,
-            &[spec("settle-lua", script, &[HOOK_REGISTER])],
-            &caps,
+            vec![spec("settle-lua", script, &[HOOK_REGISTER])],
+            caps.clone(),
             Arc::new(EmptyRouter),
-        )
+        ))
         .await
         .expect("load lua extension");
     let hook = loaded.contributions().hooks().next().unwrap().hook.clone();
@@ -160,12 +160,12 @@ loom.register_command({
 })
 "#;
     let loaded = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             1,
-            &[spec("cmd-lua", script, &[COMMAND_REGISTER])],
-            &caps,
+            vec![spec("cmd-lua", script, &[COMMAND_REGISTER])],
+            caps.clone(),
             Arc::new(EmptyRouter),
-        )
+        ))
         .await
         .expect("load lua extension");
     let cmd = loaded

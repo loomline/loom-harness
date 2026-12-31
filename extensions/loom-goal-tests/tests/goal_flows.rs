@@ -546,7 +546,12 @@ async fn goal_request_context_emits_s3_priority_and_dedupe_metadata() {
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(GoalStateRouter::default());
     let generation = adapter
-        .load_generation(1, &[goal_spec], &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![goal_spec],
+            caps,
+            router,
+        ))
         .await
         .unwrap();
     assert!(

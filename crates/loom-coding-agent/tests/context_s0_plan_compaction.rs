@@ -415,8 +415,8 @@ async fn post_compaction_reprojection_omits_excess_artifact_media_with_ref_id_an
 #[tokio::test]
 async fn coding_compaction_handler_preserves_artifact_media_sources() {
     use loom_coding_agent::compaction::{CodingCompactionHandler, ProviderSummarizer};
-    use loom_compaction::CompactionHandler;
-    use loom_core::{CompactionTrigger, ModelParams};
+    use loom_compaction::{CompactionHandler, CompactionRequest};
+    use loom_core::{CancellationToken, CompactionTrigger, ModelParams};
     use loom_session::CompactionConfig;
 
     let dir = tempdir().unwrap();
@@ -460,8 +460,12 @@ async fn coding_compaction_handler_preserves_artifact_media_sources() {
         ..CompactionConfig::new(100)
     };
     let handler = CodingCompactionHandler::new(store, id, config, summarizer);
+    let cancel = CancellationToken::new();
     let replacement = handler
-        .compact(CompactionTrigger::Overflow { attempt: 1 })
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Overflow { attempt: 1 },
+            &cancel,
+        ))
         .await
         .unwrap()
         .expect("compaction occurred");

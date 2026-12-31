@@ -161,7 +161,7 @@ async fn manual_noop_compactions_do_not_trip_thrashing() {
 
 #[tokio::test]
 async fn compaction_thrash_trips_pre_commit_without_disk_memory_divergence() {
-    use loom_compaction::CompactionHandler;
+    use loom_compaction::{CompactionHandler, CompactionRequest};
     use loom_core::CompactionTrigger;
     use loom_runtime::RuntimeCompactionHandler;
     use loom_session::{CompactionConfig, EntryKind, SessionStore, Summarizer};
@@ -207,13 +207,14 @@ async fn compaction_thrash_trips_pre_commit_without_disk_memory_divergence() {
             .with_thrash_state(Arc::clone(&thrash));
 
     // Compactions 1 and 2 commit on disk and return Ok(Some(_)) (never post-commit Err).
+    let cancel = CancellationToken::new();
     let first = handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(CompactionTrigger::Manual, &cancel))
         .await
         .expect("first compaction must return Ok after commit");
     assert!(first.is_some());
     let second = handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(CompactionTrigger::Manual, &cancel))
         .await
         .expect("second compaction must return Ok after commit");
     assert!(second.is_some());
@@ -228,7 +229,7 @@ async fn compaction_thrash_trips_pre_commit_without_disk_memory_divergence() {
 
     // Compaction 3 must reject strictly pre-commit with CompactionThrashing.
     let err = handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(CompactionTrigger::Manual, &cancel))
         .await
         .expect_err("third compaction must trip pre-commit thrash");
     assert_eq!(err.kind, ErrorKind::CompactionThrashing);
@@ -372,8 +373,8 @@ async fn context_overflow_reprojection_tracks_retry_count_across_reprojections()
     use std::time::Duration;
 
     use futures::StreamExt;
-    use loom_compaction::{CompactionHandler, CompactionMiddleware};
-    use loom_core::{Agent, CompactionTrigger, MiddlewareRegistry, RetryConfig, RetryMiddleware};
+    use loom_compaction::{CompactionHandler, CompactionMiddleware, CompactionRequest};
+    use loom_core::{Agent, MiddlewareRegistry, RetryConfig, RetryMiddleware};
     use loom_runtime::context::RuntimeRequestProjector;
 
     struct StaticCompactionHandler(Vec<Message>);
@@ -382,7 +383,7 @@ async fn context_overflow_reprojection_tracks_retry_count_across_reprojections()
     impl CompactionHandler for StaticCompactionHandler {
         async fn compact(
             &self,
-            _trigger: CompactionTrigger,
+            _request: CompactionRequest<'_>,
         ) -> Result<Option<Vec<Message>>, LoomError> {
             Ok(Some(self.0.clone()))
         }
@@ -460,7 +461,7 @@ async fn context_overflow_reprojection_tracks_retry_count_across_reprojections()
 
 #[tokio::test]
 async fn compaction_landing_between_soft_and_input_limit_does_not_trip_thrashing() {
-    use loom_compaction::CompactionHandler;
+    use loom_compaction::{CompactionHandler, CompactionRequest};
     use loom_core::CompactionTrigger;
     use loom_runtime::RuntimeCompactionHandler;
     use loom_runtime::context::RuntimeRequestProjector;
@@ -515,9 +516,10 @@ async fn compaction_landing_between_soft_and_input_limit_does_not_trip_thrashing
     .with_request_projector(Arc::clone(&projector))
     .with_thrash_state(Arc::clone(&thrash));
 
+    let cancel = CancellationToken::new();
     for attempt in 0..3 {
         let out = handler
-            .compact(CompactionTrigger::Manual)
+            .compact(CompactionRequest::new(CompactionTrigger::Manual, &cancel))
             .await
             .unwrap_or_else(|e| {
                 panic!("attempt {attempt} landing between soft_limit and input_limit must not thrash: {e}")
@@ -543,18 +545,18 @@ async fn compaction_landing_between_soft_and_input_limit_does_not_trip_thrashing
 
     assert!(
         over_handler
-            .compact(CompactionTrigger::Manual)
+            .compact(CompactionRequest::new(CompactionTrigger::Manual, &cancel))
             .await
             .is_ok()
     );
     assert!(
         over_handler
-            .compact(CompactionTrigger::Manual)
+            .compact(CompactionRequest::new(CompactionTrigger::Manual, &cancel))
             .await
             .is_ok()
     );
     let err = over_handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(CompactionTrigger::Manual, &cancel))
         .await
         .expect_err("consecutive compactions landing >= input_limit must trip thrash");
     assert_eq!(err.kind, ErrorKind::CompactionThrashing);

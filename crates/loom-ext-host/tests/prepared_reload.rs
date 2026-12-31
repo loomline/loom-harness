@@ -6,10 +6,10 @@ use async_trait::async_trait;
 use loom_core::{CancellationToken, LoomError};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview,
-    BusEnvelope, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
-    ExtensionLoadSpec, ExtensionOrigin, HostCapabilities, HostServiceRouter, LifecycleEvent,
-    RESOURCE_REGISTER, ResourceContribution, ResourceKind, RuntimeAdapter, SERVICE_UI,
-    SKILL_REGISTER, ServiceCall, TEMPLATE_REGISTER, THEME_REGISTER, UI_REQUEST,
+    ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
+    ExtensionOrigin, HostCapabilities, HostServiceRouter, RESOURCE_REGISTER, ResourceContribution,
+    ResourceKind, RuntimeAdapter, SERVICE_UI, SKILL_REGISTER, ServiceCall, TEMPLATE_REGISTER,
+    THEME_REGISTER, UI_REQUEST,
 };
 use loom_ext_host::{
     CompositeExtensionHost, InMemoryExtensionSource, NativeExtension, ScopedUiService,
@@ -64,13 +64,15 @@ impl AdapterGeneration for UiWritingGeneration {
 
     async fn dispatch_lifecycle(
         &self,
-        _event: LifecycleEvent,
-        _scope: AbiExecutionScope,
+        _request: loom_ext::abi::LifecycleDispatchRequest,
     ) -> Result<(), LoomError> {
         Ok(())
     }
 
-    async fn dispatch_bus(&self, _envelope: BusEnvelope) -> Result<(), LoomError> {
+    async fn dispatch_bus(
+        &self,
+        _request: loom_ext::abi::BusDispatchRequest,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
@@ -104,71 +106,33 @@ impl RuntimeAdapter for UiWritingAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        _host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
+        request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation_with_scope(
-            generation,
-            specs,
-            _host_capabilities,
-            router,
-            &AbiExecutionScope::root("sess-ui"),
-        )
-        .await
-    }
-
-    async fn load_generation_with_scope(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        scope: &AbiExecutionScope,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        let empty = std::collections::BTreeMap::new();
-        self.load_generation_with_leases(
-            generation,
-            specs,
-            host_capabilities,
-            router,
-            scope,
-            &empty,
-        )
-        .await
-    }
-
-    async fn load_generation_with_leases(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        _host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        scope: &AbiExecutionScope,
-        leases: &std::collections::BTreeMap<String, loom_ext::abi::CallLease>,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        let scope = request
+            .scope
+            .unwrap_or_else(|| AbiExecutionScope::root("sess-ui"));
         let mut contributions = ExtensionContributionSet::new();
-        for spec in specs {
-            let text = format!("{}:gen-{generation}", self.descriptor_text);
+        for spec in &request.specs {
+            let text = format!("{}:gen-{}", self.descriptor_text, request.generation);
             let descriptor = make_descriptor(&spec.id, "banner", &text);
-            router
+            request
+                .router
                 .invoke(ServiceCall {
                     service: SERVICE_UI.to_string(),
                     method: "set_descriptor".to_string(),
                     params: json!({ "descriptor": descriptor }),
                     extension_id: spec.id.clone(),
-                    generation,
+                    generation: request.generation,
                     scope: scope.clone(),
                     cancel: CancellationToken::new(),
-                    lease: leases.get(&spec.id).cloned(),
+                    lease: request.leases.get(&spec.id).cloned(),
                 })
                 .await
                 .map_err(|err| LoomError::config(format!("ui write failed: {err}")))?;
             contributions.push(ExtensionContribution::new(&spec.id, spec.origin.clone()));
         }
         Ok(Box::new(UiWritingGeneration {
-            generation,
+            generation: request.generation,
             contributions,
             shutdowns: self.shutdowns.clone(),
         }))
@@ -521,13 +485,15 @@ impl AdapterGeneration for GatedShutdownGeneration {
 
     async fn dispatch_lifecycle(
         &self,
-        _event: LifecycleEvent,
-        _scope: AbiExecutionScope,
+        _request: loom_ext::abi::LifecycleDispatchRequest,
     ) -> Result<(), LoomError> {
         Ok(())
     }
 
-    async fn dispatch_bus(&self, _envelope: BusEnvelope) -> Result<(), LoomError> {
+    async fn dispatch_bus(
+        &self,
+        _request: loom_ext::abi::BusDispatchRequest,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
@@ -569,18 +535,15 @@ impl RuntimeAdapter for GatedShutdownAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        _host_capabilities: &BTreeSet<String>,
-        _router: Arc<dyn HostServiceRouter>,
+        request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         let mut contributions = ExtensionContributionSet::new();
-        for spec in specs {
+        for spec in &request.specs {
             contributions.push(ExtensionContribution::new(&spec.id, spec.origin.clone()));
         }
-        if generation == self.block_on_generation {
+        if request.generation == self.block_on_generation {
             Ok(Box::new(GatedShutdownGeneration {
-                generation,
+                generation: request.generation,
                 contributions,
                 shutdown_started: self.shutdown_started.clone(),
                 release_shutdown: self.release_shutdown.clone(),
@@ -588,7 +551,7 @@ impl RuntimeAdapter for GatedShutdownAdapter {
             }))
         } else {
             Ok(Box::new(UiWritingGeneration {
-                generation,
+                generation: request.generation,
                 contributions,
                 shutdowns: Arc::new(AtomicUsize::new(0)),
             }))
@@ -691,21 +654,18 @@ impl RuntimeAdapter for BlockingLoadAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        _host_capabilities: &BTreeSet<String>,
-        _router: Arc<dyn HostServiceRouter>,
+        request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        if generation == self.block_on_generation {
+        if request.generation == self.block_on_generation {
             self.entered_load.notify_one();
             self.release_load.notified().await;
         }
         let mut contributions = ExtensionContributionSet::new();
-        for spec in specs {
+        for spec in &request.specs {
             contributions.push(ExtensionContribution::new(&spec.id, spec.origin.clone()));
         }
         Ok(Box::new(UiWritingGeneration {
-            generation,
+            generation: request.generation,
             contributions,
             shutdowns: Arc::new(AtomicUsize::new(0)),
         }))

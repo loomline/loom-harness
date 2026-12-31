@@ -237,7 +237,12 @@ async fn request_timeout_returns_timeout_and_process_stays_usable() {
     });
     let spec = v2_spec_with_limits("fixture-timeout", STANDARD_CAPS, &[], limits);
     let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(STANDARD_CAPS),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert!(generation.load_errors().is_empty());

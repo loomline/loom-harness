@@ -3,7 +3,7 @@
 //! validation, `api_version_range` matching, single-load reload without
 //! redundant `preview`, and atomic `invoke_extension_rpc` with call leases.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,11 +15,10 @@ use loom_core::{
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview,
-    BusEnvelope, CONTEXT_READ, CallLease, ExtensionContribution, ExtensionContributionSet,
-    ExtensionLoadError, ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER, HookContribution,
-    HostServiceRouter, LifecycleEvent, MODEL_REQUEST, PROMPT_MODIFY, RpcMethodContribution,
-    RuntimeAdapter, RuntimeSupportMatrix, ServiceCall, ServiceError, ServiceHandler,
-    TOOL_INTERCEPT,
+    CONTEXT_READ, CallLease, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
+    ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER, HookContribution, HostServiceRouter,
+    MODEL_REQUEST, PROMPT_MODIFY, RpcMethodContribution, RuntimeAdapter, RuntimeSupportMatrix,
+    ServiceCall, ServiceError, ServiceHandler, TOOL_INTERCEPT,
 };
 use loom_ext_host::{
     CompositeExtensionHost, FilteredPointHook, InMemoryExtensionSource, NativeExtension,
@@ -287,15 +286,15 @@ async fn static_adapter_validates_api_version_range_and_capabilities() {
     let router = Arc::new(loom_ext_host::ScopedServiceRouter::new());
     let host_caps = BTreeSet::from([HOOK_REGISTER.to_string()]);
     let generation = adapter
-        .load_generation(
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
             1,
-            &[
+            vec![
                 spec_from_manifest("ext-range-ok", compat_manifest),
                 spec_from_manifest("ext-range-bad", bad_manifest),
             ],
-            &host_caps,
+            host_caps,
             router,
-        )
+        ))
         .await
         .unwrap();
     assert_eq!(generation.contributions().entries.len(), 1);
@@ -336,13 +335,15 @@ impl AdapterGeneration for CountingGeneration {
 
     async fn dispatch_lifecycle(
         &self,
-        _event: LifecycleEvent,
-        _scope: AbiExecutionScope,
+        _request: loom_ext::abi::LifecycleDispatchRequest,
     ) -> Result<(), LoomError> {
         Ok(())
     }
 
-    async fn dispatch_bus(&self, _envelope: BusEnvelope) -> Result<(), LoomError> {
+    async fn dispatch_bus(
+        &self,
+        _request: loom_ext::abi::BusDispatchRequest,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
@@ -377,38 +378,22 @@ impl RuntimeAdapter for CountingAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        _specs: &[ExtensionLoadSpec],
-        _host_capabilities: &BTreeSet<String>,
-        _router: Arc<dyn HostServiceRouter>,
+        request: loom_ext::abi::LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_calls.fetch_add(1, Ordering::SeqCst);
-        let mut contributions = ExtensionContributionSet::new();
-        contributions.push(self.contribution.clone());
-        Ok(Box::new(CountingGeneration {
-            generation,
-            contributions,
-        }))
-    }
-
-    async fn load_generation_with_leases(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        _scope: &AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        for spec in specs {
+        for spec in &request.specs {
             assert!(
-                leases.contains_key(&spec.id),
+                request.leases.contains_key(&spec.id),
                 "expected setup lease for {}",
                 spec.id
             );
         }
-        self.load_generation(generation, specs, host_capabilities, router)
-            .await
+        self.load_calls.fetch_add(1, Ordering::SeqCst);
+        let mut contributions = ExtensionContributionSet::new();
+        contributions.push(self.contribution.clone());
+        Ok(Box::new(CountingGeneration {
+            generation: request.generation,
+            contributions,
+        }))
     }
 }
 

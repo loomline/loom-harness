@@ -12,10 +12,11 @@ use loom_core::{
     ToolGate, ToolSpec, ToolUpdateSender,
 };
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, COMMAND_REGISTER, CONTEXT_READ,
-    CommandContext, EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER,
-    HostServiceRouter, LifecycleEvent, MIDDLEWARE_REGISTER, MODEL_REQUEST, RuntimeAdapter,
-    ServiceCall, ServiceError, SessionStartReason, TOOL_INTERCEPT, TOOL_REGISTER,
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusDispatchRequest, BusEnvelope,
+    COMMAND_REGISTER, CONTEXT_READ, CommandContext, EVENT_SUBSCRIBE, ExtensionLoadSpec,
+    ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, LifecycleDispatchRequest, LifecycleEvent,
+    LoadGenerationRequest, MIDDLEWARE_REGISTER, MODEL_REQUEST, RuntimeAdapter, ServiceCall,
+    ServiceError, SessionStartReason, TOOL_INTERCEPT, TOOL_REGISTER,
 };
 use loom_ext_rpc::{RPC_RUNTIME_KIND, RpcRuntimeAdapter};
 use serde_json::{Value, json};
@@ -34,6 +35,24 @@ const STANDARD_CAPS: &[&str] = &[
 
 fn caps(tokens: &[&str]) -> BTreeSet<String> {
     tokens.iter().map(|s| (*s).to_string()).collect()
+}
+
+async fn load_gen(
+    adapter: &RpcRuntimeAdapter,
+    generation: u64,
+    spec: ExtensionLoadSpec,
+    host_caps: BTreeSet<String>,
+    router: Arc<dyn HostServiceRouter>,
+) -> Box<dyn loom_ext::abi::AdapterGeneration> {
+    adapter
+        .load_generation(LoadGenerationRequest::new(
+            generation,
+            vec![spec],
+            host_caps,
+            router,
+        ))
+        .await
+        .expect("load_generation should succeed")
 }
 
 fn v2_spec(id: &str, requires: &[&str], extra_args: &[&str]) -> ExtensionLoadSpec {
@@ -181,10 +200,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
     let router = Arc::new(RecordingRouter::new(true));
     let spec = v2_spec("v2-full", STANDARD_CAPS, &[]);
 
-    let generation = adapter
-        .load_generation(7, &[spec], &caps(STANDARD_CAPS), router)
-        .await
-        .expect("load_generation should succeed");
+    let generation = load_gen(&adapter, 7, spec, caps(STANDARD_CAPS), router).await;
     assert_eq!(generation.generation(), 7);
     assert!(
         generation.load_errors().is_empty(),
@@ -455,33 +471,33 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
 
     // Lifecycle & bus delivery.
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(LifecycleDispatchRequest::new(
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::Initial,
                 session_id: Some(scope.session_id.clone()),
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
     generation
-        .dispatch_bus(BusEnvelope {
+        .dispatch_bus(BusDispatchRequest::new(BusEnvelope {
             topic: "test.topic".to_string(),
             payload: json!({ "k": 1 }),
             sender: "other".to_string(),
             generation: 7,
             scope: scope.clone(),
-        })
+        }))
         .await
         .unwrap();
     generation
-        .dispatch_bus(BusEnvelope {
+        .dispatch_bus(BusDispatchRequest::new(BusEnvelope {
             topic: "ignored.topic".to_string(),
             payload: json!({ "k": 2 }),
             sender: "other".to_string(),
             generation: 7,
             scope: scope.clone(),
-        })
+        }))
         .await
         .unwrap();
 
@@ -565,15 +581,14 @@ async fn bidirectional_service_invoke_enforces_authoritative_identity_and_denial
 
     // Allowed host service, with plugin attempting to spoof id, generation, and scope.
     let router = Arc::new(RecordingRouter::new(true));
-    let generation = adapter
-        .load_generation(
-            13,
-            std::slice::from_ref(&spec),
-            &caps(STANDARD_CAPS),
-            router.clone(),
-        )
-        .await
-        .unwrap();
+    let generation = load_gen(
+        &adapter,
+        13,
+        spec.clone(),
+        caps(STANDARD_CAPS),
+        router.clone(),
+    )
+    .await;
     let call_service = generation
         .contributions()
         .tools()
@@ -615,10 +630,7 @@ async fn bidirectional_service_invoke_enforces_authoritative_identity_and_denial
 
     // Denied capability fails closed with structured service error.
     let deny_router = Arc::new(RecordingRouter::new(false));
-    let generation = adapter
-        .load_generation(14, &[spec], &caps(STANDARD_CAPS), deny_router)
-        .await
-        .unwrap();
+    let generation = load_gen(&adapter, 14, spec, caps(STANDARD_CAPS), deny_router).await;
     let call_service = generation
         .contributions()
         .tools()
@@ -653,15 +665,7 @@ async fn capability_negotiation_never_fakes_standard_capabilities() {
     let spec = v2_spec("v2-nocap", &[TOOL_REGISTER, "custom:echo"], &[]);
 
     // Empty host capabilities must fail closed.
-    let generation = adapter
-        .load_generation(
-            1,
-            std::slice::from_ref(&spec),
-            &BTreeSet::new(),
-            router.clone(),
-        )
-        .await
-        .unwrap();
+    let generation = load_gen(&adapter, 1, spec.clone(), BTreeSet::new(), router.clone()).await;
     assert_eq!(generation.load_errors().len(), 1);
     assert!(generation.load_errors()[0].message.contains(TOOL_REGISTER));
     assert!(generation.contributions().is_empty());
@@ -672,10 +676,7 @@ async fn capability_negotiation_never_fakes_standard_capabilities() {
         &["provider:register"],
         &["--v2-init-mode", "provider-only"],
     );
-    let generation = adapter
-        .load_generation(2, &[prov_spec], &caps(&["provider:register"]), router)
-        .await
-        .unwrap();
+    let generation = load_gen(&adapter, 2, prov_spec, caps(&["provider:register"]), router).await;
     assert!(
         generation.load_errors().is_empty(),
         "unexpected provider load error: {:?}",
@@ -695,10 +696,7 @@ async fn grandchild_inheriting_stdio_does_not_hang_shutdown() {
     let router = Arc::new(RecordingRouter::new(true));
     let spec = v2_spec("v2-grandchild", STANDARD_CAPS, &[]);
 
-    let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), router)
-        .await
-        .unwrap();
+    let generation = load_gen(&adapter, 1, spec, caps(STANDARD_CAPS), router).await;
     assert!(generation.load_errors().is_empty());
     let spawner = generation
         .contributions()
@@ -753,10 +751,7 @@ async fn megabyte_newline_free_stderr_flood_does_not_block_or_fail() {
     let router = Arc::new(RecordingRouter::new(true));
     let spec = v2_spec("v2-stderr", STANDARD_CAPS, &[]);
 
-    let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), router)
-        .await
-        .unwrap();
+    let generation = load_gen(&adapter, 1, spec, caps(STANDARD_CAPS), router).await;
     assert!(generation.load_errors().is_empty());
     let spam = generation
         .contributions()
@@ -817,10 +812,7 @@ async fn contradictory_read_only_annotation_is_rejected() {
         STANDARD_CAPS,
         &["--v2-init-mode", "contradictory-read-only"],
     );
-    let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), router)
-        .await
-        .unwrap();
+    let generation = load_gen(&adapter, 1, spec, caps(STANDARD_CAPS), router).await;
     assert_eq!(generation.load_errors().len(), 1);
     assert!(
         generation.load_errors()[0]
@@ -875,10 +867,7 @@ async fn rpc_nested_tool_service_invoke_strips_depth_and_overwrites_parent_call_
     let adapter = RpcRuntimeAdapter::new().with_default_scope(scope);
     let spec = v2_spec("v2-nested-spoof", STANDARD_CAPS, &[]);
     let router = Arc::new(RecordingRouter::new(false));
-    let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), router.clone())
-        .await
-        .unwrap();
+    let generation = load_gen(&adapter, 1, spec, caps(STANDARD_CAPS), router.clone()).await;
     let call_service = generation
         .contributions()
         .tools()
@@ -1004,10 +993,7 @@ async fn rpc_nested_tool_rejects_ancestor_call_id_spoofing() {
         tool: std::sync::OnceLock::new(),
         seen_parent_ids: Mutex::new(Vec::new()),
     });
-    let generation = adapter
-        .load_generation(1, &[spec], &caps(STANDARD_CAPS), router.clone())
-        .await
-        .unwrap();
+    let generation = load_gen(&adapter, 1, spec, caps(STANDARD_CAPS), router.clone()).await;
     let call_service = generation
         .contributions()
         .tools()

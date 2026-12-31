@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use loom_compaction::CompactionHandler;
+use loom_compaction::{CompactionHandler, CompactionRequest};
 use loom_core::{
     CancellationToken, CompactionTrigger, ErrorKind, Hook, HookRegistry, LoomError, Message,
     Middleware, MiddlewareContext, MiddlewareRegistry, Next,
@@ -197,7 +197,10 @@ async fn split_turn_compaction_routes_history_and_turn_prefix_through_onion_and_
     .with_middlewares(two_layer_middleware_resolver(&trace));
 
     handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Manual,
+            &CancellationToken::new(),
+        ))
         .await
         .unwrap()
         .expect("split turn compaction should succeed");
@@ -250,7 +253,10 @@ async fn split_turn_compaction_routes_history_and_turn_prefix_through_onion_and_
     .with_middlewares(two_layer_middleware_resolver(&fb_trace));
 
     fb_handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Manual,
+            &CancellationToken::new(),
+        ))
         .await
         .unwrap()
         .expect("split turn fallback compaction should succeed");
@@ -321,7 +327,10 @@ async fn compact_summary_error_fails_open_inside_onion_while_cancellation_aborts
     .with_middlewares(two_layer_middleware_resolver(&trace));
 
     handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Manual,
+            &CancellationToken::new(),
+        ))
         .await
         .unwrap()
         .expect("fail-open compact.summary error must fall back to LLM summarizer");
@@ -380,7 +389,7 @@ async fn compact_summary_error_fails_open_inside_onion_while_cancellation_aborts
     .with_middlewares(two_layer_middleware_resolver(&cancel_trace));
 
     let err = cancel_handler
-        .compact_with_cancel(CompactionTrigger::Manual, &cancel)
+        .compact(CompactionRequest::new(CompactionTrigger::Manual, &cancel))
         .await
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::Cancelled);
@@ -399,7 +408,7 @@ mod extension_compaction_invariants {
 
     use async_trait::async_trait;
     use loom_artifacts::BlobStore;
-    use loom_compaction::CompactionHandler;
+    use loom_compaction::{CompactionHandler, CompactionRequest};
     use loom_core::{
         CancellationToken, CompactionTrigger, ContentBlock, LoomError, MediaKind, MediaSource,
         Message, Role,
@@ -496,7 +505,10 @@ mod extension_compaction_invariants {
             });
         assert_eq!(
             partial_adapter
-                .compact(CompactionTrigger::Manual)
+                .compact(CompactionRequest::new(
+                    CompactionTrigger::Manual,
+                    &CancellationToken::new()
+                ))
                 .await
                 .unwrap(),
             None
@@ -532,7 +544,10 @@ mod extension_compaction_invariants {
         });
         assert_eq!(
             full_adapter
-                .compact(CompactionTrigger::Manual)
+                .compact(CompactionRequest::new(
+                    CompactionTrigger::Manual,
+                    &CancellationToken::new()
+                ))
                 .await
                 .unwrap(),
             None
@@ -563,7 +578,10 @@ mod extension_compaction_invariants {
             });
         assert_eq!(
             prompt_adapter
-                .compact(CompactionTrigger::Manual)
+                .compact(CompactionRequest::new(
+                    CompactionTrigger::Manual,
+                    &CancellationToken::new()
+                ))
                 .await
                 .unwrap(),
             None
@@ -609,7 +627,14 @@ mod extension_compaction_invariants {
                 req.messages.last().unwrap().clone(),
             ])
         });
-        assert!(a1.compact(CompactionTrigger::Manual).await.is_err());
+        assert!(
+            a1.compact(CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &CancellationToken::new()
+            ))
+            .await
+            .is_err()
+        );
         assert_eq!(store.load(&s1.id).unwrap().leaf, leaf1);
 
         // 2. Kept suffix starting at mixed User(Text + ToolResult) without its ToolCall.
@@ -648,7 +673,14 @@ mod extension_compaction_invariants {
                 req.messages.last().unwrap().clone(),
             ])
         });
-        assert!(a2.compact(CompactionTrigger::Manual).await.is_err());
+        assert!(
+            a2.compact(CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &CancellationToken::new()
+            ))
+            .await
+            .is_err()
+        );
         assert_eq!(store.load(&s2.id).unwrap().leaf, leaf2);
 
         // 3. Kept suffix starting at User("between") followed by orphaned Role::Tool.
@@ -686,7 +718,14 @@ mod extension_compaction_invariants {
                 req.messages[3].clone(),
             ])
         });
-        assert!(a3.compact(CompactionTrigger::Manual).await.is_err());
+        assert!(
+            a3.compact(CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &CancellationToken::new()
+            ))
+            .await
+            .is_err()
+        );
         assert_eq!(store.load(&s3.id).unwrap().leaf, leaf3);
     }
 
@@ -773,7 +812,13 @@ mod extension_compaction_invariants {
             let adapter =
                 adapter_with(store.clone(), &s.id, None, move |_| Some(candidate.clone()));
             assert!(
-                adapter.compact(CompactionTrigger::Manual).await.is_err(),
+                adapter
+                    .compact(CompactionRequest::new(
+                        CompactionTrigger::Manual,
+                        &CancellationToken::new()
+                    ))
+                    .await
+                    .is_err(),
                 "case `{label}` must fail closed"
             );
             assert_eq!(
@@ -816,7 +861,10 @@ mod extension_compaction_invariants {
         });
         assert!(
             media_adapter
-                .compact(CompactionTrigger::Manual)
+                .compact(CompactionRequest::new(
+                    CompactionTrigger::Manual,
+                    &CancellationToken::new()
+                ))
                 .await
                 .is_err()
         );
@@ -853,7 +901,10 @@ mod extension_compaction_invariants {
             Some(vec![Message::user("done")])
         });
         let replaced = collide_adapter
-            .compact(CompactionTrigger::Manual)
+            .compact(CompactionRequest::new(
+                CompactionTrigger::Manual,
+                &CancellationToken::new(),
+            ))
             .await
             .unwrap()
             .expect("colliding single-message user summary must succeed");

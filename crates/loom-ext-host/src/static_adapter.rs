@@ -12,9 +12,10 @@ use async_trait::async_trait;
 use loom_core::LoomError;
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview,
-    BusEnvelope, CallLease, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
-    ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter, LifecycleEvent, RuntimeAdapter,
-    RuntimeSupportMatrix, ServiceCall, ServiceError,
+    BusDispatchRequest, BusEnvelope, CallLease, ExtensionContribution, ExtensionContributionSet,
+    ExtensionLoadError, ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter,
+    LifecycleDispatchRequest, LifecycleEvent, LoadGenerationRequest, RuntimeAdapter,
+    RuntimeSupportMatrix, ScopedContributionsRequest, ServiceCall, ServiceError,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -138,6 +139,38 @@ impl HostServiceRouter for NativeExtensionLeaseRouter {
     }
 }
 
+/// Immutable per-call router used when `dispatch_lifecycle` or `dispatch_bus`
+/// supplies an explicit lease map. Never consults task-local scoped leases so
+/// nested dispatch inside an outer scoped call cannot leak or clobber leases.
+struct FixedLeaseNativeRouter {
+    inner: Arc<dyn HostServiceRouter>,
+    extension_id: String,
+    generation: u64,
+    lease: Option<CallLease>,
+}
+
+#[async_trait]
+impl HostServiceRouter for FixedLeaseNativeRouter {
+    async fn invoke(&self, mut call: ServiceCall) -> Result<Value, ServiceError> {
+        if call.lease.is_none()
+            && call.extension_id == self.extension_id
+            && call.generation == self.generation
+            && let Some(lease) = &self.lease
+        {
+            call.lease = Some(lease.clone());
+        }
+        self.inner.invoke(call).await
+    }
+
+    fn supports_service(&self, service: &str) -> bool {
+        self.inner.supports_service(service)
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        self.inner.service_names()
+    }
+}
+
 struct LoadedNativeExtension {
     extension: Arc<dyn NativeExtension>,
     active_lease: Arc<RwLock<Option<CallLease>>>,
@@ -171,6 +204,23 @@ impl StaticAdapterGeneration {
             active_lease: Arc::clone(&entry.active_lease),
         })
     }
+
+    fn resolve_router(
+        &self,
+        entry: &LoadedNativeExtension,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> Arc<dyn HostServiceRouter> {
+        if leases.is_empty() {
+            self.scoped_router(entry)
+        } else {
+            Arc::new(FixedLeaseNativeRouter {
+                inner: Arc::clone(&self.router),
+                extension_id: entry.extension.id().to_string(),
+                generation: self.generation,
+                lease: leases.get(entry.extension.id()).cloned(),
+            })
+        }
+    }
 }
 
 #[async_trait]
@@ -187,31 +237,27 @@ impl AdapterGeneration for StaticAdapterGeneration {
         &self.load_errors
     }
 
-    fn with_call_leases(
+    fn scoped_contributions(
         &self,
-        _scope: AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
+        request: ScopedContributionsRequest,
     ) -> ExtensionContributionSet {
-        wrap_contributions_with_leases(&self.contributions, self.generation, leases)
+        wrap_contributions_with_leases(&self.contributions, self.generation, &request.leases)
     }
 
     fn set_generation_leases(&self, leases: &BTreeMap<String, CallLease>) {
         self.set_leases(leases);
     }
 
-    async fn dispatch_lifecycle(
-        &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
-    ) -> Result<(), LoomError> {
+    async fn dispatch_lifecycle(&self, request: LifecycleDispatchRequest) -> Result<(), LoomError> {
         for entry in &self.extensions {
+            let router = self.resolve_router(entry, &request.leases);
             if let Err(err) = entry
                 .extension
                 .on_lifecycle(
-                    event.clone(),
-                    scope.clone(),
+                    request.event.clone(),
+                    request.scope.clone(),
                     self.generation,
-                    self.scoped_router(entry),
+                    router,
                 )
                 .await
             {
@@ -226,73 +272,18 @@ impl AdapterGeneration for StaticAdapterGeneration {
         Ok(())
     }
 
-    async fn dispatch_lifecycle_with_leases(
-        &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<(), LoomError> {
+    async fn dispatch_bus(&self, request: BusDispatchRequest) -> Result<(), LoomError> {
         for entry in &self.extensions {
-            let lease_slot = Arc::new(RwLock::new(leases.get(entry.extension.id()).cloned()));
-            let router: Arc<dyn HostServiceRouter> = Arc::new(NativeExtensionLeaseRouter {
-                inner: Arc::clone(&self.router),
-                extension_id: entry.extension.id().to_string(),
-                generation: self.generation,
-                active_lease: lease_slot,
-            });
+            let router = self.resolve_router(entry, &request.leases);
             if let Err(err) = entry
                 .extension
-                .on_lifecycle(event.clone(), scope.clone(), self.generation, router)
+                .on_bus(request.envelope.clone(), router)
                 .await
             {
                 warn!(
                     extension = entry.extension.id(),
                     generation = self.generation,
-                    error = %err.message,
-                    "native extension lifecycle handler failed"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
-        for entry in &self.extensions {
-            if let Err(err) = entry
-                .extension
-                .on_bus(envelope.clone(), self.scoped_router(entry))
-                .await
-            {
-                warn!(
-                    extension = entry.extension.id(),
-                    generation = self.generation,
-                    topic = %envelope.topic,
-                    error = %err.message,
-                    "native extension bus handler failed"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    async fn dispatch_bus_with_leases(
-        &self,
-        envelope: BusEnvelope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<(), LoomError> {
-        for entry in &self.extensions {
-            let lease_slot = Arc::new(RwLock::new(leases.get(entry.extension.id()).cloned()));
-            let router: Arc<dyn HostServiceRouter> = Arc::new(NativeExtensionLeaseRouter {
-                inner: Arc::clone(&self.router),
-                extension_id: entry.extension.id().to_string(),
-                generation: self.generation,
-                active_lease: lease_slot,
-            });
-            if let Err(err) = entry.extension.on_bus(envelope.clone(), router).await {
-                warn!(
-                    extension = entry.extension.id(),
-                    generation = self.generation,
-                    topic = %envelope.topic,
+                    topic = %request.envelope.topic,
                     error = %err.message,
                     "native extension bus handler failed"
                 );
@@ -525,49 +516,19 @@ impl RuntimeAdapter for StaticRustAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation_inner(generation, specs, host_capabilities, router, None)
-            .await
-    }
-
-    async fn load_generation_with_leases(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        _scope: &AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation_inner(generation, specs, host_capabilities, router, Some(leases))
-            .await
-    }
-}
-
-impl StaticRustAdapter {
-    async fn load_generation_inner(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        leases: Option<&BTreeMap<String, CallLease>>,
+        request: LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         let mut contributions = ExtensionContributionSet::new();
         let mut load_errors = Vec::new();
         let mut loaded = Vec::new();
 
-        for spec in specs {
-            let initial_lease = leases.and_then(|map| map.get(&spec.id).cloned());
+        for spec in &request.specs {
+            let initial_lease = request.leases.get(&spec.id).cloned();
             match self.build_one(
                 spec,
-                host_capabilities,
-                generation,
-                router.clone(),
+                &request.host_capabilities,
+                request.generation,
+                request.router.clone(),
                 initial_lease,
             ) {
                 Ok((ext, contribution)) => {
@@ -579,11 +540,211 @@ impl StaticRustAdapter {
         }
 
         Ok(Box::new(StaticAdapterGeneration {
-            generation,
+            generation: request.generation,
             contributions,
             load_errors,
             extensions: loaded,
-            router,
+            router: request.router,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::{CancellationToken, Tool, ToolContext, ToolResult};
+    use loom_ext::abi::{BusEnvelope, ExtensionContribution, ToolContribution};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    type SeenLeaseCalls = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    struct RecordingRouter {
+        seen: SeenLeaseCalls,
+    }
+
+    #[async_trait]
+    impl HostServiceRouter for RecordingRouter {
+        async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+            self.seen.lock().unwrap().push((
+                call.extension_id,
+                call.lease.map(|lease| lease.as_str().to_string()),
+            ));
+            Ok(json!({"ok": true}))
+        }
+
+        fn supports_service(&self, _service: &str) -> bool {
+            true
+        }
+
+        fn service_names(&self) -> Vec<String> {
+            vec!["probe".to_string()]
+        }
+    }
+
+    struct NestedBusTriggerTool {
+        generation: Arc<Mutex<Option<Arc<dyn AdapterGeneration>>>>,
+        inner_lease: CallLease,
+        scope: AbiExecutionScope,
+    }
+
+    #[async_trait]
+    impl Tool for NestedBusTriggerTool {
+        fn name(&self) -> &str {
+            "trigger_bus"
+        }
+
+        fn description(&self) -> &str {
+            "triggers explicit-lease bus dispatch from inside a scoped tool call"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+            let active_gen = self
+                .generation
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("generation installed");
+            let explicit = BTreeMap::from([("ext-b".to_string(), self.inner_lease.clone())]);
+            active_gen
+                .dispatch_bus(
+                    BusDispatchRequest::new(BusEnvelope {
+                        topic: "nested".to_string(),
+                        payload: json!({}),
+                        sender: "ext-a".to_string(),
+                        generation: 5,
+                        scope: self.scope.clone(),
+                    })
+                    .with_leases(explicit),
+                )
+                .await
+                .unwrap();
+            ToolResult::text("done")
+        }
+    }
+
+    struct BusProbeExt {
+        id: String,
+        tool: Option<Arc<dyn Tool>>,
+    }
+
+    #[async_trait]
+    impl NativeExtension for BusProbeExt {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn origin(&self) -> ExtensionOrigin {
+            ExtensionOrigin::Builtin
+        }
+
+        fn manifest(&self) -> AbiManifest {
+            let mut manifest = AbiManifest::minimal(&self.id, "0.1.0");
+            if self.tool.is_some() {
+                manifest.requires.push("tool:register".to_string());
+            }
+            manifest
+        }
+
+        fn build_contributions(
+            &self,
+            _router: Arc<dyn HostServiceRouter>,
+        ) -> Result<ExtensionContribution, LoomError> {
+            let mut contribution = ExtensionContribution::new(&self.id, ExtensionOrigin::Builtin);
+            if let Some(tool) = &self.tool {
+                contribution.tools.push(ToolContribution::new(
+                    ExtensionOrigin::Builtin,
+                    Arc::clone(tool),
+                ));
+            }
+            Ok(contribution)
+        }
+
+        async fn on_bus(
+            &self,
+            envelope: BusEnvelope,
+            router: Arc<dyn HostServiceRouter>,
+        ) -> Result<(), LoomError> {
+            let _ = router
+                .invoke(ServiceCall::new(
+                    &self.id,
+                    envelope.generation,
+                    envelope.scope,
+                    CancellationToken::new(),
+                    "probe",
+                    "ping",
+                    json!({}),
+                ))
+                .await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_dispatch_leases_ignore_outer_task_local_scope() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter {
+            seen: Arc::clone(&seen),
+        });
+        let scope = AbiExecutionScope::root("sess-nested");
+        let outer_lease = CallLease::new("outer-a");
+        let inner_lease = CallLease::new("inner-b");
+        let gen_slot: Arc<Mutex<Option<Arc<dyn AdapterGeneration>>>> = Arc::new(Mutex::new(None));
+
+        let tool: Arc<dyn Tool> = Arc::new(NestedBusTriggerTool {
+            generation: Arc::clone(&gen_slot),
+            inner_lease: inner_lease.clone(),
+            scope: scope.clone(),
+        });
+
+        let adapter = StaticRustAdapter::new()
+            .with_extension(Arc::new(BusProbeExt {
+                id: "ext-a".to_string(),
+                tool: Some(tool),
+            }))
+            .with_extension(Arc::new(BusProbeExt {
+                id: "ext-b".to_string(),
+                tool: None,
+            }));
+
+        let loaded: Arc<dyn AdapterGeneration> = Arc::from(
+            adapter
+                .load_generation(LoadGenerationRequest::new(
+                    5,
+                    adapter.extension_specs(),
+                    BTreeSet::from(["tool:register".to_string()]),
+                    router,
+                ))
+                .await
+                .unwrap(),
+        );
+        *gen_slot.lock().unwrap() = Some(Arc::clone(&loaded));
+
+        let scoped = loaded.scoped_contributions(
+            ScopedContributionsRequest::new(scope.clone()).with_lease("ext-a", outer_lease),
+        );
+        let scoped_tool = scoped.tools().next().expect("scoped tool");
+        let result = scoped_tool
+            .tool
+            .execute(
+                json!({}),
+                ToolContext::new("call-1", "trigger_bus", CancellationToken::new()),
+            )
+            .await;
+        assert!(!result.is_error);
+
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("ext-a".to_string(), None),
+                ("ext-b".to_string(), Some("inner-b".to_string())),
+            ],
+            "explicit bus leases must neither leak outer ext-a lease nor clobber ext-b lease"
+        );
     }
 }

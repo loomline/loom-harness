@@ -209,7 +209,12 @@ async fn hello_example_exposes_command_tool_metadata_state_ui_and_bus() {
     let router = Arc::new(ExampleRouter::default());
     let adapter = LuaRuntimeAdapter::new();
     let generation = adapter
-        .load_generation(1, &discovered.specs, &caps, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -311,13 +316,13 @@ async fn hello_example_exposes_command_tool_metadata_state_ui_and_bus() {
     assert_eq!(before.output.as_deref(), Some("no hello/echo messages"));
 
     generation
-        .dispatch_bus(BusEnvelope {
+        .dispatch_bus(loom_ext::abi::BusDispatchRequest::new(BusEnvelope {
             topic: "hello/echo".to_string(),
             payload: json!({ "name": "Grace" }),
             sender: "test".to_string(),
             generation: 1,
             scope: AbiExecutionScope::root("sess-1"),
-        })
+        }))
         .await
         .unwrap();
     let after = hello_bus_cmd
@@ -356,7 +361,12 @@ async fn codemode_example_runs_composite_host_tool_steps() {
     let router = Arc::new(ExampleRouter::default());
     let adapter = LuaRuntimeAdapter::new();
     let generation = adapter
-        .load_generation(1, &discovered.specs, &caps, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(

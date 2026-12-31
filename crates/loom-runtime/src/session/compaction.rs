@@ -9,7 +9,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use loom_compaction::{CompactionHandler, estimate_message_tokens, estimate_messages_tokens};
+use loom_compaction::{
+    CompactionHandler, CompactionRequest, estimate_message_tokens, estimate_messages_tokens,
+};
 #[cfg(feature = "extensions")]
 use loom_core::ContentBlock;
 use loom_core::{
@@ -750,26 +752,15 @@ fn derive_extension_compaction_persistence(
 #[cfg(feature = "extensions")]
 #[async_trait]
 impl CompactionHandler for AbiCompactionHandlerAdapter {
-    async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_options_and_cancel(trigger, None, &CancellationToken::new())
-            .await
-    }
-
-    async fn compact_with_cancel(
+    async fn compact(
         &self,
-        trigger: CompactionTrigger,
-        cancel: &CancellationToken,
+        request: CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_options_and_cancel(trigger, None, cancel)
-            .await
-    }
-
-    async fn compact_with_options_and_cancel(
-        &self,
-        trigger: CompactionTrigger,
-        instructions: Option<&str>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Message>>, LoomError> {
+        let CompactionRequest {
+            trigger,
+            instructions,
+            cancel,
+        } = request;
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
@@ -1093,26 +1084,15 @@ impl RuntimeCompactionHandler {
 
 #[async_trait]
 impl CompactionHandler for RuntimeCompactionHandler {
-    async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_options_and_cancel(trigger, None, &CancellationToken::new())
-            .await
-    }
-
-    async fn compact_with_cancel(
+    async fn compact(
         &self,
-        trigger: CompactionTrigger,
-        cancel: &CancellationToken,
+        request: CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_options_and_cancel(trigger, None, cancel)
-            .await
-    }
-
-    async fn compact_with_options_and_cancel(
-        &self,
-        trigger: CompactionTrigger,
-        instructions: Option<&str>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Message>>, LoomError> {
+        let CompactionRequest {
+            trigger,
+            instructions,
+            cancel,
+        } = request;
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }

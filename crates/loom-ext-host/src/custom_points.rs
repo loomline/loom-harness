@@ -332,7 +332,12 @@ impl CompositeExtensionHost {
 
         let mut scoped_set = loom_ext::abi::ExtensionContributionSet::new();
         for adapter in &current.adapters {
-            scoped_set.merge(adapter.with_call_leases(scope.clone(), &leases));
+            scoped_set.merge(
+                adapter.scoped_contributions(
+                    loom_ext::abi::ScopedContributionsRequest::new(scope.clone())
+                        .with_leases(leases.clone()),
+                ),
+            );
         }
         crate::reload::filter_accepted_contributions(
             &mut scoped_set,

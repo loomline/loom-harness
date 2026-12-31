@@ -233,7 +233,12 @@ loom.register_provider{
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(ParityRouter::default());
     let generation = adapter
-        .load_generation(1, &[spec], &all_caps(), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            all_caps().clone(),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -324,7 +329,12 @@ end)
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(ParityRouter::default());
     let generation = adapter
-        .load_generation(1, &[spec], &all_caps(), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            all_caps().clone(),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -543,7 +553,12 @@ loom.register_tool{
     }));
     let adapter = LuaRuntimeAdapter::new();
     let generation = adapter
-        .load_generation(1, &[spec], &all_caps(), router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            all_caps().clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -607,7 +622,12 @@ loom.register_tool{
     let router = Arc::new(ParityRouter::default());
     let adapter = LuaRuntimeAdapter::new();
     let generation = adapter
-        .load_generation(1, &[spec], &all_caps(), router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            all_caps().clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(generation.load_errors().is_empty());
@@ -615,7 +635,8 @@ loom.register_tool{
     let root = AbiExecutionScope::root("root-sess")
         .with_host_metadata("config_dir", "/cfg")
         .with_host_metadata("plan_mode", true);
-    let root_set = generation.scoped_contributions(root.clone());
+    let root_set = generation
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(root.clone()));
 
     let root_tool = root_set.tools().next().unwrap().tool.clone();
     let root_res = root_tool.execute(json!({}), tool_ctx("who")).await;
@@ -626,7 +647,9 @@ loom.register_tool{
     assert_eq!(root_json["plan"], true);
 
     let child = AbiExecutionScope::child(&root, "child-sess");
-    let scoped_set = generation.scoped_contributions(child.clone());
+    let scoped_set = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(child.clone()),
+    );
     let child_tool = scoped_set.tools().next().unwrap().tool.clone();
     let child_res = child_tool.execute(json!({}), tool_ctx("who")).await;
     let child_json: Value = serde_json::from_str(&text_of(&child_res)).unwrap();
@@ -732,7 +755,12 @@ async fn real_loom_goal_extension_loads_and_runs_lifecycle() {
     let router = Arc::new(ParityRouter::default());
     let adapter = LuaRuntimeAdapter::new();
     let generation = adapter
-        .load_generation(1, &[spec], &all_caps(), router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            all_caps().clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -759,33 +787,41 @@ async fn real_loom_goal_extension_loads_and_runs_lifecycle() {
     assert_eq!(generation.contributions().hooks().count(), 1);
 
     let scope = AbiExecutionScope::root("goal-sess");
-    let scoped = generation.scoped_contributions(scope.clone());
+    let scoped = generation.scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(
+        scope.clone(),
+    ));
 
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::Initial,
                 session_id: Some(scope.session_id.clone()),
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
     generation
-        .dispatch_lifecycle(LifecycleEvent::AgentStart, scope.clone())
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
+            LifecycleEvent::AgentStart,
+            scope.clone(),
+        ))
         .await
         .unwrap();
     generation
-        .dispatch_lifecycle(LifecycleEvent::TurnStart { turn: 1 }, scope.clone())
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
+            LifecycleEvent::TurnStart { turn: 1 },
+            scope.clone(),
+        ))
         .await
         .unwrap();
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::ModelCallEnd {
                 message: Message::assistant_text("working"),
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
 
@@ -827,14 +863,14 @@ async fn real_loom_goal_extension_loads_and_runs_lifecycle() {
     assert_eq!(summary["status"], "active");
 
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::AgentSettled {
                 branch: None,
                 reason: Some(AgentEndReason::Completed),
                 error: None,
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
 

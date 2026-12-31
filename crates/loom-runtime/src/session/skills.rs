@@ -4,8 +4,8 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use loom_compaction::CompactionHandler;
-use loom_core::{CancellationToken, CompactionTrigger, LoomError, Message, PromptSection, Tool};
+use loom_compaction::{CompactionHandler, CompactionRequest};
+use loom_core::{LoomError, Message, PromptSection, Tool};
 use loom_resources::{
     BundleManifestOptions, DEFAULT_MAX_SKILL_FILE_BYTES, DEFAULT_SKILL_BODY_MAX_BYTES, ResourceSet,
     ResourceSnapshot, ResourceSnapshotHandle, Skill, SkillBodyReader, SkillLoadCache, SkillTool,
@@ -357,36 +357,11 @@ impl CacheClearingCompactionHandler {
 
 #[async_trait]
 impl CompactionHandler for CacheClearingCompactionHandler {
-    async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
-        let outcome = self.inner.compact(trigger).await?;
-        if outcome.is_some() {
-            self.cache.clear();
-        }
-        Ok(outcome)
-    }
-
-    async fn compact_with_cancel(
+    async fn compact(
         &self,
-        trigger: CompactionTrigger,
-        cancel: &CancellationToken,
+        request: CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
-        let outcome = self.inner.compact_with_cancel(trigger, cancel).await?;
-        if outcome.is_some() {
-            self.cache.clear();
-        }
-        Ok(outcome)
-    }
-
-    async fn compact_with_options_and_cancel(
-        &self,
-        trigger: CompactionTrigger,
-        instructions: Option<&str>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Message>>, LoomError> {
-        let outcome = self
-            .inner
-            .compact_with_options_and_cancel(trigger, instructions, cancel)
-            .await?;
+        let outcome = self.inner.compact(request).await?;
         if outcome.is_some() {
             self.cache.clear();
         }

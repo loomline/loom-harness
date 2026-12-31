@@ -136,7 +136,12 @@ loom.register_command{
     let router = Arc::new(RecordingRouter::default());
     let adapter = LuaRuntimeAdapter::new();
     let generation = adapter
-        .load_generation(1, &discovered.specs, &caps, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
     assert!(
@@ -255,7 +260,12 @@ async fn register_subagent_validates_definition_fields() {
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &discovered.specs, &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router,
+        ))
         .await
         .unwrap();
     assert_eq!(generation.contributions().subagents().count(), 0);
@@ -323,7 +333,12 @@ loom.register_command{ name = "pkg_cmd", execute = function() return "pkg" end }
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &discovered.specs, &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -391,7 +406,12 @@ loom.register_skill{
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &discovered.specs, &caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -501,7 +521,12 @@ loom.register_skill{ name = "unauthorized", description = "Should fail", instruc
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &discovered.specs, &caps, router.clone())
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            discovered.specs.to_vec(),
+            caps.clone(),
+            router.clone(),
+        ))
         .await
         .unwrap();
 
@@ -536,7 +561,12 @@ loom.register_skill{ name = "unauthorized", description = "Should fail", instruc
         .filter(|s| s.id == "pkg_opt")
         .collect();
     let generation = adapter
-        .load_generation(2, &opt_only, &reduced_caps, router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            2,
+            opt_only.to_vec(),
+            reduced_caps.clone(),
+            router,
+        ))
         .await
         .unwrap();
     assert_eq!(generation.load_errors().len(), 1);

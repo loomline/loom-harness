@@ -27,7 +27,12 @@ async fn static_resources_pack_skill_metadata_prompt_template_and_theme() {
     );
 
     let generation = adapter
-        .load_generation(1, &[spec], &caps(required), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(required),
+            Arc::new(NoopRouter),
+        ))
         .await
         .expect("load_generation should succeed");
     assert!(
@@ -117,7 +122,12 @@ async fn static_resources_accept_umbrella_capability_and_direct_metadata_envelop
     );
 
     let generation = adapter
-        .load_generation(1, &[spec], &caps(required), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(required),
+            Arc::new(NoopRouter),
+        ))
         .await
         .expect("load_generation should succeed");
     assert!(
@@ -205,7 +215,12 @@ async fn static_resources_fail_closed_when_required_capability_is_missing() {
         );
 
         let generation = adapter
-            .load_generation(1, &[spec], &caps(granted), Arc::new(NoopRouter))
+            .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![spec],
+                caps(granted),
+                Arc::new(NoopRouter),
+            ))
             .await
             .unwrap();
         assert_eq!(
@@ -264,7 +279,12 @@ async fn static_resources_reject_empty_name_and_invalid_or_oversized_virtual_res
         );
 
         let generation = adapter
-            .load_generation(1, &[spec], &caps(required), Arc::new(NoopRouter))
+            .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+                1,
+                vec![spec],
+                caps(required),
+                Arc::new(NoopRouter),
+            ))
             .await
             .unwrap();
         assert_eq!(
@@ -300,7 +320,12 @@ async fn resource_discovery_hook_forwards_context_scope_and_lease_and_validates_
     );
 
     let generation = adapter
-        .load_generation(2, &[spec], &caps(required), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            2,
+            vec![spec],
+            caps(required),
+            Arc::new(NoopRouter),
+        ))
         .await
         .expect("load_generation should succeed");
     assert!(
@@ -366,7 +391,10 @@ async fn resource_discovery_hook_forwards_context_scope_and_lease_and_validates_
 
     // Leased scoped contributions propagate scope and call lease.
     let leased_scope = AbiExecutionScope::root("sess-leased");
-    let leased = generation.with_call_lease(leased_scope.clone(), CallLease::new("lease-rd-1"));
+    let leased = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(leased_scope.clone())
+            .with_lease("rpc-resource-discovery", CallLease::new("lease-rd-1")),
+    );
     let leased_hook = leased
         .resource_discovery_hooks()
         .next()
@@ -404,7 +432,12 @@ async fn resource_discovery_hook_fails_closed_without_hook_register_capability()
     );
 
     let generation = adapter
-        .load_generation(1, &[spec], &caps(granted), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(granted),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert_eq!(generation.load_errors().len(), 1);
@@ -433,7 +466,12 @@ async fn resource_discovery_coexists_with_core_hooks() {
     );
 
     let generation = adapter
-        .load_generation(1, &[spec], &caps(required), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(required),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert!(
@@ -488,7 +526,12 @@ async fn resource_discovery_hook_respects_timeout_and_sends_cancel_notification(
     );
 
     let generation = adapter
-        .load_generation(1, &[spec], &caps(required), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(required),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert!(
@@ -604,7 +647,12 @@ async fn concurrent_scoped_resource_discovery_hooks_use_distinct_call_ids_and_is
     );
 
     let generation = adapter
-        .load_generation(1, &[spec], &caps(required), Arc::new(NoopRouter))
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps(required),
+            Arc::new(NoopRouter),
+        ))
         .await
         .unwrap();
     assert!(
@@ -615,8 +663,14 @@ async fn concurrent_scoped_resource_discovery_hooks_use_distinct_call_ids_and_is
 
     let scope_a = AbiExecutionScope::root("sess-alpha");
     let scope_b = AbiExecutionScope::root("sess-beta");
-    let scoped_a = generation.with_call_lease(scope_a.clone(), CallLease::new("lease-a"));
-    let scoped_b = generation.with_call_lease(scope_b.clone(), CallLease::new("lease-b"));
+    let scoped_a = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(scope_a.clone())
+            .with_lease("rpc-discovery-concurrent", CallLease::new("lease-a")),
+    );
+    let scoped_b = generation.scoped_contributions(
+        loom_ext::abi::ScopedContributionsRequest::new(scope_b.clone())
+            .with_lease("rpc-discovery-concurrent", CallLease::new("lease-b")),
+    );
 
     let hook_a = scoped_a
         .resource_discovery_hooks()

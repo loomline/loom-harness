@@ -42,33 +42,37 @@ pub fn media_token_estimate(kind: &MediaKind) -> usize {
     }
 }
 
+/// Parameter object for [`CompactionHandler::compact`].
+#[derive(Debug, Clone)]
+pub struct CompactionRequest<'a> {
+    pub trigger: CompactionTrigger,
+    pub instructions: Option<&'a str>,
+    pub cancel: &'a CancellationToken,
+}
+
+impl<'a> CompactionRequest<'a> {
+    pub fn new(trigger: CompactionTrigger, cancel: &'a CancellationToken) -> Self {
+        Self {
+            trigger,
+            instructions: None,
+            cancel,
+        }
+    }
+
+    pub fn with_instructions(mut self, instructions: Option<&'a str>) -> Self {
+        self.instructions = instructions;
+        self
+    }
+}
+
 /// App-supplied compaction strategy. Returns replacement messages when
 /// compaction occurred, or `None` when there is nothing to compact.
 #[async_trait]
 pub trait CompactionHandler: Send + Sync {
-    async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError>;
-
-    /// Cancellation-aware compaction. Defaults to the legacy `compact` method
-    /// so existing handlers stay source-compatible.
-    async fn compact_with_cancel(
+    async fn compact(
         &self,
-        trigger: CompactionTrigger,
-        _cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact(trigger).await
-    }
-
-    /// Cancellation-aware compaction with optional caller-supplied instructions
-    /// (for manual compaction requests). Defaults to `compact_with_cancel` so
-    /// existing handlers stay source-compatible.
-    async fn compact_with_options_and_cancel(
-        &self,
-        trigger: CompactionTrigger,
-        _instructions: Option<&str>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Vec<Message>>, LoomError> {
-        self.compact_with_cancel(trigger, cancel).await
-    }
+        request: CompactionRequest<'_>,
+    ) -> Result<Option<Vec<Message>>, LoomError>;
 
     /// Synchronous pre-check for whether a proactive threshold compaction
     /// should run for `estimated_tokens`.
@@ -380,7 +384,7 @@ impl Middleware for CompactionMiddleware {
                     } else {
                         // A failing proactive check must not block the call: the
                         // provider overflow path is the safety net.
-                        match handler.compact_with_cancel(trigger.clone(), &cancel).await {
+                        match handler.compact(CompactionRequest::new(trigger.clone(), &cancel)).await {
                             Ok(Some(messages)) => {
                                 let summary_len = messages_summary_len(&messages);
                                 yield ModelEvent::CompactionEnd {
@@ -507,7 +511,7 @@ impl Middleware for CompactionMiddleware {
                                 });
                                 return;
                             }
-                            match handler.compact_with_cancel(trigger.clone(), &cancel).await {
+                            match handler.compact(CompactionRequest::new(trigger.clone(), &cancel)).await {
                                 Ok(Some(messages)) => {
                                     let summary_len = messages_summary_len(&messages);
                                     yield ModelEvent::CompactionEnd {

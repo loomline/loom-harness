@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use loom_compaction::{CompactionHandler, CompactionMiddleware};
+use loom_compaction::{CompactionHandler, CompactionMiddleware, CompactionRequest};
 use loom_core::error::LoomError;
 use loom_core::event::{CompactionOutcome, CompactionTrigger, ModelEvent};
 use loom_core::execution::{Deadline, ExecutionRef, ModelAttemptContext, TraceContext};
@@ -37,20 +37,12 @@ impl RecordingCompactionHandler {
 impl CompactionHandler for RecordingCompactionHandler {
     async fn compact(
         &self,
-        _trigger: CompactionTrigger,
-    ) -> Result<Option<Vec<Message>>, LoomError> {
-        panic!("CompactionMiddleware must call compact_with_cancel");
-    }
-
-    async fn compact_with_cancel(
-        &self,
-        trigger: CompactionTrigger,
-        cancel: &CancellationToken,
+        request: CompactionRequest<'_>,
     ) -> Result<Option<Vec<Message>>, LoomError> {
         self.observed_cancelled
             .lock()
             .unwrap()
-            .push((trigger, cancel.is_cancelled()));
+            .push((request.trigger, request.cancel.is_cancelled()));
         Ok(self.result.clone())
     }
 }

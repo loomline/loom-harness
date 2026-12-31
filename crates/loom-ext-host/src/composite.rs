@@ -12,9 +12,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{CancellationToken, LoomError};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope, BusService,
-    CallLease, CallLeaseClaims, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
-    ExtensionRuntimeInfo, LifecycleEvent, RuntimeAdapter, ServiceCall, ServiceError,
+    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusDispatchRequest,
+    BusEnvelope, BusService, CallLease, CallLeaseClaims, ExtensionContributionSet,
+    ExtensionLoadError, ExtensionLoadSpec, ExtensionRuntimeInfo, LifecycleDispatchRequest,
+    LifecycleEvent, RuntimeAdapter, ScopedContributionsRequest, ServiceCall, ServiceError,
     ServiceHandler, SessionMutation, SessionShutdownReason, SessionStartReason,
     check_session_mutation,
 };
@@ -118,7 +119,9 @@ fn build_scoped_contributions(
 ) -> ExtensionContributionSet {
     let mut combined = ExtensionContributionSet::new();
     for adapter in &current.adapters {
-        combined.merge(adapter.with_call_leases(scope.clone(), leases));
+        combined.merge(adapter.scoped_contributions(
+            ScopedContributionsRequest::new(scope.clone()).with_leases(leases.clone()),
+        ));
     }
     crate::reload::filter_accepted_contributions(
         &mut combined,
@@ -175,7 +178,7 @@ async fn dispatch_bus_to_generation(
     );
     for adapter in &current.adapters {
         if let Err(err) = adapter
-            .dispatch_bus_with_leases(envelope.clone(), &leases)
+            .dispatch_bus(BusDispatchRequest::new(envelope.clone()).with_leases(leases.clone()))
             .await
         {
             warn!(
@@ -795,7 +798,10 @@ impl CompositeExtensionHost {
         };
         for adapter in &current.adapters {
             if let Err(err) = adapter
-                .dispatch_lifecycle_with_leases(event.clone(), scope.clone(), &leases)
+                .dispatch_lifecycle(
+                    LifecycleDispatchRequest::new(event.clone(), scope.clone())
+                        .with_leases(leases.clone()),
+                )
                 .await
             {
                 warn!(
@@ -897,10 +903,12 @@ impl CompositeExtensionHost {
         );
         for adapter in &outgoing.adapters {
             if let Err(err) = adapter
-                .dispatch_lifecycle_with_leases(
-                    LifecycleEvent::SessionShutdown { reason },
-                    scope.clone(),
-                    &leases,
+                .dispatch_lifecycle(
+                    LifecycleDispatchRequest::new(
+                        LifecycleEvent::SessionShutdown { reason },
+                        scope.clone(),
+                    )
+                    .with_leases(leases.clone()),
                 )
                 .await
             {

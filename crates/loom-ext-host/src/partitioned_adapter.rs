@@ -9,9 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::LoomError;
 use loom_ext::abi::{
-    AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope, CallLease,
-    ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, HostServiceRouter,
-    LifecycleEvent, RuntimeAdapter, RuntimeSupportMatrix,
+    AdapterGeneration, AdapterPreview, BusDispatchRequest, CallLease, ExtensionContributionSet,
+    ExtensionLoadError, ExtensionLoadSpec, LifecycleDispatchRequest, LoadGenerationRequest,
+    RuntimeAdapter, RuntimeSupportMatrix, ScopedContributionsRequest,
 };
 
 /// Routes extension specs whose `id` is in `primary_ids` to `primary` and all
@@ -97,29 +97,12 @@ impl AdapterGeneration for PartitionedGeneration {
         &self.load_errors
     }
 
-    fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
-        let mut merged = self.primary.scoped_contributions(scope.clone());
-        merged.merge(self.secondary.scoped_contributions(scope));
-        merged
-    }
-
-    fn with_call_lease(
+    fn scoped_contributions(
         &self,
-        scope: AbiExecutionScope,
-        lease: CallLease,
+        request: ScopedContributionsRequest,
     ) -> ExtensionContributionSet {
-        let mut merged = self.primary.with_call_lease(scope.clone(), lease.clone());
-        merged.merge(self.secondary.with_call_lease(scope, lease));
-        merged
-    }
-
-    fn with_call_leases(
-        &self,
-        scope: AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> ExtensionContributionSet {
-        let mut merged = self.primary.with_call_leases(scope.clone(), leases);
-        merged.merge(self.secondary.with_call_leases(scope, leases));
+        let mut merged = self.primary.scoped_contributions(request.clone());
+        merged.merge(self.secondary.scoped_contributions(request));
         merged
     }
 
@@ -134,55 +117,15 @@ impl AdapterGeneration for PartitionedGeneration {
         errors
     }
 
-    async fn dispatch_lifecycle(
-        &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
-    ) -> Result<(), LoomError> {
-        let r1 = self
-            .primary
-            .dispatch_lifecycle(event.clone(), scope.clone())
-            .await;
-        let r2 = self.secondary.dispatch_lifecycle(event, scope).await;
+    async fn dispatch_lifecycle(&self, request: LifecycleDispatchRequest) -> Result<(), LoomError> {
+        let r1 = self.primary.dispatch_lifecycle(request.clone()).await;
+        let r2 = self.secondary.dispatch_lifecycle(request).await;
         r1.and(r2)
     }
 
-    async fn dispatch_lifecycle_with_leases(
-        &self,
-        event: LifecycleEvent,
-        scope: AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<(), LoomError> {
-        let r1 = self
-            .primary
-            .dispatch_lifecycle_with_leases(event.clone(), scope.clone(), leases)
-            .await;
-        let r2 = self
-            .secondary
-            .dispatch_lifecycle_with_leases(event, scope, leases)
-            .await;
-        r1.and(r2)
-    }
-
-    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
-        let r1 = self.primary.dispatch_bus(envelope.clone()).await;
-        let r2 = self.secondary.dispatch_bus(envelope).await;
-        r1.and(r2)
-    }
-
-    async fn dispatch_bus_with_leases(
-        &self,
-        envelope: BusEnvelope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<(), LoomError> {
-        let r1 = self
-            .primary
-            .dispatch_bus_with_leases(envelope.clone(), leases)
-            .await;
-        let r2 = self
-            .secondary
-            .dispatch_bus_with_leases(envelope, leases)
-            .await;
+    async fn dispatch_bus(&self, request: BusDispatchRequest) -> Result<(), LoomError> {
+        let r1 = self.primary.dispatch_bus(request.clone()).await;
+        let r2 = self.secondary.dispatch_bus(request).await;
         r1.and(r2)
     }
 
@@ -252,62 +195,28 @@ impl RuntimeAdapter for PartitionedRuntimeAdapter {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
+        request: LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        let (primary_specs, secondary_specs) = self.partition(specs);
-        let p_gen = self
-            .primary
-            .load_generation(
-                generation,
-                &primary_specs,
-                host_capabilities,
-                router.clone(),
-            )
-            .await?;
-        let s_gen = self
-            .secondary
-            .load_generation(generation, &secondary_specs, host_capabilities, router)
-            .await?;
-        Ok(Box::new(PartitionedGeneration::new(
-            generation, p_gen, s_gen,
-        )))
-    }
-
-    async fn load_generation_with_leases(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        scope: &AbiExecutionScope,
-        leases: &BTreeMap<String, CallLease>,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        let (primary_specs, secondary_specs) = self.partition(specs);
-        let p_gen = self
-            .primary
-            .load_generation_with_leases(
-                generation,
-                &primary_specs,
-                host_capabilities,
-                router.clone(),
-                scope,
-                leases,
-            )
-            .await?;
-        let s_gen = self
-            .secondary
-            .load_generation_with_leases(
-                generation,
-                &secondary_specs,
-                host_capabilities,
-                router,
-                scope,
-                leases,
-            )
-            .await?;
+        let (primary_specs, secondary_specs) = self.partition(&request.specs);
+        let generation = request.generation;
+        let primary_req = LoadGenerationRequest {
+            generation,
+            specs: primary_specs,
+            host_capabilities: request.host_capabilities.clone(),
+            router: request.router.clone(),
+            scope: request.scope.clone(),
+            leases: request.leases.clone(),
+        };
+        let secondary_req = LoadGenerationRequest {
+            generation,
+            specs: secondary_specs,
+            host_capabilities: request.host_capabilities,
+            router: request.router,
+            scope: request.scope,
+            leases: request.leases,
+        };
+        let p_gen = self.primary.load_generation(primary_req).await?;
+        let s_gen = self.secondary.load_generation(secondary_req).await?;
         Ok(Box::new(PartitionedGeneration::new(
             generation, p_gen, s_gen,
         )))

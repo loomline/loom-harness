@@ -166,7 +166,12 @@ loom.register_tool{
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &[spec_a, spec_b], &default_caps(), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec_a, spec_b],
+            default_caps(),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -226,7 +231,12 @@ loom.register_tool{
     let adapter = LuaRuntimeAdapter::new().with_callback_timeout(Duration::from_secs(30));
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &[spec], &default_caps(), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            default_caps(),
+            router,
+        ))
         .await
         .unwrap();
     let spin = generation
@@ -283,7 +293,12 @@ loom.register_tool{
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &[spec], &default_caps(), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            default_caps(),
+            router,
+        ))
         .await
         .unwrap();
     assert!(generation.load_errors().is_empty());
@@ -341,7 +356,12 @@ async fn loom_hello_example_loads_and_executes_with_normalized_required() {
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &[spec], &default_caps(), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            default_caps(),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -404,7 +424,12 @@ loom.register_tool{
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &[conflict_spec, default_spec], &default_caps(), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![conflict_spec, default_spec],
+            default_caps(),
+            router,
+        ))
         .await
         .unwrap();
 
@@ -450,7 +475,12 @@ loom.register_slot("voice.hints", { wake_word = "loom" })
     let router_dyn: Arc<dyn HostServiceRouter> = router.clone();
     let adapter = LuaRuntimeAdapter::new();
     let generation = adapter
-        .load_generation(7, &[spec], &default_caps(), router_dyn)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            7,
+            vec![spec],
+            default_caps(),
+            router_dyn,
+        ))
         .await
         .unwrap();
     assert!(generation.load_errors().is_empty());
@@ -522,7 +552,12 @@ loom.register_tool{ name = "ok_tool", execute = function() return "ok" end }
 
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &[broken, good], &default_caps(), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![broken, good],
+            default_caps(),
+            router,
+        ))
         .await
         .unwrap();
     assert_eq!(generation.load_errors().len(), 1);
@@ -565,7 +600,12 @@ loom.register_command{
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &[spec], &default_caps(), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            default_caps(),
+            router,
+        ))
         .await
         .unwrap();
     assert!(
@@ -576,61 +616,61 @@ loom.register_command{
 
     let scope = AbiExecutionScope::root("sess-1");
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::Initial,
                 session_id: Some(scope.session_id.clone()),
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::SessionForked {
                 new_session_id: "sess-fork-2".to_string(),
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::SessionTreeNavigated {
                 leaf_id: "leaf-42".to_string(),
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::AgentSettled {
                 branch: None,
                 reason: None,
                 error: None,
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
     generation
-        .dispatch_bus(BusEnvelope {
+        .dispatch_bus(loom_ext::abi::BusDispatchRequest::new(BusEnvelope {
             topic: "demo/ping".to_string(),
             payload: json!({ "msg": "pong" }),
             sender: "other".to_string(),
             generation: 1,
             scope: scope.clone(),
-        })
+        }))
         .await
         .unwrap();
     generation
-        .dispatch_lifecycle(
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
             LifecycleEvent::SessionShutdown {
                 reason: loom_ext::abi::SessionShutdownReason::Shutdown,
             },
             scope.clone(),
-        )
+        ))
         .await
         .unwrap();
 
@@ -684,7 +724,12 @@ end)
     let adapter = LuaRuntimeAdapter::new();
     let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter::default());
     let generation = adapter
-        .load_generation(1, &[spec], &default_caps(), router)
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            default_caps(),
+            router,
+        ))
         .await
         .unwrap();
     assert!(

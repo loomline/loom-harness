@@ -8,7 +8,7 @@ use loom_coding_agent::config::{
 };
 use loom_coding_agent::host::{CodingHostAssembly, CodingHostOptions};
 use loom_coding_agent::session::SessionOptions;
-use loom_compaction::CompactionHandler;
+use loom_compaction::{CompactionHandler, CompactionRequest};
 use loom_core::{
     AgentEndReason, CancellationToken, CompactionTrigger, ContentBlock, ErrorKind, Hook,
     HookRegistry, LoomError, Message, Middleware, MiddlewareContext, MiddlewareRegistry,
@@ -188,7 +188,10 @@ async fn coding_compaction_handler_wraps_claimed_summary_inside_middleware_onion
     .with_hooks(hooks);
 
     let replaced = handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Manual,
+            &CancellationToken::new(),
+        ))
         .await
         .unwrap()
         .expect("compaction should produce replacement");
@@ -252,7 +255,10 @@ async fn coding_compaction_handler_wraps_claimed_summary_inside_middleware_onion
     .with_hooks(fb_hooks);
 
     fb_handler
-        .compact(CompactionTrigger::Manual)
+        .compact(CompactionRequest::new(
+            CompactionTrigger::Manual,
+            &CancellationToken::new(),
+        ))
         .await
         .unwrap()
         .expect("fallback compaction should succeed");
