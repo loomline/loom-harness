@@ -9,6 +9,8 @@ pub mod loop_guard;
 pub mod pressure;
 pub mod projector;
 pub mod projector_commit;
+mod projector_eval;
+mod projector_ledger;
 mod projector_overrides;
 mod projector_policy;
 pub mod provenance;

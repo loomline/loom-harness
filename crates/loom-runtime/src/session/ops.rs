@@ -28,6 +28,7 @@ use super::build::compaction_middleware_resolver;
 use super::compaction::{RuntimeCompactionHandler, latest_relevant_usage_and_delta};
 use super::provider_ops::select_provider_with_auth;
 use super::selection;
+use super::transition::SessionTransition;
 
 impl RuntimeSession {
     /// Name reported by the currently bound [`loom_core::ModelProvider`]
@@ -165,9 +166,10 @@ impl RuntimeSession {
             return Err(error);
         }
         if target_changed {
-            self.request_projector.clear_epoch_anchor();
+            self.apply_transition(SessionTransition::ModelChanged);
+        } else {
+            let _ = self.model_switch_slot.take();
         }
-        let _ = self.model_switch_slot.take();
         Ok(())
     }
 
@@ -398,10 +400,10 @@ impl RuntimeSession {
             return Err(error);
         }
         if target_changed || provider_impl_changed {
-            self.request_projector.clear_epoch_anchor();
-            self.request_projector.discard_staged();
+            self.apply_transition(SessionTransition::ModelChanged);
+        } else {
+            let _ = self.model_switch_slot.take();
         }
-        let _ = self.model_switch_slot.take();
         Ok(())
     }
 
@@ -772,24 +774,7 @@ impl RuntimeSession {
         if !summarize {
             let outcome = switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
             let _ = self.sync_branch_from_store();
-            self.skill_load_cache.clear();
-            if let Ok(session) = self.load_session() {
-                self.error_evidence.reload_from_session(&session);
-            }
-            self.loop_guard_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reset_with_baseline();
-            self.compaction_thrash
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reset_streaks();
-            self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
-            super::context_controls::seed_projector_cache(
-                &self.request_projector,
-                self.store.as_ref(),
-                &self.session_id,
-            );
+            self.apply_transition(SessionTransition::SwitchLeaf);
             self.restore_activation_from_store_and_rebuild()?;
             let session_id = self.session_id.clone();
             self.notify_branch_changed(&session_id, Some(outcome.leaf.as_str()))
@@ -840,24 +825,7 @@ impl RuntimeSession {
         )
         .await?;
         let _ = self.sync_branch_from_store();
-        self.skill_load_cache.clear();
-        if let Ok(session) = self.load_session() {
-            self.error_evidence.reload_from_session(&session);
-        }
-        self.loop_guard_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset_with_baseline();
-        self.compaction_thrash
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset_streaks();
-        self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
-        super::context_controls::seed_projector_cache(
-            &self.request_projector,
-            self.store.as_ref(),
-            &self.session_id,
-        );
+        self.apply_transition(SessionTransition::SwitchLeaf);
         self.restore_activation_from_store_and_rebuild()?;
         let session_id = self.session_id.clone();
         self.notify_branch_changed(&session_id, Some(outcome.leaf.as_str()))
@@ -937,24 +905,7 @@ impl RuntimeSession {
         )
         .await?;
         let _ = self.sync_branch_from_store();
-        self.skill_load_cache.clear();
-        if let Ok(session) = self.load_session() {
-            self.error_evidence.reload_from_session(&session);
-        }
-        self.loop_guard_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset_with_baseline();
-        self.compaction_thrash
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset_streaks();
-        self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
-        super::context_controls::seed_projector_cache(
-            &self.request_projector,
-            self.store.as_ref(),
-            &self.session_id,
-        );
+        self.apply_transition(SessionTransition::SwitchLeaf);
         self.restore_activation_from_store_and_rebuild()?;
         let session_id = self.session_id.clone();
         self.notify_branch_changed(&session_id, Some(outcome.leaf.as_str()))

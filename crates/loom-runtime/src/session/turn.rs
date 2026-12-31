@@ -6,13 +6,9 @@ use std::sync::Arc;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentEventEnvelope, AgentInput, CancellationToken, ContentBlock,
     EffectCommitPort, ExecutionControl, ExecutionTrigger, InvocationContext, InvocationIdentity,
-    LoomError, Message, OperationCommitPort, PendingBoundaryEntry, Role,
+    LoomError, Message, OperationCommitPort, Role,
 };
-#[cfg(feature = "extensions")]
-use loom_ext::abi::LifecycleEvent;
-use loom_session::{
-    DurabilityLevel, EntryKind, record_prompt_snapshot, record_usage, replay_branch_state,
-};
+use loom_session::{DurabilityLevel, EntryKind, record_usage, replay_branch_state};
 
 use crate::execution::{
     InvocationStateStore, RuntimeEffectCommitPort, RuntimeExecutionServices,
@@ -20,100 +16,16 @@ use crate::execution::{
 };
 
 use super::RuntimeSession;
-use super::build::{select_provider, tool_names_from_definitions};
-use super::selection;
-use super::steer::{SteerHandle, SteerOrigin};
+use super::steer::SteerHandle;
+use super::turn_finalize::{TurnFinalizeInput, UserMessageCommit, persist_user_message_end};
 #[cfg(feature = "extensions")]
 use super::turn_helpers::lifecycle_event_for;
 use super::turn_helpers::{
     ActiveTurnGuard, InvocationStateCleanup, TurnMode, UserMessagePhase, convert_boundary_entries,
-    end_status_for_reason, error_source_name, find_admitted_request_outcome,
+    find_admitted_request_outcome,
 };
 
 impl RuntimeSession {
-    /// Validate every [`PendingBoundaryEntry`] first, then commit the entire
-    /// batch atomically to the active session branch.
-    pub fn commit_boundary_entries(
-        &self,
-        entries: &[PendingBoundaryEntry],
-    ) -> Result<(), LoomError> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let kinds = convert_boundary_entries(entries)?;
-        self.commit_entries(kinds, DurabilityLevel::Process)?;
-        Ok(())
-    }
-
-    async fn apply_runtime_model_selection(&mut self) -> Result<(), LoomError> {
-        let mut candidate_config = self.config.clone();
-        let mut candidate_resolved = self.resolved.clone();
-        let api_key_store = self.services.api_key_store();
-        let env = |key: &str| {
-            if key.is_empty() {
-                None
-            } else {
-                api_key_store.get(key)
-            }
-        };
-        let changed = selection::apply_selection_hooks_async(
-            &self.hooks,
-            &self.catalog,
-            &mut candidate_config,
-            &mut candidate_resolved,
-            selection::SelectionContext {
-                trigger: Some(self.last_trigger()),
-                base_url_env_key: self
-                    .hook_config
-                    .lifecycle
-                    .env_keys
-                    .as_ref()
-                    .map(|keys| keys.base_url.as_str()),
-                env: &env,
-            },
-        )
-        .await?;
-        if !changed {
-            return Ok(());
-        }
-        if let Some(validator) = &self.hook_config.lifecycle.model_config_validator {
-            validator.validate(&candidate_config, &self.catalog, &candidate_resolved)?;
-        }
-        let _ = candidate_config.validated_context_budget(&candidate_resolved.info)?;
-        let target_changed = candidate_resolved.provider != self.resolved.provider
-            || candidate_resolved.model != self.resolved.model;
-        let candidate_provider = if target_changed && self.provider_override.is_none() {
-            Some(select_provider(
-                &self.services,
-                &candidate_config,
-                &candidate_resolved,
-                #[cfg(feature = "extensions")]
-                self.composite_host.as_ref(),
-                &self.hook_config,
-            )?)
-        } else {
-            None
-        };
-        let previous_config = std::mem::replace(&mut self.config, candidate_config);
-        let previous_resolved = std::mem::replace(&mut self.resolved, candidate_resolved);
-        let previous_provider = match candidate_provider {
-            Some(provider) => Some(std::mem::replace(&mut self.provider, provider)),
-            None => None,
-        };
-        if let Err(error) = self.rebuild_agent() {
-            self.config = previous_config;
-            self.resolved = previous_resolved;
-            if let Some(provider) = previous_provider {
-                self.provider = provider;
-            }
-            return Err(error);
-        }
-        if target_changed {
-            self.request_projector.clear_epoch_anchor();
-        }
-        Ok(())
-    }
-
     /// Drive one user turn, forwarding every event to `on_event` and to the
     /// configured session event sink. Messages, tool results, tool errors,
     /// usage, and the prompt snapshot are persisted to the session store.
@@ -535,110 +447,29 @@ impl RuntimeSession {
                     }
                     AgentEvent::MessageEnd { message } => {
                         if message.role == Role::User {
-                            // Turn 1 echoes the post-`transform_input` initial
-                            // prompt; turn > 1 pre-assistant messages are
-                            // delivered steers; post-assistant / post-TurnEnd
-                            // messages are `on_turn_end` / `before_settle` hook
-                            // injections that must be persisted canonically.
-                            match user_phase {
-                                UserMessagePhase::InitialPrompt => {
-                                    user_phase = UserMessagePhase::HookInjected;
-                                    if !invocation_started_committed {
-                                        raw_store.commit_batch(
-                                            &session_id,
-                                            lease.as_ref(),
-                                            &branch_id,
-                                            vec![
-                                                inv_started_entry.clone(),
-                                                EntryKind::Message {
-                                                    message: message.clone(),
-                                                },
-                                            ],
-                                            None,
-                                            None,
-                                            DurabilityLevel::PowerLoss,
-                                        )?;
-                                        invocation_started_committed = true;
-                                        if let Some(start_env) = deferred_user_start.take() {
-                                            on_event(&start_env);
-                                        }
-                                    } else {
-                                        store.append(
-                                            &session_id,
-                                            EntryKind::Message {
-                                                message: message.clone(),
-                                            },
-                                        )?;
-                                    }
-                                }
-                                UserMessagePhase::Steer => {
-                                    if let Some(delivered) =
-                                        steer_router.consume_delivered_entry(message)
-                                    {
-                                        #[cfg(feature = "extensions")]
-                                        if delivered.origin == SteerOrigin::Extension
-                                            && let Some(controller) = &controller_for_events
-                                        {
-                                            let raw_message = delivered.input.to_user_message();
-                                            if !controller
-                                                .admitter
-                                                .consume_steered_message(&session_id, message)
-                                            {
-                                                controller.admitter.consume_steered_message(
-                                                    &session_id,
-                                                    &raw_message,
-                                                );
-                                            }
-                                        }
-                                        if delivered.origin == SteerOrigin::User {
-                                            if let Some(hook) =
-                                                &self.hook_config.lifecycle.background_input_hook
-                                            {
-                                                hook.on_steered(message);
-                                            }
-                                            if !loom_session::is_subagent_notification_message(
-                                                message,
-                                            ) {
-                                                store.append(
-                                                    &session_id,
-                                                    EntryKind::Message {
-                                                        message: message.clone(),
-                                                    },
-                                                )?;
-                                            }
-                                        }
-                                    }
-                                }
-                                UserMessagePhase::HookInjected => {
-                                    if !invocation_started_committed {
-                                        raw_store.commit_batch(
-                                            &session_id,
-                                            lease.as_ref(),
-                                            &branch_id,
-                                            vec![
-                                                inv_started_entry.clone(),
-                                                EntryKind::Message {
-                                                    message: message.clone(),
-                                                },
-                                            ],
-                                            None,
-                                            None,
-                                            DurabilityLevel::PowerLoss,
-                                        )?;
-                                        invocation_started_committed = true;
-                                        if let Some(start_env) = deferred_user_start.take() {
-                                            on_event(&start_env);
-                                        }
-                                    } else {
-                                        store.append(
-                                            &session_id,
-                                            EntryKind::Message {
-                                                message: message.clone(),
-                                            },
-                                        )?;
-                                    }
-                                }
-                            }
+                            persist_user_message_end(
+                                message,
+                                UserMessageCommit {
+                                    store: store.as_ref(),
+                                    raw_store: raw_store.as_ref(),
+                                    session_id: &session_id,
+                                    lease: lease.as_ref(),
+                                    branch_id: &branch_id,
+                                    inv_started_entry: &inv_started_entry,
+                                    invocation_started_committed: &mut invocation_started_committed,
+                                    deferred_user_start: &mut deferred_user_start,
+                                    user_phase: &mut user_phase,
+                                    steer_router: &steer_router,
+                                    #[cfg(feature = "extensions")]
+                                    controller: controller_for_events.as_ref(),
+                                    background_input_hook: self
+                                        .hook_config
+                                        .lifecycle
+                                        .background_input_hook
+                                        .as_ref(),
+                                    on_event,
+                                },
+                            )?;
                         } else {
                             let assistant_calls = if message.role == Role::Assistant {
                                 message
@@ -776,7 +607,7 @@ impl RuntimeSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear_in_flight();
-        let mut abort_record = self
+        let abort_record = self
             .loop_guard_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -789,216 +620,25 @@ impl RuntimeSession {
             );
         }
         turn_guard.finish(interrupted);
+        let mut finalize_input = TurnFinalizeInput {
+            session_id,
+            lease,
+            branch_id,
+            invocation_ref,
+            invocation_started_committed,
+            turn_tool_results,
+            pending_calls,
+            result_ids,
+            end_reason,
+            last_error,
+            abort_record,
+            compacted_this_turn,
+        };
         if let Err(err) = &loop_result {
-            let failure_error = last_error.as_ref().unwrap_or(err);
-            let mut failure_record = if super::turn_reconcile::is_tool_gate_abort(failure_error)
-                && let Some(record) = abort_record.take()
-            {
-                record
-            } else {
-                super::turn_reconcile::failure_record_for_error(failure_error, end_reason.as_ref())
-            };
-            let source_name = error_source_name(
-                failure_error,
-                failure_record.origin,
-                &self.resolved.provider,
-            );
-            failure_record.source = source_name.map(str::to_string);
-            super::turn_reconcile::reconcile_failed_turn(
-                store.as_ref(),
-                raw_store.as_ref(),
-                &session_id,
-                lease.as_ref(),
-                &branch_id,
-                &invocation_ref,
-                invocation_started_committed,
-                std::mem::take(&mut turn_tool_results),
-                std::mem::take(&mut pending_calls),
-                &result_ids,
-                end_reason.as_ref(),
-                &failure_record,
-            );
-            self.error_evidence
-                .record_failure_with_source(&failure_record, failure_record.source.as_deref());
-            // Best-effort persistence so activations completed before a
-            // failure are not lost without masking the original turn error.
-            let _ = self.sync_toolkit_activation();
-            #[cfg(feature = "mcp")]
-            if self
-                .mcp
-                .as_mut()
-                .is_some_and(crate::mcp::McpManager::drain_lazy_outcomes)
-            {
-                let _ = self.rebuild_agent();
-            }
-            #[cfg(feature = "mcp")]
-            self.sync_capability_health();
+            self.finalize_turn_error(err, &mut finalize_input);
         }
         loop_result?;
-        // Snapshot the prompt actually sent during this turn before a lazy MCP
-        // rebuild resets `prompt_capture` for subsequent turns.
-        let captured = self.prompt_capture.snapshot();
-        // Persist activations BEFORE `rebuild_agent()` updates
-        // `self.activated_groups`/`self.activated_tools` from the toolkit.
-        self.sync_toolkit_activation()?;
-        #[cfg(feature = "mcp")]
-        {
-            let lazy_changed = self
-                .mcp
-                .as_mut()
-                .is_some_and(crate::mcp::McpManager::drain_lazy_outcomes);
-            if lazy_changed {
-                let _ = self.rebuild_agent();
-            }
-            self.sync_capability_health();
-        }
-
-        if !turn_tool_results.is_empty() {
-            let blocks = std::mem::take(&mut turn_tool_results);
-            store.append(
-                &session_id,
-                EntryKind::Message {
-                    message: Message::tool_results(blocks),
-                },
-            )?;
-        }
-        if !matches!(end_reason, Some(AgentEndReason::Suspended)) {
-            match super::turn_reconcile::suspended_tool_call_ids(store.as_ref(), &session_id) {
-                Ok(suspended) => {
-                    let synthetic_result =
-                        super::turn_reconcile::synthetic_end_result(end_reason.as_ref());
-                    let synthetic: Vec<ContentBlock> = pending_calls
-                        .into_iter()
-                        .filter(|(id, _)| !result_ids.contains(id) && !suspended.contains(id))
-                        .map(|(id, name)| {
-                            ContentBlock::from_tool_result(id, Some(name), &synthetic_result)
-                        })
-                        .collect();
-                    if !synthetic.is_empty() {
-                        store.append(
-                            &session_id,
-                            EntryKind::Message {
-                                message: Message::tool_results(synthetic),
-                            },
-                        )?;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %err,
-                        "skipping synthetic tool-result closing because live suspensions could not be read"
-                    );
-                }
-            }
-        }
-
-        let final_reason =
-            end_reason.ok_or_else(|| LoomError::session("agent stream ended without agent_end"))?;
-        let provider_accepted = captured
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.tools.is_some());
-        let skip_fallback_snapshot = final_reason == AgentEndReason::Cancelled
-            && !provider_accepted
-            && loom_session::latest_prompt_snapshot(&store.load(&session_id)?)?.is_none();
-        #[cfg_attr(not(feature = "extensions"), allow(unused_variables))]
-        let prompt = match captured {
-            Some(captured) => {
-                let tools = captured.tools.unwrap_or_else(|| {
-                    tool_names_from_definitions(&self.toolkit.active_definitions())
-                });
-                if !skip_fallback_snapshot {
-                    record_prompt_snapshot(
-                        store.as_ref(),
-                        &session_id,
-                        &captured.prompt,
-                        &captured.sections,
-                        &tools,
-                    )?;
-                }
-                captured.prompt
-            }
-            None => {
-                let prompt = self.system_prompt.render();
-                if !skip_fallback_snapshot {
-                    let definitions = self.toolkit.active_definitions();
-                    let tools = tool_names_from_definitions(&definitions);
-                    record_prompt_snapshot(
-                        store.as_ref(),
-                        &session_id,
-                        &prompt,
-                        &self.system_prompt.sections,
-                        &tools,
-                    )?;
-                }
-                prompt
-            }
-        };
-        let (invocation_error, invocation_error_source) = if matches!(
-            final_reason,
-            AgentEndReason::Error | AgentEndReason::Cancelled
-        ) {
-            let err_opt = last_error
-                .or_else(|| (final_reason == AgentEndReason::Cancelled).then(LoomError::cancel));
-            match err_opt {
-                Some(e) => {
-                    let mut record = if super::turn_reconcile::is_tool_gate_abort(&e)
-                        && let Some(record) = abort_record
-                    {
-                        record
-                    } else {
-                        super::turn_reconcile::failure_record_for_error(&e, Some(&final_reason))
-                    };
-                    let source = error_source_name(&e, record.origin, &self.resolved.provider)
-                        .map(str::to_string);
-                    record.source = source.clone();
-                    (Some(record), source)
-                }
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
-        if invocation_started_committed {
-            raw_store.commit_batch(
-                &session_id,
-                lease.as_ref(),
-                &branch_id,
-                vec![EntryKind::InvocationEnded {
-                    execution: invocation_ref,
-                    status: end_status_for_reason(&final_reason),
-                    error: invocation_error.clone(),
-                }],
-                None,
-                None,
-                DurabilityLevel::PowerLoss,
-            )?;
-        }
-        if let Some(ref record) = invocation_error {
-            self.error_evidence
-                .record_failure_with_source(record, invocation_error_source.as_deref());
-        } else if final_reason == AgentEndReason::Completed {
-            self.error_evidence.record_successful_turn();
-            if !compacted_this_turn {
-                self.compaction_thrash
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .reset_streaks();
-            }
-        }
-        self.request_projector.sync_session_leaf();
-        self.flush_turn_observability();
-        #[cfg(feature = "extensions")]
-        if let Some(composite) = &self.composite_host {
-            let _ = composite
-                .dispatch_lifecycle(
-                    LifecycleEvent::SystemPromptAssembled { prompt },
-                    self.main_scope(),
-                )
-                .await;
-        }
-
-        Ok(final_reason)
+        self.finalize_turn_success(finalize_input).await
     }
 
     pub(crate) async fn run_continuation_turn_envelopes<F: FnMut(&AgentEventEnvelope) + ?Sized>(

@@ -124,49 +124,56 @@ pub(super) fn close_pending_calls_best_effort(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn reconcile_failed_turn(
-    store: &dyn SessionStore,
-    raw_store: &dyn SessionStore,
-    session_id: &str,
-    lease: Option<&WriterLease>,
-    branch_id: &str,
-    invocation_ref: &ExecutionRef,
-    invocation_started_committed: bool,
-    mut turn_tool_results: Vec<ContentBlock>,
-    pending_calls: Vec<(String, String)>,
-    result_ids: &HashSet<String>,
-    end_reason: Option<&AgentEndReason>,
-    failure_record: &FailureRecord,
-) {
-    if !turn_tool_results.is_empty() {
-        let blocks = std::mem::take(&mut turn_tool_results);
-        let _ = store.append(
-            session_id,
+pub(super) struct FailedTurnReconcile<'a> {
+    pub(super) store: &'a dyn SessionStore,
+    pub(super) raw_store: &'a dyn SessionStore,
+    pub(super) session_id: &'a str,
+    pub(super) lease: Option<&'a WriterLease>,
+    pub(super) branch_id: &'a str,
+    pub(super) invocation_ref: &'a ExecutionRef,
+    pub(super) invocation_started_committed: bool,
+    pub(super) turn_tool_results: Vec<ContentBlock>,
+    pub(super) pending_calls: Vec<(String, String)>,
+    pub(super) result_ids: &'a HashSet<String>,
+    pub(super) end_reason: Option<&'a AgentEndReason>,
+    pub(super) failure_record: &'a FailureRecord,
+}
+
+pub(super) fn reconcile_failed_turn(mut input: FailedTurnReconcile<'_>) {
+    if !input.turn_tool_results.is_empty() {
+        let blocks = std::mem::take(&mut input.turn_tool_results);
+        let _ = input.store.append(
+            input.session_id,
             EntryKind::Message {
                 message: Message::tool_results(blocks),
             },
         );
     }
-    if !matches!(end_reason, Some(AgentEndReason::Suspended)) {
-        close_pending_calls_best_effort(store, session_id, pending_calls, result_ids, end_reason);
+    if !matches!(input.end_reason, Some(AgentEndReason::Suspended)) {
+        close_pending_calls_best_effort(
+            input.store,
+            input.session_id,
+            input.pending_calls,
+            input.result_ids,
+            input.end_reason,
+        );
     }
-    if invocation_started_committed {
-        let status = if matches!(end_reason, Some(AgentEndReason::Cancelled))
-            || failure_record.kind == ErrorKind::Cancelled
+    if input.invocation_started_committed {
+        let status = if matches!(input.end_reason, Some(AgentEndReason::Cancelled))
+            || input.failure_record.kind == ErrorKind::Cancelled
         {
             InvocationEndStatus::Cancelled
         } else {
             InvocationEndStatus::Error
         };
-        let _ = raw_store.commit_batch(
-            session_id,
-            lease,
-            branch_id,
+        let _ = input.raw_store.commit_batch(
+            input.session_id,
+            input.lease,
+            input.branch_id,
             vec![EntryKind::InvocationEnded {
-                execution: invocation_ref.clone(),
+                execution: input.invocation_ref.clone(),
                 status,
-                error: Some(failure_record.clone()),
+                error: Some(input.failure_record.clone()),
             }],
             None,
             None,
@@ -304,7 +311,10 @@ mod tests {
     };
     use loom_testing::MemorySessionStore;
 
-    use super::{close_pending_calls_best_effort, reconcile_failed_turn, suspended_tool_call_ids};
+    use super::{
+        FailedTurnReconcile, close_pending_calls_best_effort, reconcile_failed_turn,
+        suspended_tool_call_ids,
+    };
 
     struct FailLoadStore {
         inner: Arc<MemorySessionStore>,
@@ -399,20 +409,20 @@ mod tests {
             ErrorVisibility::Both,
         );
         let exec = ExecutionRef::new(&session.id, "runtime", "inv-cancel");
-        reconcile_failed_turn(
-            inner.as_ref(),
-            inner.as_ref(),
-            &session.id,
-            None,
-            loom_session::DEFAULT_BRANCH_ID,
-            &exec,
-            true,
-            vec![],
-            vec![],
-            &Default::default(),
-            Some(&AgentEndReason::Error),
-            &failure,
-        );
+        reconcile_failed_turn(FailedTurnReconcile {
+            store: inner.as_ref(),
+            raw_store: inner.as_ref(),
+            session_id: &session.id,
+            lease: None,
+            branch_id: loom_session::DEFAULT_BRANCH_ID,
+            invocation_ref: &exec,
+            invocation_started_committed: true,
+            turn_tool_results: vec![],
+            pending_calls: vec![],
+            result_ids: &Default::default(),
+            end_reason: Some(&AgentEndReason::Error),
+            failure_record: &failure,
+        });
         let reloaded = inner.load(&session.id).unwrap();
         let status = reloaded.entries.iter().find_map(|e| match &e.kind {
             EntryKind::InvocationEnded { status, .. } => Some(*status),

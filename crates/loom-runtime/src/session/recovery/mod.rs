@@ -352,6 +352,18 @@ pub(crate) fn complete_resume_load(session: &RuntimeSession) -> Result<ResumeRep
     })
 }
 
+/// Internal request bundle for opening an existing persisted session.
+pub(crate) struct OpenExistingRequest {
+    pub(crate) paths: SessionPaths,
+    pub(crate) config: RuntimeConfig,
+    pub(crate) resolved_model: ResolvedModel,
+    pub(crate) session_id: String,
+    pub(crate) provider: Option<Arc<dyn ModelProvider>>,
+    pub(crate) options: SessionOptions,
+    pub(crate) hooks: RuntimeHooks,
+    pub(crate) takeover: bool,
+}
+
 impl RuntimeSession {
     /// Currently held writer lease, if any.
     pub fn writer_lease(&self) -> Option<WriterLease> {
@@ -387,17 +399,19 @@ impl RuntimeSession {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_existing(
-        paths: SessionPaths,
-        config: RuntimeConfig,
-        resolved_model: ResolvedModel,
-        session_id: String,
-        provider: Option<Arc<dyn ModelProvider>>,
-        options: SessionOptions,
-        hooks: RuntimeHooks,
-        takeover: bool,
+        request: OpenExistingRequest,
     ) -> Result<(Self, Session), LoomError> {
+        let OpenExistingRequest {
+            paths,
+            config,
+            resolved_model,
+            session_id,
+            provider,
+            options,
+            hooks,
+            takeover,
+        } = request;
         super::contributors::ensure_no_session_contributors(&hooks)?;
         let services = SessionServices::new(paths, options);
         let (config, resolved, permission_mode, permission_rules, catalog) =
@@ -506,7 +520,7 @@ impl RuntimeSession {
         takeover: bool,
     ) -> Result<(Self, ResumeReport), LoomError> {
         let session_id = session_id.into();
-        let (session, _existing) = Self::open_existing(
+        let (session, _existing) = Self::open_existing(OpenExistingRequest {
             paths,
             config,
             resolved_model,
@@ -515,7 +529,7 @@ impl RuntimeSession {
             options,
             hooks,
             takeover,
-        )?;
+        })?;
         let report = complete_resume_load(&session)?;
         Ok((session, report))
     }

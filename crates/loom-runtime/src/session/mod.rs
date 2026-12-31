@@ -33,7 +33,9 @@ pub(crate) mod selection;
 pub mod skills;
 pub mod steer;
 pub(crate) mod tool_control;
+pub(crate) mod transition;
 pub mod turn;
+mod turn_finalize;
 mod turn_helpers;
 mod turn_reconcile;
 
@@ -316,16 +318,16 @@ impl RuntimeSession {
         options: SessionOptions,
         hooks: RuntimeHooks,
     ) -> Result<Self, LoomError> {
-        Self::open_existing(
+        Self::open_existing(recovery::OpenExistingRequest {
             paths,
             config,
             resolved_model,
-            session_id.into(),
+            session_id: session_id.into(),
             provider,
             options,
             hooks,
-            false,
-        )
+            takeover: false,
+        })
         .map(|(session, _)| session)
     }
 

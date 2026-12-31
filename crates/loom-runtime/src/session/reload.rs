@@ -646,9 +646,9 @@ impl RuntimeSession {
                     self.rebuild_agent()?;
                 }
             }
-            if commit.resources_changed {
-                self.skill_load_cache.clear();
-            }
+            self.apply_transition(super::transition::SessionTransition::ExtensionsReloaded {
+                resources_changed: commit.resources_changed,
+            });
             self.last_extension_fingerprint = fingerprint;
             self.sync_commands_changed();
             Ok(true)

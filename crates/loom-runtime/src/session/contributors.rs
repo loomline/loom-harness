@@ -776,7 +776,7 @@ impl RuntimeSession {
         {
             return;
         }
-        self.skill_load_cache.clear();
+        self.apply_transition(super::transition::SessionTransition::Shutdown);
         #[cfg(feature = "mcp")]
         if let Some(mcp) = &mut self.mcp {
             mcp.shutdown();

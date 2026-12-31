@@ -180,27 +180,40 @@ pub(crate) fn compaction_middleware_resolver(
     })
 }
 
+struct MiddlewareBuildInput<'a> {
+    provider: &'a Arc<dyn ModelProvider>,
+    resolved: &'a ResolvedModel,
+    definitions: &'a [loom_core::ToolDefinition],
+    system_prompt: &'a SystemPrompt,
+    extension_middlewares: &'a [MiddlewareLayer],
+    merged_hooks: &'a loom_core::HookRegistry,
+    #[cfg(feature = "extensions")]
+    extension_contributions: Option<&'a loom_ext::abi::ExtensionContributionSet>,
+    #[cfg(feature = "extensions")]
+    extension_grants: Option<&'a BTreeMap<String, loom_ext_host::GrantedCapabilities>>,
+}
+
 impl RuntimeSession {
     pub(crate) fn current_permission_policy(&self) -> RuntimePermissionPolicy {
         self.live_permissions.policy()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_middlewares(
         &self,
-        provider: &Arc<dyn ModelProvider>,
-        resolved: &ResolvedModel,
-        definitions: &[loom_core::ToolDefinition],
-        system_prompt: &SystemPrompt,
-        extension_middlewares: &[MiddlewareLayer],
-        merged_hooks: &loom_core::HookRegistry,
-        #[cfg(feature = "extensions")] extension_contributions: Option<
-            &loom_ext::abi::ExtensionContributionSet,
-        >,
-        #[cfg(feature = "extensions")] extension_grants: Option<
-            &BTreeMap<String, loom_ext_host::GrantedCapabilities>,
-        >,
+        input: MiddlewareBuildInput<'_>,
     ) -> (Vec<Arc<dyn Middleware>>, loom_core::MiddlewareRegistry) {
+        let MiddlewareBuildInput {
+            provider,
+            resolved,
+            definitions,
+            system_prompt,
+            extension_middlewares,
+            merged_hooks,
+            #[cfg(feature = "extensions")]
+            extension_contributions,
+            #[cfg(feature = "extensions")]
+            extension_grants,
+        } = input;
         let mut layers = self.hook_config.middlewares.clone();
         if !self.config.is_middleware_disabled("retry") {
             let retry = RetryMiddleware::new(self.config.retry.resolved());
@@ -714,18 +727,18 @@ impl RuntimeSession {
         );
         let system_prompt = build_prompt(&parts);
 
-        let (middlewares, mut mw_registry) = self.build_middlewares(
-            effective_provider,
-            effective_resolved,
-            &definitions,
-            &system_prompt,
-            &extension_middlewares,
-            &merged_hooks,
+        let (middlewares, mut mw_registry) = self.build_middlewares(MiddlewareBuildInput {
+            provider: effective_provider,
+            resolved: effective_resolved,
+            definitions: &definitions,
+            system_prompt: &system_prompt,
+            extension_middlewares: &extension_middlewares,
+            merged_hooks: &merged_hooks,
             #[cfg(feature = "extensions")]
-            effective_contributions,
+            extension_contributions: effective_contributions,
             #[cfg(feature = "extensions")]
-            effective_grants,
-        );
+            extension_grants: effective_grants,
+        });
         let base_policy = self.current_permission_policy();
         let policy: Arc<dyn PermissionPolicy> = if self.services.observability_sink().is_some() {
             Arc::new(crate::observability::ObservabilityPermissionPolicy::new(
@@ -970,7 +983,7 @@ impl RuntimeSession {
             self.live_scoped_contributions = prepared.live_scoped_contributions;
         }
         self.agent = prepared.agent;
-        self.prompt_capture.reset();
+        self.apply_transition(super::transition::SessionTransition::AgentRebuilt);
         self.sync_after_rebuild();
         #[cfg(feature = "extensions")]
         let committed_contributions = self

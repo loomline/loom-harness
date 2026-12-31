@@ -142,6 +142,8 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
         let pending = PendingModelSwitch::new(new_provider, effective_model.clone(), params)
             .with_on_applied(Arc::new(move |applied_model: &str| {
                 request_projector.clear_epoch_anchor();
+                request_projector.discard_staged();
+                request_projector.clear_stale_s3_estimate();
                 if let Some(state) = applied_state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

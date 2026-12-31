@@ -15,9 +15,16 @@ pub(super) fn seed_projector_cache(
     store: &dyn SessionStore,
     session_id: &str,
 ) {
-    if let Ok(session) = store.load(session_id)
-        && let Ok(tracker) = cache_miss_tracker(&session)
-    {
+    if let Ok(session) = store.load(session_id) {
+        seed_projector_cache_from_session(projector, &session);
+    }
+}
+
+pub(super) fn seed_projector_cache_from_session(
+    projector: &RuntimeRequestProjector,
+    session: &Session,
+) {
+    if let Ok(tracker) = cache_miss_tracker(session) {
         projector.seed_cache_tracker(tracker);
     }
 }

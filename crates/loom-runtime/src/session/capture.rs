@@ -51,6 +51,11 @@ impl PromptCapture {
         state.request_tools = Some(tools);
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_for_test(&self, prompt: SystemPrompt) {
+        self.set_system_prompt(prompt);
+    }
+
     pub(crate) fn snapshot(&self) -> Option<CapturedPrompt> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let system_prompt = state.system_prompt.clone()?;

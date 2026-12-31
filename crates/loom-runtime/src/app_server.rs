@@ -245,7 +245,8 @@ impl RuntimeSessionBackend {
                 self.session.provider_auth = prev_provider_auth;
                 self.session.sync_after_rebuild();
             } else if target_changed {
-                self.session.request_projector.clear_epoch_anchor();
+                self.session
+                    .apply_transition(crate::session::transition::SessionTransition::ModelChanged);
             }
         } else {
             self.session.sync_after_rebuild();
