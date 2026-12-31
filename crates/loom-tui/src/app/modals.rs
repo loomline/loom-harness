@@ -17,6 +17,7 @@ use super::board_modal::BoardModalState;
 use super::diagnostics_modal::DiagnosticsModalState;
 use super::effects::{ForkChoice, SessionTarget};
 use super::extension_ui::ExtensionUiControlState;
+use super::settings_modal::SettingsModalState;
 use super::subsession_modal::SubsessionsModalState;
 
 /// Duration of the typing-activity idle guard armed when an approval modal
@@ -274,6 +275,8 @@ pub enum Modal {
     Artifacts(ArtifactModalState),
     /// Grouped read-only diagnostics center opened by `/diagnostics` or `/warnings`.
     Diagnostics(DiagnosticsModalState),
+    /// Unified categorized `/settings` dialog.
+    Settings(SettingsModalState),
     /// Interactive custom UI document from an extension.
     ExtensionUi {
         /// Server-issued request identifier used to resolve the request.
@@ -324,7 +327,8 @@ impl Modal {
             | Self::PermissionModePicker { .. }
             | Self::ForkPicker { .. }
             | Self::TreePicker { .. }
-            | Self::CloseTabConfirm { .. } => false,
+            | Self::CloseTabConfirm { .. }
+            | Self::Settings(_) => false,
         }
     }
 
@@ -694,32 +698,10 @@ impl ModalStack {
     }
 }
 
-/// Filter session entries by case-insensitive name, id, last user message,
-/// or model substring.
+/// Filter session entries with multi-token fuzzy matching over id, name,
+/// last user message, and model.
 pub fn filter_sessions(entries: &[SessionListEntry], query: &str) -> Vec<SessionListEntry> {
-    let needle = query.to_lowercase();
-    if needle.is_empty() {
-        return entries.to_vec();
-    }
-    entries
-        .iter()
-        .filter(|entry| {
-            entry.session_id.to_lowercase().contains(&needle)
-                || entry
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.to_lowercase().contains(&needle))
-                || entry
-                    .last_user_message
-                    .as_deref()
-                    .is_some_and(|msg| msg.to_lowercase().contains(&needle))
-                || entry
-                    .model
-                    .as_deref()
-                    .is_some_and(|model| model.to_lowercase().contains(&needle))
-        })
-        .cloned()
-        .collect()
+    super::picker_keys::picker_fuzzy::fuzzy_filter_sessions(entries, query)
 }
 
 /// Order session entries into parent/child threads using `relationship.parent_session_id`.
@@ -777,20 +759,9 @@ pub(crate) fn threaded_sessions(entries: &[SessionListEntry]) -> Vec<(SessionLis
     ordered
 }
 
-/// Filter models by case-insensitive id or provider substring.
+/// Filter models with multi-token fuzzy matching over id and provider.
 pub fn filter_models(models: &[ModelSummary], query: &str) -> Vec<ModelSummary> {
-    let needle = query.to_lowercase();
-    if needle.is_empty() {
-        return models.to_vec();
-    }
-    models
-        .iter()
-        .filter(|model| {
-            model.id.to_lowercase().contains(&needle)
-                || model.provider.to_lowercase().contains(&needle)
-        })
-        .cloned()
-        .collect()
+    super::picker_keys::picker_fuzzy::fuzzy_filter_models(models, query)
 }
 
 /// Returns true when `model` matches the active `(current, current_provider)`.

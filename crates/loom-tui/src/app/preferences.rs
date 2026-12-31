@@ -6,14 +6,25 @@
 //! [`UiPreferencesStore`] via [`crate::RunOptions::with_preferences_store`] or
 //! omit it to keep preferences session-local.
 
+use serde::{Deserialize, Serialize};
+
 use crate::diff::DiffLayout;
 use crate::term::{InlineReflowMode, TerminalMode};
+use crate::theme::ThemePair;
 use crate::transcript::StreamingRevealMode;
 
 use super::state::AppState;
 
+/// Canonical values accepted for [`UiPreferences::mermaid_mode`].
+pub const VALID_MERMAID_MODES: &[&str] = &["off", "on", "streaming"];
+
+/// Canonical values accepted for [`UiPreferences::tree_default_filter`].
+pub const VALID_TREE_DEFAULT_FILTERS: &[&str] =
+    &["default", "no-tools", "user-only", "labeled", "all"];
+
 /// Serializable bundle of user-selectable local TUI preferences.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiPreferences {
     /// Whether composer Vim modal editing is enabled (`/vim`).
     pub vim: Option<bool>,
@@ -29,6 +40,28 @@ pub struct UiPreferences {
     pub verbose: Option<bool>,
     /// Selected streaming reveal mode (`/reveal`).
     pub reveal_mode: Option<String>,
+    /// Preferred theme name for light terminal backgrounds.
+    pub light_theme: Option<String>,
+    /// Preferred theme name for dark terminal backgrounds.
+    pub dark_theme: Option<String>,
+    /// Mermaid diagram rendering mode (`"off"`, `"on"`, or `"streaming"`).
+    pub mermaid_mode: Option<String>,
+    /// Whether inline raster images are shown when supported by the terminal.
+    pub show_inline_images: Option<bool>,
+    /// Whether the transcript scrollbar stays visible instead of auto-hiding.
+    pub always_show_scrollbar: Option<bool>,
+    /// Whether link URLs are always rendered inline.
+    pub show_link_urls: Option<bool>,
+    /// Default filter mode for the session tree picker.
+    pub tree_default_filter: Option<String>,
+}
+
+impl UiPreferences {
+    /// Resolve the configured light/dark [`ThemePair`], falling back to
+    /// `"light"` and `"dark"` when absent or blank.
+    pub fn theme_pair(&self) -> ThemePair {
+        ThemePair::from_options(self.light_theme.as_deref(), self.dark_theme.as_deref())
+    }
 }
 
 /// Host-injectable storage for persistent local TUI preferences.
@@ -50,6 +83,14 @@ impl AppState {
             inline_reflow: Some(self.inline_reflow_mode.as_str().to_string()),
             verbose: Some(self.options.thinking_visible && self.options.tools_expanded),
             reveal_mode: Some(self.transcript.reveal_mode().as_str().to_string()),
+            // Backed once AppState gains storage for theme pair and media prefs.
+            light_theme: None,
+            dark_theme: None,
+            mermaid_mode: None,
+            show_inline_images: None,
+            always_show_scrollbar: Some(self.always_show_scrollbar),
+            show_link_urls: None,
+            tree_default_filter: None,
         }
     }
 
@@ -88,6 +129,9 @@ impl AppState {
             .and_then(StreamingRevealMode::parse)
         {
             self.transcript.set_reveal_mode(reveal);
+        }
+        if let Some(always) = prefs.always_show_scrollbar {
+            self.always_show_scrollbar = always;
         }
     }
 
@@ -152,6 +196,8 @@ mod tests {
             inline_reflow: Some("nonmux".to_string()),
             verbose: Some(true),
             reveal_mode: Some("instant".to_string()),
+            always_show_scrollbar: Some(true),
+            ..UiPreferences::default()
         });
         assert!(state.vim.enabled());
         assert_eq!(state.theme_name.as_deref(), Some("light"));
@@ -161,6 +207,7 @@ mod tests {
         assert!(state.options.thinking_visible);
         assert!(state.options.tools_expanded);
         assert_eq!(state.transcript.reveal_mode(), StreamingRevealMode::Instant);
+        assert!(state.always_show_scrollbar);
 
         let snap = state.snapshot_preferences();
         assert_eq!(snap.vim, Some(true));
@@ -170,6 +217,7 @@ mod tests {
         assert_eq!(snap.inline_reflow.as_deref(), Some("nonmux"));
         assert_eq!(snap.verbose, Some(true));
         assert_eq!(snap.reveal_mode.as_deref(), Some("instant"));
+        assert_eq!(snap.always_show_scrollbar, Some(true));
 
         state.apply_preferences(&UiPreferences {
             diff_layout: Some("invalid".to_string()),
@@ -182,5 +230,64 @@ mod tests {
         assert_eq!(state.terminal_mode, TerminalMode::Inline);
         assert_eq!(state.inline_reflow_mode, InlineReflowMode::NonMux);
         assert_eq!(state.transcript.reveal_mode(), StreamingRevealMode::Instant);
+        assert!(state.always_show_scrollbar);
+    }
+
+    #[test]
+    fn preferences_serde_roundtrip_is_backward_compatible_with_legacy_and_extended_fields() {
+        let legacy_json = r#"{
+            "vim": true,
+            "theme": "dark",
+            "diff_layout": "unified"
+        }"#;
+        let legacy: UiPreferences = serde_json::from_str(legacy_json).expect("legacy prefs");
+        assert_eq!(legacy.vim, Some(true));
+        assert_eq!(legacy.theme.as_deref(), Some("dark"));
+        assert_eq!(legacy.diff_layout.as_deref(), Some("unified"));
+        assert_eq!(legacy.light_theme, None);
+        assert_eq!(legacy.dark_theme, None);
+        assert_eq!(legacy.mermaid_mode, None);
+        assert_eq!(legacy.show_inline_images, None);
+        assert_eq!(legacy.always_show_scrollbar, None);
+        assert_eq!(legacy.show_link_urls, None);
+        assert_eq!(legacy.tree_default_filter, None);
+        let default_pair = legacy.theme_pair();
+        assert_eq!(
+            default_pair.theme_for(crate::theme::Background::Light),
+            "light"
+        );
+        assert_eq!(
+            default_pair.theme_for(crate::theme::Background::Dark),
+            "dark"
+        );
+
+        let extended = UiPreferences {
+            vim: Some(false),
+            theme: Some("system".to_string()),
+            diff_layout: Some("split".to_string()),
+            terminal_mode: Some("fullscreen".to_string()),
+            inline_reflow: Some("always".to_string()),
+            verbose: Some(false),
+            reveal_mode: Some("smooth".to_string()),
+            light_theme: Some("solarized-light".to_string()),
+            dark_theme: Some("tokyo-night".to_string()),
+            mermaid_mode: Some("streaming".to_string()),
+            show_inline_images: Some(true),
+            always_show_scrollbar: Some(true),
+            show_link_urls: Some(false),
+            tree_default_filter: Some("no-tools".to_string()),
+        };
+        let encoded = serde_json::to_string(&extended).expect("serialize extended prefs");
+        let decoded: UiPreferences = serde_json::from_str(&encoded).expect("deserialize extended");
+        assert_eq!(decoded, extended);
+        let pair = decoded.theme_pair();
+        assert_eq!(
+            pair.theme_for(crate::theme::Background::Light),
+            "solarized-light"
+        );
+        assert_eq!(
+            pair.theme_for(crate::theme::Background::Dark),
+            "tokyo-night"
+        );
     }
 }

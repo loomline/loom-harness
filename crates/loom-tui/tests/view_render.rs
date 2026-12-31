@@ -416,7 +416,7 @@ fn picker_modals_snapshot() {
     assert!(model_text.contains("filter: cl"));
     assert!(model_text.contains("* claude-sonnet (anthropic) · ctx 200k"));
     assert!(model_text.contains("claude-opus (anthropic) · ctx 200k"));
-    assert!(model_text.contains("Enter select · Esc close"));
+    assert!(model_text.contains("Enter select · PgUp/PgDn page · Esc close"));
     insta::assert_snapshot!("model_picker", model_text);
     let terminal = draw(&mut model_state, 80, 12, &Theme::dark());
     assert!(terminal.backend().cursor_visible());
@@ -433,7 +433,7 @@ fn picker_modals_snapshot() {
     assert!(text.contains("Thinking"));
     assert!(text.contains("* off"));
     assert!(text.contains("medium"));
-    assert!(text.contains("↑/↓ select · Enter confirm · Esc close"));
+    assert!(text.contains("↑/↓ select · PgUp/PgDn page · Enter confirm · Esc close"));
     insta::assert_snapshot!("thinking_picker", text);
 
     let mut permission = with_modal(Modal::PermissionModePicker {
@@ -557,7 +557,9 @@ fn tree_picker_renders_indented_active_tree() {
     assert!(text.contains("│   [branch_summary] abandoned branch"));
     assert!(text.contains("└─▾ [user] second prompt *"));
     assert!(text.contains("    [assistant] second answer * (leaf)"));
-    assert!(text.contains("Enter switch · s sum · f fork · ←/→ fold · Tab mode · / find · Esc"));
+    assert!(
+        text.contains("Enter switch · s sum · f fork · ←/→ fold/pan · Tab mode · / find · Esc")
+    );
     let first = text.find("first prompt").unwrap();
     let abandoned = text.find("abandoned branch").unwrap();
     let second = text.find("second prompt").unwrap();

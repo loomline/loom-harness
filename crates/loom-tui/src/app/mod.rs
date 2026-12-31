@@ -84,6 +84,7 @@ mod queued_inputs;
 mod rpc_outcome;
 mod search;
 mod selection;
+mod settings_modal;
 mod shell;
 mod side_panel;
 mod state;
@@ -120,7 +121,13 @@ pub(crate) use modals::{
     allow_always_enabled, effective_scope_options, format_approval_arg_lines,
     format_grant_scope_label, modal_outer_width, threaded_sessions,
 };
-pub use preferences::{UiPreferences, UiPreferencesStore};
+pub use preferences::{
+    UiPreferences, UiPreferencesStore, VALID_MERMAID_MODES, VALID_TREE_DEFAULT_FILTERS,
+};
+pub use settings_modal::{
+    SettingChange, SettingId, SettingsItem, SettingsModalState, SettingsSection,
+    format_setting_value,
+};
 pub(crate) use shell::TabBarHitMap;
 pub use shell::{TabBarState, TabSummary};
 pub use side_panel::{SUBAGENT_HISTORY_LIMIT, SidePanelStatus, SubagentSidePanel};

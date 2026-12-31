@@ -455,6 +455,9 @@ fn build_modal(
         Modal::Diagnostics(state) => {
             super::diagnostics_modal::diagnostics_modal_view(state, width, body_cap, theme)
         }
+        Modal::Settings(state) => {
+            super::settings_modal::settings_modal_view(state, width, body_cap, theme)
+        }
         Modal::ExtensionUi {
             extension,
             document,

@@ -334,6 +334,7 @@ impl AppState {
 
     fn dispatch_local_slash(&mut self, id: LocalCommandId, arguments: &str) -> Vec<Effect> {
         match id {
+            LocalCommandId::Settings => self.open_settings_modal(),
             LocalCommandId::Display => {
                 let trimmed = arguments.trim();
                 let mut parts = trimmed.split_whitespace();

@@ -161,15 +161,11 @@ fn osc11_parser_rejects_malformed_and_truncated_replies() {
     assert_eq!(parse_osc11_background(""), None);
     assert_eq!(parse_osc11_background("\x1b]11;rgb:ffff/ffff\x07"), None);
     assert_eq!(
-        parse_osc11_background("\x1b]11;rgb:fff/ffff/ffff\x07"),
+        parse_osc11_background("\x1b]11;rgb:fffff/ffff/ffff\x07"),
         None
     );
     assert_eq!(parse_osc11_background("rgb:ffff/ffff/ffff/ffff"), None);
     assert_eq!(parse_osc11_background("rgb:gggg/ffff/ffff"), None);
-    assert_eq!(
-        parse_osc11_background("\x1b]11;rgba:ffff/ffff/ffff\x07"),
-        None
-    );
     assert_eq!(parse_osc11_background("not a color"), None);
 }
 

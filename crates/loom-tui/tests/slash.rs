@@ -26,6 +26,7 @@ fn builtin_commands_are_unique_ordered_and_described() {
             "dequeue",
             "tasks",
             "diagnostics",
+            "settings",
             "help",
             "quit"
         ]

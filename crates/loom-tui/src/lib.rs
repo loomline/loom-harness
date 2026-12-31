@@ -36,6 +36,7 @@ pub mod selection;
 pub mod slash;
 pub mod term;
 pub mod theme;
+pub mod theme_system;
 pub mod tool;
 pub mod transcript;
 pub mod view;
@@ -49,11 +50,12 @@ pub use app::{
     BoardModalMode, BoardModalState, CloseTabChoice, DEFAULT_BOARD_MEMBER_ID,
     DEFAULT_BOARD_READ_LIMIT, Effect, ExtensionUiControlState, ForkChoice, HistorySearchState,
     InspectorTab, Modal, ModalStack, OpenedSession, PickerMode, ProfileAction, PromptHistoryStore,
-    QUIT_ARM_TIMEOUT, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus,
-    SubagentSidePanel, SubsessionListItem, SubsessionsModalMode, SubsessionsModalState,
-    TabBarState, TabSummary, TasksTabState, TreeFilterMode, UiPreferences, UiPreferencesStore,
-    controls_from_document, extension_ui_prompt, extension_ui_values, filter_models,
-    filter_sessions, is_child_approval,
+    QUIT_ARM_TIMEOUT, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget, SettingChange, SettingId,
+    SettingsItem, SettingsModalState, SettingsSection, SidePanelStatus, SubagentSidePanel,
+    SubsessionListItem, SubsessionsModalMode, SubsessionsModalState, TabBarState, TabSummary,
+    TasksTabState, TreeFilterMode, UiPreferences, UiPreferencesStore, VALID_MERMAID_MODES,
+    VALID_TREE_DEFAULT_FILTERS, controls_from_document, extension_ui_prompt, extension_ui_values,
+    filter_models, filter_sessions, is_child_approval,
 };
 pub use clipboard::{ClipboardImage, ClipboardProvider, SystemClipboardProvider};
 pub use diff::{
@@ -122,8 +124,15 @@ pub use term::{
     program_status_for_state, sanitize_notification_text, synchronized_frame,
 };
 pub use theme::{
-    Background, OSC11_PROBE_TIMEOUT, Theme, ThemeMode, adapt_color, detect_background_from_env,
-    parse_osc11_background, query_background_from_terminal, resolve_theme,
+    Background, OSC11_PROBE_TIMEOUT, Theme, ThemeMode, ThemePair, adapt_color,
+    detect_background_from_env, parse_osc11_background, query_background_from_terminal,
+    resolve_theme,
+};
+pub use theme_system::{
+    Okhsl, Oklab, Oklch, TerminalPalette, contrast_ratio, ensure_contrast, linear_rgb_to_oklab,
+    linear_to_srgb, mix_oklab, okhsl_to_rgb, oklab_to_linear_rgb, oklab_to_oklch, oklab_to_rgb,
+    oklch_to_oklab, relative_luminance, rgb_to_okhsl, rgb_to_oklab, srgb_to_linear,
+    synthesize_system_theme,
 };
 pub use tool::{
     GenericToolRenderer, MAX_TOOL_LINE_BYTES, ToolGroupHint, ToolOutputRender, ToolRenderer,

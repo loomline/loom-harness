@@ -143,21 +143,30 @@ impl AppState {
             };
             modal.handle_key_at(key, action, width, approval_recorder, now)
         };
+        let settings_effects = self.apply_pending_settings_changes();
         match outcome {
-            ModalKeyOutcome::None => DispatchOutcome::Handled(Vec::new()),
-            ModalKeyOutcome::Effect(effect) => match effect {
-                Effect::ToggleSidePanel(target) => {
-                    DispatchOutcome::Handled(self.open_side_panel_for(target, true))
+            ModalKeyOutcome::None => DispatchOutcome::Handled(settings_effects),
+            ModalKeyOutcome::Effect(effect) => {
+                let mut effects = settings_effects;
+                match effect {
+                    Effect::ToggleSidePanel(target) => {
+                        effects.extend(self.open_side_panel_for(target, true));
+                        DispatchOutcome::Handled(effects)
+                    }
+                    Effect::OpenSidePanel(target) => {
+                        effects.extend(self.open_side_panel_for(target, false));
+                        DispatchOutcome::Handled(effects)
+                    }
+                    Effect::DismissSubsession(target) => {
+                        self.dismiss_subsession(&target);
+                        DispatchOutcome::Handled(effects)
+                    }
+                    other => {
+                        effects.push(other);
+                        DispatchOutcome::Handled(effects)
+                    }
                 }
-                Effect::OpenSidePanel(target) => {
-                    DispatchOutcome::Handled(self.open_side_panel_for(target, false))
-                }
-                Effect::DismissSubsession(target) => {
-                    self.dismiss_subsession(&target);
-                    DispatchOutcome::Handled(Vec::new())
-                }
-                other => DispatchOutcome::Handled(vec![other]),
-            },
+            }
             ModalKeyOutcome::Minimize => {
                 if let Some(modal) = self.modals.pop() {
                     if let Some(interaction) = modal.interaction() {

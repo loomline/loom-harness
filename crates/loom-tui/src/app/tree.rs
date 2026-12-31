@@ -26,15 +26,25 @@ pub enum TreeFilterMode {
     UserOnly,
     /// Every entry reported by the server.
     All,
+    /// Conversation entries without tool-role messages.
+    NoTools,
+    /// Only entries carrying a label or explicit `label` entry kind.
+    LabeledOnly,
 }
 
 impl TreeFilterMode {
     /// Next filter mode in cycle order.
+    ///
+    /// Keeps `Default -> UserOnly -> All` consecutive so existing callers that
+    /// press Tab once/twice reach `UserOnly`/`All`, then visits `NoTools` and
+    /// `LabeledOnly` before wrapping back to `Default`.
     pub fn next(self) -> Self {
         match self {
             Self::Default => Self::UserOnly,
             Self::UserOnly => Self::All,
-            Self::All => Self::Default,
+            Self::All => Self::NoTools,
+            Self::NoTools => Self::LabeledOnly,
+            Self::LabeledOnly => Self::Default,
         }
     }
 
@@ -44,6 +54,8 @@ impl TreeFilterMode {
             Self::Default => "default",
             Self::UserOnly => "user",
             Self::All => "all",
+            Self::NoTools => "no-tools",
+            Self::LabeledOnly => "labeled",
         }
     }
 }
@@ -91,8 +103,24 @@ fn node_matches_mode(node: &SessionTreeNode, mode: TreeFilterMode) -> bool {
             }
             true
         }
+        TreeFilterMode::NoTools => {
+            if is_internal_plumbing_kind(&node.kind) {
+                return false;
+            }
+            if node.kind == "message" {
+                return !matches!(node.role.as_deref(), Some("system" | "tool"));
+            }
+            true
+        }
         TreeFilterMode::UserOnly => {
             (node.kind == "message" && node.role.as_deref() == Some("user")) || node.kind == "label"
+        }
+        TreeFilterMode::LabeledOnly => {
+            node.kind == "label"
+                || node
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| !label.trim().is_empty())
         }
     }
 }
@@ -317,6 +345,195 @@ fn select_matching_node(
         .unwrap_or(0)
 }
 
+/// Step size (in display columns) for horizontal tree viewport panning.
+pub(crate) const TREE_PAN_STEP: usize = 8;
+
+/// Outcome of one key press handled by [`tree_picker_key_ext`].
+#[derive(Debug)]
+#[allow(dead_code)]
+pub(crate) enum TreeAction {
+    None,
+    Close,
+    Effect(Effect),
+    SetLabel {
+        entry_id: String,
+        label: Option<String>,
+    },
+    CopyText(String),
+}
+
+/// Optional tree-picker state for horizontal panning and inline label editing.
+#[allow(dead_code)]
+pub(crate) struct TreeUiExtras<'a> {
+    pub h_offset: &'a mut usize,
+    pub editing_label: &'a mut Option<(String, Composer)>,
+    pub label_supported: bool,
+}
+
+#[allow(dead_code)]
+fn selected_node_copy_text(node: &SessionTreeNode) -> String {
+    node.summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            node.label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(node.id.as_str())
+        .to_string()
+}
+
+/// Handle one key press for an open tree picker with horizontal viewport
+/// panning, inline label editing, and entry text copy support.
+#[allow(dead_code)]
+pub(crate) fn tree_picker_key_ext(
+    state: TreePickerState<'_>,
+    extras: TreeUiExtras<'_>,
+    key: KeyStroke,
+    action: Option<Action>,
+    width: usize,
+) -> TreeAction {
+    let TreeUiExtras {
+        h_offset,
+        editing_label,
+        label_supported,
+    } = extras;
+
+    if let Some((entry_id, composer)) = editing_label.as_mut() {
+        match action {
+            Some(Action::ModalCancel) => {
+                *editing_label = None;
+                return TreeAction::None;
+            }
+            Some(Action::ModalConfirm) => {
+                let target_id = entry_id.clone();
+                let trimmed = composer.expanded_text().trim().to_string();
+                let label = (!trimmed.is_empty()).then_some(trimmed);
+                *editing_label = None;
+                return TreeAction::SetLabel {
+                    entry_id: target_id,
+                    label,
+                };
+            }
+            Some(
+                Action::ModalUp
+                | Action::ModalDown
+                | Action::ModalPageUp
+                | Action::ModalPageDown
+                | Action::ModalTop
+                | Action::ModalBottom,
+            ) => return TreeAction::None,
+            _ => {
+                if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                    composer.handle_edit_key(key, width);
+                }
+                return TreeAction::None;
+            }
+        }
+    }
+
+    let TreePickerState {
+        tree,
+        selected,
+        collapsed,
+        filter_mode,
+        filter,
+        searching,
+    } = state;
+
+    if !*searching && let Some(tree_data) = tree {
+        let query = filter.expanded_text();
+        let rows = flatten_tree_filtered(tree_data, collapsed, *filter_mode, &query);
+        if !rows.is_empty() {
+            let current = (*selected).min(rows.len() - 1);
+            let row = &rows[current];
+            let node = &tree_data.nodes[row.node_index];
+            let is_ctrl_l = matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&'l'))
+                && key.modifiers.contains(KeyModifiers::CONTROL);
+            let is_ctrl_c = matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&'c'))
+                && key.modifiers.contains(KeyModifiers::CONTROL);
+            let is_shift_left =
+                key.code == KeyCode::Left && key.modifiers.contains(KeyModifiers::SHIFT);
+            let is_shift_right =
+                key.code == KeyCode::Right && key.modifiers.contains(KeyModifiers::SHIFT);
+            if is_shift_left {
+                *h_offset = h_offset.saturating_sub(TREE_PAN_STEP);
+                return TreeAction::None;
+            }
+            if is_shift_right {
+                *h_offset = h_offset.saturating_add(TREE_PAN_STEP);
+                return TreeAction::None;
+            }
+            if is_ctrl_l || plain_char(key) == Some('l') {
+                if label_supported {
+                    let mut composer = Composer::new();
+                    composer.set_text(node.label.as_deref().unwrap_or(""));
+                    *editing_label = Some((node.id.clone(), composer));
+                }
+                return TreeAction::None;
+            }
+            if is_ctrl_c || plain_char(key) == Some('y') {
+                return TreeAction::CopyText(selected_node_copy_text(node));
+            }
+            if let Some(ch) = plain_char(key) {
+                match ch {
+                    'h' => {
+                        *h_offset = h_offset.saturating_sub(TREE_PAN_STEP);
+                        return TreeAction::None;
+                    }
+                    'H' => {
+                        *h_offset = 0;
+                        return TreeAction::None;
+                    }
+                    'L' => {
+                        *h_offset = h_offset.saturating_add(TREE_PAN_STEP);
+                        return TreeAction::None;
+                    }
+                    _ => {}
+                }
+            }
+            // Fall back to horizontal panning when Left/Right cannot fold/unfold.
+            match action {
+                Some(Action::ModalPrev)
+                    if !(row.has_children && row.expanded) && row.parent_row_index.is_none() =>
+                {
+                    *h_offset = h_offset.saturating_sub(TREE_PAN_STEP);
+                    return TreeAction::None;
+                }
+                Some(Action::ModalNext) if !(row.has_children && !row.expanded) => {
+                    *h_offset = h_offset.saturating_add(TREE_PAN_STEP);
+                    return TreeAction::None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    match tree_picker_key(
+        TreePickerState {
+            tree,
+            selected,
+            collapsed,
+            filter_mode,
+            filter,
+            searching,
+        },
+        key,
+        action,
+        width,
+    ) {
+        ModalKeyOutcome::None => TreeAction::None,
+        ModalKeyOutcome::Close => TreeAction::Close,
+        ModalKeyOutcome::Effect(effect) | ModalKeyOutcome::CloseWith(effect) => {
+            TreeAction::Effect(effect)
+        }
+        _ => TreeAction::None,
+    }
+}
+
 /// Handle one key press for an open tree picker.
 pub(crate) fn tree_picker_key(
     state: TreePickerState<'_>,
@@ -530,5 +747,216 @@ impl AppState {
                 Vec::new()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_node(
+        id: &str,
+        parent_id: Option<&str>,
+        kind: &str,
+        role: Option<&str>,
+        label: Option<&str>,
+        summary: Option<&str>,
+    ) -> SessionTreeNode {
+        SessionTreeNode {
+            id: id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            kind: kind.to_string(),
+            role: role.map(str::to_string),
+            label: label.map(str::to_string),
+            summary: summary.map(str::to_string),
+            on_path: true,
+        }
+    }
+
+    #[test]
+    fn tree_filter_mode_cycles_through_five_modes() {
+        let mut mode = TreeFilterMode::Default;
+        let mut seen = vec![mode];
+        for _ in 0..5 {
+            mode = mode.next();
+            seen.push(mode);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                TreeFilterMode::Default,
+                TreeFilterMode::UserOnly,
+                TreeFilterMode::All,
+                TreeFilterMode::NoTools,
+                TreeFilterMode::LabeledOnly,
+                TreeFilterMode::Default,
+            ]
+        );
+        assert_eq!(TreeFilterMode::NoTools.label(), "no-tools");
+        assert_eq!(TreeFilterMode::LabeledOnly.label(), "labeled");
+    }
+
+    #[test]
+    fn tree_no_tools_and_labeled_only_filter_correctly() {
+        let tree = SessionTreeResult {
+            session_id: "s1".to_string(),
+            leaf: Some("t1".to_string()),
+            active_path: Vec::new(),
+            nodes: vec![
+                sample_node("u1", None, "message", Some("user"), Some("hello"), None),
+                sample_node("t1", Some("u1"), "message", Some("tool"), Some("out"), None),
+                sample_node("l1", Some("t1"), "label", None, Some("pin"), None),
+                sample_node("m1", Some("l1"), "model_change", None, None, None),
+            ],
+        };
+        let empty = BTreeSet::new();
+        let no_tools: Vec<&str> = flatten_tree_filtered(&tree, &empty, TreeFilterMode::NoTools, "")
+            .into_iter()
+            .map(|row| tree.nodes[row.node_index].id.as_str())
+            .collect();
+        assert_eq!(no_tools, vec!["u1", "l1", "m1"]);
+
+        let labeled: Vec<&str> =
+            flatten_tree_filtered(&tree, &empty, TreeFilterMode::LabeledOnly, "")
+                .into_iter()
+                .map(|row| tree.nodes[row.node_index].id.as_str())
+                .collect();
+        assert_eq!(labeled, vec!["u1", "t1", "l1"]);
+    }
+
+    #[test]
+    fn tree_picker_ext_supports_pan_label_edit_and_copy() {
+        let tree = SessionTreeResult {
+            session_id: "s1".to_string(),
+            leaf: Some("u1".to_string()),
+            active_path: Vec::new(),
+            nodes: vec![sample_node(
+                "u1",
+                None,
+                "message",
+                Some("user"),
+                Some("hello world"),
+                Some("full summary text"),
+            )],
+        };
+        let mut selected = 0;
+        let mut collapsed = BTreeSet::new();
+        let mut filter_mode = TreeFilterMode::Default;
+        let mut filter = Composer::new();
+        let mut searching = false;
+        let mut h_offset = 0;
+        let mut editing_label = None;
+
+        // Horizontal pan right and left.
+        let out = tree_picker_key_ext(
+            TreePickerState {
+                tree: Some(&tree),
+                selected: &mut selected,
+                collapsed: &mut collapsed,
+                filter_mode: &mut filter_mode,
+                filter: &mut filter,
+                searching: &mut searching,
+            },
+            TreeUiExtras {
+                h_offset: &mut h_offset,
+                editing_label: &mut editing_label,
+                label_supported: true,
+            },
+            KeyStroke::new(KeyCode::Right, KeyModifiers::NONE),
+            Some(Action::ModalNext),
+            40,
+        );
+        assert!(matches!(out, TreeAction::None));
+        assert_eq!(h_offset, TREE_PAN_STEP);
+
+        // Copy full text prefers summary over label.
+        let copied = tree_picker_key_ext(
+            TreePickerState {
+                tree: Some(&tree),
+                selected: &mut selected,
+                collapsed: &mut collapsed,
+                filter_mode: &mut filter_mode,
+                filter: &mut filter,
+                searching: &mut searching,
+            },
+            TreeUiExtras {
+                h_offset: &mut h_offset,
+                editing_label: &mut editing_label,
+                label_supported: true,
+            },
+            KeyStroke::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            None,
+            40,
+        );
+        assert!(matches!(copied, TreeAction::CopyText(ref text) if text == "full summary text"));
+
+        // Enter label edit mode via 'l', replace text, confirm via Enter.
+        let _ = tree_picker_key_ext(
+            TreePickerState {
+                tree: Some(&tree),
+                selected: &mut selected,
+                collapsed: &mut collapsed,
+                filter_mode: &mut filter_mode,
+                filter: &mut filter,
+                searching: &mut searching,
+            },
+            TreeUiExtras {
+                h_offset: &mut h_offset,
+                editing_label: &mut editing_label,
+                label_supported: true,
+            },
+            KeyStroke::new(KeyCode::Char('l'), KeyModifiers::NONE),
+            None,
+            40,
+        );
+        assert!(editing_label.is_some());
+        if let Some((_, ref mut composer)) = editing_label {
+            composer.set_text("milestone");
+        }
+        let saved = tree_picker_key_ext(
+            TreePickerState {
+                tree: Some(&tree),
+                selected: &mut selected,
+                collapsed: &mut collapsed,
+                filter_mode: &mut filter_mode,
+                filter: &mut filter,
+                searching: &mut searching,
+            },
+            TreeUiExtras {
+                h_offset: &mut h_offset,
+                editing_label: &mut editing_label,
+                label_supported: true,
+            },
+            KeyStroke::new(KeyCode::Enter, KeyModifiers::NONE),
+            Some(Action::ModalConfirm),
+            40,
+        );
+        assert!(matches!(
+            saved,
+            TreeAction::SetLabel { ref entry_id, ref label }
+                if entry_id == "u1" && label.as_deref() == Some("milestone")
+        ));
+        assert!(editing_label.is_none());
+
+        // When label_supported is false, 'l' does not enter label edit mode.
+        let _ = tree_picker_key_ext(
+            TreePickerState {
+                tree: Some(&tree),
+                selected: &mut selected,
+                collapsed: &mut collapsed,
+                filter_mode: &mut filter_mode,
+                filter: &mut filter,
+                searching: &mut searching,
+            },
+            TreeUiExtras {
+                h_offset: &mut h_offset,
+                editing_label: &mut editing_label,
+                label_supported: false,
+            },
+            KeyStroke::new(KeyCode::Char('l'), KeyModifiers::NONE),
+            None,
+            40,
+        );
+        assert!(editing_label.is_none());
     }
 }

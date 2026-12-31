@@ -27,6 +27,7 @@ mod queued_inputs;
 mod scene;
 pub(crate) mod search;
 mod selection;
+mod settings_modal;
 pub(crate) mod side_panel;
 mod subsession_modal;
 pub(crate) mod subsessions;

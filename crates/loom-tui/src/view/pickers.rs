@@ -24,8 +24,12 @@ use super::modal::{CursorSpec, ModalView};
 
 const HINTS_SESSION_PICKER: &str =
     "Enter open · Alt+Enter tab · n/^N new · r/^R ren · d/^D del · Esc";
-const HINTS_MODEL_PICKER: &str = "Enter select · Esc close";
-const HINTS_THINKING_PICKER: &str = "↑/↓ select · Enter confirm · Esc close";
+const HINTS_MODEL_PICKER: &str = "Enter select · PgUp/PgDn page · Esc close";
+const HINTS_MODEL_PICKER_DEFAULT: &str =
+    "Enter select · Ctrl+S default · PgUp/PgDn page · Esc close";
+const HINTS_THINKING_PICKER: &str = "↑/↓ select · PgUp/PgDn page · Enter confirm · Esc close";
+const HINTS_THINKING_PICKER_DEFAULT: &str =
+    "↑/↓ select · Ctrl+S default · PgUp/PgDn page · Enter confirm · Esc close";
 const HINTS_THEME_PICKER: &str = "↑/↓ preview · Enter apply · Esc revert";
 const HINTS_PERMISSION_PICKER: &str = "↑/↓ select · 1-9 jump · Enter confirm · Esc close";
 const HINTS_PERMISSION_CONFIRM: &str = "Enter / y confirm · Esc / n cancel";
@@ -400,6 +404,39 @@ pub(crate) fn model_picker_view(
     }
 }
 
+/// Short human-readable description for common thinking-level ids.
+pub(crate) fn thinking_level_description(level: &str) -> Option<&'static str> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some("Disable extended thinking"),
+        "minimal" => Some("Minimal reasoning budget"),
+        "low" => Some("Light reasoning, fast responses"),
+        "medium" => Some("Balanced reasoning and latency"),
+        "high" => Some("Deep reasoning for complex tasks"),
+        "xhigh" | "max" => Some("Maximum reasoning budget"),
+        _ => None,
+    }
+}
+
+/// Hint bar text for the model picker, optionally advertising save-as-default.
+#[allow(dead_code)]
+pub(crate) fn model_picker_hints(save_default_supported: bool) -> &'static str {
+    if save_default_supported {
+        HINTS_MODEL_PICKER_DEFAULT
+    } else {
+        HINTS_MODEL_PICKER
+    }
+}
+
+/// Hint bar text for the thinking picker, optionally advertising save-as-default.
+#[allow(dead_code)]
+pub(crate) fn thinking_picker_hints(save_default_supported: bool) -> &'static str {
+    if save_default_supported {
+        HINTS_THINKING_PICKER_DEFAULT
+    } else {
+        HINTS_THINKING_PICKER
+    }
+}
+
 pub(crate) fn thinking_picker_view(
     options: &[String],
     current: Option<&str>,
@@ -424,19 +461,18 @@ pub(crate) fn thinking_picker_view(
                 } else {
                     " "
                 };
-                lines.push(styled_row(
-                    &format!("{marker} {level}"),
-                    index == selected,
-                    width,
-                    theme,
-                ));
+                let label = match thinking_level_description(level) {
+                    Some(desc) => format!("{marker} {level} — {desc}"),
+                    None => format!("{marker} {level}"),
+                };
+                lines.push(styled_row(&label, index == selected, width, theme));
             }
         }
     }
     ModalView {
         title: "Thinking".to_string(),
         lines,
-        hints: HINTS_THINKING_PICKER,
+        hints: thinking_picker_hints(false),
         cursor: None,
     }
 }
@@ -826,5 +862,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn thinking_picker_renders_descriptions_and_hints() {
+        let theme = Theme::plain();
+        let options = vec![
+            "off".to_string(),
+            "medium".to_string(),
+            "custom".to_string(),
+        ];
+        let view = thinking_picker_view(
+            &options,
+            Some("medium"),
+            1,
+            PickerArea {
+                width: 60,
+                body_cap: 5,
+                theme: &theme,
+            },
+        );
+        let text: Vec<String> = view.lines.iter().map(|line| line.to_string()).collect();
+        assert!(
+            text[0].contains("Disable extended thinking"),
+            "{:?}",
+            text[0]
+        );
+        assert!(
+            text[1].contains("Balanced reasoning and latency"),
+            "{:?}",
+            text[1]
+        );
+        assert!(
+            text[2].contains("custom") && !text[2].contains('—'),
+            "{:?}",
+            text[2]
+        );
+        assert!(view.hints.contains("PgUp/PgDn"));
+        assert!(thinking_picker_hints(true).contains("Ctrl+S default"));
+        assert!(model_picker_hints(true).contains("Ctrl+S default"));
     }
 }

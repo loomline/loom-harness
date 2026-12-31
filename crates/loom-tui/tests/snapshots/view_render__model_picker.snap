@@ -11,6 +11,6 @@ expression: model_text
   │ filter: cl                                                               │
   │ * claude-sonnet (anthropic) · ctx 200k                                   │
   │   claude-opus (anthropic) · ctx 200k                                     │
-  │ Enter select · Esc close                                                 │
+  │ Enter select · PgUp/PgDn page · Esc close                                │
   └──────────────────────────────────────────────────────────────────────────┘
 demo · claude-sonnet · default · thinking: off                    ctx 100/1k 10%

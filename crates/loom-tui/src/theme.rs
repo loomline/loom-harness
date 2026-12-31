@@ -39,6 +39,58 @@ impl ThemeMode {
     }
 }
 
+/// User-configured pair of theme names for light and dark terminal backgrounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemePair {
+    /// Theme name selected when the terminal background is light.
+    pub light: String,
+    /// Theme name selected when the terminal background is dark.
+    pub dark: String,
+}
+
+impl Default for ThemePair {
+    fn default() -> Self {
+        Self {
+            light: "light".to_string(),
+            dark: "dark".to_string(),
+        }
+    }
+}
+
+impl ThemePair {
+    /// Construct a theme pair from explicit light and dark theme names.
+    pub fn new(light: impl Into<String>, dark: impl Into<String>) -> Self {
+        Self {
+            light: light.into(),
+            dark: dark.into(),
+        }
+    }
+
+    /// Build a theme pair from optional overrides, falling back to `"light"`
+    /// and `"dark"` when absent or blank.
+    pub fn from_options(light: Option<&str>, dark: Option<&str>) -> Self {
+        let pick = |value: Option<&str>, fallback: &str| {
+            value
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback)
+                .to_string()
+        };
+        Self {
+            light: pick(light, "light"),
+            dark: pick(dark, "dark"),
+        }
+    }
+
+    /// Return the configured theme name matching `background`.
+    pub fn theme_for(&self, background: Background) -> &str {
+        match background {
+            Background::Light => &self.light,
+            Background::Dark => &self.dark,
+        }
+    }
+}
+
 /// Detected terminal background brightness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Background {
@@ -197,6 +249,12 @@ impl Theme {
     /// for `NO_COLOR` terminals, retaining non-color modifiers for hierarchy.
     pub fn plain() -> Self {
         Self::dark().adapt_for_color_depth(ColorDepth::None)
+    }
+
+    /// Synthesize a contrast-verified palette from terminal-reported
+    /// foreground, background, and ANSI 16-color values.
+    pub fn from_terminal_palette(palette: &crate::theme_system::TerminalPalette) -> Self {
+        crate::theme_system::synthesize_system_theme(palette)
     }
 
     /// Adapt every semantic style in this theme down to `depth`.
@@ -494,37 +552,25 @@ fn parse_colorfgbg(value: &str) -> Option<Background> {
 /// Parse an OSC 11 background color reply such as
 /// `ESC ] 11;rgb:ffff/ffff/ffff ST`.
 ///
-/// Each channel accepts two or four hex digits. Returns `None` for malformed
-/// or truncated replies. Luminance at or above 0.5 is treated as light.
+/// Delegates color parsing to [`crate::term::parse_osc_rgb_spec`] (supporting
+/// 1- to 4-digit `rgb:`/`rgba:` and `#rrggbb`/`#rrrrggggbbbb` specs) and
+/// luminance classification to [`crate::term::classify_background`].
 pub fn parse_osc11_background(reply: &str) -> Option<Background> {
-    let lower = reply.to_ascii_lowercase();
-    let start = lower.find("rgb:")?;
-    let rest = &lower[start + 4..];
-    let end = rest
-        .find(|ch: char| !(ch.is_ascii_hexdigit() || ch == '/'))
-        .unwrap_or(rest.len());
-    let mut parts = rest[..end].split('/');
-    let red = parts.next()?;
-    let green = parts.next()?;
-    let blue = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let encode = |part: &str| -> Option<u32> {
-        match part.len() {
-            2 => Some(u32::from_str_radix(part, 16).ok()? * 0x101),
-            4 => u32::from_str_radix(part, 16).ok(),
-            _ => None,
-        }
-    };
-    let luminance = |part: &str| -> Option<f64> { Some(f64::from(encode(part)?) / 65535.0) };
-    let (red, green, blue) = (luminance(red)?, luminance(green)?, luminance(blue)?);
-    let brightness = 0.299 * red + 0.587 * green + 0.114 * blue;
-    Some(if brightness >= 0.5 {
-        Background::Light
+    let body = reply.strip_prefix("\x1b]").unwrap_or(reply);
+    let body = body
+        .strip_suffix("\x1b\\")
+        .or_else(|| body.strip_suffix('\x07'))
+        .unwrap_or(body);
+    let spec = if let Some((_, after_semi)) = body.split_once(';') {
+        after_semi
     } else {
-        Background::Dark
-    })
+        body
+    };
+    let end = spec
+        .find(|ch: char| ch == '\x07' || ch == '\x1b' || ch == ';' || ch.is_whitespace())
+        .unwrap_or(spec.len());
+    let rgb = crate::term::parse_osc_rgb_spec(spec[..end].trim())?;
+    Some(crate::term::classify_background(rgb))
 }
 
 /// Timeout for the passive OSC 11 background probe.

@@ -1,5 +1,8 @@
 //! Pure key handling for picker, scroll-view, and close-tab confirmation modals.
 
+#[path = "picker_fuzzy.rs"]
+pub(crate) mod picker_fuzzy;
+
 use crossterm::event::KeyCode;
 use loom_app_client::{
     ModelSummary, PermissionModeDescriptor, PermissionModeRisk, SessionListEntry,

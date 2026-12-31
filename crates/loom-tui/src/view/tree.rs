@@ -16,8 +16,11 @@ use super::modal::{CursorSpec, ModalView};
 use super::pickers::{PickerArea, visible_input_window};
 
 const HINTS_TREE_PICKER: &str =
-    "Enter switch · s sum · f fork · ←/→ fold · Tab mode · / find · Esc";
+    "Enter switch · s sum · f fork · ←/→ fold/pan · Tab mode · / find · Esc";
+const HINTS_TREE_PICKER_LABELED: &str =
+    "Enter switch · s sum · f fork · l label · y copy · ←/→ fold/pan · Tab mode · / find · Esc";
 const HINTS_TREE_SEARCH: &str = "Enter commit · ↑/↓ move · Esc clear search";
+const HINTS_TREE_LABEL_EDIT: &str = "Enter save label (empty clears) · Esc cancel";
 const PREVIEW_MAX_LINES: usize = 3;
 
 fn placeholder_line(text: &str, width: usize, theme: &Theme) -> Line<'static> {
@@ -49,27 +52,60 @@ fn node_label(node: &SessionTreeNode) -> String {
     }
 }
 
-fn tree_row_text(row: &TreeRow, tree: &SessionTreeResult, leaf: Option<&str>) -> String {
+/// Slices `text` horizontally starting at `h_offset` display columns without
+/// splitting grapheme clusters, prefixing `‹` when scrolled right.
+pub(crate) fn tree_pan_slice(text: &str, h_offset: usize, max_width: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    if max_width == 0 {
+        return String::new();
+    }
+    if h_offset == 0 {
+        return truncate_with_ellipsis(text, max_width);
+    }
+    let mut col = 0usize;
+    let mut tail = String::new();
+    for grapheme in text.graphemes(true) {
+        let gw = display_width(grapheme);
+        if col + gw <= h_offset {
+            col += gw;
+            continue;
+        }
+        col += gw;
+        tail.push_str(grapheme);
+    }
+    let budget = max_width.saturating_sub(1);
+    let shown = truncate_with_ellipsis(&tail, budget);
+    format!("‹{shown}")
+}
+
+fn tree_row_text_panned(
+    row: &TreeRow,
+    tree: &SessionTreeResult,
+    leaf: Option<&str>,
+    h_offset: usize,
+    width: usize,
+) -> String {
     let node = &tree.nodes[row.node_index];
     let toggle = if row.has_children {
         if row.expanded { "▾ " } else { "▸ " }
     } else {
         "  "
     };
-    let mut text = format!(
-        "{}{}[{}] {}",
-        row.prefix,
-        toggle,
-        node_tag(node),
-        node_label(node)
-    );
+    let gutter = format!("{}{}", row.prefix, toggle);
+    let mut body = format!("[{}] {}", node_tag(node), node_label(node));
     if node.on_path {
-        text.push_str(" *");
+        body.push_str(" *");
     }
     if leaf == Some(node.id.as_str()) {
-        text.push_str(" (leaf)");
+        body.push_str(" (leaf)");
     }
-    text
+    if h_offset == 0 {
+        return format!("{gutter}{body}");
+    }
+    let gutter_width = display_width(&gutter);
+    let body_width = width.saturating_sub(gutter_width);
+    format!("{gutter}{}", tree_pan_slice(&body, h_offset, body_width))
 }
 
 fn summary_preview_lines(
@@ -131,6 +167,16 @@ pub(crate) struct TreePickerView<'a> {
 }
 
 pub(crate) fn tree_picker_view(view: TreePickerView<'_>, area: PickerArea<'_>) -> ModalView {
+    tree_picker_view_ext(view, 0, None, false, area)
+}
+
+pub(crate) fn tree_picker_view_ext(
+    view: TreePickerView<'_>,
+    h_offset: usize,
+    editing_label: Option<&(String, Composer)>,
+    label_supported: bool,
+    area: PickerArea<'_>,
+) -> ModalView {
     let TreePickerView {
         tree,
         selected,
@@ -147,8 +193,30 @@ pub(crate) fn tree_picker_view(view: TreePickerView<'_>, area: PickerArea<'_>) -
     } = area;
     let mut lines = Vec::new();
     let mut cursor = None;
+    if let Some((entry_id, label_composer)) = editing_label
+        && body_cap > 0
+    {
+        let prefix = format!("label ({}): ", sanitize_inline(entry_id));
+        let prefix_width = display_width(&prefix);
+        let text = sanitize_inline(&label_composer.display_text());
+        let (_, raw_col) = label_composer.cursor_position(usize::MAX);
+        let input_width = width.saturating_sub(prefix_width);
+        let (shown, shown_cursor) = visible_input_window(&text, raw_col, input_width);
+        let spans = vec![
+            Span::styled(prefix, theme.dim),
+            Span::styled(shown, theme.base),
+        ];
+        lines.push(Line::from(truncate_spans(&spans, width)));
+        let col = if width == 0 {
+            0
+        } else {
+            (prefix_width + shown_cursor).min(width - 1)
+        };
+        cursor = Some(CursorSpec { row: 0, col });
+    }
     let show_filter = searching || !filter.is_empty();
-    if show_filter && body_cap > 0 {
+    if show_filter && lines.len() < body_cap {
+        let row = lines.len();
         let prefix = "filter: ";
         let prefix_width = display_width(prefix);
         let text = sanitize_inline(&filter.display_text());
@@ -160,13 +228,13 @@ pub(crate) fn tree_picker_view(view: TreePickerView<'_>, area: PickerArea<'_>) -
             Span::styled(shown, theme.base),
         ];
         lines.push(Line::from(truncate_spans(&spans, width)));
-        if searching {
+        if searching && cursor.is_none() {
             let col = if width == 0 {
                 0
             } else {
                 (prefix_width + shown_cursor).min(width - 1)
             };
-            cursor = Some(CursorSpec { row: 0, col });
+            cursor = Some(CursorSpec { row, col });
         }
     }
     let remaining_cap = body_cap.saturating_sub(lines.len());
@@ -211,7 +279,7 @@ pub(crate) fn tree_picker_view(view: TreePickerView<'_>, area: PickerArea<'_>) -
                         .as_deref()
                         .or_else(|| tree.active_path.last().map(String::as_str));
                     for (index, row) in rows.iter().enumerate().skip(offset).take(visible) {
-                        let text = tree_row_text(row, tree, leaf);
+                        let text = tree_row_text_panned(row, tree, leaf, h_offset, width);
                         lines.push(styled_row(&text, index == selected, width, theme));
                     }
                     if preview_len > 0 {
@@ -223,19 +291,63 @@ pub(crate) fn tree_picker_view(view: TreePickerView<'_>, area: PickerArea<'_>) -
             lines.push(placeholder_line("loading...", width, theme));
         }
     }
-    let title = if filter_mode == TreeFilterMode::Default {
+    let mut title = if filter_mode == TreeFilterMode::Default {
         "Session tree".to_string()
     } else {
         format!("Session tree [{}]", filter_mode.label())
     };
+    if h_offset > 0 {
+        title.push_str(&format!(" (+{h_offset})"));
+    }
+    let hints = if editing_label.is_some() {
+        HINTS_TREE_LABEL_EDIT
+    } else if searching {
+        HINTS_TREE_SEARCH
+    } else if label_supported {
+        HINTS_TREE_PICKER_LABELED
+    } else {
+        HINTS_TREE_PICKER
+    };
     ModalView {
         title,
         lines,
-        hints: if searching {
-            HINTS_TREE_SEARCH
-        } else {
-            HINTS_TREE_PICKER
-        },
+        hints,
         cursor,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_row_text_panned_keeps_gutter_fixed() {
+        let tree = SessionTreeResult {
+            session_id: "s1".to_string(),
+            leaf: None,
+            active_path: Vec::new(),
+            nodes: vec![SessionTreeNode {
+                id: "n1".to_string(),
+                parent_id: None,
+                kind: "message".to_string(),
+                role: Some("user".to_string()),
+                label: Some("abcdefghijklmnopqrstuvwxyz".to_string()),
+                summary: None,
+                on_path: false,
+            }],
+        };
+        let row = TreeRow {
+            node_index: 0,
+            depth: 1,
+            prefix: "├─".to_string(),
+            has_children: true,
+            expanded: true,
+            parent_row_index: None,
+        };
+        let rendered = tree_row_text_panned(&row, &tree, None, 8, 20);
+        assert!(
+            rendered.starts_with("├─▾ ‹"),
+            "expected fixed gutter and pan indicator, got: {rendered}"
+        );
     }
 }

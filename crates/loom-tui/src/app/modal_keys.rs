@@ -244,6 +244,9 @@ impl Modal {
             Self::Diagnostics(state) => {
                 super::diagnostics_modal::diagnostics_modal_key(state, key, action)
             }
+            Self::Settings(state) => {
+                super::settings_modal::settings_modal_key(state, key, action, width)
+            }
             Self::ExtensionUi {
                 request_id,
                 session_id,
@@ -346,6 +349,11 @@ impl Modal {
                 ) {
                     state.input.insert_str(&single_line_paste(text));
                 }
+            }
+            Self::Settings(state) => {
+                state.filter.insert_str(&single_line_paste(text));
+                state.selected = 0;
+                state.scroll = 0;
             }
             Self::ExtensionUi {
                 controls,

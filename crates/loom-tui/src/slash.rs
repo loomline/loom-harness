@@ -113,6 +113,7 @@ pub enum LocalCommandId {
     Dequeue,
     Tasks,
     Diagnostics,
+    Settings,
     Help,
     Quit,
 }
@@ -197,6 +198,12 @@ pub const LOCAL_COMMANDS: &[LocalCommandDef] = &[
         name: "diagnostics",
         description: "Inspect MCP, extension, resource, and runtime diagnostics",
         aliases: &["warnings"],
+    },
+    LocalCommandDef {
+        id: LocalCommandId::Settings,
+        name: "settings",
+        description: "Open interactive UI settings and preferences",
+        aliases: &["config"],
     },
     LocalCommandDef {
         id: LocalCommandId::Help,
