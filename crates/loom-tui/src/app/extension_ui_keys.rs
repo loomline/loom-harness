@@ -198,6 +198,19 @@ pub(crate) fn extension_ui_key(
         *revealed = !*revealed;
         return ModalKeyOutcome::None;
     }
+    // Ctrl+G opens the external editor for a focused non-secret input control.
+    let open_editor = key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('g' | 'G'));
+    if open_editor
+        && !on_action_bar
+        && matches!(
+            controls.get(*focus),
+            Some(ExtensionUiControlState::Input { secret: false, .. })
+        )
+    {
+        return ModalKeyOutcome::Effect(Effect::OpenExternalEditor);
+    }
     // Ctrl+S submits immediately from any field using the selected action id (if any).
     let explicit_submit = key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::ALT)
@@ -470,5 +483,74 @@ pub(crate) fn extension_ui_paste(
         } else {
             composer.insert_str(&text.replace(['\n', '\r'], " "));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::Composer;
+
+    fn input_control(id: &str, secret: bool) -> ExtensionUiControlState {
+        ExtensionUiControlState::Input {
+            id: id.to_string(),
+            composer: Composer::new(),
+            secret,
+            revealed: false,
+            multiline: true,
+        }
+    }
+
+    #[test]
+    fn ctrl_g_opens_external_editor_only_for_non_secret_input() {
+        let bindings = ExtensionUiBindings {
+            session_id: "s1",
+            request_id: "req-1",
+            actions: &[],
+        };
+        let ctrl_g = KeyStroke::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+
+        let mut non_secret = vec![input_control("notes", false)];
+        let (mut focus, mut selected_action, mut scroll) = (0, 0, 0);
+        let (mut follow_focus, mut submitting, mut error) = (true, false, None);
+        let outcome = extension_ui_key(
+            bindings,
+            ExtensionUiKeyState {
+                controls: &mut non_secret,
+                focus: &mut focus,
+                selected_action: &mut selected_action,
+                scroll: &mut scroll,
+                follow_focus: &mut follow_focus,
+                submitting: &mut submitting,
+                error: &mut error,
+            },
+            ctrl_g,
+            None,
+            80,
+        );
+        assert!(matches!(
+            outcome,
+            ModalKeyOutcome::Effect(Effect::OpenExternalEditor)
+        ));
+
+        let mut secret = vec![input_control("token", true)];
+        let (mut focus, mut selected_action, mut scroll) = (0, 0, 0);
+        let (mut follow_focus, mut submitting, mut error) = (true, false, None);
+        let outcome = extension_ui_key(
+            bindings,
+            ExtensionUiKeyState {
+                controls: &mut secret,
+                focus: &mut focus,
+                selected_action: &mut selected_action,
+                scroll: &mut scroll,
+                follow_focus: &mut follow_focus,
+                submitting: &mut submitting,
+                error: &mut error,
+            },
+            ctrl_g,
+            None,
+            80,
+        );
+        assert!(matches!(outcome, ModalKeyOutcome::None));
     }
 }

@@ -27,12 +27,8 @@ fn atoms_slice(editor: &Editor, start: usize, end: usize) -> Vec<Atom> {
 }
 
 fn paste_atoms_at(editor: &mut Editor, insert_at: usize, inserted: Vec<Atom>, cursor_after: usize) {
-    let mut atoms = editor.atoms().to_vec();
-    let at = insert_at.min(atoms.len());
-    atoms.splice(at..at, inserted);
-    // Preserve paste/mention atoms verbatim when Editor lacks an undo-preserving
-    // atom-splice helper; plain-text pastes stay on Editor::replace_range.
-    editor.set_atoms(atoms);
+    let at = insert_at.min(editor.atoms().len());
+    editor.replace_range_with_atoms(at, at, inserted);
     editor.set_cursor(cursor_after);
 }
 

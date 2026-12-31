@@ -386,9 +386,10 @@ fn kill_prev_word_handles_spaces_newlines_and_paste_atoms() {
     assert_eq!(editor.expanded_text(), "foo   ");
     assert_eq!(editor.kill_buffer(), "bar");
     assert_eq!(editor.cursor(), 6);
+    // Consecutive backward kills prepend into the same kill-ring entry.
     assert!(editor.kill_prev_word());
     assert_eq!(editor.expanded_text(), "");
-    assert_eq!(editor.kill_buffer(), "foo   ");
+    assert_eq!(editor.kill_buffer(), "foo   bar");
 
     let mut editor = plain_set("one\ntwo");
     assert!(editor.kill_prev_word());

@@ -253,10 +253,14 @@ fn per_chip_attachment_removal_uses_backspace_when_empty_and_alt_backspace_alway
     assert_eq!(state.composer.expanded_text(), "h");
     assert_eq!(state.attachments.len(), 1);
 
-    // Alt+Backspace pops last chip without wiping composer text.
+    // Non-empty composer: Alt+Backspace kills previous word without popping chip.
+    state.handle_term(key(KeyCode::Backspace, KeyModifiers::ALT));
+    assert_eq!(state.composer.expanded_text(), "");
+    assert_eq!(state.attachments.len(), 1);
+
+    // Empty composer: Alt+Backspace pops the remaining attachment chip.
     state.handle_term(key(KeyCode::Backspace, KeyModifiers::ALT));
     assert!(state.attachments.is_empty());
-    assert_eq!(state.composer.expanded_text(), "h");
     assert_eq!(
         state.status_hint.as_deref(),
         Some("removed attachment first.png")

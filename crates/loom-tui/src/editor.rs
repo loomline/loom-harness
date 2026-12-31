@@ -1,29 +1,39 @@
-//! Grapheme-aware multiline editor, paste blocks, and prompt history.
+//! Grapheme-aware multiline editor, paste blocks, kill ring, and prompt history.
 //!
 //! The editor stores text as atoms: one atom per grapheme cluster (newlines
-//! included) and one atom per large paste block. Navigation and editing never
-//! split a grapheme or a paste block. All inserted text is sanitized before it
-//! is stored, so control characters and escape sequences cannot reach the
-//! terminal.
+//! included), one atom per large paste block, and one atom per typed mention.
+//! Navigation and editing never split a grapheme, paste block, or mention. All
+//! inserted text is sanitized before it is stored, so control characters and
+//! escape sequences cannot reach the terminal.
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::TriggerKind;
-use ratatui::style::Style;
-use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::input::KeyStroke;
 use crate::theme::Theme;
-use crate::width::{display_width, sanitize_text};
+use crate::width::sanitize_text;
+
+#[path = "editor_composer.rs"]
+mod composer;
+#[path = "editor_kill_ring.rs"]
+mod kill_ring;
+#[path = "editor_layout.rs"]
+mod layout;
+
+pub use composer::{Composer, MAX_HISTORY};
+pub use kill_ring::{KillRing, MAX_KILL_RING};
+pub use layout::{ComposerRender, EditorLayout, LayoutCell, LayoutCellKind, LayoutRow};
+
+use kill_ring::{KillDirection, LastYank};
+use layout::is_cjk_char;
 
 /// A paste becomes one atomic block when it has more than this many newlines.
 pub const PASTE_MAX_NEWLINES: usize = 3;
 /// A paste becomes one atomic block when it is longer than this many chars.
 pub const PASTE_MAX_CHARS: usize = 400;
 /// Maximum number of undo snapshots retained by one editor.
-pub const MAX_UNDO: usize = 200;
-/// Maximum number of history entries retained by one composer.
-pub const MAX_HISTORY: usize = 200;
+pub const MAX_UNDO: usize = 500;
 
 /// One atomic paste block with its display label.
 ///
@@ -102,7 +112,7 @@ pub enum Atom {
 }
 
 impl Atom {
-    fn expanded(&self) -> &str {
+    pub(crate) fn expanded(&self) -> &str {
         match self {
             Self::Text(text) => text,
             Self::Paste(paste) => &paste.content,
@@ -120,58 +130,38 @@ impl Atom {
             Self::Paste(_) | Self::Mention { .. } => false,
         }
     }
+
+    fn word_class(&self) -> WordClass {
+        match self {
+            Self::Paste(_) | Self::Mention { .. } => WordClass::Word,
+            Self::Text(text) if text == "\n" => WordClass::Newline,
+            Self::Text(text) if text.chars().all(char::is_whitespace) => WordClass::Whitespace,
+            Self::Text(text) if text.chars().any(is_cjk_char) => WordClass::Cjk,
+            Self::Text(text) if text.chars().any(|c| c.is_alphanumeric() || c == '_') => {
+                WordClass::Word
+            }
+            Self::Text(_) => WordClass::Punct,
+        }
+    }
 }
 
-/// Kind of a laid-out cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LayoutCellKind {
-    /// A text grapheme.
-    Text,
-    /// A paste placeholder label.
-    Paste,
-    /// A typed mention atom.
-    Mention,
+enum WordClass {
+    Newline,
+    Whitespace,
+    Word,
+    Cjk,
+    Punct,
 }
 
-/// One cell in a visual row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LayoutCell {
-    /// Atom index this cell belongs to.
-    pub atom: usize,
-    /// Rendered text (one grapheme or a paste label).
-    pub text: String,
-    /// Cell width via [`display_width`].
-    pub width: usize,
-    /// Whether the cell is text or a paste label.
-    pub kind: LayoutCellKind,
-}
-
-/// One visual row produced by soft wrapping.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LayoutRow {
-    /// Cells left to right.
-    pub cells: Vec<LayoutCell>,
-}
-
-/// Result of wrapping the editor at a given cell width.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EditorLayout {
-    /// Visual rows; always contains at least one row.
-    pub rows: Vec<LayoutRow>,
-    /// Cursor position for every cursor index (`0..=atoms.len()`), capped to
-    /// the last visible cell column of the layout width.
-    pub cursor_positions: Vec<(usize, usize)>,
-}
-
-/// Rendered composer lines plus the cursor's visual position.
-#[derive(Debug, Clone)]
-pub struct ComposerRender {
-    /// One line per visual row.
-    pub lines: Vec<Line<'static>>,
-    /// Zero-based visual row of the cursor.
-    pub cursor_row: u16,
-    /// Zero-based cell column of the cursor.
-    pub cursor_col: u16,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CoalesceState {
+    #[default]
+    None,
+    /// Group the next single-character insert unconditionally (used by Vim change ops).
+    Any,
+    /// Group consecutive inserts sharing whitespace-ness (word-level undo).
+    Word(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,8 +179,9 @@ fn sanitized_atoms(text: &str) -> Vec<Atom> {
 /// Self-contained multiline editor buffer.
 ///
 /// Undo snapshots are taken before edits, capped at [`MAX_UNDO`]. Consecutive
-/// printable `insert_char` calls coalesce into one undo step until a non-insert
-/// edit, a cursor move, or an undo/redo happens. A new edit clears redo.
+/// `insert_char` calls coalesce while staying on the same side of the
+/// whitespace boundary so one undo removes one word (or one whitespace run).
+/// Any non-insert edit, cursor move, or undo/redo breaks coalescing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Editor {
     atoms: Vec<Atom>,
@@ -198,8 +189,12 @@ pub struct Editor {
     next_paste_id: usize,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
-    coalesce_insert: bool,
-    kill_buffer: String,
+    coalesce: CoalesceState,
+    preferred_col: Option<usize>,
+    kill_ring: KillRing,
+    kill_buffer_cache: String,
+    last_kill_op: Option<KillDirection>,
+    last_yank: Option<LastYank>,
 }
 
 impl Default for Editor {
@@ -217,8 +212,12 @@ impl Editor {
             next_paste_id: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            coalesce_insert: false,
-            kill_buffer: String::new(),
+            coalesce: CoalesceState::None,
+            preferred_col: None,
+            kill_ring: KillRing::new(),
+            kill_buffer_cache: String::new(),
+            last_kill_op: None,
+            last_yank: None,
         }
     }
 
@@ -234,16 +233,21 @@ impl Editor {
 
     /// Move the cursor to `cursor`, clamped to the buffer bounds.
     ///
-    /// Moving the cursor also breaks insert-coalescing so the next edit starts
-    /// a new undo step.
+    /// Breaks insert coalescing, sticky vertical column, kill accumulation,
+    /// and yank-pop chaining.
     pub fn set_cursor(&mut self, cursor: usize) {
-        self.coalesce_insert = false;
+        self.break_transient_state();
         self.cursor = cursor.min(self.atoms.len());
     }
 
-    /// Plain-string kill buffer (last kill; yank keeps it).
+    /// Plain-string kill buffer (expanded top entry of the kill ring).
     pub fn kill_buffer(&self) -> &str {
-        &self.kill_buffer
+        &self.kill_buffer_cache
+    }
+
+    /// Multi-slot kill ring storing killed atom sequences.
+    pub fn kill_ring(&self) -> &KillRing {
+        &self.kill_ring
     }
 
     /// True when the buffer holds no content. Paste blocks count as content.
@@ -291,24 +295,62 @@ impl Editor {
         out
     }
 
-    fn begin_edit(&mut self, coalesce: bool) {
-        if !(coalesce && self.coalesce_insert) {
-            self.undo_stack.push(Snapshot {
-                atoms: self.atoms.clone(),
-                cursor: self.cursor,
-            });
-            if self.undo_stack.len() > MAX_UNDO {
-                self.undo_stack.remove(0);
-            }
+    fn break_transient_state(&mut self) {
+        self.coalesce = CoalesceState::None;
+        self.preferred_col = None;
+        self.last_kill_op = None;
+        self.last_yank = None;
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        self.undo_stack.push(Snapshot {
+            atoms: self.atoms.clone(),
+            cursor: self.cursor,
+        });
+        if self.undo_stack.len() > MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    fn begin_edit(&mut self, next_coalesce: CoalesceState) {
+        let should_coalesce = match (self.coalesce, next_coalesce) {
+            (CoalesceState::Any, CoalesceState::Word(_)) => true,
+            (CoalesceState::Word(prev_ws), CoalesceState::Word(next_ws)) => prev_ws == next_ws,
+            _ => false,
+        };
+        if !should_coalesce {
+            self.push_undo_snapshot();
         }
         self.redo_stack.clear();
-        self.coalesce_insert = coalesce;
+        self.coalesce = next_coalesce;
+        self.preferred_col = None;
+        self.last_kill_op = None;
+        self.last_yank = None;
     }
 
     fn insert_atoms(&mut self, atoms: Vec<Atom>) {
         let count = atoms.len();
         self.atoms.splice(self.cursor..self.cursor, atoms);
         self.cursor += count;
+    }
+
+    fn record_kill(
+        &mut self,
+        atoms: Vec<Atom>,
+        direction: KillDirection,
+        prev: Option<KillDirection>,
+    ) {
+        if prev == Some(direction) {
+            match direction {
+                KillDirection::Backward => self.kill_ring.prepend_to_top(atoms),
+                KillDirection::Forward => self.kill_ring.append_to_top(atoms),
+            }
+        } else {
+            self.kill_ring.push(atoms);
+        }
+        self.last_kill_op = Some(direction);
+        self.last_yank = None;
+        self.kill_buffer_cache = self.kill_ring.top_expanded();
     }
 
     /// Insert one character. Newlines become line breaks, tabs become four
@@ -322,7 +364,8 @@ impl Editor {
         if sanitized.is_empty() {
             return;
         }
-        self.begin_edit(true);
+        let is_ws = sanitized.chars().all(char::is_whitespace);
+        self.begin_edit(CoalesceState::Word(is_ws));
         self.insert_atoms(sanitized_atoms(&sanitized));
     }
 
@@ -340,10 +383,10 @@ impl Editor {
             let id = self.next_paste_id;
             self.next_paste_id += 1;
             let paste = PasteBlock::new(id, &sanitized);
-            self.begin_edit(false);
+            self.begin_edit(CoalesceState::None);
             self.insert_atoms(vec![Atom::Paste(paste)]);
         } else {
-            self.begin_edit(false);
+            self.begin_edit(CoalesceState::None);
             self.insert_atoms(sanitized_atoms(&sanitized));
         }
     }
@@ -359,10 +402,14 @@ impl Editor {
         if start == end {
             return false;
         }
-        self.begin_edit(false);
+        let next = if coalesce_followup {
+            CoalesceState::Any
+        } else {
+            CoalesceState::None
+        };
+        self.begin_edit(next);
         self.atoms.drain(start..end);
         self.cursor = start;
-        self.coalesce_insert = coalesce_followup;
         true
     }
 
@@ -370,15 +417,14 @@ impl Editor {
     /// the next plain insert coalesced into the same undo step.
     pub fn insert_line_break(&mut self, index: usize, cursor: usize) {
         let index = index.min(self.atoms.len());
-        self.begin_edit(false);
+        self.begin_edit(CoalesceState::Any);
         self.atoms.insert(index, Atom::Text("\n".to_string()));
         self.cursor = cursor.min(self.atoms.len());
-        self.coalesce_insert = true;
     }
 
     /// Stop grouping subsequent inserts into the current undo snapshot.
     pub fn finish_change_group(&mut self) {
-        self.coalesce_insert = false;
+        self.coalesce = CoalesceState::None;
     }
 
     /// Replace the atom range `start..end` with sanitized plain text and put
@@ -391,11 +437,31 @@ impl Editor {
         let end = end.clamp(start, len);
         let sanitized = sanitize_text(text);
         let replacement = sanitized_atoms(&sanitized);
-        self.begin_edit(false);
+        self.begin_edit(CoalesceState::None);
         let inserted = replacement.len();
         self.atoms.splice(start..end, replacement);
         self.cursor = start + inserted;
-        self.coalesce_insert = false;
+        true
+    }
+
+    /// Replace the atom range `start..end` with explicit atoms as one undoable
+    /// step, placing the cursor after the inserted atoms.
+    pub(crate) fn replace_range_with_atoms(
+        &mut self,
+        start: usize,
+        end: usize,
+        atoms: Vec<Atom>,
+    ) -> bool {
+        let len = self.atoms.len();
+        let start = start.min(len);
+        let end = end.clamp(start, len);
+        if start == end && atoms.is_empty() {
+            return false;
+        }
+        self.begin_edit(CoalesceState::None);
+        let inserted = atoms.len();
+        self.atoms.splice(start..end, atoms);
+        self.cursor = start + inserted;
         true
     }
 
@@ -418,16 +484,15 @@ impl Editor {
         if needs_space {
             replacement.push(Atom::Text(" ".to_string()));
         }
-        self.begin_edit(false);
+        self.begin_edit(CoalesceState::None);
         let inserted = replacement.len();
         self.atoms.splice(start..end, replacement);
         self.cursor = start + inserted;
-        self.coalesce_insert = false;
     }
 
     /// Insert a line break at the cursor.
     pub fn newline(&mut self) {
-        self.begin_edit(false);
+        self.begin_edit(CoalesceState::None);
         self.insert_atoms(vec![Atom::Text("\n".to_string())]);
     }
 
@@ -436,7 +501,7 @@ impl Editor {
         if self.cursor == 0 {
             return false;
         }
-        self.begin_edit(false);
+        self.begin_edit(CoalesceState::None);
         let index = self.cursor - 1;
         self.atoms.remove(index);
         self.cursor = index;
@@ -448,14 +513,14 @@ impl Editor {
         if self.cursor >= self.atoms.len() {
             return false;
         }
-        self.begin_edit(false);
+        self.begin_edit(CoalesceState::None);
         self.atoms.remove(self.cursor);
         true
     }
 
     /// Move the cursor one atom left.
     pub fn move_left(&mut self) -> bool {
-        self.coalesce_insert = false;
+        self.break_transient_state();
         if self.cursor == 0 {
             return false;
         }
@@ -465,11 +530,64 @@ impl Editor {
 
     /// Move the cursor one atom right.
     pub fn move_right(&mut self) -> bool {
-        self.coalesce_insert = false;
+        self.break_transient_state();
         if self.cursor >= self.atoms.len() {
             return false;
         }
         self.cursor += 1;
+        true
+    }
+
+    fn prev_word_boundary(&self, from: usize) -> usize {
+        let mut idx = from.min(self.atoms.len());
+        while idx > 0 && self.atoms[idx - 1].is_spaces() {
+            idx -= 1;
+        }
+        if idx > 0 && !self.atoms[idx - 1].is_newline() {
+            let class = self.atoms[idx - 1].word_class();
+            while idx > 0 && self.atoms[idx - 1].word_class() == class {
+                idx -= 1;
+            }
+        }
+        idx
+    }
+
+    fn next_word_boundary(&self, from: usize) -> usize {
+        let len = self.atoms.len();
+        let mut idx = from.min(len);
+        while idx < len && self.atoms[idx].is_spaces() {
+            idx += 1;
+        }
+        if idx < len && !self.atoms[idx].is_newline() {
+            let class = self.atoms[idx].word_class();
+            while idx < len && self.atoms[idx].word_class() == class {
+                idx += 1;
+            }
+        }
+        idx
+    }
+
+    /// Move left across whitespace and one word/punctuation/CJK run, stopping
+    /// at a newline.
+    pub fn move_word_left(&mut self) -> bool {
+        self.break_transient_state();
+        let target = self.prev_word_boundary(self.cursor);
+        if target == self.cursor {
+            return false;
+        }
+        self.cursor = target;
+        true
+    }
+
+    /// Move right across whitespace and one word/punctuation/CJK run, stopping
+    /// at a newline.
+    pub fn move_word_right(&mut self) -> bool {
+        self.break_transient_state();
+        let target = self.next_word_boundary(self.cursor);
+        if target == self.cursor {
+            return false;
+        }
+        self.cursor = target;
         true
     }
 
@@ -497,7 +615,7 @@ impl Editor {
 
     /// Move to the start of the current logical line.
     pub fn move_home(&mut self) -> bool {
-        self.coalesce_insert = false;
+        self.break_transient_state();
         let target = self.line_start();
         if target == self.cursor {
             return false;
@@ -508,7 +626,7 @@ impl Editor {
 
     /// Move to the end of the current logical line.
     pub fn move_end(&mut self) -> bool {
-        self.coalesce_insert = false;
+        self.break_transient_state();
         let target = self.line_end();
         if target == self.cursor {
             return false;
@@ -518,106 +636,8 @@ impl Editor {
     }
 
     /// Wrap the buffer into visual rows at `width` cells (minimum 1).
-    ///
-    /// Wrapping is hard at the exact cell width (no word boundaries), explicit
-    /// newlines start a new row, and a paste block always occupies its own row
-    /// even when wider than `width` (leaving a following row for the cursor or
-    /// subsequent text). An empty document yields one empty row.
-    ///
-    /// Cursor positions are the start of the atom at the cursor, so a cursor
-    /// at a soft-wrap boundary reports the next row column 0 when the next atom
-    /// exists. At the end of the document it reports the end column of the
-    /// last row, capped to `width - 1` (the trailing cell of a full row).
     pub fn layout(&self, width: usize) -> EditorLayout {
-        let width = width.max(1);
-        let mut rows: Vec<Vec<LayoutCell>> = vec![Vec::new()];
-        let mut row = 0usize;
-        let mut col = 0usize;
-        let mut starts: Vec<(usize, usize)> = Vec::with_capacity(self.atoms.len());
-
-        for (index, atom) in self.atoms.iter().enumerate() {
-            match atom {
-                Atom::Text(text) if text == "\n" => {
-                    starts.push((row, col));
-                    // A paste block already leaves an empty cursor row after
-                    // it; reuse that row for the newline instead of emitting a
-                    // spurious blank line before the following content.
-                    let after_paste_row = rows[row].is_empty()
-                        && row > 0
-                        && rows[row - 1]
-                            .last()
-                            .is_some_and(|cell| cell.kind == LayoutCellKind::Paste);
-                    if !after_paste_row {
-                        rows.push(Vec::new());
-                        row += 1;
-                    }
-                    col = 0;
-                }
-                Atom::Text(text) => {
-                    let cell_width = display_width(text);
-                    if !rows[row].is_empty() && col + cell_width > width {
-                        rows.push(Vec::new());
-                        row += 1;
-                        col = 0;
-                    }
-                    starts.push((row, col));
-                    rows[row].push(LayoutCell {
-                        atom: index,
-                        text: text.clone(),
-                        width: cell_width,
-                        kind: LayoutCellKind::Text,
-                    });
-                    col += cell_width;
-                }
-                Atom::Paste(paste) => {
-                    if !rows[row].is_empty() {
-                        rows.push(Vec::new());
-                        row += 1;
-                        col = 0;
-                    }
-                    let cell_width = display_width(&paste.label);
-                    starts.push((row, col));
-                    rows[row].push(LayoutCell {
-                        atom: index,
-                        text: paste.label.clone(),
-                        width: cell_width,
-                        kind: LayoutCellKind::Paste,
-                    });
-                    rows.push(Vec::new());
-                    row += 1;
-                    col = 0;
-                }
-                Atom::Mention { insert_text, .. } => {
-                    let cell_width = display_width(insert_text);
-                    if !rows[row].is_empty() && col + cell_width > width {
-                        rows.push(Vec::new());
-                        row += 1;
-                        col = 0;
-                    }
-                    starts.push((row, col));
-                    rows[row].push(LayoutCell {
-                        atom: index,
-                        text: insert_text.clone(),
-                        width: cell_width,
-                        kind: LayoutCellKind::Mention,
-                    });
-                    col += cell_width;
-                }
-            }
-        }
-
-        let max_col = width - 1;
-        let mut cursor_positions: Vec<(usize, usize)> = starts
-            .iter()
-            .map(|&(row, col)| (row, col.min(max_col)))
-            .collect();
-        let end_col = if rows[row].is_empty() { 0 } else { col };
-        cursor_positions.push((row, end_col.min(max_col)));
-
-        EditorLayout {
-            rows: rows.into_iter().map(|cells| LayoutRow { cells }).collect(),
-            cursor_positions,
-        }
+        layout::compute_layout(&self.atoms, width)
     }
 
     /// Visual `(row, col)` of the cursor at `width`.
@@ -629,12 +649,21 @@ impl Editor {
             .unwrap_or((0, 0))
     }
 
+    /// Map a visual `(row, col)` cell coordinate to the nearest atom cursor index.
+    pub fn atom_at_visual_pos(&self, width: usize, row: usize, col: usize) -> usize {
+        let layout = self.layout(width);
+        layout::atom_at_visual_pos_in_layout(&self.atoms, &layout, row, col)
+    }
+
     fn move_vertical(&mut self, width: usize, delta: isize) -> bool {
-        self.coalesce_insert = false;
+        self.coalesce = CoalesceState::None;
+        self.last_kill_op = None;
+        self.last_yank = None;
         let layout = self.layout(width);
         let Some(&(row, col)) = layout.cursor_positions.get(self.cursor) else {
             return false;
         };
+        let target_col = self.preferred_col.unwrap_or(col);
         let target_row = if delta < 0 {
             match row.checked_sub(1) {
                 Some(target) => target,
@@ -651,7 +680,7 @@ impl Editor {
             if candidate_row != target_row {
                 continue;
             }
-            let diff = candidate_col.abs_diff(col);
+            let diff = candidate_col.abs_diff(target_col);
             let better = match best {
                 None => true,
                 Some((best_diff, best_col, best_index)) => {
@@ -672,25 +701,26 @@ impl Editor {
             return false;
         }
         self.cursor = index;
+        self.preferred_col = Some(target_col);
         true
     }
 
-    /// Move the cursor up one visual row at `width`, preserving the column
-    /// where possible. Returns false at the first visual row.
+    /// Move the cursor up one visual row at `width`, preserving the sticky
+    /// column across consecutive vertical moves. Returns false at the first row.
     pub fn move_up(&mut self, width: usize) -> bool {
         self.move_vertical(width, -1)
     }
 
-    /// Move the cursor down one visual row at `width`, preserving the column
-    /// where possible. Returns false at the last visual row.
+    /// Move the cursor down one visual row at `width`, preserving the sticky
+    /// column across consecutive vertical moves. Returns false at the last row.
     pub fn move_down(&mut self, width: usize) -> bool {
         self.move_vertical(width, 1)
     }
 
     /// Kill from the cursor to the logical line end; at line end, kill the
-    /// newline when one follows. Last kill replaces the kill buffer.
+    /// newline when one follows. Consecutive forward kills append to the top
+    /// kill-ring slot.
     pub fn kill_to_end_of_line(&mut self) -> bool {
-        self.coalesce_insert = false;
         let start = self.cursor;
         let mut end = self.line_end();
         if end == start {
@@ -700,63 +730,110 @@ impl Editor {
                 return false;
             }
         }
-        let killed = self.expanded_range(start, end);
-        self.begin_edit(false);
-        self.atoms.drain(start..end);
-        self.kill_buffer = killed;
+        let prev = self.last_kill_op;
+        self.begin_edit(CoalesceState::None);
+        let killed: Vec<Atom> = self.atoms.drain(start..end).collect();
+        self.record_kill(killed, KillDirection::Forward, prev);
         true
     }
 
-    /// Kill from the logical line start to the cursor.
+    /// Kill from the logical line start to the cursor. Consecutive backward
+    /// kills prepend to the top kill-ring slot.
     pub fn kill_to_start_of_line(&mut self) -> bool {
-        self.coalesce_insert = false;
         let start = self.line_start();
         let end = self.cursor;
         if start == end {
             return false;
         }
-        let killed = self.expanded_range(start, end);
-        self.begin_edit(false);
-        self.atoms.drain(start..end);
+        let prev = self.last_kill_op;
+        self.begin_edit(CoalesceState::None);
+        let killed: Vec<Atom> = self.atoms.drain(start..end).collect();
         self.cursor = start;
-        self.kill_buffer = killed;
+        self.record_kill(killed, KillDirection::Backward, prev);
         true
     }
 
-    /// Kill the previous horizontal whitespace run and word, stopping at a
-    /// newline. Paste atoms count as words and are removed whole.
+    /// Kill the previous horizontal whitespace run and word/punctuation/CJK run,
+    /// stopping at a newline. Paste and mention atoms are removed whole.
+    /// Consecutive backward kills prepend to the top kill-ring slot.
     pub fn kill_prev_word(&mut self) -> bool {
-        self.coalesce_insert = false;
         let end = self.cursor;
-        let mut start = end;
-        while start > 0 && self.atoms[start - 1].is_spaces() {
-            start -= 1;
-        }
-        while start > 0 && !self.atoms[start - 1].is_newline() && !self.atoms[start - 1].is_spaces()
-        {
-            start -= 1;
-        }
+        let start = self.prev_word_boundary(end);
         if start == end {
             return false;
         }
-        let killed = self.expanded_range(start, end);
-        self.begin_edit(false);
-        self.atoms.drain(start..end);
+        let prev = self.last_kill_op;
+        self.begin_edit(CoalesceState::None);
+        let killed: Vec<Atom> = self.atoms.drain(start..end).collect();
         self.cursor = start;
-        self.kill_buffer = killed;
+        self.record_kill(killed, KillDirection::Backward, prev);
         true
     }
 
-    /// Insert the kill buffer at the cursor. Text is inserted with
-    /// [`Editor::insert_str`] semantics, so a very large kill may become a new
-    /// paste block; the kill buffer itself is retained.
-    pub fn yank(&mut self) -> bool {
-        self.coalesce_insert = false;
-        if self.kill_buffer.is_empty() {
+    /// Kill the next horizontal whitespace run and word/punctuation/CJK run,
+    /// stopping at a newline. Paste and mention atoms are removed whole.
+    /// Consecutive forward kills append to the top kill-ring slot.
+    pub fn kill_next_word(&mut self) -> bool {
+        let start = self.cursor;
+        let end = self.next_word_boundary(start);
+        if start == end {
             return false;
         }
-        let content = self.kill_buffer.clone();
-        self.insert_str(&content);
+        let prev = self.last_kill_op;
+        self.begin_edit(CoalesceState::None);
+        let killed: Vec<Atom> = self.atoms.drain(start..end).collect();
+        self.record_kill(killed, KillDirection::Forward, prev);
+        true
+    }
+
+    /// Insert the top kill-ring entry at the cursor, preserving paste and
+    /// mention atoms intact and recording the yanked range for [`Editor::yank_pop`].
+    pub fn yank(&mut self) -> bool {
+        let Some(atoms) = self.kill_ring.top().map(<[Atom]>::to_vec) else {
+            return false;
+        };
+        if atoms.is_empty() {
+            return false;
+        }
+        let start = self.cursor;
+        let inserted = atoms.len();
+        self.begin_edit(CoalesceState::None);
+        self.insert_atoms(atoms);
+        self.last_yank = Some(LastYank {
+            start,
+            end: start + inserted,
+            ring_index: 0,
+        });
+        true
+    }
+
+    /// Replace the immediately preceding yank with the next older entry in the
+    /// kill ring (`Alt+Y`). Returns false when no yank is active or the ring
+    /// holds fewer than two entries.
+    pub fn yank_pop(&mut self) -> bool {
+        let Some(last) = self.last_yank.clone() else {
+            return false;
+        };
+        if self.kill_ring.len() < 2 {
+            return false;
+        }
+        if last.start > last.end || last.end > self.atoms.len() {
+            self.last_yank = None;
+            return false;
+        }
+        let next_index = (last.ring_index + 1) % self.kill_ring.len();
+        let Some(atoms) = self.kill_ring.get(next_index).map(<[Atom]>::to_vec) else {
+            return false;
+        };
+        let inserted = atoms.len();
+        self.begin_edit(CoalesceState::None);
+        self.atoms.splice(last.start..last.end, atoms);
+        self.cursor = last.start + inserted;
+        self.last_yank = Some(LastYank {
+            start: last.start,
+            end: self.cursor,
+            ring_index: next_index,
+        });
         true
     }
 
@@ -775,7 +852,7 @@ impl Editor {
         }
         self.atoms = snapshot.atoms;
         self.cursor = snapshot.cursor;
-        self.coalesce_insert = false;
+        self.break_transient_state();
         true
     }
 
@@ -784,16 +861,10 @@ impl Editor {
         let Some(snapshot) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(Snapshot {
-            atoms: self.atoms.clone(),
-            cursor: self.cursor,
-        });
-        if self.undo_stack.len() > MAX_UNDO {
-            self.undo_stack.remove(0);
-        }
+        self.push_undo_snapshot();
         self.atoms = snapshot.atoms;
         self.cursor = snapshot.cursor;
-        self.coalesce_insert = false;
+        self.break_transient_state();
         true
     }
 
@@ -821,15 +892,14 @@ impl Editor {
     }
 
     /// Replace the text with plain sanitized graphemes and put the cursor at
-    /// the end. Clears undo and redo; keeps the kill buffer and paste id
-    /// counter. Used by history recall and slash-command completion.
+    /// the end. Clears undo and redo; keeps the kill ring and paste id counter.
     pub fn set_text(&mut self, text: &str) {
         let sanitized = sanitize_text(text);
         self.atoms = sanitized_atoms(&sanitized);
         self.cursor = self.atoms.len();
         self.undo_stack.clear();
         self.redo_stack.clear();
-        self.coalesce_insert = false;
+        self.break_transient_state();
     }
 
     /// Replace the buffer with plain sanitized graphemes as a single undoable
@@ -840,13 +910,12 @@ impl Editor {
         let replacement = sanitized_atoms(&sanitized);
         if replacement == self.atoms {
             self.cursor = self.atoms.len();
-            self.coalesce_insert = false;
+            self.break_transient_state();
             return;
         }
-        self.begin_edit(false);
+        self.begin_edit(CoalesceState::None);
         self.atoms = replacement;
         self.cursor = self.atoms.len();
-        self.coalesce_insert = false;
     }
 
     /// Prepend sanitized text before existing atoms as a single undoable step,
@@ -858,10 +927,9 @@ impl Editor {
         }
         let prefix_atoms = sanitized_atoms(&sanitized);
         let added = prefix_atoms.len();
-        self.begin_edit(false);
+        self.begin_edit(CoalesceState::None);
         self.atoms.splice(0..0, prefix_atoms);
         self.cursor += added;
-        self.coalesce_insert = false;
     }
 
     /// Replace the buffer atoms directly, placing the cursor at the end.
@@ -870,18 +938,18 @@ impl Editor {
         self.cursor = self.atoms.len();
         self.undo_stack.clear();
         self.redo_stack.clear();
-        self.coalesce_insert = false;
+        self.break_transient_state();
     }
 
-    /// Empties the text and moves the cursor to the start. The kill buffer is
+    /// Empties the text and moves the cursor to the start. The kill ring is
     /// kept. Clearing is undoable like any other edit.
     pub fn clear(&mut self) {
-        self.coalesce_insert = false;
         if self.atoms.is_empty() {
             self.cursor = 0;
+            self.break_transient_state();
             return;
         }
-        self.begin_edit(false);
+        self.begin_edit(CoalesceState::None);
         self.atoms.clear();
         self.cursor = 0;
     }
@@ -889,9 +957,9 @@ impl Editor {
     /// Map a key stroke to an editing operation when the editor owns it.
     ///
     /// Handles printable characters, Backspace/Delete, arrows, Home/End,
-    /// Ctrl+Z undo, Ctrl+Shift+Z redo, Ctrl+K/U/W kill, and Ctrl+Y yank.
-    /// Enter, Tab, Esc, Ctrl+C/D/O/T, and unmapped keys return false so the
-    /// app layer can act on them.
+    /// Readline shortcuts (`Ctrl+A/E/K/U/W/Y/Z`, `Ctrl+Shift+Z`, `Ctrl+Left/Right`,
+    /// `Alt+B/F/D/Y`, `Alt+Backspace`). `Ctrl+F`, `Alt+Left`, `Alt+Right`, Enter,
+    /// Tab, Esc, `Ctrl+C/D/O/T`, and unmapped keys return false for the app layer.
     pub fn handle_edit_key(&mut self, key: KeyStroke, width: usize) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -907,6 +975,14 @@ impl Editor {
                     return true;
                 }
                 match ch.to_ascii_lowercase() {
+                    'a' => {
+                        self.move_home();
+                        true
+                    }
+                    'e' => {
+                        self.move_end();
+                        true
+                    }
                     'k' => {
                         self.kill_to_end_of_line();
                         true
@@ -926,6 +1002,25 @@ impl Editor {
                     _ => false,
                 }
             }
+            KeyCode::Char(ch) if alt && !ctrl => match ch.to_ascii_lowercase() {
+                'b' => {
+                    self.move_word_left();
+                    true
+                }
+                'f' => {
+                    self.move_word_right();
+                    true
+                }
+                'd' => {
+                    self.kill_next_word();
+                    true
+                }
+                'y' => {
+                    self.yank_pop();
+                    true
+                }
+                _ => false,
+            },
             KeyCode::Char(ch) if !ctrl && !alt => {
                 if ch == '\n' || ch == '\t' {
                     self.insert_char(ch);
@@ -937,19 +1032,31 @@ impl Editor {
                     true
                 }
             }
+            KeyCode::Backspace if alt && !ctrl => {
+                self.kill_prev_word();
+                true
+            }
             KeyCode::Backspace if !ctrl => {
                 self.backspace();
                 true
             }
-            KeyCode::Delete if !ctrl => {
+            KeyCode::Delete if !ctrl && !alt => {
                 self.delete();
                 true
             }
-            KeyCode::Left if !ctrl => {
+            KeyCode::Left if ctrl && !alt => {
+                self.move_word_left();
+                true
+            }
+            KeyCode::Right if ctrl && !alt => {
+                self.move_word_right();
+                true
+            }
+            KeyCode::Left if !ctrl && !alt => {
                 self.move_left();
                 true
             }
-            KeyCode::Right if !ctrl => {
+            KeyCode::Right if !ctrl && !alt => {
                 self.move_right();
                 true
             }
@@ -974,338 +1081,8 @@ impl Editor {
     }
 
     /// Render one styled line per visual row and the cursor position.
-    ///
-    /// Text spans use `theme.base`; paste labels use `theme.tool`. The cursor
-    /// row/col always lie inside the rendered lines and the layout width.
     pub fn render(&self, width: usize, theme: &Theme) -> ComposerRender {
-        let layout = self.layout(width);
-        let mut lines = Vec::with_capacity(layout.rows.len());
-        for row in &layout.rows {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            for cell in &row.cells {
-                let style: Style = match cell.kind {
-                    LayoutCellKind::Text => theme.base,
-                    LayoutCellKind::Paste => theme.tool,
-                    LayoutCellKind::Mention => theme.accent,
-                };
-                if let Some(last) = spans.last_mut()
-                    && last.style == style
-                {
-                    last.content.to_mut().push_str(&cell.text);
-                    continue;
-                }
-                spans.push(Span::styled(cell.text.clone(), style));
-            }
-            let mut line = Line::from(spans);
-            line.style = theme.base;
-            lines.push(line);
-        }
-
-        let (row, col) = layout
-            .cursor_positions
-            .get(self.cursor)
-            .copied()
-            .unwrap_or((0, 0));
-        let last_row = lines.len().saturating_sub(1) as u16;
-        ComposerRender {
-            lines,
-            cursor_row: (row as u16).min(last_row),
-            cursor_col: col.min(u16::MAX as usize) as u16,
-        }
-    }
-}
-
-/// Prompt composer: an [`Editor`] plus input history with draft preservation.
-///
-/// History stores sanitized plain text. Consecutive duplicate pushes are
-/// ignored and the oldest entries are dropped beyond [`MAX_HISTORY`]. The
-/// first `history_prev` saves the current expanded text as the draft;
-/// `history_next` past the newest entry restores that draft. `set_text`
-/// replaces the buffer and exits history browsing.
-#[derive(Debug, Clone, Default)]
-pub struct Composer {
-    editor: Editor,
-    history: Vec<String>,
-    history_index: Option<usize>,
-    draft: String,
-}
-
-impl Composer {
-    /// Create an empty composer.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Access the underlying editor.
-    pub fn editor(&self) -> &Editor {
-        &self.editor
-    }
-
-    /// Mutable access to the underlying editor.
-    pub fn editor_mut(&mut self) -> &mut Editor {
-        &mut self.editor
-    }
-
-    /// Stored history entries, oldest first.
-    pub fn history(&self) -> &[String] {
-        &self.history
-    }
-
-    /// Current history browsing index, or `None` while editing the draft.
-    pub fn history_index(&self) -> Option<usize> {
-        self.history_index
-    }
-
-    /// Append a submission to history, ignoring consecutive duplicates.
-    pub fn push_history(&mut self, text: &str) {
-        self.history_index = None;
-        self.draft.clear();
-        let entry = sanitize_text(text);
-        if self.history.last() == Some(&entry) {
-            return;
-        }
-        self.history.push(entry);
-        if self.history.len() > MAX_HISTORY {
-            let excess = self.history.len() - MAX_HISTORY;
-            self.history.drain(0..excess);
-        }
-    }
-
-    /// Recall the previous history entry, saving the unsent draft first.
-    pub fn history_prev(&mut self) -> bool {
-        if self.history.is_empty() {
-            return false;
-        }
-        match self.history_index {
-            None => {
-                self.draft = self.editor.expanded_text();
-                let index = self.history.len() - 1;
-                self.history_index = Some(index);
-                self.editor.set_text(&self.history[index]);
-                true
-            }
-            Some(0) => false,
-            Some(index) => {
-                let next = index - 1;
-                self.history_index = Some(next);
-                self.editor.set_text(&self.history[next]);
-                true
-            }
-        }
-    }
-
-    /// Recall the next history entry, restoring the draft past the newest.
-    pub fn history_next(&mut self) -> bool {
-        match self.history_index {
-            None => false,
-            Some(index) if index + 1 < self.history.len() => {
-                let next = index + 1;
-                self.history_index = Some(next);
-                self.editor.set_text(&self.history[next]);
-                true
-            }
-            Some(_) => {
-                self.history_index = None;
-                let draft = std::mem::take(&mut self.draft);
-                self.editor.set_text(&draft);
-                true
-            }
-        }
-    }
-
-    fn clear_history_browsing(&mut self) {
-        self.history_index = None;
-        self.draft.clear();
-    }
-
-    fn snapshot_if_browsing(&self) -> Option<Vec<Atom>> {
-        self.history_index
-            .is_some()
-            .then(|| self.editor.atoms.clone())
-    }
-
-    fn exit_history_if_changed(&mut self, before: Option<Vec<Atom>>) {
-        if let Some(before) = before
-            && self.editor.atoms != before
-        {
-            self.clear_history_browsing();
-        }
-    }
-
-    /// Replace the buffer text and exit history browsing.
-    pub fn set_text(&mut self, text: &str) {
-        self.clear_history_browsing();
-        self.editor.set_text(text);
-    }
-
-    /// Replace the buffer with plain sanitized graphemes as an undoable step
-    /// and exit history browsing.
-    pub fn set_text_undoable(&mut self, text: &str) {
-        let before = self.snapshot_if_browsing();
-        self.editor.set_text_undoable(text);
-        self.exit_history_if_changed(before);
-    }
-
-    /// Prepend sanitized text before existing atoms as an undoable step,
-    /// preserving paste and mention atoms and exiting history browsing.
-    pub fn prepend_text_preserving_atoms(&mut self, prefix: &str) {
-        let before = self.snapshot_if_browsing();
-        self.editor.prepend_text_preserving_atoms(prefix);
-        self.exit_history_if_changed(before);
-    }
-
-    /// True when the first non-whitespace atom is a paste block.
-    pub fn starts_with_paste_atom(&self) -> bool {
-        self.editor.starts_with_paste_atom()
-    }
-
-    /// Contiguous leading `Atom::Text` prefix before the first non-text atom.
-    pub fn leading_typed_text(&self) -> String {
-        self.editor.leading_typed_text()
-    }
-
-    /// Replace the buffer atoms (preserving paste and mention atoms) and exit history browsing.
-    pub(crate) fn set_atoms(&mut self, atoms: Vec<Atom>) {
-        self.clear_history_browsing();
-        self.editor.set_atoms(atoms);
-    }
-
-    /// Handle an editing key through the underlying editor, exiting history
-    /// browsing only when buffer content changes.
-    pub fn handle_edit_key(&mut self, key: KeyStroke, width: usize) -> bool {
-        let before = self.snapshot_if_browsing();
-        let handled = self.editor.handle_edit_key(key, width);
-        self.exit_history_if_changed(before);
-        handled
-    }
-
-    /// Render the composer at `width` with `theme`.
-    pub fn render(&self, width: usize, theme: &Theme) -> ComposerRender {
-        self.editor.render(width, theme)
-    }
-
-    /// Wrap the composer at `width`.
-    pub fn layout(&self, width: usize) -> EditorLayout {
-        self.editor.layout(width)
-    }
-
-    /// Visual cursor position at `width`.
-    pub fn cursor_position(&self, width: usize) -> (usize, usize) {
-        self.editor.cursor_position(width)
-    }
-
-    /// Full expanded text for submission.
-    pub fn expanded_text(&self) -> String {
-        self.editor.expanded_text()
-    }
-
-    /// Visible text with paste placeholders.
-    pub fn display_text(&self) -> String {
-        self.editor.display_text()
-    }
-
-    /// Whether the composer is empty.
-    pub fn is_empty(&self) -> bool {
-        self.editor.is_empty()
-    }
-
-    /// Alias for [`Composer::is_empty`].
-    pub fn text_is_empty(&self) -> bool {
-        self.editor.is_empty()
-    }
-
-    /// Cursor atom index.
-    pub fn cursor(&self) -> usize {
-        self.editor.cursor()
-    }
-
-    /// Atoms in the buffer.
-    pub fn atoms(&self) -> &[Atom] {
-        self.editor.atoms()
-    }
-
-    /// Last kill buffer content.
-    pub fn kill_buffer(&self) -> &str {
-        self.editor.kill_buffer()
-    }
-
-    /// Insert text with large-paste handling, exiting history browsing if changed.
-    pub fn insert_str(&mut self, text: &str) {
-        let before = self.snapshot_if_browsing();
-        self.editor.insert_str(text);
-        self.exit_history_if_changed(before);
-    }
-
-    /// Insert one character, exiting history browsing if changed.
-    pub fn insert_char(&mut self, ch: char) {
-        let before = self.snapshot_if_browsing();
-        self.editor.insert_char(ch);
-        self.exit_history_if_changed(before);
-    }
-
-    /// Replace an atom range with plain text, exiting history browsing if changed.
-    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> bool {
-        let before = self.snapshot_if_browsing();
-        let changed = self.editor.replace_range(start, end, text);
-        self.exit_history_if_changed(before);
-        changed
-    }
-
-    /// Replace an atom range with a typed mention atom, exiting history browsing if changed.
-    pub fn replace_range_with_mention(&mut self, start: usize, end: usize, mention: MentionAtom) {
-        let before = self.snapshot_if_browsing();
-        self.editor.replace_range_with_mention(start, end, mention);
-        self.exit_history_if_changed(before);
-    }
-
-    /// Insert a line break and exit history browsing.
-    pub fn newline(&mut self) {
-        self.editor.newline();
-        self.clear_history_browsing();
-    }
-
-    /// Delete the atom before the cursor, exiting history browsing if changed.
-    pub fn backspace(&mut self) -> bool {
-        let changed = self.editor.backspace();
-        if changed {
-            self.clear_history_browsing();
-        }
-        changed
-    }
-
-    /// Delete the atom at the cursor, exiting history browsing if changed.
-    pub fn delete(&mut self) -> bool {
-        let changed = self.editor.delete();
-        if changed {
-            self.clear_history_browsing();
-        }
-        changed
-    }
-
-    /// Undo one edit step, exiting history browsing if changed.
-    pub fn undo(&mut self) -> bool {
-        let changed = self.editor.undo();
-        if changed {
-            self.clear_history_browsing();
-        }
-        changed
-    }
-
-    /// Redo one edit step, exiting history browsing if changed.
-    pub fn redo(&mut self) -> bool {
-        let changed = self.editor.redo();
-        if changed {
-            self.clear_history_browsing();
-        }
-        changed
-    }
-
-    /// Clear the text, keeping the kill buffer and exiting history browsing if non-empty.
-    pub fn clear(&mut self) {
-        if !self.editor.is_empty() {
-            self.clear_history_browsing();
-        }
-        self.editor.clear();
+        layout::render_layout(&self.atoms, self.cursor, width, theme)
     }
 }
 

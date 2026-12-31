@@ -266,6 +266,15 @@ fn ctrl_c_cancels_running_turn_before_arming_quit() {
 fn ctrl_d_quits_immediately() {
     let mut state = new_state();
     type_text(&mut state, "text");
+    state.composer.editor_mut().set_cursor(0);
+    // Non-empty composer forward-deletes instead of quitting.
+    let effects = press(&mut state, ctrl('d'));
+    assert!(effects.is_empty());
+    assert!(!state.quit);
+    assert_eq!(state.composer.expanded_text(), "ext");
+
+    // Empty composer quits immediately.
+    state.composer.clear();
     let effects = press(&mut state, ctrl('d'));
     assert_eq!(effects, vec![Effect::Quit]);
     assert!(state.quit);

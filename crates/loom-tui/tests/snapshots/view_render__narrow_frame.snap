@@ -1,5 +1,6 @@
 ---
 source: crates/loom-tui/tests/view_render.rs
+assertion_line: 702
 expression: text
 ---
 › Fix the parser bug
@@ -9,8 +10,8 @@ expression: text
 
 Summary
 ┌ ⠹ working ───────────────────────────┐
-│ please summarize the changes and che │
-│ ck that every test passes            │
+│ please summarize the changes and     │
+│ check that every test passes         │
 └──────────────────────────────────────┘
 attached: notes.txt  (Ctrl+C clears)
 press Ctrl+C again to quit

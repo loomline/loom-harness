@@ -18,6 +18,11 @@ use super::effects::Effect;
 use super::modal_keys::ModalKeyOutcome;
 use super::state::AppState;
 
+#[path = "dispatch_complete.rs"]
+mod complete;
+
+use complete::clamped_page_delta;
+
 /// Lookup contexts while Vim is enabled: configurable Vim overrides sit above
 /// the normal composer bindings, which keep reserved global actions working.
 const VIM_LOOKUP_CONTEXTS: [Context; 4] = [
@@ -237,6 +242,24 @@ impl AppState {
                 self.palette.move_selection(1);
                 DispatchOutcome::Handled(Vec::new())
             }
+            Some(Action::ScrollUp) => {
+                let delta = clamped_page_delta(
+                    self.palette.selected_index(),
+                    self.palette.matches().len(),
+                    false,
+                );
+                self.palette.move_selection(delta);
+                DispatchOutcome::Handled(Vec::new())
+            }
+            Some(Action::ScrollDown) => {
+                let delta = clamped_page_delta(
+                    self.palette.selected_index(),
+                    self.palette.matches().len(),
+                    true,
+                );
+                self.palette.move_selection(delta);
+                DispatchOutcome::Handled(Vec::new())
+            }
             Some(Action::PaletteAccept) => {
                 let exact_enter = key.code == crossterm::event::KeyCode::Enter
                     && key.modifiers.is_empty()
@@ -270,6 +293,24 @@ impl AppState {
             }
             Some(Action::PaletteNext) => {
                 self.command_completion.move_selection(1);
+                DispatchOutcome::Handled(Vec::new())
+            }
+            Some(Action::ScrollUp) => {
+                let delta = clamped_page_delta(
+                    self.command_completion.selected_index(),
+                    self.command_completion.items().len(),
+                    false,
+                );
+                self.command_completion.move_selection(delta);
+                DispatchOutcome::Handled(Vec::new())
+            }
+            Some(Action::ScrollDown) => {
+                let delta = clamped_page_delta(
+                    self.command_completion.selected_index(),
+                    self.command_completion.items().len(),
+                    true,
+                );
+                self.command_completion.move_selection(delta);
                 DispatchOutcome::Handled(Vec::new())
             }
             Some(Action::PaletteAccept) => {
@@ -312,8 +353,24 @@ impl AppState {
                 self.sync_mention_selection();
                 DispatchOutcome::Handled(Vec::new())
             }
+            Some(Action::ScrollUp) if total > 0 => {
+                let delta = clamped_page_delta(self.triggers.selected_index(), total, false);
+                self.triggers.move_selection(delta, total);
+                self.sync_mention_selection();
+                DispatchOutcome::Handled(Vec::new())
+            }
+            Some(Action::ScrollDown) if total > 0 => {
+                let delta = clamped_page_delta(self.triggers.selected_index(), total, true);
+                self.triggers.move_selection(delta, total);
+                self.sync_mention_selection();
+                DispatchOutcome::Handled(Vec::new())
+            }
             Some(Action::PaletteAccept) if total > 0 => {
-                let effects = self.accept_unified_mention();
+                let effects = if self.file_search.is_unprefixed() {
+                    self.accept_unprefixed_path_completion()
+                } else {
+                    self.accept_unified_mention()
+                };
                 DispatchOutcome::Handled(effects)
             }
             _ => DispatchOutcome::Declined,
@@ -521,8 +578,25 @@ impl AppState {
         match action {
             Action::FindInTranscript => self.open_search(),
             Action::Quit => {
-                self.quit = true;
-                vec![Effect::Quit]
+                if !self.composer.is_empty() && self.modals.is_empty() {
+                    let del = KeyStroke::new(KeyCode::Delete, KeyModifiers::NONE);
+                    if self.vim.enabled() && self.vim.mode() != VimMode::Insert {
+                        if self.composer.delete() {
+                            self.vim.note_non_vim_edit(self.composer.editor_mut());
+                            self.sync_palette();
+                            self.sync_mentions()
+                        } else {
+                            Vec::new()
+                        }
+                    } else if self.vim.enabled() {
+                        self.handle_vim_insert_edit(del).1
+                    } else {
+                        self.delegate_edit(del).1
+                    }
+                } else {
+                    self.quit = true;
+                    vec![Effect::Quit]
+                }
             }
             Action::ClearOrQuit => self.handle_ctrl_c(),
             Action::ToggleTools => {
@@ -699,7 +773,7 @@ impl AppState {
                     self.perform_edit_fallback(action, key).1
                 }
             }
-            Action::Complete => Vec::new(),
+            Action::Complete => self.handle_complete_key(),
             Action::CyclePermissionMode => {
                 if !self.method_supported(loom_app_client::methods::SESSION_SET_PERMISSION_MODE) {
                     return Vec::new();
@@ -714,8 +788,19 @@ impl AppState {
             }
             Action::HistorySearch => self.open_history_search(),
             Action::RemoveLastAttachment => {
-                self.remove_last_attachment();
-                Vec::new()
+                if !self.composer.is_empty() {
+                    if self.composer.kill_prev_word() {
+                        self.record_composer_key_at(Instant::now());
+                        self.vim.reconcile(self.composer.editor_mut());
+                        self.sync_palette();
+                        self.sync_mentions()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    self.remove_last_attachment();
+                    Vec::new()
+                }
             }
             Action::PasteClipboardImage => {
                 if !self.capabilities.attachments
@@ -825,7 +910,7 @@ impl AppState {
         Vec::new()
     }
 
-    fn complete_palette(&mut self) -> Vec<Effect> {
+    pub(super) fn complete_palette(&mut self) -> Vec<Effect> {
         if let Some(completed) = self.palette.complete() {
             self.composer.set_text(&completed);
             self.vim.note_non_vim_edit(self.composer.editor_mut());

@@ -372,10 +372,40 @@ impl SlashPalette {
         &self.query
     }
 
-    /// Commands matching the current query, prefix matches before substring
-    /// matches, registry order within each group.
+    /// Commands matching the current query ranked by match tier
+    /// (exact > prefix > word-boundary/acronym > substring > fuzzy), with
+    /// deterministic tie-breaking preserving registry order within exact,
+    /// prefix, and substring tiers.
     pub fn matches(&self) -> &[SlashCommand] {
         &self.matches
+    }
+
+    /// Filter the command registry using multi-token fuzzy matching with anchor
+    /// bonuses, returning matches in deterministic rank order.
+    pub fn filter(&self, query: &str) -> Vec<SlashCommand> {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .filter(|token| !token.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return self.commands.clone();
+        }
+        type RankedCommand<'a> = ((u8, bool, i32, usize), &'a SlashCommand);
+        let mut ranked: Vec<RankedCommand<'_>> = Vec::new();
+        for (idx, command) in self.commands.iter().enumerate() {
+            if let Some((tier, canonical, score)) = score_command(command, &tokens) {
+                ranked.push(((tier, canonical, score, idx), command));
+            }
+        }
+        ranked.sort_by(|a, b| {
+            b.0.0
+                .cmp(&a.0.0)
+                .then_with(|| b.0.1.cmp(&a.0.1))
+                .then_with(|| b.0.2.cmp(&a.0.2))
+                .then_with(|| a.0.3.cmp(&b.0.3))
+        });
+        ranked.into_iter().map(|(_, cmd)| cmd.clone()).collect()
     }
 
     /// Selected match index (0 when there are no matches).
@@ -421,31 +451,7 @@ impl SlashPalette {
 
     fn apply_query(&mut self, query: &str) {
         self.query = query.to_string();
-        let needle = query.to_lowercase();
-        let mut prefix = Vec::new();
-        let mut substring = Vec::new();
-        for command in &self.commands {
-            let name = command.name.to_lowercase();
-            let prefix_match = name.starts_with(&needle)
-                || command
-                    .aliases
-                    .iter()
-                    .any(|alias| alias.to_lowercase().starts_with(&needle));
-            if prefix_match {
-                prefix.push(command.clone());
-            } else {
-                let substring_match = name.contains(&needle)
-                    || command
-                        .aliases
-                        .iter()
-                        .any(|alias| alias.to_lowercase().contains(&needle));
-                if substring_match {
-                    substring.push(command.clone());
-                }
-            }
-        }
-        prefix.extend(substring);
-        self.matches = prefix;
+        self.matches = self.filter(query);
     }
 
     /// Move the selection by `delta` entries, wrapping around the match list.
@@ -504,6 +510,146 @@ pub fn parse_slash(text: &str) -> Option<SlashInvocation> {
     })
 }
 
+const TIER_EXACT: u8 = 5;
+const TIER_PREFIX: u8 = 4;
+const TIER_WORD_BOUNDARY: u8 = 3;
+const TIER_SUBSTRING: u8 = 2;
+const TIER_FUZZY: u8 = 1;
+
+fn is_word_separator(ch: char) -> bool {
+    matches!(ch, '-' | '_' | ':' | '/' | '.') || ch.is_whitespace()
+}
+
+fn word_boundary_match(candidate: &str, needle: &str) -> bool {
+    let mut search_from = 0;
+    while let Some(offset) = candidate[search_from..].find(needle) {
+        let pos = search_from + offset;
+        if pos == 0 {
+            return true;
+        }
+        if candidate[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(is_word_separator)
+        {
+            return true;
+        }
+        let step = candidate[pos..].chars().next().map_or(1, char::len_utf8);
+        search_from = pos + step;
+    }
+    false
+}
+
+fn acronym_match(candidate: &str, needle: &str) -> bool {
+    let initials: String = candidate
+        .split(is_word_separator)
+        .filter_map(|part| part.chars().next())
+        .collect();
+    !initials.is_empty() && initials.starts_with(needle)
+}
+
+fn fuzzy_subsequence_score(candidate: &str, needle: &str) -> Option<i32> {
+    let cand_chars: Vec<char> = candidate.chars().collect();
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.is_empty() {
+        return Some(0);
+    }
+    let mut score = 0i32;
+    let mut c_idx = 0usize;
+    let mut prev_match: Option<usize> = None;
+    for &n_ch in &needle_chars {
+        let mut found = None;
+        for (idx, &c_ch) in cand_chars.iter().enumerate().skip(c_idx) {
+            if c_ch == n_ch {
+                found = Some(idx);
+                break;
+            }
+        }
+        let matched = found?;
+        let at_boundary = matched == 0 || is_word_separator(cand_chars[matched - 1]);
+        score += 10;
+        if at_boundary {
+            score += 12;
+        }
+        if let Some(prev) = prev_match {
+            if matched == prev + 1 {
+                score += 15;
+            } else {
+                let gap = (matched - prev - 1) as i32;
+                score -= gap.min(10);
+            }
+        } else if matched == 0 {
+            score += 8;
+        } else {
+            score -= (matched as i32).min(8);
+        }
+        prev_match = Some(matched);
+        c_idx = matched + 1;
+    }
+    // Slight preference for tighter candidate names on equal anchor scores.
+    score -= (cand_chars.len().saturating_sub(needle_chars.len()) as i32).min(20);
+    Some(score)
+}
+
+fn score_field(candidate: &str, needle: &str) -> Option<(u8, i32)> {
+    if candidate == needle {
+        return Some((TIER_EXACT, 0));
+    }
+    if candidate.starts_with(needle) {
+        return Some((TIER_PREFIX, 0));
+    }
+    if word_boundary_match(candidate, needle) {
+        return Some((TIER_WORD_BOUNDARY, 100 - (candidate.len() as i32).min(50)));
+    }
+    if acronym_match(candidate, needle) {
+        return Some((TIER_WORD_BOUNDARY, 50 - (candidate.len() as i32).min(50)));
+    }
+    if candidate.contains(needle) {
+        return Some((TIER_SUBSTRING, 0));
+    }
+    fuzzy_subsequence_score(candidate, needle).map(|score| (TIER_FUZZY, score))
+}
+
+fn score_token(
+    command: &SlashCommand,
+    token: &str,
+    allow_description: bool,
+) -> Option<(u8, bool, i32)> {
+    let name_lower = command.name.to_lowercase();
+    let mut best: Option<(u8, bool, i32)> =
+        score_field(&name_lower, token).map(|(tier, score)| (tier, true, score));
+    for alias in &command.aliases {
+        let alias_lower = alias.to_lowercase();
+        if let Some((tier, score)) = score_field(&alias_lower, token) {
+            let candidate = (tier, false, score);
+            if best.is_none_or(|prev| candidate > prev) {
+                best = Some(candidate);
+            }
+        }
+    }
+    if allow_description && best.is_none() {
+        let desc_lower = command.description.to_lowercase();
+        if desc_lower.contains(token) {
+            best = Some((TIER_FUZZY, false, -50));
+        }
+    }
+    best
+}
+
+fn score_command(command: &SlashCommand, tokens: &[String]) -> Option<(u8, bool, i32)> {
+    let multi = tokens.len() > 1;
+    let mut min_tier = u8::MAX;
+    let mut all_canonical = true;
+    let mut total_score = 0i32;
+    for token in tokens {
+        let (tier, canonical, score) = score_token(command, token, multi)?;
+        min_tier = min_tier.min(tier);
+        all_canonical &= canonical;
+        total_score += score;
+    }
+    Some((min_tier, all_canonical, total_score))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,5 +702,37 @@ mod tests {
             }
         }
         assert!(lookup_local_command("nonexistent-command").is_none());
+    }
+
+    #[test]
+    fn palette_fuzzy_matches_exact_prefix_boundary_acronym_substring_and_subsequence() {
+        let mut palette = SlashPalette::new();
+        palette.set_commands(vec![
+            SlashCommand::builtin("xdim", "Unrelated fuzzy"),
+            SlashCommand::builtin("display-mode", "Switch display mode"),
+            SlashCommand::builtin("dm-extra", "Prefix match"),
+            SlashCommand::builtin("dm", "Exact match"),
+            SlashCommand::builtin("subdm", "Substring match"),
+            SlashCommand::builtin("ns:review", "Review changes"),
+        ]);
+
+        let names: Vec<String> = palette.filter("dm").into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["dm", "dm-extra", "display-mode", "subdm", "xdim"]);
+
+        // Word-boundary match after ':' ranks ahead of substring/fuzzy.
+        let rev_names: Vec<String> = palette.filter("rev").into_iter().map(|c| c.name).collect();
+        assert_eq!(rev_names, ["ns:review"]);
+
+        // Multi-token query matches across name and description deterministically.
+        let multi: Vec<String> = palette
+            .filter("disp mode")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(multi, ["display-mode"]);
+
+        // Subsequence fuzzy match finds non-contiguous letters.
+        let fuzzy: Vec<String> = palette.filter("dsmd").into_iter().map(|c| c.name).collect();
+        assert_eq!(fuzzy, ["display-mode"]);
     }
 }

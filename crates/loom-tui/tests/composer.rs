@@ -35,10 +35,10 @@ fn render_hard_wraps_and_uses_base_style() {
         }
     }
 
-    // Wrapping is exact-width, not word based.
+    // Wrapping breaks at word boundaries when a word fits on the next row.
     let render = composer_with("hello world").render(5, &theme);
     let texts: Vec<String> = render.lines.iter().map(line_text).collect();
-    assert_eq!(texts, ["hello", " worl", "d"]);
+    assert_eq!(texts, ["hello", " ", "world"]);
 }
 
 #[test]

@@ -257,3 +257,151 @@ fn accepting_slash_command_from_palette_triggers_argument_completion() {
             if command == "theme" && prefix.is_empty()
     ));
 }
+
+#[test]
+fn ctrl_d_forward_deletes_when_composer_non_empty_and_quits_when_empty() {
+    let mut state = test_state(Vec::new());
+    state.composer.set_text("abc");
+    state.composer.editor_mut().set_cursor(1);
+    let effects = state.handle_key(KeyStroke::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(effects.is_empty());
+    assert!(!state.quit);
+    assert_eq!(state.composer.expanded_text(), "ac");
+
+    // At EOL on non-empty composer, Ctrl+D is a no-op and does not quit.
+    state.composer.editor_mut().set_cursor(2);
+    let effects = state.handle_key(KeyStroke::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(effects.is_empty());
+    assert!(!state.quit);
+    assert_eq!(state.composer.expanded_text(), "ac");
+
+    // Empty composer quits.
+    state.composer.clear();
+    let effects = state.handle_key(KeyStroke::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert_eq!(effects, vec![Effect::Quit]);
+    assert!(state.quit);
+}
+
+#[test]
+fn alt_backspace_kills_prev_word_when_non_empty_and_removes_attachment_when_empty() {
+    use crate::app::AttachmentChip;
+    let mut state = test_state(Vec::new());
+    state.attachments.push(AttachmentChip {
+        name: "note.png".to_string(),
+        attachment: loom_app_client::AttachmentRef {
+            artifact_ref: loom_app_client::ArtifactRef {
+                id: "att-1".to_string(),
+                location: "blobs/att-1".to_string(),
+                bytes: 10,
+                sha256: None,
+            },
+            name: "note.png".to_string(),
+            media_type: "image/png".to_string(),
+            bytes: 10,
+            sha256: "00".repeat(32),
+            kind: loom_app_client::MediaKind::Image,
+        },
+    });
+    state.composer.set_text("hello world");
+    let effects = state.handle_key(KeyStroke::new(KeyCode::Backspace, KeyModifiers::ALT));
+    assert!(effects.is_empty());
+    assert_eq!(state.composer.expanded_text(), "hello ");
+    assert_eq!(state.attachments.len(), 1);
+
+    state.composer.clear();
+    let effects = state.handle_key(KeyStroke::new(KeyCode::Backspace, KeyModifiers::ALT));
+    assert!(effects.is_empty());
+    assert!(state.attachments.is_empty());
+}
+
+#[test]
+fn tab_complete_reopens_slash_reopens_at_and_triggers_unprefixed_paths() {
+    use crate::slash::SlashCommand;
+    use loom_app_client::{FileSearchMatch, FileSearchResult};
+
+    let mut state = test_state(Vec::new());
+    state.commands = vec![
+        SlashCommand::builtin("help", "Help"),
+        SlashCommand::builtin("diagnostics", "Diagnostics"),
+    ];
+    state.palette.set_commands(state.commands.clone());
+
+    // Dismissed unique slash match accepts on Tab.
+    state.composer.set_text("/hel");
+    state.sync_palette();
+    state.palette.reset();
+    let _ = state.handle_key(KeyStroke::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(state.composer.expanded_text(), "/help ");
+
+    // Dismissed `@` token reopens and emits immediate FileSearch on Tab.
+    state.composer.set_text("@src/li");
+    let _ = state.sync_file_search();
+    let _ = state.file_search.dismiss();
+    assert!(!state.file_search.is_open());
+    let effects = state.handle_key(KeyStroke::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(state.file_search.is_open());
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::FileSearch { query, .. } if query == "src/li"
+    )));
+
+    // Unprefixed `./` path triggers FileSearch on Tab and accepts without `@`.
+    state.file_search.reset();
+    state.composer.set_text("edit ./src/ma");
+    let effects = state.handle_key(KeyStroke::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(state.file_search.is_open());
+    assert!(state.file_search.is_unprefixed());
+    let search_id = state
+        .file_search
+        .active_search_id()
+        .expect("search id")
+        .to_string();
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::FileSearch { query, .. } if query == "src/ma"
+    )));
+    assert!(state.file_search.apply_result(
+        &search_id,
+        "src/ma",
+        Ok(FileSearchResult {
+            search_id: search_id.clone(),
+            query: "src/ma".to_string(),
+            matches: vec![FileSearchMatch {
+                path: "src/main/".to_string(),
+                score: 10,
+                indices: vec![],
+            }],
+            truncated: false,
+        })
+    ));
+    let _ = state.handle_key(KeyStroke::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(state.composer.expanded_text(), "edit ./src/main/");
+}
+
+#[test]
+fn palette_page_up_and_page_down_jump_by_page_clamped() {
+    use crate::slash::SlashCommand;
+
+    let mut state = test_state(Vec::new());
+    let cmds: Vec<SlashCommand> = (0..20)
+        .map(|i| SlashCommand::builtin(format!("cmd{i:02}"), "desc"))
+        .collect();
+    state.commands = cmds.clone();
+    state.palette.set_commands(cmds);
+    state.composer.set_text("/");
+    state.sync_palette();
+    assert_eq!(state.palette.selected_index(), 0);
+
+    let _ = state.handle_key(KeyStroke::new(KeyCode::PageDown, KeyModifiers::NONE));
+    assert_eq!(state.palette.selected_index(), 8);
+    let _ = state.handle_key(KeyStroke::new(KeyCode::PageDown, KeyModifiers::NONE));
+    assert_eq!(state.palette.selected_index(), 16);
+    let _ = state.handle_key(KeyStroke::new(KeyCode::PageDown, KeyModifiers::NONE));
+    assert_eq!(state.palette.selected_index(), 19);
+    let _ = state.handle_key(KeyStroke::new(KeyCode::PageUp, KeyModifiers::NONE));
+    assert_eq!(state.palette.selected_index(), 11);
+    let _ = state.handle_key(KeyStroke::new(KeyCode::PageUp, KeyModifiers::NONE));
+    assert_eq!(state.palette.selected_index(), 3);
+    let _ = state.handle_key(KeyStroke::new(KeyCode::PageUp, KeyModifiers::NONE));
+    assert_eq!(state.palette.selected_index(), 0);
+}

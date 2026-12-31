@@ -836,6 +836,16 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::action(
             Context::Palette,
+            KeyStroke::new(KeyCode::PageUp, none),
+            Action::ScrollUp,
+        ),
+        KeyBinding::action(
+            Context::Palette,
+            KeyStroke::new(KeyCode::PageDown, none),
+            Action::ScrollDown,
+        ),
+        KeyBinding::action(
+            Context::Palette,
             KeyStroke::new(KeyCode::Tab, none),
             Action::PaletteAccept,
         ),

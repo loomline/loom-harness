@@ -531,7 +531,7 @@ impl AppState {
                 );
             }
             MentionEntry::File(found) => {
-                let mention = crate::file_search::mention_text(&found.path);
+                let mention = self.file_search.format_completion(&found.path);
                 self.composer
                     .replace_range(token.start, token.end, &mention);
             }

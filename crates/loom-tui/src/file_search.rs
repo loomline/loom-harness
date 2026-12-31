@@ -1,11 +1,13 @@
 //! `@` workspace file mention token detection and file-search palette state.
 //!
-//! A token starts with `@` at the composer start or after whitespace and runs
-//! to the cursor without whitespace. Query changes cancel an in-flight search
-//! and schedule a debounced `files/search` on the tick counter so tests advance
-//! ticks instead of sleeping. Accepted paths become plain `@path ` prompt text;
-//! the query itself cannot contain spaces, but an accepted path may, because
-//! mentions are not re-parsed after insertion and no file content is injected.
+//! A token starts with `@` at the composer start, after whitespace, or after
+//! opening prose punctuation (`(`, `[`, `{`, `` ` ``, `"`, `'`), and runs to
+//! the cursor without whitespace. Quoted tokens (`@"my file.rs"`) allow spaces
+//! inside quotes and emit `@"path with spaces"` on accept. Directory matches
+//! ending with `/` omit the trailing space so users can keep drilling down.
+//! Query changes cancel an in-flight search and schedule a debounced
+//! `files/search` on the tick counter so tests advance ticks instead of
+//! sleeping.
 
 use loom_app_client::{ClientError, FileSearchMatch, FileSearchResult};
 
@@ -26,13 +28,81 @@ pub struct FileToken {
     pub query: String,
 }
 
+fn is_opening_punctuation(text: &str) -> bool {
+    matches!(text, "(" | "[" | "{" | "`" | "\"" | "'")
+}
+
+fn is_at_boundary(atoms: &[Atom], at_index: usize) -> bool {
+    at_index == 0
+        || match &atoms[at_index - 1] {
+            Atom::Paste(_) | Atom::Mention { .. } => true,
+            Atom::Text(previous) => {
+                previous.chars().all(char::is_whitespace) || is_opening_punctuation(previous)
+            }
+        }
+}
+
+fn is_token_boundary_char(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '`' | '"' | '\'')
+}
+
+fn detect_quoted_file_token(atoms: &[Atom], end: usize) -> Option<FileToken> {
+    let mut index = end;
+    while index > 0 {
+        index -= 1;
+        match &atoms[index] {
+            Atom::Paste(_) | Atom::Mention { .. } => return None,
+            Atom::Text(text) if text == "\n" => return None,
+            Atom::Text(text) if text == "\"" => {
+                // An opening `@"` immediately precedes this quote.
+                if index > 0
+                    && matches!(&atoms[index - 1], Atom::Text(prev) if prev == "@")
+                    && is_at_boundary(atoms, index - 1)
+                {
+                    let content_end = if end > index + 1
+                        && matches!(&atoms[end - 1], Atom::Text(t) if t == "\"")
+                    {
+                        end - 1
+                    } else {
+                        end
+                    };
+                    let mut query = String::new();
+                    for atom in &atoms[index + 1..content_end] {
+                        match atom {
+                            Atom::Text(t) => query.push_str(t),
+                            Atom::Paste(_) | Atom::Mention { .. } => return None,
+                        }
+                    }
+                    return Some(FileToken {
+                        start: index - 1,
+                        end,
+                        query,
+                    });
+                }
+                // A closing quote is allowed only at the cursor position itself;
+                // an earlier closing quote means the quoted token has ended.
+                if index + 1 < end {
+                    return None;
+                }
+            }
+            Atom::Text(_) => {}
+        }
+    }
+    None
+}
+
 /// Detect the `@` file-search token ending at `cursor`.
 ///
-/// Scans grapheme atoms backward from the cursor: whitespace ends the token,
-/// a paste block breaks it, and a preceding `@` must be at the start or after
-/// whitespace. Returns `None` when there is no such token.
+/// Scans grapheme atoms backward from the cursor: handles both unquoted `@path`
+/// and quoted `@"path with spaces"` tokens. `@` must sit at the start of the
+/// buffer, after whitespace, after a non-text atom, or after opening prose
+/// punctuation (`(`, `[`, `{`, `` ` ``, `"`, `'`). Returns `None` when there is
+/// no active token.
 pub fn detect_file_token(atoms: &[Atom], cursor: usize) -> Option<FileToken> {
     let end = cursor.min(atoms.len());
+    if let Some(quoted) = detect_quoted_file_token(atoms, end) {
+        return Some(quoted);
+    }
     let mut index = end;
     let mut start = None;
     while index > 0 {
@@ -44,12 +114,7 @@ pub fn detect_file_token(atoms: &[Atom], cursor: usize) -> Option<FileToken> {
                     return None;
                 }
                 if text == "@" {
-                    let at_boundary = index == 0
-                        || match &atoms[index - 1] {
-                            Atom::Paste(_) | Atom::Mention { .. } => true,
-                            Atom::Text(previous) => previous.chars().all(char::is_whitespace),
-                        };
-                    if at_boundary {
+                    if is_at_boundary(atoms, index) {
                         start = Some(index);
                     }
                     break;
@@ -68,9 +133,81 @@ pub fn detect_file_token(atoms: &[Atom], cursor: usize) -> Option<FileToken> {
     Some(FileToken { start, end, query })
 }
 
+/// Detect an unprefixed relative or home path token (`./...`, `../...`, `~/...`)
+/// ending at `cursor_byte` for explicit `Tab` completion.
+///
+/// `start` and `end` on the returned [`FileToken`] are byte offsets into `text`.
+pub fn detect_unprefixed_path_token(text: &str, cursor_byte: usize) -> Option<FileToken> {
+    let mut end = cursor_byte.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &text[..end];
+    let start = before
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| is_token_boundary_char(*ch))
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .unwrap_or(0);
+    if start > 0 && before[..start].ends_with('@') {
+        return None;
+    }
+    let token = &text[start..end];
+    if token.starts_with("./") || token.starts_with("../") || token.starts_with("~/") {
+        Some(FileToken {
+            start,
+            end,
+            query: token.to_string(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Atom-index variant of [`detect_unprefixed_path_token`] for composer buffers.
+pub fn detect_unprefixed_path_token_atoms(atoms: &[Atom], cursor: usize) -> Option<FileToken> {
+    let end = cursor.min(atoms.len());
+    let mut start = end;
+    while start > 0 {
+        match &atoms[start - 1] {
+            Atom::Paste(_) | Atom::Mention { .. } => break,
+            Atom::Text(text) => {
+                if text.chars().all(is_token_boundary_char) {
+                    break;
+                }
+                start -= 1;
+            }
+        }
+    }
+    let mut query = String::new();
+    for atom in &atoms[start..end] {
+        match atom {
+            Atom::Text(text) => query.push_str(text),
+            Atom::Paste(_) | Atom::Mention { .. } => return None,
+        }
+    }
+    if query.starts_with('@') {
+        return None;
+    }
+    if query.starts_with("./") || query.starts_with("../") || query.starts_with("~/") {
+        Some(FileToken { start, end, query })
+    } else {
+        None
+    }
+}
+
 /// Prompt text inserted when a file match is accepted.
+///
+/// Wraps paths containing whitespace in quotes (`@"path with spaces"`) and
+/// omits the trailing space for directory completions (ending with `/`) so the
+/// user can continue drilling into subdirectories.
 pub fn mention_text(path: &str) -> String {
-    format!("@{path} ")
+    let trailing = if path.ends_with('/') { "" } else { " " };
+    if path.chars().any(char::is_whitespace) {
+        format!("@\"{path}\"{trailing}")
+    } else {
+        format!("@{path}{trailing}")
+    }
 }
 
 /// State of the `@` file-search popup.
@@ -89,6 +226,8 @@ pub struct FileSearchState {
     debounce_due: Option<u64>,
     next_id: u64,
     suppressed: Option<(usize, String)>,
+    explicit_unprefixed: bool,
+    unprefixed_prefix: Option<String>,
 }
 
 impl FileSearchState {
@@ -165,6 +304,85 @@ impl FileSearchState {
         self.active_id.as_deref()
     }
 
+    /// True when the active search was triggered from an unprefixed path token
+    /// (`./`, `../`, `~/`) rather than an `@` mention.
+    pub fn is_unprefixed(&self) -> bool {
+        self.explicit_unprefixed
+    }
+
+    /// Format an accepted completion path matching the active token prefix.
+    ///
+    /// Quotes paths containing whitespace and omits the trailing space for
+    /// directories (ending with `/`).
+    pub fn format_completion(&self, path: &str) -> String {
+        if !self.explicit_unprefixed {
+            return mention_text(path);
+        }
+        let full = match self.unprefixed_prefix.as_deref() {
+            Some("./") if !path.starts_with("./") && !path.starts_with("../") => {
+                format!("./{path}")
+            }
+            _ => path.to_string(),
+        };
+        let trailing = if full.ends_with('/') { "" } else { " " };
+        if full.chars().any(char::is_whitespace) {
+            format!("\"{full}\"{trailing}")
+        } else {
+            format!("{full}{trailing}")
+        }
+    }
+
+    /// Explicitly reopen an `@` token search, bypassing dismissal suppression
+    /// and emitting the search immediately when the query is non-empty.
+    pub fn reopen(&mut self, token: FileToken, tick: u64) -> Vec<Effect> {
+        self.suppressed = None;
+        self.explicit_unprefixed = false;
+        self.unprefixed_prefix = None;
+        let mut effects = self.sync(Some(token), tick);
+        effects.extend(self.on_tick(tick.wrapping_add(FILE_SEARCH_DEBOUNCE_TICKS)));
+        effects
+    }
+
+    /// Explicitly trigger completion for an unprefixed `./`, `../`, or `~/`
+    /// path token, emitting the `files/search` request immediately.
+    pub fn trigger_unprefixed(&mut self, token: FileToken, tick: u64) -> Vec<Effect> {
+        let prefix = if token.query.starts_with("./") {
+            Some("./".to_string())
+        } else if token.query.starts_with("../") {
+            Some("../".to_string())
+        } else if token.query.starts_with("~/") {
+            Some("~/".to_string())
+        } else {
+            None
+        };
+        let search_query = match prefix.as_deref() {
+            Some("./") => token.query.strip_prefix("./").unwrap_or(&token.query),
+            _ => token.query.as_str(),
+        }
+        .to_string();
+        let mut effects = self.cancel_in_flight();
+        self.suppressed = None;
+        self.explicit_unprefixed = true;
+        self.unprefixed_prefix = prefix;
+        self.active = true;
+        self.token = Some(token);
+        self.query = search_query;
+        self.matches.clear();
+        self.selected = 0;
+        self.loading = false;
+        self.truncated = false;
+        self.error = None;
+        self.active_id = None;
+        self.debounce_due = None;
+        if !self.query.is_empty() {
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            self.active_id = Some(format!("file-search-{}", self.next_id));
+            self.debounce_due = Some(tick);
+            effects.extend(self.on_tick(tick));
+        }
+        effects
+    }
+
     /// Move the selection by `delta`, wrapping around the match list.
     pub fn move_selection(&mut self, delta: isize) {
         if self.matches.is_empty() {
@@ -201,6 +419,8 @@ impl FileSearchState {
             return Vec::new();
         }
         let effects = self.cancel_in_flight();
+        self.explicit_unprefixed = false;
+        self.unprefixed_prefix = None;
         self.active = true;
         self.query = token.query.clone();
         self.token = Some(token);
@@ -303,6 +523,8 @@ impl FileSearchState {
         self.token = None;
         self.query.clear();
         self.suppressed = None;
+        self.explicit_unprefixed = false;
+        self.unprefixed_prefix = None;
         self.clear_results();
         effects
     }
@@ -550,5 +772,118 @@ mod tests {
         );
         assert!(state.matches().is_empty());
         assert!(!state.is_loading());
+    }
+
+    #[test]
+    fn quoted_paths_and_opening_punctuation_triggers_work() {
+        let list = atoms("(@\"my file.rs");
+        assert_eq!(
+            detect_file_token(&list, list.len()),
+            Some(FileToken {
+                start: 1,
+                end: list.len(),
+                query: "my file.rs".to_string()
+            })
+        );
+        let closed = atoms("see @\"my file.rs\"");
+        assert_eq!(
+            detect_file_token(&closed, closed.len()),
+            Some(FileToken {
+                start: 4,
+                end: closed.len(),
+                query: "my file.rs".to_string()
+            })
+        );
+        // After closing quote plus trailing text, no active token.
+        let past = atoms("@\"my file.rs\" tail");
+        assert_eq!(detect_file_token(&past, past.len()), None);
+        let after_quote = atoms("@\"my file.rs\"x");
+        assert_eq!(detect_file_token(&after_quote, after_quote.len()), None);
+
+        // Opening prose punctuation allows `@` trigger.
+        for prefix in ["(", "[", "{", "`", "\"", "'"] {
+            let input = format!("{prefix}@src/lib");
+            let list = atoms(&input);
+            assert_eq!(
+                detect_file_token(&list, list.len()),
+                Some(FileToken {
+                    start: 1,
+                    end: list.len(),
+                    query: "src/lib".to_string()
+                }),
+                "prefix {prefix:?}"
+            );
+        }
+        // Quoted and directory mention formatting.
+        assert_eq!(mention_text("main.rs"), "@main.rs ");
+        assert_eq!(mention_text("src/"), "@src/");
+        assert_eq!(mention_text("my file.rs"), "@\"my file.rs\" ");
+        assert_eq!(mention_text("my dir/"), "@\"my dir/\"");
+    }
+
+    #[test]
+    fn detects_unprefixed_relative_and_home_path_tokens() {
+        assert_eq!(
+            detect_unprefixed_path_token("open ./src/ma", 13),
+            Some(FileToken {
+                start: 5,
+                end: 13,
+                query: "./src/ma".to_string()
+            })
+        );
+        assert_eq!(
+            detect_unprefixed_path_token("(../lib/a", 9),
+            Some(FileToken {
+                start: 1,
+                end: 9,
+                query: "../lib/a".to_string()
+            })
+        );
+        assert_eq!(
+            detect_unprefixed_path_token("~/notes", 7),
+            Some(FileToken {
+                start: 0,
+                end: 7,
+                query: "~/notes".to_string()
+            })
+        );
+        assert_eq!(detect_unprefixed_path_token("src/main.rs", 11), None);
+        assert_eq!(detect_unprefixed_path_token("@./src/main", 11), None);
+
+        let atom_list = atoms("edit ./my dir");
+        assert_eq!(
+            detect_unprefixed_path_token_atoms(&atom_list, 9),
+            Some(FileToken {
+                start: 5,
+                end: 9,
+                query: "./my".to_string()
+            })
+        );
+        assert_eq!(
+            detect_unprefixed_path_token_atoms(&atom_list, atom_list.len()),
+            None
+        );
+
+        let mut state = FileSearchState::new();
+        let token = FileToken {
+            start: 0,
+            end: 6,
+            query: "./src/".to_string(),
+        };
+        let effects = state.trigger_unprefixed(token, 5);
+        assert_eq!(
+            effects,
+            vec![Effect::FileSearch {
+                search_id: "file-search-1".to_string(),
+                query: "src/".to_string()
+            }]
+        );
+        assert!(state.is_unprefixed());
+        assert_eq!(state.format_completion("src/main.rs"), "./src/main.rs ");
+        assert_eq!(state.format_completion("src/sub/"), "./src/sub/");
+        assert_eq!(
+            state.format_completion("src/my file.rs"),
+            "\"./src/my file.rs\" "
+        );
     }
 }
