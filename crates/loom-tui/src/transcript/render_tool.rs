@@ -22,6 +22,46 @@ use super::render::emit_prefixed;
 use super::render_items::render_progress;
 
 const MAX_STRUCTURED_CONTENT_PREVIEW_BYTES: usize = 1024;
+/// Default number of blank rows reserved beneath the caption for each inline
+/// tool-result image when decoded height is not yet known.
+pub const DEFAULT_INLINE_IMAGE_PLACEHOLDER_ROWS: usize = 4;
+
+/// Reserve exact placeholder rows for tool-result images when inline images are
+/// enabled, or emit compact `[image: name]` fallback labels when disabled.
+pub fn render_image_placeholder_rows(
+    images: &[super::media::ToolImageRef],
+    cols: usize,
+    show_inline_images: bool,
+) -> Vec<Line<'static>> {
+    if images.is_empty() {
+        return Vec::new();
+    }
+    let width = cols.max(1);
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let mut lines = Vec::new();
+    for img in images {
+        let label = match img.name.as_deref() {
+            Some(name) if !name.trim().is_empty() => {
+                let cleaned = sanitize_text(name).replace('\n', " ");
+                format!("[image: {cleaned}]")
+            }
+            _ => "[image]".to_string(),
+        };
+        let caption = truncate_to_width(&label, width).to_owned();
+        lines.push(Line::from(Span::styled(caption, dim)));
+        if show_inline_images {
+            let spacer = if cols == 0 {
+                String::new()
+            } else {
+                " ".repeat(width)
+            };
+            for _ in 0..DEFAULT_INLINE_IMAGE_PLACEHOLDER_ROWS {
+                lines.push(Line::from(Span::raw(spacer.clone())));
+            }
+        }
+    }
+    lines
+}
 
 pub(super) struct ToolFields<'a> {
     pub(super) name: &'a str,

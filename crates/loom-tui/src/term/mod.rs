@@ -7,6 +7,7 @@ mod inline;
 mod osc;
 mod output;
 pub mod probe;
+pub mod sixel;
 pub mod stdin_buffer;
 
 pub use capability::{
@@ -17,7 +18,12 @@ pub use hyperlinks::{
     HyperlinkOverlay, HyperlinkSpan, MAX_HYPERLINK_URL_BYTES, emit_hyperlink_row_overlay,
     open_external_url, render_buffer_with_hyperlinks, sanitize_hyperlink_url,
 };
-pub use image::{encode_delete_image, encode_inline_image, format_image_placement};
+pub use image::{
+    DEFAULT_MAX_KITTY_BYTES, DEFAULT_MAX_KITTY_IMAGES, FIRST_DYNAMIC_KITTY_IMAGE_ID, ImageCropRect,
+    KittyCacheLookup, KittyImageCache, encode_delete_image, encode_inline_image,
+    encode_kitty_delete_by_id, encode_kitty_delete_placement, encode_kitty_place,
+    encode_kitty_upload, format_image_placement, format_tmux_unicode_placeholder_grid,
+};
 pub use inline::{
     ScrollbackStrategy, TerminalFamily, reflow_row_cap_for_family, scrollback_strategy_for_family,
 };
@@ -32,6 +38,10 @@ pub use output::{
     Capability, ControlOutcome, CursorVisibility, EmittedControl, MAX_CLIPBOARD_BYTES,
     MAX_NOTIFICATION_BODY_CHARS, MAX_NOTIFICATION_TITLE_CHARS, MAX_RAW_CONTROL_BYTES, RejectReason,
     TerminalOutput, encode_base64, encode_osc52, sanitize_notification_text,
+};
+pub use sixel::{
+    MAX_IMAGE_INPUT_BYTES, MAX_SOURCE_DIMENSION, RgbaImageData, decode_image_bytes, encode_png,
+    encode_sixel, format_sixel_placement,
 };
 
 use std::collections::hash_map::DefaultHasher;
@@ -468,6 +478,7 @@ pub struct TerminalSession {
     last_progress: bool,
     inline: InlineRenderer,
     last_welcome_image: Option<WelcomeImageKey>,
+    kitty_image_cache: image::KittyImageCache,
     width: u16,
     height: u16,
 }
@@ -539,6 +550,7 @@ impl TerminalSession {
             last_progress: false,
             inline: InlineRenderer::default(),
             last_welcome_image: None,
+            kitty_image_cache: image::KittyImageCache::with_defaults(),
             width: size.width,
             height: size.height,
         })
@@ -876,6 +888,11 @@ impl TerminalSession {
         Ok((size.width, size.height))
     }
 
+    /// Access the bounded Kitty dynamic image cache for tool-result media.
+    pub fn kitty_image_cache_mut(&mut self) -> &mut image::KittyImageCache {
+        &mut self.kitty_image_cache
+    }
+
     /// Leave the active screen mode and raw mode.
     ///
     /// Only fullscreen mode leaves the alternate screen; inline restore leaves
@@ -890,6 +907,16 @@ impl TerminalSession {
             && let Some(delete_seq) = image::encode_delete_image(prev.protocol)
         {
             let _ = self.emit_bytes(delete_seq.as_bytes());
+        }
+        let dynamic_ids = self.kitty_image_cache.drain_all();
+        if !dynamic_ids.is_empty()
+            && self.output.profile().inline_images == InlineImageProtocol::Kitty
+        {
+            let mut del = Vec::new();
+            for id in dynamic_ids {
+                del.extend_from_slice(image::encode_kitty_delete_by_id(id).as_bytes());
+            }
+            let _ = self.emit_bytes(&del);
         }
         if self.last_program_status.take().is_some() && self.output.profile().osc7501_status {
             let seq = encode_osc7501(ProgramStatus::Clear);

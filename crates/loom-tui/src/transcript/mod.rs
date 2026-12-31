@@ -14,6 +14,7 @@ mod history;
 mod inline;
 mod items;
 mod live_output;
+pub mod media;
 #[cfg(test)]
 mod regression_tests;
 mod render;
@@ -29,6 +30,11 @@ pub use cell::{
 };
 pub(crate) use error_card::{plain_error_cell, remediation_for_error_kind};
 pub use items::{TranscriptItem, TranscriptItemRenderer, TranscriptItemRendererRegistry};
+pub use media::{
+    DecodedToolImage, ToolImageRef, ToolImageSource, TranscriptImageCache, cell_size_for_pixels,
+    extract_tool_image_refs,
+};
+pub use render_tool::{DEFAULT_INLINE_IMAGE_PLACEHOLDER_ROWS, render_image_placeholder_rows};
 pub use reveal::StreamingRevealMode;
 pub use view::TranscriptRow;
 
@@ -142,6 +148,8 @@ impl ScrollTarget {
 pub struct Transcript {
     pub(super) cells: Vec<Cell>,
     pub(super) tool_cells: HashMap<String, usize>,
+    pub(super) tool_images: HashMap<String, Vec<media::ToolImageRef>>,
+    pub(super) image_cache: media::TranscriptImageCache,
     pub(super) active: Option<ActiveMessage>,
     /// Index of the latest in-flight compaction timeline cell updated in place.
     pub(super) active_compaction_cell: Option<usize>,
@@ -174,6 +182,8 @@ impl Transcript {
         Self {
             cells: Vec::new(),
             tool_cells: HashMap::new(),
+            tool_images: HashMap::new(),
+            image_cache: media::TranscriptImageCache::with_defaults(),
             active: None,
             active_compaction_cell: None,
             next_cell_id: 0,
@@ -319,6 +329,8 @@ impl Transcript {
     pub fn replace_snapshot(&mut self, snapshot: &Snapshot) {
         self.cells.clear();
         self.tool_cells.clear();
+        self.tool_images.clear();
+        self.image_cache.clear();
         self.expanded_overrides.clear();
         self.active = None;
         self.reveal.clear();
@@ -390,6 +402,31 @@ impl Transcript {
     /// Whether any cell is still streaming or running.
     pub fn has_unfinalized_cells(&self) -> bool {
         self.cells.iter().any(|cell| !cell.is_finalized())
+    }
+
+    /// Image references extracted from a tool call's result blocks.
+    pub fn tool_images(&self, call_id: &str) -> &[ToolImageRef] {
+        self.tool_images.get(call_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Access the bounded transcript image decode cache.
+    pub fn image_cache(&self) -> &TranscriptImageCache {
+        &self.image_cache
+    }
+
+    /// Mutably access the bounded transcript image decode cache.
+    pub fn image_cache_mut(&mut self) -> &mut TranscriptImageCache {
+        &mut self.image_cache
+    }
+
+    /// Record image references extracted from tool-result content blocks.
+    pub(super) fn record_tool_images(&mut self, call_id: &str, content: &[ContentBlock]) {
+        let refs = media::extract_tool_image_refs(content);
+        if refs.is_empty() {
+            self.tool_images.remove(call_id);
+        } else {
+            self.tool_images.insert(call_id.to_string(), refs);
+        }
     }
 
     /// Ordered cells currently in the transcript.
@@ -522,6 +559,7 @@ impl Transcript {
                             None
                         };
                         let output = extract_content_output(content);
+                        self.record_tool_images(tool_call_id, content);
                         let parsed_truncated = parse_truncation_note(&output);
                         if let Some(&index) = self.tool_cells.get(tool_call_id) {
                             match &mut self.cells[index].kind {

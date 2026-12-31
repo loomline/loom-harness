@@ -336,6 +336,7 @@ impl Transcript {
         arguments: &Value,
     ) {
         let now = Instant::now();
+        self.tool_images.remove(tool_call_id);
         let render_text = descriptors::tool_render_text(tool_name, &self.render_descriptors);
         if let Some(&index) = self.tool_cells.get(tool_call_id) {
             match &mut self.cells[index].kind {
@@ -535,6 +536,7 @@ impl Transcript {
             duration_ms,
             truncated,
         } = event;
+        self.record_tool_images(tool_call_id, &result.content);
         let extracted = extract_content_output(&result.content);
         let output = if extracted.is_empty() {
             if let Some(message) = error

@@ -184,9 +184,11 @@ TUI_ALLOWED_DEPS = frozenset(
     {
         "loom-app-client",
         "loom-protocol",
+        "base64",
         "crossterm",
         "diffy",
         "futures",
+        "image",
         "libc",
         "pulldown-cmark",
         "ratatui",
