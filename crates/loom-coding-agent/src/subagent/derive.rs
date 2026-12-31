@@ -4,22 +4,22 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use loom_artifacts::{BlobStore, ContextHandleRef, normalize_blob_id};
+use loom_artifacts::BlobStore;
 use loom_core::{
-    ArtifactRef, ContentBlock, ErrorKind, HookRegistry, LoomError, MediaSource, Role, Tool,
-    ToolExposure, ToolOrigin, ToolScope, Toolkit,
+    ErrorKind, HookRegistry, LoomError, Tool, ToolExposure, ToolOrigin, ToolScope, Toolkit,
 };
 use loom_ext::abi::AbiExecutionScope;
 use loom_resources::{BoundedSkillLoadCache, SkillLoadCache};
 use loom_runtime::tools::ToolSearchTool;
 use loom_runtime::{ContextReadTool, ContextSearchTool};
-use loom_session::{EntryKind, Session, SessionStore};
+use loom_session::SessionStore;
 use loom_subagent::{
     ChildContextManifest, ChildDerivationOptions, DEFINE_SUBAGENT_TOOL_NAME, DELEGATE_TOOL_NAME,
     DefineSubagentTool, LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool, McpToolMetadataResolver,
     ParentContext, SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, ScopedBlobStore,
     ScopedHandlePolicy, SendMessageTool, StopSubagentTool, SubagentDefinition,
     SubagentPermissionSnapshot, derive_child_context as host_derive_child,
+    make_granting_blob_put_observer, seed_policy_from_child_session,
 };
 
 use crate::artifacts::FileBlobStore;
@@ -53,61 +53,6 @@ const HOST_DELEGATION_TOOL_NAMES: [&str; 5] = [
     DEFINE_SUBAGENT_TOOL_NAME,
 ];
 
-/// Trusted custom-entry tag persisted whenever a child creates a blob via
-/// [`ScopedBlobStore::put`]. Never writable by model-controlled tool output.
-pub(crate) const BLOB_GRANT_RECORD: &str = "blob_grant";
-
-fn collect_user_media_artifacts(blocks: &[ContentBlock], policy: &ScopedHandlePolicy) {
-    for block in blocks {
-        if let ContentBlock::Media {
-            source: MediaSource::Artifact(reference),
-            ..
-        } = block
-        {
-            policy.allow_handle(ContextHandleRef::Blob(reference.id.clone()));
-        }
-    }
-}
-
-/// Seed a child's [`ScopedHandlePolicy`] from trusted persisted metadata in
-/// `session`: its own entry ids, its original `ChildMetadata.context_manifest`
-/// (when not already supplied), trusted `blob_grant` records persisted by
-/// [`ScopedBlobStore::put`], and structured host-attached `Role::User` media
-/// artifacts. Raw text and `Role::Tool` outputs are NEVER scanned.
-fn seed_policy_from_child_session(
-    session: &Session,
-    policy: &ScopedHandlePolicy,
-) -> HashSet<String> {
-    if let Some(meta_manifest) = child_metadata(session).and_then(|meta| meta.context_manifest) {
-        policy.allow_handles(meta_manifest.context_refs);
-    }
-    let mut recorded_blobs = HashSet::new();
-    for entry in &session.entries {
-        policy.allow_handle(ContextHandleRef::SessionEntry(entry.id.clone()));
-        match &entry.kind {
-            EntryKind::Custom {
-                namespace: Some(namespace),
-                data,
-            } if namespace == "subagent"
-                && data.get("record").and_then(serde_json::Value::as_str)
-                    == Some(BLOB_GRANT_RECORD) =>
-            {
-                if let Some(raw_id) = data.get("blob_id").and_then(serde_json::Value::as_str)
-                    && let Ok(normalized) = normalize_blob_id(raw_id)
-                {
-                    recorded_blobs.insert(normalized.clone());
-                    policy.allow_handle(ContextHandleRef::Blob(normalized));
-                }
-            }
-            EntryKind::Message { message } if message.role == Role::User => {
-                collect_user_media_artifacts(&message.content, policy);
-            }
-            _ => {}
-        }
-    }
-    recorded_blobs
-}
-
 /// Reconstruct a persisted child session's effective [`ScopedHandlePolicy`]
 /// fail-closed for cold caller authorization checks.
 pub(crate) fn reconstruct_child_handle_policy(
@@ -137,9 +82,8 @@ pub(crate) fn reconstruct_child_handle_policy(
 ///
 /// The policy starts exclusively from `manifest.context_refs`. Blobs created
 /// via [`ScopedBlobStore::put`] are persisted as trusted `blob_grant` custom
-/// entries in the child's session log so resuming (`seed_existing_session`)
-/// restores exact child-created and manifest-granted handles without ever
-/// scanning raw tool output text.
+/// entries in the child's session log so resuming restores exact child-created
+/// and manifest-granted handles without ever scanning raw tool output text.
 pub(crate) fn prepare_child_handle_scope(
     parent: &SubagentContext,
     child_session_id: &str,
@@ -148,63 +92,31 @@ pub(crate) fn prepare_child_handle_scope(
     seed_existing_session: bool,
 ) -> (ScopedHandlePolicy, Arc<dyn BlobStore>) {
     let policy = ScopedHandlePolicy::from_manifest(manifest);
-    let initial_recorded_blobs =
-        if seed_existing_session && let Ok(session) = parent.store.load(child_session_id) {
-            seed_policy_from_child_session(&session, &policy)
-        } else {
-            HashSet::new()
-        };
+    let initial_recorded_blobs = if seed_existing_session
+        && let Ok(session) = parent.store.load(child_session_id)
+    {
+        if let Some(meta_manifest) = child_metadata(&session).and_then(|meta| meta.context_manifest)
+        {
+            policy.allow_handles(meta_manifest.context_refs);
+        }
+        seed_policy_from_child_session(&session, &policy)
+    } else {
+        HashSet::new()
+    };
     let raw_blob_store: Arc<dyn BlobStore> = match &parent.services {
         Some(services) => services.blob_store_for_workspace(child_workspace),
         None => Arc::new(FileBlobStore::for_layout(&config::workspace_layout(
             child_workspace,
         ))),
     };
-    let store_for_grants = Arc::clone(&parent.store);
-    let session_id_for_grants = child_session_id.to_string();
-    let policy_for_grants = policy.clone();
-    let recorded_blobs = Arc::new(Mutex::new(initial_recorded_blobs));
-    let scoped: Arc<dyn BlobStore> = Arc::new(
-        ScopedBlobStore::new(raw_blob_store, policy.clone()).with_on_put(Arc::new(
-            move |artifact: &ArtifactRef| {
-                let normalized = normalize_blob_id(&artifact.id)
-                    .unwrap_or_else(|_| artifact.id.trim().to_ascii_lowercase());
-                if recorded_blobs
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .contains(&normalized)
-                {
-                    return;
-                }
-                match store_for_grants.append(
-                    &session_id_for_grants,
-                    EntryKind::Custom {
-                        namespace: Some("subagent".to_string()),
-                        data: serde_json::json!({
-                            "record": BLOB_GRANT_RECORD,
-                            "blob_id": normalized,
-                        }),
-                    },
-                ) {
-                    Ok(entry) => {
-                        recorded_blobs
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .insert(normalized);
-                        policy_for_grants.allow_handle(ContextHandleRef::SessionEntry(entry.id));
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            child_session_id = %session_id_for_grants,
-                            blob_id = %normalized,
-                            error = %error,
-                            "failed to persist child blob_grant entry; will retry on subsequent put"
-                        );
-                    }
-                }
-            },
-        )),
+    let on_put = make_granting_blob_put_observer(
+        Arc::clone(&parent.store),
+        child_session_id.to_string(),
+        policy.clone(),
+        initial_recorded_blobs,
     );
+    let scoped: Arc<dyn BlobStore> =
+        Arc::new(ScopedBlobStore::new(raw_blob_store, policy.clone()).with_on_put(on_put));
     (policy, scoped)
 }
 

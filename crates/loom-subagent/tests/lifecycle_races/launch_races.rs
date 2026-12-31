@@ -26,11 +26,9 @@ async fn duplicate_background_child_id_aborts_launch_and_keeps_existing_entry() 
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink.clone()),
-            sink.clone(),
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink.clone())
+                .with_events(Some(event_sink.clone())),
         )
         .await
         .unwrap();
@@ -40,11 +38,8 @@ async fn duplicate_background_child_id_aborts_launch_and_keeps_existing_entry() 
             runner.clone(),
             fresh_spec(),
             "second",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap_err();
@@ -85,11 +80,8 @@ async fn shutdown_after_background_launch_aborts_child_and_publishes_nothing() {
         runner,
         fresh_spec(),
         "work",
-        &definition,
-        1,
-        None,
-        Some(event_sink),
-        sink,
+        loom_subagent::ChildTarget::new(&definition, 1),
+        loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
     );
     let driver = async {
         entered_rx.await.unwrap();
@@ -120,11 +112,8 @@ async fn shutdown_wakes_background_delegate_waiting_on_semaphore() {
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink.clone(),
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink.clone()),
         )
         .await
         .unwrap();
@@ -136,11 +125,8 @@ async fn shutdown_wakes_background_delegate_waiting_on_semaphore() {
         runner.clone(),
         fresh_spec(),
         "second",
-        &definition,
-        1,
-        None,
-        None,
-        sink,
+        loom_subagent::ChildTarget::new(&definition, 1),
+        loom_subagent::BackgroundCallbacks::new(sink),
     );
     let driver = async {
         tokio::time::sleep(Duration::from_millis(20)).await;

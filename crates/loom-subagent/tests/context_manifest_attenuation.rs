@@ -240,11 +240,7 @@ fn child_execution_spec_narrows_return_budget_from_definition_and_manifest() {
     let mut def = SubagentDefinition::named("worker");
     def.return_budget = Some(500);
     let spec = ChildExecutionSpec::new(
-        "child-1",
-        "root-1",
-        "root-1",
-        1,
-        2,
+        loom_subagent::ChildLineage::new("child-1", "root-1", "root-1", 1, 2),
         parent_snapshot,
         ChildContextManifest::new("work"),
         def,

@@ -187,18 +187,17 @@ pub fn discover_subagents(config: &DiscoveryConfig) -> DiscoveryReport {
         let mut personal_dirs_unused = Vec::new();
         let mut global_manifest_filters = Vec::new();
         let mut visited_manifests = BTreeSet::new();
-        let loaded_list = scan_directory(
-            global_dir,
-            DefinitionSource::Global,
-            canonical_global_dir.as_deref(),
-            confinement_repo_root.as_deref(),
+        let mut scan = ScanContext {
+            confinement_root: canonical_global_dir.as_deref(),
+            repo_root: confinement_repo_root.as_deref(),
             config,
             validated_user,
-            &mut visited_manifests,
-            &mut personal_dirs_unused,
-            &mut global_manifest_filters,
-            &mut diagnostics,
-        );
+            visited_manifests: &mut visited_manifests,
+            personal_dirs: &mut personal_dirs_unused,
+            manifest_filters: &mut global_manifest_filters,
+            diagnostics: &mut diagnostics,
+        };
+        let loaded_list = scan_directory(global_dir, DefinitionSource::Global, &mut scan);
         for loaded in loaded_list {
             insert_with_shadow(&mut entries_map, &mut shadowed, loaded);
         }
@@ -234,18 +233,18 @@ pub fn discover_subagents(config: &DiscoveryConfig) -> DiscoveryReport {
                     ));
                     continue;
                 }
-                let loaded_list = scan_directory(
-                    &candidate,
-                    DefinitionSource::Workspace,
-                    confinement_repo_root.as_deref(),
-                    confinement_repo_root.as_deref(),
+                let mut scan = ScanContext {
+                    confinement_root: confinement_repo_root.as_deref(),
+                    repo_root: confinement_repo_root.as_deref(),
                     config,
                     validated_user,
-                    &mut visited_manifests,
-                    &mut personal_dirs,
-                    &mut manifest_filters,
-                    &mut diagnostics,
-                );
+                    visited_manifests: &mut visited_manifests,
+                    personal_dirs: &mut personal_dirs,
+                    manifest_filters: &mut manifest_filters,
+                    diagnostics: &mut diagnostics,
+                };
+                let loaded_list =
+                    scan_directory(&candidate, DefinitionSource::Workspace, &mut scan);
                 for loaded in loaded_list {
                     insert_with_shadow(&mut entries_map, &mut shadowed, loaded);
                 }
@@ -418,18 +417,18 @@ fn load_personal_customization_dirs(
                 let mut unused_personal = Vec::new();
                 let mut unused_filters = Vec::new();
                 let mut visited = BTreeSet::new();
-                let loaded_list = scan_directory(
-                    &canon,
-                    DefinitionSource::PersonalCustomization,
-                    Some(repo_canon),
-                    Some(repo_canon),
+                let mut scan = ScanContext {
+                    confinement_root: Some(repo_canon),
+                    repo_root: Some(repo_canon),
                     config,
                     validated_user,
-                    &mut visited,
-                    &mut unused_personal,
-                    &mut unused_filters,
+                    visited_manifests: &mut visited,
+                    personal_dirs: &mut unused_personal,
+                    manifest_filters: &mut unused_filters,
                     diagnostics,
-                );
+                };
+                let loaded_list =
+                    scan_directory(&canon, DefinitionSource::PersonalCustomization, &mut scan);
                 for loaded in loaded_list {
                     insert_with_shadow(entries_map, shadowed, loaded);
                 }
@@ -470,38 +469,30 @@ fn insert_with_shadow(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ScanContext<'a> {
+    confinement_root: Option<&'a Path>,
+    repo_root: Option<&'a Path>,
+    config: &'a DiscoveryConfig,
+    validated_user: Option<&'a str>,
+    visited_manifests: &'a mut BTreeSet<PathBuf>,
+    personal_dirs: &'a mut Vec<(PathBuf, PathBuf)>,
+    manifest_filters: &'a mut Vec<(PathBuf, AgentsManifest)>,
+    diagnostics: &'a mut Vec<DefinitionDiagnostic>,
+}
+
 fn scan_directory(
     dir: &Path,
     source: DefinitionSource,
-    confinement_root: Option<&Path>,
-    repo_root: Option<&Path>,
-    config: &DiscoveryConfig,
-    validated_user: Option<&str>,
-    visited_manifests: &mut BTreeSet<PathBuf>,
-    personal_dirs: &mut Vec<(PathBuf, PathBuf)>,
-    manifest_filters: &mut Vec<(PathBuf, AgentsManifest)>,
-    diagnostics: &mut Vec<DefinitionDiagnostic>,
+    scan: &mut ScanContext<'_>,
 ) -> Vec<LoadedDefinition> {
     let mut results = Vec::new();
     let mut manifest_stack = Vec::new();
     let mut manifest_loaded_paths = BTreeSet::new();
 
-    let manifest_path = dir.join(&config.manifest_filename);
+    let manifest_path = dir.join(&scan.config.manifest_filename);
     if manifest_path.exists() {
-        let from_manifest = load_manifest_recursive(
-            &manifest_path,
-            source.clone(),
-            confinement_root,
-            repo_root,
-            config,
-            validated_user,
-            visited_manifests,
-            &mut manifest_stack,
-            personal_dirs,
-            manifest_filters,
-            diagnostics,
-        );
+        let from_manifest =
+            load_manifest_recursive(&manifest_path, source.clone(), scan, &mut manifest_stack);
         for item in &from_manifest {
             if let Some(path) = &item.origin_path {
                 manifest_loaded_paths.insert(path.clone());
@@ -513,7 +504,7 @@ fn scan_directory(
     let read_dir = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) => {
-            diagnostics.push(DefinitionDiagnostic::error(
+            scan.diagnostics.push(DefinitionDiagnostic::error(
                 None,
                 Some(dir),
                 None,
@@ -532,13 +523,13 @@ fn scan_directory(
         let Some(file_name) = child.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if file_name == config.manifest_filename {
+        if file_name == scan.config.manifest_filename {
             continue;
         }
         let meta = match fs::symlink_metadata(&child) {
             Ok(m) => m,
             Err(err) => {
-                diagnostics.push(DefinitionDiagnostic::error(
+                scan.diagnostics.push(DefinitionDiagnostic::error(
                     None,
                     Some(&child),
                     None,
@@ -557,10 +548,10 @@ fn scan_directory(
                     &agent_file,
                     Some(file_name),
                     source.clone(),
-                    confinement_root,
-                    repo_root,
-                    config,
-                    diagnostics,
+                    scan.confinement_root,
+                    scan.repo_root,
+                    scan.config,
+                    scan.diagnostics,
                 )
             {
                 results.push(loaded);
@@ -579,10 +570,10 @@ fn scan_directory(
                 &child,
                 stem,
                 source.clone(),
-                confinement_root,
-                repo_root,
-                config,
-                diagnostics,
+                scan.confinement_root,
+                scan.repo_root,
+                scan.config,
+                scan.diagnostics,
             ) {
                 results.push(loaded);
             }
@@ -592,25 +583,17 @@ fn scan_directory(
     results
 }
 
-#[allow(clippy::too_many_arguments)]
 fn load_manifest_recursive(
     manifest_path: &Path,
     source: DefinitionSource,
-    confinement_root: Option<&Path>,
-    repo_root: Option<&Path>,
-    config: &DiscoveryConfig,
-    validated_user: Option<&str>,
-    visited_manifests: &mut BTreeSet<PathBuf>,
+    scan: &mut ScanContext<'_>,
     manifest_stack: &mut Vec<PathBuf>,
-    personal_dirs: &mut Vec<(PathBuf, PathBuf)>,
-    manifest_filters: &mut Vec<(PathBuf, AgentsManifest)>,
-    diagnostics: &mut Vec<DefinitionDiagnostic>,
 ) -> Vec<LoadedDefinition> {
     let mut results = Vec::new();
-    let canon_manifest = match check_confined_file(manifest_path, confinement_root) {
+    let canon_manifest = match check_confined_file(manifest_path, scan.confinement_root) {
         Ok(p) => p,
         Err(msg) => {
-            diagnostics.push(DefinitionDiagnostic::error(
+            scan.diagnostics.push(DefinitionDiagnostic::error(
                 None,
                 Some(manifest_path),
                 None,
@@ -620,7 +603,7 @@ fn load_manifest_recursive(
         }
     };
     if manifest_stack.contains(&canon_manifest) {
-        diagnostics.push(DefinitionDiagnostic::error(
+        scan.diagnostics.push(DefinitionDiagnostic::error(
             None,
             Some(&canon_manifest),
             Some("inherits"),
@@ -631,7 +614,7 @@ fn load_manifest_recursive(
         ));
         return results;
     }
-    if !visited_manifests.insert(canon_manifest.clone()) {
+    if !scan.visited_manifests.insert(canon_manifest.clone()) {
         return results;
     }
     manifest_stack.push(canon_manifest.clone());
@@ -639,7 +622,7 @@ fn load_manifest_recursive(
     let raw = match fs::read_to_string(&canon_manifest) {
         Ok(text) => text,
         Err(err) => {
-            diagnostics.push(DefinitionDiagnostic::error(
+            scan.diagnostics.push(DefinitionDiagnostic::error(
                 None,
                 Some(&canon_manifest),
                 None,
@@ -652,7 +635,7 @@ fn load_manifest_recursive(
     let manifest: AgentsManifest = match serde_json::from_str(&raw) {
         Ok(parsed) => parsed,
         Err(err) => {
-            diagnostics.push(DefinitionDiagnostic::error(
+            scan.diagnostics.push(DefinitionDiagnostic::error(
                 None,
                 Some(&canon_manifest),
                 None,
@@ -663,7 +646,7 @@ fn load_manifest_recursive(
         }
     };
 
-    if !validate_manifest_no_wildcards(&manifest, &canon_manifest, diagnostics) {
+    if !validate_manifest_no_wildcards(&manifest, &canon_manifest, scan.diagnostics) {
         manifest_stack.pop();
         return results;
     }
@@ -674,12 +657,12 @@ fn load_manifest_recursive(
         let Some(resolved) = resolve_manifest_ref(
             inherit_ref,
             base_dir,
-            confinement_root,
-            repo_root,
+            scan.confinement_root,
+            scan.repo_root,
             &source,
-            &config.manifest_filename,
+            &scan.config.manifest_filename,
         ) else {
-            diagnostics.push(DefinitionDiagnostic::error(
+            scan.diagnostics.push(DefinitionDiagnostic::error(
                 None,
                 Some(&canon_manifest),
                 Some("inherits"),
@@ -690,15 +673,8 @@ fn load_manifest_recursive(
         results.extend(load_manifest_recursive(
             &resolved,
             source.clone(),
-            confinement_root,
-            repo_root,
-            config,
-            validated_user,
-            visited_manifests,
+            scan,
             manifest_stack,
-            personal_dirs,
-            manifest_filters,
-            diagnostics,
         ));
     }
 
@@ -706,13 +682,13 @@ fn load_manifest_recursive(
         let resolved = match resolve_confined_path(
             entry_ref,
             base_dir,
-            confinement_root,
-            repo_root,
+            scan.confinement_root,
+            scan.repo_root,
             &source,
         ) {
             Ok(p) => p,
             Err(msg) => {
-                diagnostics.push(DefinitionDiagnostic::error(
+                scan.diagnostics.push(DefinitionDiagnostic::error(
                     None,
                     Some(&canon_manifest),
                     Some("entries"),
@@ -726,19 +702,23 @@ fn load_manifest_recursive(
             &resolved,
             hint.as_deref(),
             source.clone(),
-            confinement_root,
-            repo_root,
-            config,
-            diagnostics,
+            scan.confinement_root,
+            scan.repo_root,
+            scan.config,
+            scan.diagnostics,
         ) {
             results.push(loaded);
         }
     }
 
     if let Some(raw_personal_dir) = &manifest.personal_customization_dir {
-        match expand_personal_customization_dir(raw_personal_dir, validated_user, repo_root) {
-            Ok(path) => personal_dirs.push((canon_manifest.clone(), path)),
-            Err(msg) => diagnostics.push(DefinitionDiagnostic::error(
+        match expand_personal_customization_dir(
+            raw_personal_dir,
+            scan.validated_user,
+            scan.repo_root,
+        ) {
+            Ok(path) => scan.personal_dirs.push((canon_manifest.clone(), path)),
+            Err(msg) => scan.diagnostics.push(DefinitionDiagnostic::error(
                 None,
                 Some(&canon_manifest),
                 Some("personal_customization_dir"),
@@ -747,7 +727,7 @@ fn load_manifest_recursive(
         }
     }
 
-    manifest_filters.push((canon_manifest, manifest));
+    scan.manifest_filters.push((canon_manifest, manifest));
     manifest_stack.pop();
     results
 }

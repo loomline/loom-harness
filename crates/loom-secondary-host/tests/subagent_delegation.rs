@@ -222,11 +222,7 @@ async fn secondary_host_enables_replaces_and_disables_subagent_delegation() {
         .unwrap();
     let manifest = ChildContextManifest::new("isolated task");
     let spec = ChildExecutionSpec::new(
-        "sec-child-1",
-        "sec-root",
-        "sec-root",
-        1,
-        2,
+        loom_subagent::ChildLineage::new("sec-child-1", "sec-root", "sec-root", 1, 2),
         SubagentPermissionSnapshot::new(
             PermissionMode::new("default"),
             vec![PermissionRule::new(
@@ -326,4 +322,203 @@ async fn secondary_host_enables_replaces_and_disables_subagent_delegation() {
         .map(|t| t.name().to_string())
         .collect();
     assert_eq!(names, vec!["custom_delegate", SEND_MESSAGE_TOOL_NAME]);
+}
+
+#[tokio::test]
+async fn builder_configures_runtime_and_lifecycle_observer_receives_all_events_panic_isolated() {
+    use loom_artifacts::BlobStore;
+    use loom_core::ArtifactRef;
+    use loom_subagent::{
+        BackgroundCallbacks, ChildSessionMode, ChildTarget, ForegroundCallbacks, ReturnBudget,
+        StopMode, SubagentLifecycleObserver,
+    };
+    use loom_testing::MemoryBlobStore;
+    use std::sync::Mutex;
+
+    struct PanickingObserver;
+    impl SubagentLifecycleObserver for PanickingObserver {
+        fn on_spawned(&self, _id: &str) {
+            panic!("spawn observer fault");
+        }
+        fn on_completed(&self, _id: &str, _status: &str) {
+            panic!("complete observer fault");
+        }
+        fn on_killed(&self, _id: &str) {
+            panic!("kill observer fault");
+        }
+        fn on_approval_cleanup(&self, _id: &str) {
+            panic!("approval observer fault");
+        }
+        fn on_parent_spill(&self, _parent: &str, _artifact: &ArtifactRef) {
+            panic!("spill observer fault");
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordedEvents {
+        spawned: Vec<String>,
+        completed: Vec<(String, String)>,
+        killed: Vec<String>,
+        approval_cleanup: Vec<String>,
+        spills: Vec<(String, String)>,
+    }
+
+    struct RecordingObserver(Arc<Mutex<RecordedEvents>>);
+    impl SubagentLifecycleObserver for RecordingObserver {
+        fn on_spawned(&self, id: &str) {
+            self.0.lock().unwrap().spawned.push(id.to_string());
+        }
+        fn on_completed(&self, id: &str, status: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .completed
+                .push((id.to_string(), status.to_string()));
+        }
+        fn on_killed(&self, id: &str) {
+            self.0.lock().unwrap().killed.push(id.to_string());
+        }
+        fn on_approval_cleanup(&self, id: &str) {
+            self.0.lock().unwrap().approval_cleanup.push(id.to_string());
+        }
+        fn on_parent_spill(&self, parent: &str, artifact: &ArtifactRef) {
+            self.0
+                .lock()
+                .unwrap()
+                .spills
+                .push((parent.to_string(), artifact.id.clone()));
+        }
+    }
+
+    struct VerboseOrBlockRunner {
+        block: bool,
+    }
+    #[async_trait]
+    impl ChildAgentRunner for VerboseOrBlockRunner {
+        async fn run_child(
+            &self,
+            _spec: ChildRunSpec,
+            cancel: CancellationToken,
+            _progress: Option<SubagentProgress>,
+        ) -> Result<ChildRunResult, LoomError> {
+            if self.block {
+                cancel.cancelled().await;
+                return Err(LoomError::cancel());
+            }
+            Ok(ChildRunResult::new("z".repeat(1200)))
+        }
+    }
+
+    struct SeqLauncher(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl ChildSessionLauncher for SeqLauncher {
+        async fn spawn_child(
+            &self,
+            spec: ChildSessionSpec,
+        ) -> Result<ChildSessionHandle, LoomError> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Ok(ChildSessionHandle {
+                child_session_id: format!("obs-{n}"),
+                mode: spec.mode,
+            })
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(RecordedEvents::default()));
+    let blob_store: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+    let resolver_store = Arc::clone(&blob_store);
+    let runtime = Arc::new(
+        SubagentRuntime::builder(SubagentLimits::new(2, 5).with_max_depth(2))
+            .spawner(Arc::new(TokioSpawner))
+            .max_background_children(8)
+            .return_budget(ReturnBudget {
+                max_chars: 250,
+                blob_store: Some(blob_store),
+            })
+            .parent_blob_store_resolver(Arc::new(move |_| Some(Arc::clone(&resolver_store))))
+            .observer(Arc::new(PanickingObserver))
+            .observer(Arc::new(RecordingObserver(Arc::clone(&recorded))))
+            .build(),
+    );
+    assert_eq!(runtime.max_background_children(), 8);
+
+    // 1. Foreground delegation triggers spawn, spill, and completed observers.
+    let launcher = SeqLauncher(std::sync::atomic::AtomicUsize::new(0));
+    let fg_outcome = runtime
+        .delegate(
+            &launcher,
+            &VerboseOrBlockRunner { block: false },
+            ChildSessionSpec::new("root", ChildSessionMode::Fresh),
+            "verbose task",
+            CancellationToken::new(),
+            ForegroundCallbacks::default(),
+        )
+        .await
+        .expect("panicking observer must not break foreground run");
+    let fg_id = fg_outcome.child_session_id;
+    let spilled_id = fg_outcome
+        .result
+        .spilled_artifact
+        .expect("oversized foreground result spills")
+        .id;
+
+    // 2. Background delegation + Interrupt + Kill triggers approval cleanup & kill observers.
+    let bg_handle = runtime
+        .delegate_background(
+            Arc::new(SeqLauncher(std::sync::atomic::AtomicUsize::new(10))),
+            Arc::new(VerboseOrBlockRunner { block: true }),
+            ChildSessionSpec::new("root", ChildSessionMode::Fresh).with_name("bg"),
+            "blocking task",
+            ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            BackgroundCallbacks::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("panicking observer must not break background run");
+    let bg_id = bg_handle.child_session_id;
+    runtime
+        .stop_subtree_with_mode(&bg_id, StopMode::Interrupt)
+        .unwrap();
+    runtime
+        .stop_subtree_with_mode(&bg_id, StopMode::Kill)
+        .unwrap();
+
+    let events = recorded.lock().unwrap();
+    assert!(
+        events.spawned.contains(&fg_id),
+        "spawned: {:?}",
+        events.spawned
+    );
+    assert!(
+        events.spawned.contains(&bg_id),
+        "spawned: {:?}",
+        events.spawned
+    );
+    assert!(
+        events
+            .completed
+            .iter()
+            .any(|(id, status)| id == &fg_id && status == "idle"),
+        "completed: {:?}",
+        events.completed
+    );
+    assert!(
+        events
+            .spills
+            .iter()
+            .any(|(parent, art)| parent == "root" && art == &spilled_id),
+        "spills: {:?}",
+        events.spills
+    );
+    assert!(
+        events.approval_cleanup.contains(&bg_id),
+        "approval_cleanup: {:?}",
+        events.approval_cleanup
+    );
+    assert!(
+        events.killed.contains(&bg_id),
+        "killed: {:?}",
+        events.killed
+    );
+    drop(events);
+    runtime.shutdown();
 }

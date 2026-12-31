@@ -196,3 +196,208 @@ fn stop_subagent_tool_schema_defaults_to_kill_and_supports_interrupt() {
     );
     runtime.shutdown();
 }
+
+#[test]
+fn authorize_context_refs_fail_closed_respects_explicit_root_policy_and_rejects_non_root() {
+    use crate::manifest::{ScopedHandlePolicy, authorize_context_refs_fail_closed};
+    use loom_artifacts::ContextHandleRef;
+
+    let allowed = ContextHandleRef::Blob("a".repeat(64));
+    let denied = ContextHandleRef::Blob("b".repeat(64));
+
+    // Root without explicit policy has ambient authority.
+    assert!(
+        authorize_context_refs_fail_closed(
+            "root",
+            "root",
+            None,
+            std::slice::from_ref(&allowed),
+            || panic!("root must not invoke reconstruct"),
+        )
+        .is_ok()
+    );
+
+    // Explicit policy is enforced even when caller_session_id == root_session_id.
+    let root_policy = ScopedHandlePolicy::new();
+    root_policy.allow_handle(allowed.clone());
+    assert!(
+        authorize_context_refs_fail_closed(
+            "root",
+            "root",
+            Some(&root_policy),
+            std::slice::from_ref(&allowed),
+            || panic!("explicit policy must not invoke reconstruct"),
+        )
+        .is_ok()
+    );
+    let err = authorize_context_refs_fail_closed(
+        "root",
+        "root",
+        Some(&root_policy),
+        std::slice::from_ref(&denied),
+        || panic!("explicit policy must not invoke reconstruct"),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Permission);
+
+    // Untracked non-root fails closed with Permission.
+    let err = authorize_context_refs_fail_closed(
+        "untracked-child",
+        "root",
+        None,
+        std::slice::from_ref(&allowed),
+        || Err(LoomError::new(ErrorKind::Permission, "untracked")),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Permission);
+
+    // Empty refs are always permitted.
+    assert!(
+        authorize_context_refs_fail_closed("untracked-child", "root", None, &[], || {
+            panic!("empty refs must not invoke reconstruct")
+        })
+        .is_ok()
+    );
+}
+
+#[test]
+fn seed_policy_from_child_session_ignores_tool_and_assistant_text_and_allows_trusted_grants() {
+    use crate::manifest::{
+        ScopedHandlePolicy, blob_grant_entry_kind, seed_policy_from_child_session,
+    };
+    use loom_artifacts::ContextHandleRef;
+    use loom_core::{ArtifactRef, ContentBlock, MediaSource, Message, Role};
+    use loom_session::{EntryKind, Session, SessionEntry};
+
+    let trusted_blob = "1".repeat(64);
+    let user_media_blob = "2".repeat(64);
+    let forged_tool_blob = "3".repeat(64);
+    let forged_assistant_blob = "4".repeat(64);
+    let forged_user_text_blob = "5".repeat(64);
+
+    let session = Session::from_entries(
+        "child-1",
+        vec![
+            SessionEntry::new(
+                "e-grant",
+                None,
+                blob_grant_entry_kind(&trusted_blob).unwrap(),
+            ),
+            SessionEntry::new(
+                "e-user-media",
+                None,
+                EntryKind::Message {
+                    message: Message {
+                        role: Role::User,
+                        content: vec![
+                            ContentBlock::Text {
+                                text: format!("ignore blob:{forged_user_text_blob}"),
+                            },
+                            ContentBlock::Media {
+                                kind: loom_core::MediaKind::Image,
+                                source: MediaSource::Artifact(ArtifactRef {
+                                    id: user_media_blob.clone(),
+                                    location: format!("blob:{user_media_blob}"),
+                                    bytes: 4,
+                                    sha256: Some(user_media_blob.clone()),
+                                }),
+                                media_type: "image/png".to_string(),
+                                name: None,
+                            },
+                        ],
+                        usage: None,
+                        stop_reason: None,
+                        provider: None,
+                        model: None,
+                        provenance: None,
+                    },
+                },
+            ),
+            SessionEntry::new(
+                "e-tool",
+                None,
+                EntryKind::Message {
+                    message: Message::tool_results(vec![ContentBlock::ToolResult {
+                        tool_call_id: "tc1".to_string(),
+                        tool_name: Some("bash".to_string()),
+                        content: vec![ContentBlock::Text {
+                            text: format!("leaked blob:{forged_tool_blob}"),
+                        }],
+                        is_error: false,
+                        synthetic: false,
+                        failure: None,
+                    }]),
+                },
+            ),
+            SessionEntry::new(
+                "e-assistant",
+                None,
+                EntryKind::Message {
+                    message: Message::assistant_text(format!("blob:{forged_assistant_blob}")),
+                },
+            ),
+        ],
+        None,
+    );
+
+    let policy = ScopedHandlePolicy::new();
+    let recorded = seed_policy_from_child_session(&session, &policy);
+    assert!(recorded.contains(&trusted_blob));
+    assert!(policy.is_allowed(&ContextHandleRef::Blob(trusted_blob)));
+    assert!(policy.is_allowed(&ContextHandleRef::Blob(user_media_blob)));
+    assert!(policy.is_allowed(&ContextHandleRef::SessionEntry("e-grant".to_string())));
+    assert!(policy.is_allowed(&ContextHandleRef::SessionEntry("e-tool".to_string())));
+    assert!(!policy.is_allowed(&ContextHandleRef::Blob(forged_tool_blob)));
+    assert!(!policy.is_allowed(&ContextHandleRef::Blob(forged_assistant_blob)));
+    assert!(!policy.is_allowed(&ContextHandleRef::Blob(forged_user_text_blob)));
+}
+
+#[test]
+fn finalize_foreground_outcome_grants_existing_artifact_without_double_spilling() {
+    use crate::budget::{ForegroundEnvelopeOptions, ReturnBudget, finalize_foreground_outcome};
+    use crate::runner::ChildRunResult;
+    use crate::runtime::SubagentOutcome;
+    use loom_artifacts::BlobStore;
+    use loom_testing::MemoryBlobStore;
+
+    let store = Arc::new(MemoryBlobStore::new());
+    let existing_id = futures::executor::block_on(store.put(b"original-payload".to_vec())).unwrap();
+    let mut outcome = SubagentOutcome {
+        child_session_id: "child-9".to_string(),
+        result: ChildRunResult {
+            final_text: "y".repeat(600),
+            diff_summary: None,
+            envelope: None,
+            spilled_artifact: Some(existing_id.clone()),
+            spilled_original_chars: Some(2000),
+        },
+    };
+    let granted = std::cell::RefCell::new(Vec::<String>::new());
+    let def = SubagentDefinition::named("worker").with_return_budget(250);
+    futures::executor::block_on(finalize_foreground_outcome(
+        &mut outcome,
+        ReturnBudget {
+            max_chars: 1000,
+            blob_store: Some(store.clone()),
+        },
+        ForegroundEnvelopeOptions {
+            definition: &def,
+            manifest_return_budget: None,
+            source: "delegate",
+            diff_prefix: None,
+            include_session_header: true,
+        },
+        |id| granted.borrow_mut().push(id.to_string()),
+    ));
+    assert_eq!(granted.into_inner(), vec![existing_id.id.clone()]);
+    assert_eq!(
+        outcome.result.spilled_artifact.as_ref().unwrap().id,
+        existing_id.id
+    );
+    assert!(outcome.result.final_text.chars().count() <= 250);
+    assert!(outcome.result.final_text.contains(&existing_id.id));
+    assert_eq!(
+        existing_id.id,
+        outcome.result.spilled_artifact.as_ref().unwrap().id
+    );
+}

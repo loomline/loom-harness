@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use loom_core::{AgentInput, ErrorKind, LoomError};
 use loom_session::{EntryKind, SubagentNotificationKind};
 use loom_subagent::{
-    BackgroundHandle, ChildSessionMode, ChildSessionSpec, ParentChildRecord, SendInputOutcome,
-    SubAgentEvent, SubAgentEventSink, SubagentProgress, is_agent_input_empty, split_agent_input,
+    BackgroundCallbacks, BackgroundHandle, ChildSessionMode, ChildSessionSpec, ChildTarget,
+    ParentChildRecord, SendInputOutcome, SubAgentEvent, SubAgentEventSink, SubagentProgress,
+    is_agent_input_empty, narrow_spec_context_budget, split_agent_input,
 };
 
 use super::notifications::{notification_sink, notifications_for_context};
@@ -28,7 +29,7 @@ impl SubagentHost {
     /// notification handle and status records in the parent session.
     pub async fn delegate_background(
         &self,
-        spec: ChildSessionSpec,
+        mut spec: ChildSessionSpec,
         prompt: &str,
         worktree: bool,
         progress: Option<SubagentProgress>,
@@ -43,6 +44,8 @@ impl SubagentHost {
         if let Some(manifest) = &spec.context_manifest {
             self.authorize_context_refs_for(&parent_session_id, &manifest.context_refs)?;
         }
+        let parent_budget = self.parent_context_budget_for(&parent_session_id);
+        let _ = narrow_spec_context_budget(&mut spec, parent_budget, prompt);
         let context = self.context_for(&parent_session_id)?;
         let status_sink = telemetry_status_event_sink(
             self.clone(),
@@ -119,9 +122,12 @@ impl SubagentHost {
             })
         };
         let notifications = notifications_for_context(&context);
-        let blob_store = workspace_blob_store(&context);
-        if self.inner.runtime.return_budget().blob_store.is_none() {
-            self.inner.runtime.set_blob_store(Some(blob_store));
+        if self.inner.runtime.return_budget().blob_store.is_none()
+            && let Ok(root) = self.context()
+        {
+            self.inner
+                .runtime
+                .set_blob_store(Some(workspace_blob_store(&root)));
         }
         let sink = notification_sink(notifications, parent_session_id);
         let launcher = self.background_launcher(worktree);
@@ -134,11 +140,10 @@ impl SubagentHost {
                 runner,
                 spec,
                 prompt,
-                &definition,
-                depth,
-                progress,
-                Some(events),
-                sink,
+                ChildTarget::new(&definition, depth),
+                BackgroundCallbacks::new(sink)
+                    .with_progress(progress)
+                    .with_events(Some(events)),
             )
             .await?;
         if let Some(error) = record_error
@@ -359,17 +364,17 @@ impl SubagentHost {
         let notifications = notifications_for_context(context);
         let sink = notification_sink(notifications, caller_session_id.to_string());
         let runtime = self.runtime();
-        if runtime.return_budget().blob_store.is_none() {
-            runtime.set_blob_store(Some(workspace_blob_store(context)));
+        if runtime.return_budget().blob_store.is_none()
+            && let Ok(root) = self.context()
+        {
+            runtime.set_blob_store(Some(workspace_blob_store(&root)));
         }
         match runtime.register_resumable_child(
             child_session_id,
             spec,
             launcher,
             runner,
-            None,
-            Some(events),
-            sink,
+            BackgroundCallbacks::new(sink).with_events(Some(events)),
         ) {
             Ok(()) => {}
             Err(error) => {
@@ -468,17 +473,19 @@ impl SubagentHost {
         let parent_context = self
             .context_for(&parent_session_id)
             .unwrap_or_else(|_| context.clone());
-        let parent_blob_store = self
-            .blob_store_for_parent(&parent_session_id)
-            .unwrap_or_else(|| workspace_blob_store(&parent_context));
         let notifications = notifications_for_context(&parent_context);
-        let budget = self
+        let mut budget = self
             .inner
             .runtime
-            .return_budget()
+            .return_budget_for_parent(&parent_session_id)
             .narrowed_by(def_return_budget)
-            .narrowed_by(manifest_return_budget)
-            .with_blob_store(parent_blob_store);
+            .narrowed_by(manifest_return_budget);
+        if budget.blob_store.is_none() {
+            let parent_blob_store = self
+                .blob_store_for_parent(&parent_session_id)
+                .unwrap_or_else(|| workspace_blob_store(&parent_context));
+            budget = budget.with_blob_store(parent_blob_store);
+        }
         let notification = loom_subagent::bound_child_notification(
             loom_subagent::ChildNotification {
                 child_session_id: child_session_id.to_string(),

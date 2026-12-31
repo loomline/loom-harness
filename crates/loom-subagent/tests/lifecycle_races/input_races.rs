@@ -94,11 +94,8 @@ fn send_input_falls_back_to_resume_when_steer_races_completion() {
         runner.clone(),
         fresh_spec(),
         "first",
-        &SubagentDefinition::named("subagent"),
-        1,
-        None,
-        Some(event_sink),
-        sink,
+        loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+        loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
     ))
     .unwrap();
     futures::executor::block_on(entered_rx.recv()).unwrap();
@@ -163,11 +160,8 @@ async fn steer_child_panic_becomes_internal_error_without_unwinding() {
             runner,
             fresh_spec(),
             "run",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -210,11 +204,8 @@ fn send_input_refuses_resume_while_finishing_until_notification_published() {
         runner.clone(),
         fresh_spec(),
         "first",
-        &SubagentDefinition::named("subagent"),
-        1,
-        None,
-        Some(event_sink),
-        sink,
+        loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+        loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
     ))
     .unwrap();
     let first = futures::executor::block_on(notif_rx.recv()).unwrap();
@@ -293,11 +284,8 @@ async fn stopped_run_returning_ok_emits_failed_and_suppresses_notification() {
             runner,
             fresh_spec(),
             "run",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -361,11 +349,8 @@ async fn stop_from_completed_event_sink_is_rejected_and_completion_publishes() {
             runner,
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();

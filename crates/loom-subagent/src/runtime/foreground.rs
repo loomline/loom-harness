@@ -15,7 +15,7 @@ use crate::contracts::{
     ChildPhase, ChildSessionLauncher, ChildSessionSpec, ChildState, SubAgentEvent,
 };
 use crate::definition::SubagentDefinition;
-use crate::gate_hooks::run_spawn_gates;
+use crate::gate_hooks::{SpawnGateState, run_spawn_gates};
 use crate::isolation::ChildJobGuard;
 use crate::messaging::ChildCapabilityProfile;
 use crate::runner::{ChildAgentRunner, ChildRunSpec, SubagentProgress};
@@ -23,9 +23,18 @@ use crate::semaphore::{PermitYieldGuard, acquire_cancellable};
 
 use super::background::{ForegroundFinalizer, emit_foreground, end_kind_for_result};
 use super::{
-    RuntimeInner, SubagentOutcome, SubagentRuntime, TrackedChild, state_for_result, validate_depth,
-    validate_limits,
+    ChildExecution, ChildTarget, ForegroundCallbacks, RuntimeInner, SubagentOutcome,
+    SubagentRuntime, TrackedChild, state_for_result, validate_depth, validate_limits,
 };
+
+struct ForegroundRunParams<'a> {
+    definition: &'a SubagentDefinition,
+    depth: usize,
+    max_turns: usize,
+    timeout_ms: Option<u64>,
+    cancel: &'a CancellationToken,
+    callbacks: ForegroundCallbacks<'a>,
+}
 
 struct ForegroundPermitGuard<'a> {
     inner: &'a RuntimeInner,
@@ -78,7 +87,6 @@ impl Drop for ForegroundPermitGuard<'_> {
 impl SubagentRuntime {
     /// Run one single-level delegation end to end with the default definition
     /// at depth 1.
-    #[allow(clippy::too_many_arguments)]
     pub async fn delegate(
         &self,
         launcher: &dyn ChildSessionLauncher,
@@ -86,48 +94,38 @@ impl SubagentRuntime {
         spec: ChildSessionSpec,
         prompt: &str,
         cancel: CancellationToken,
-        progress: Option<SubagentProgress>,
-        events: Option<&(dyn Fn(SubAgentEvent) + Send + Sync)>,
+        callbacks: ForegroundCallbacks<'_>,
     ) -> Result<SubagentOutcome, LoomError> {
         let definition = SubagentDefinition::named("subagent");
         self.delegate_with_definition(
-            launcher,
-            runner,
+            ChildExecution::new(launcher, runner),
             spec,
             prompt,
-            &definition,
-            1,
+            ChildTarget::new(&definition, 1),
             cancel,
-            progress,
-            events,
+            callbacks,
         )
         .await
     }
 
     /// Run one delegation at `depth` using a generic placeholder definition.
-    #[allow(clippy::too_many_arguments)]
     pub async fn delegate_with_depth(
         &self,
-        launcher: &dyn ChildSessionLauncher,
-        runner: &dyn ChildAgentRunner,
+        execution: ChildExecution<'_>,
         spec: ChildSessionSpec,
         prompt: &str,
         depth: usize,
         cancel: CancellationToken,
-        progress: Option<SubagentProgress>,
-        events: Option<&(dyn Fn(SubAgentEvent) + Send + Sync)>,
+        callbacks: ForegroundCallbacks<'_>,
     ) -> Result<SubagentOutcome, LoomError> {
         let definition = SubagentDefinition::named("subagent");
         self.delegate_with_definition(
-            launcher,
-            runner,
+            execution,
             spec,
             prompt,
-            &definition,
-            depth,
+            ChildTarget::new(&definition, depth),
             cancel,
-            progress,
-            events,
+            callbacks,
         )
         .await
     }
@@ -138,18 +136,14 @@ impl SubagentRuntime {
     /// concurrency permit in this runtime, that permit is yielded into the FIFO
     /// semaphore while awaiting the nested child and re-acquired before
     /// returning, preventing deadlock under bounded concurrency.
-    #[allow(clippy::too_many_arguments)]
     pub async fn delegate_with_definition(
         &self,
-        launcher: &dyn ChildSessionLauncher,
-        runner: &dyn ChildAgentRunner,
+        execution: ChildExecution<'_>,
         mut spec: ChildSessionSpec,
         prompt: &str,
-        definition: &SubagentDefinition,
-        depth: usize,
+        target: ChildTarget<'_>,
         cancel: CancellationToken,
-        progress: Option<SubagentProgress>,
-        events: Option<&(dyn Fn(SubAgentEvent) + Send + Sync)>,
+        callbacks: ForegroundCallbacks<'_>,
     ) -> Result<SubagentOutcome, LoomError> {
         validate_limits(&self.inner.limits)?;
         if prompt.trim().is_empty() {
@@ -158,9 +152,9 @@ impl SubagentRuntime {
                 "delegation prompt must not be empty",
             ));
         }
-        let mut effective_def = definition.clone();
+        let mut effective_def = target.definition.clone();
         effective_def.validate()?;
-        validate_depth(&self.inner.limits, depth)?;
+        validate_depth(&self.inner.limits, target.depth)?;
         let mut max_turns = effective_def
             .max_turns
             .unwrap_or(self.inner.limits.max_turns);
@@ -173,9 +167,11 @@ impl SubagentRuntime {
                 &gate_hooks,
                 gate_gen,
                 &spec,
-                &mut effective_def,
-                &mut max_turns,
-                &mut timeout_ms,
+                SpawnGateState {
+                    definition: &mut effective_def,
+                    max_turns: &mut max_turns,
+                    timeout_ms: &mut timeout_ms,
+                },
                 prompt,
                 &cancel,
             )
@@ -192,17 +188,17 @@ impl SubagentRuntime {
 
         let outcome = self
             .run_foreground_inner(
-                launcher,
-                runner,
+                execution,
                 &mut spec,
                 prompt,
-                &effective_def,
-                depth,
-                max_turns,
-                timeout_ms,
-                &cancel,
-                progress,
-                events,
+                ForegroundRunParams {
+                    definition: &effective_def,
+                    depth: target.depth,
+                    max_turns,
+                    timeout_ms,
+                    cancel: &cancel,
+                    callbacks,
+                },
             )
             .await;
 
@@ -212,21 +208,22 @@ impl SubagentRuntime {
         outcome
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_foreground_inner(
         &self,
-        launcher: &dyn ChildSessionLauncher,
-        runner: &dyn ChildAgentRunner,
+        execution: ChildExecution<'_>,
         spec: &mut ChildSessionSpec,
         prompt: &str,
-        definition: &SubagentDefinition,
-        depth: usize,
-        max_turns: usize,
-        timeout_ms: Option<u64>,
-        cancel: &CancellationToken,
-        progress: Option<SubagentProgress>,
-        events: Option<&(dyn Fn(SubAgentEvent) + Send + Sync)>,
+        params: ForegroundRunParams<'_>,
     ) -> Result<SubagentOutcome, LoomError> {
+        let launcher = execution.launcher;
+        let runner = execution.runner;
+        let definition = params.definition;
+        let depth = params.depth;
+        let max_turns = params.max_turns;
+        let timeout_ms = params.timeout_ms;
+        let cancel = params.cancel;
+        let progress: Option<SubagentProgress> = params.callbacks.progress;
+        let events = params.callbacks.events;
         let permit = acquire_cancellable(&self.inner.semaphore, cancel).await?;
         if cancel.is_cancelled() {
             drop(permit);
@@ -302,6 +299,7 @@ impl SubagentRuntime {
             events,
             SubAgentEvent::started(child_session_id.clone(), handle.mode),
         );
+        self.inner.notify_spawned(&child_session_id);
         self.inner
             .emit_hook_async(HookEvent::SubagentSpawned {
                 child_session_id: child_session_id.clone(),
@@ -456,6 +454,7 @@ impl SubagentRuntime {
                         Some(result.final_text.clone()),
                     ),
                 );
+                self.inner.notify_completed(&child_session_id, hook_status);
                 self.inner
                     .emit_hook_async(HookEvent::SubagentEnded {
                         child_session_id: child_session_id.clone(),
@@ -486,6 +485,7 @@ impl SubagentRuntime {
                     events,
                     SubAgentEvent::failed(child_session_id.clone(), event_error),
                 );
+                self.inner.notify_completed(&child_session_id, hook_status);
                 self.inner
                     .emit_hook_async(HookEvent::SubagentEnded {
                         child_session_id: child_session_id.clone(),

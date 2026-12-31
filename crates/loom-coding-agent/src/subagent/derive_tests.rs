@@ -737,7 +737,7 @@ async fn prepare_child_handle_scope_retries_blob_grant_persistence_after_transie
     let (resumed_policy, _) =
         prepare_child_handle_scope(&parent, &child_session.id, &ws, None, true);
     assert!(
-        resumed_policy.is_allowed(&ContextHandleRef::Blob(artifact1.id)),
+        resumed_policy.is_allowed(&loom_artifacts::ContextHandleRef::Blob(artifact1.id)),
         "transient append failure must not permanently suppress blob_grant persistence"
     );
 }

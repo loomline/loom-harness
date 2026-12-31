@@ -31,9 +31,10 @@ pub use approval::{
     NarrowedChildApprovalGuard,
 };
 pub use budget::{
-    BoundedSubagentPayload, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, ReturnBudget, RolloutBudget,
-    RolloutBudgetConfig, bound_child_notification, bound_failure_with_diff, bound_subagent_payload,
-    bound_subagent_payload_sync, bound_untrusted_failure_with_diff, fit_spilled_subagent_payload,
+    BoundedSubagentPayload, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, ForegroundEnvelopeOptions,
+    ReturnBudget, RolloutBudget, RolloutBudgetConfig, bound_child_notification,
+    bound_failure_with_diff, bound_subagent_payload, bound_subagent_payload_sync,
+    bound_untrusted_failure_with_diff, finalize_foreground_outcome, fit_spilled_subagent_payload,
 };
 pub use contracts::{
     ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildPhase,
@@ -61,8 +62,8 @@ pub use discovery::{
     ShadowedDefinition, discover_subagents,
 };
 pub use execution_spec::{
-    ChildBrokerGatedPolicy, ChildExecutionSpec, ChildServiceGrants, build_agent_path,
-    enforce_child_broker_grant, narrow_context_budget,
+    ChildBrokerGatedPolicy, ChildExecutionSpec, ChildLineage, ChildServiceGrants, build_agent_path,
+    enforce_child_broker_grant, narrow_context_budget, narrow_spec_context_budget,
 };
 pub use extension::{
     SUBAGENT_DEFINITION_KIND, decode_subagent_definition, encode_subagent_definition,
@@ -80,8 +81,11 @@ pub use isolation::{
     ChildExtensionIsolation, ChildJobGuard, ChildScopedHeaderHook, ScopedProviderHeadersFn,
 };
 pub use manifest::{
-    BlobPutObserver, ChildContextManifest, ChildReturnEnvelope, ScopedBlobStore,
-    ScopedHandleContent, ScopedHandlePolicy, ScopedHandleReader,
+    BLOB_GRANT_RECORD, BlobPutObserver, ChildContextManifest, ChildReturnEnvelope,
+    SUBAGENT_CUSTOM_NAMESPACE, ScopedBlobStore, ScopedHandleContent, ScopedHandlePolicy,
+    ScopedHandleReader, allow_user_media_artifacts, authorize_context_refs_fail_closed,
+    blob_grant_entry_kind, derive_delegated_handle_policy, make_granting_blob_put_observer,
+    persist_blob_grant_entry, seed_policy_from_child_session,
 };
 pub use messaging::ChildCapabilityProfile;
 pub use notifications::{
@@ -99,8 +103,10 @@ pub use runner::{
     SubagentProgress, is_agent_input_empty, split_agent_input,
 };
 pub use runtime::{
-    BackgroundHandle, ModelSwitchOutcome, ParentBlobStoreResolver, ParentSpillObserver,
-    SendInputOutcome, SubAgentEventSink, SubagentLimits, SubagentOutcome, SubagentRuntime,
+    BackgroundCallbacks, BackgroundHandle, ChildExecution, ChildTarget, ForegroundCallbacks,
+    ForegroundEventSink, ModelSwitchOutcome, ParentBlobStoreResolver, ParentSpillObserver,
+    SendInputOutcome, SubAgentEventSink, SubagentLifecycleObserver, SubagentLimits,
+    SubagentOutcome, SubagentRuntime, SubagentRuntimeBuilder, TrackedChildMeta,
 };
 pub use settings::{
     ChildSessionCleanup, DEFAULT_MAX_BACKGROUND_CHILDREN, DEFAULT_SUBAGENT_MAX_DEPTH,

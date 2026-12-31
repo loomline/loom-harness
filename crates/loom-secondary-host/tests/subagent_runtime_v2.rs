@@ -21,12 +21,13 @@ use loom_core::{
     ToolResult,
 };
 use loom_subagent::{
-    ChildAgentRunner, ChildPhase, ChildRunResult, ChildRunSpec, ChildSessionHandle,
-    ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, ChildState, ModelSwitchOutcome,
-    NarrowedChildApprovalGuard, PauseReason, ResumeGateDecision, RolloutBudget,
-    RolloutBudgetConfig, RuntimeSubagentToolHost, SendInputOutcome, SpawnGateDecision, StopMode,
-    SubagentDefinition, SubagentGateHook, SubagentLimits, SubagentProgress, SubagentRegistry,
-    SubagentRuntime, SubagentSpawnPatch, SubagentToolHost, TaskSpawner,
+    BackgroundCallbacks, ChildAgentRunner, ChildExecution, ChildPhase, ChildRunResult,
+    ChildRunSpec, ChildSessionHandle, ChildSessionLauncher, ChildSessionMode, ChildSessionSpec,
+    ChildState, ChildTarget, ForegroundCallbacks, ModelSwitchOutcome, NarrowedChildApprovalGuard,
+    PauseReason, ResumeGateDecision, RolloutBudget, RolloutBudgetConfig, RuntimeSubagentToolHost,
+    SendInputOutcome, SpawnGateDecision, StopMode, SubagentDefinition, SubagentGateHook,
+    SubagentLimits, SubagentProgress, SubagentRegistry, SubagentRuntime, SubagentSpawnPatch,
+    SubagentToolHost, TaskSpawner,
 };
 use serde_json::{Value, json};
 
@@ -97,15 +98,12 @@ impl ChildAgentRunner for NestedRunner {
                 let d = def.clone();
                 handles.push(tokio::spawn(async move {
                     rt.delegate_with_definition(
-                        launcher.as_ref(),
-                        runner.as_ref(),
+                        ChildExecution::new(launcher.as_ref(), runner.as_ref()),
                         child_spec,
                         "subtask",
-                        &d,
-                        next_depth,
+                        ChildTarget::new(&d, next_depth),
                         c,
-                        None,
-                        None,
+                        ForegroundCallbacks::default(),
                     )
                     .await
                 }));
@@ -123,15 +121,12 @@ impl ChildAgentRunner for NestedRunner {
         let outcome = self
             .runtime
             .delegate_with_definition(
-                self.launcher.as_ref(),
-                self,
+                ChildExecution::new(self.launcher.as_ref(), self),
                 child_spec,
                 "nested",
-                &def,
-                next_depth,
+                ChildTarget::new(&def, next_depth),
                 cancel,
-                None,
-                None,
+                ForegroundCallbacks::default(),
             )
             .await?;
         Ok(ChildRunResult::new(format!(
@@ -162,15 +157,12 @@ async fn depth_5_foreground_chain_and_4x1_fanout_do_not_deadlock() {
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
         runtime.delegate_with_definition(
-            launcher.as_ref(),
-            &runner,
+            ChildExecution::new(launcher.as_ref(), &runner),
             spec,
             "chain",
-            &def,
-            1,
+            ChildTarget::new(&def, 1),
             CancellationToken::new(),
-            None,
-            None,
+            ForegroundCallbacks::default(),
         ),
     )
     .await
@@ -205,15 +197,12 @@ async fn depth_5_foreground_chain_and_4x1_fanout_do_not_deadlock() {
                 .with_definition(def.clone())
                 .with_depth(1);
             rt.delegate_with_definition(
-                l.as_ref(),
-                &r,
+                ChildExecution::new(l.as_ref(), &r),
                 spec,
                 "fanout",
-                &def,
-                1,
+                ChildTarget::new(&def, 1),
                 CancellationToken::new(),
-                None,
-                None,
+                ForegroundCallbacks::default(),
             )
             .await
         }));
@@ -395,11 +384,8 @@ async fn interrupt_vs_kill_cleanup_semantics() {
             Arc::new(BlockingRunner),
             ChildSessionSpec::new("root", ChildSessionMode::Fresh),
             "block",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            None,
-            Arc::new(|_| {}),
+            ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            BackgroundCallbacks::new(Arc::new(|_| {})),
         )
         .await
         .unwrap();
@@ -489,11 +475,8 @@ async fn quota_exhausted_pauses_distinct_from_rollout_budget_and_wakes_on_model_
             }),
             ChildSessionSpec::new("root", ChildSessionMode::Fresh).with_name("quota"),
             "go",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            None,
-            sink.clone(),
+            ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            BackgroundCallbacks::new(sink.clone()),
         )
         .await
         .unwrap();
@@ -519,11 +502,8 @@ async fn quota_exhausted_pauses_distinct_from_rollout_budget_and_wakes_on_model_
             }),
             ChildSessionSpec::new("root", ChildSessionMode::Fresh).with_name("budget"),
             "go",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            None,
-            sink,
+            ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -645,15 +625,12 @@ async fn gate_hooks_narrow_reject_widening_isolate_panics_and_gate_resume() {
     }));
     let out = rt
         .delegate_with_definition(
-            &SeqLauncher::new(),
-            &EchoRunner,
+            ChildExecution::new(&SeqLauncher::new(), &EchoRunner),
             ChildSessionSpec::new("root", ChildSessionMode::Fresh),
             "work",
-            &SubagentDefinition::named("worker").with_max_turns(8),
-            1,
+            ChildTarget::new(&SubagentDefinition::named("worker").with_max_turns(8), 1),
             CancellationToken::new(),
-            None,
-            None,
+            ForegroundCallbacks::default(),
         )
         .await
         .unwrap();
@@ -671,15 +648,12 @@ async fn gate_hooks_narrow_reject_widening_isolate_panics_and_gate_resume() {
     }));
     let err = rt
         .delegate_with_definition(
-            &SeqLauncher::new(),
-            &EchoRunner,
+            ChildExecution::new(&SeqLauncher::new(), &EchoRunner),
             ChildSessionSpec::new("root", ChildSessionMode::Fresh),
             "work",
-            &SubagentDefinition::named("worker").with_max_turns(5),
-            1,
+            ChildTarget::new(&SubagentDefinition::named("worker").with_max_turns(5), 1),
             CancellationToken::new(),
-            None,
-            None,
+            ForegroundCallbacks::default(),
         )
         .await
         .unwrap_err();
@@ -699,8 +673,7 @@ async fn gate_hooks_narrow_reject_widening_isolate_panics_and_gate_resume() {
             ChildSessionSpec::new("root", ChildSessionMode::Fresh),
             "work",
             CancellationToken::new(),
-            None,
-            None,
+            ForegroundCallbacks::default(),
         )
         .await
         .unwrap_err();
@@ -718,13 +691,10 @@ async fn gate_hooks_narrow_reject_widening_isolate_panics_and_gate_resume() {
             Arc::new(EchoRunner),
             ChildSessionSpec::new("root", ChildSessionMode::Fresh),
             "start",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            None,
-            Arc::new(move |n| {
+            ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            BackgroundCallbacks::new(Arc::new(move |n| {
                 let _ = tx.send(n);
-            }),
+            })),
         )
         .await
         .unwrap();
@@ -783,11 +753,8 @@ async fn confused_deputy_defense_and_cross_tree_denial() {
             runner.clone(),
             ChildSessionSpec::new("root-a", ChildSessionMode::Fresh).with_name("ro"),
             "go",
-            &ro_def,
-            1,
-            None,
-            None,
-            Arc::new(|_| {}),
+            ChildTarget::new(&ro_def, 1),
+            BackgroundCallbacks::new(Arc::new(|_| {})),
         )
         .await
         .unwrap();
@@ -797,11 +764,8 @@ async fn confused_deputy_defense_and_cross_tree_denial() {
             runner.clone(),
             ChildSessionSpec::new("root-a", ChildSessionMode::Fresh).with_name("rw"),
             "go",
-            &rw_def,
-            1,
-            None,
-            None,
-            Arc::new(|_| {}),
+            ChildTarget::new(&rw_def, 1),
+            BackgroundCallbacks::new(Arc::new(|_| {})),
         )
         .await
         .unwrap();
@@ -811,11 +775,8 @@ async fn confused_deputy_defense_and_cross_tree_denial() {
             runner.clone(),
             ChildSessionSpec::new("root-a", ChildSessionMode::Fresh).with_name("rw2"),
             "go",
-            &rw2_def,
-            1,
-            None,
-            None,
-            Arc::new(|_| {}),
+            ChildTarget::new(&rw2_def, 1),
+            BackgroundCallbacks::new(Arc::new(|_| {})),
         )
         .await
         .unwrap();
@@ -825,11 +786,8 @@ async fn confused_deputy_defense_and_cross_tree_denial() {
             runner,
             ChildSessionSpec::new("root-b", ChildSessionMode::Fresh).with_name("other"),
             "go",
-            &other_def,
-            1,
-            None,
-            None,
-            Arc::new(|_| {}),
+            ChildTarget::new(&other_def, 1),
+            BackgroundCallbacks::new(Arc::new(|_| {})),
         )
         .await
         .unwrap();

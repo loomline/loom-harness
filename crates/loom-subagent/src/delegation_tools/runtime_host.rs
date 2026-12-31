@@ -5,22 +5,44 @@ use async_trait::async_trait;
 use loom_artifacts::ContextHandleRef;
 use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionMode};
 
-use crate::budget::{bound_subagent_payload, fit_spilled_subagent_payload};
+use crate::budget::{ForegroundEnvelopeOptions, finalize_foreground_outcome};
 use crate::contracts::{
     ChildNotificationSink, ChildSessionHandle, ChildSessionLauncher, ChildSessionSpec,
     ChildSummary, StopMode,
 };
 use crate::definition::{SubagentDefinition, SubagentRegistry};
-use crate::execution_spec::narrow_context_budget;
+use crate::execution_spec::{narrow_context_budget, narrow_spec_context_budget};
 use crate::host::mode_restrictiveness;
-use crate::manifest::{ChildContextManifest, ScopedHandlePolicy};
+use crate::manifest::{
+    ScopedHandlePolicy, authorize_context_refs_fail_closed, derive_delegated_handle_policy,
+};
 use crate::runner::{ChildAgentRunner, SubagentProgress};
 use crate::runtime::{
-    BackgroundHandle, SendInputOutcome, SubAgentEventSink, SubagentOutcome, SubagentRuntime,
+    BackgroundCallbacks, BackgroundHandle, ChildExecution, ChildTarget, ForegroundCallbacks,
+    SendInputOutcome, SubAgentEventSink, SubagentLifecycleObserver, SubagentOutcome,
+    SubagentRuntime,
 };
 use crate::tools::DELEGATE_TOOL_NAME;
 
 use super::SubagentToolHost;
+
+struct PolicySpillObserver {
+    policies: std::sync::Weak<RwLock<HashMap<String, ScopedHandlePolicy>>>,
+}
+
+impl SubagentLifecycleObserver for PolicySpillObserver {
+    fn on_parent_spill(&self, parent_id: &str, artifact: &loom_core::ArtifactRef) {
+        if let Some(policies) = self.policies.upgrade()
+            && let Some(policy) = policies
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(parent_id)
+                .cloned()
+        {
+            policy.allow_handle(ContextHandleRef::Blob(artifact.id.clone()));
+        }
+    }
+}
 
 struct PolicyRecordingLauncher {
     inner: Arc<dyn ChildSessionLauncher>,
@@ -40,26 +62,12 @@ impl ChildSessionLauncher for PolicyRecordingLauncher {
             .unwrap_or_else(|e| e.into_inner())
             .get(&spec.parent_session_id)
             .cloned();
-        let child_policy = match caller_policy {
-            Some(policy) => policy.try_for_grandchild(spec.context_manifest.as_ref())?,
-            None if spec.parent_session_id == self.root_session_id => {
-                ScopedHandlePolicy::from_manifest(spec.context_manifest.as_ref())
-            }
-            None => {
-                if let Some(manifest) = &spec.context_manifest
-                    && !manifest.context_refs.is_empty()
-                {
-                    return Err(LoomError::new(
-                        ErrorKind::Permission,
-                        format!(
-                            "caller session `{}` has no registered handle policy to grant context_refs",
-                            spec.parent_session_id
-                        ),
-                    ));
-                }
-                ScopedHandlePolicy::new()
-            }
-        };
+        let child_policy = derive_delegated_handle_policy(
+            &spec.parent_session_id,
+            &self.root_session_id,
+            caller_policy.as_ref(),
+            spec.context_manifest.as_ref(),
+        )?;
         let parent_budget = self
             .caller_context_budgets
             .read()
@@ -152,16 +160,8 @@ impl RuntimeSubagentToolHost {
         let caller_handle_policies: Arc<RwLock<HashMap<String, ScopedHandlePolicy>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let policies_weak = Arc::downgrade(&caller_handle_policies);
-        runtime.add_parent_spill_observer(Arc::new(move |parent_id, artifact| {
-            if let Some(policies) = policies_weak.upgrade()
-                && let Some(policy) = policies
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(parent_id)
-                    .cloned()
-            {
-                policy.allow_handle(ContextHandleRef::Blob(artifact.id.clone()));
-            }
+        runtime.add_observer(Arc::new(PolicySpillObserver {
+            policies: policies_weak,
         }));
         Self {
             runtime,
@@ -283,17 +283,7 @@ impl RuntimeSubagentToolHost {
 
     fn narrow_spec_context_budget(&self, spec: &mut ChildSessionSpec, prompt: &str) {
         let parent_budget = self.caller_context_budget(&spec.parent_session_id);
-        let requested = spec
-            .context_manifest
-            .as_ref()
-            .and_then(|manifest| manifest.context_budget);
-        let effective = narrow_context_budget(parent_budget, requested);
-        if effective.is_some() {
-            let manifest = spec
-                .context_manifest
-                .get_or_insert_with(|| ChildContextManifest::new(prompt));
-            manifest.context_budget = effective;
-        }
+        let _ = narrow_spec_context_budget(spec, parent_budget, prompt);
     }
 
     fn recording_launcher(&self) -> Arc<dyn ChildSessionLauncher> {
@@ -353,25 +343,26 @@ impl SubagentToolHost for RuntimeSubagentToolHost {
         caller_session_id: &str,
         context_refs: &[ContextHandleRef],
     ) -> Result<(), LoomError> {
-        if context_refs.is_empty() {
-            return Ok(());
-        }
         let policy = self
             .caller_handle_policies
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(caller_session_id)
             .cloned();
-        match policy {
-            Some(policy) => policy.authorize_handles(context_refs),
-            None if caller_session_id == self.parent_session_id => Ok(()),
-            None => Err(LoomError::new(
-                ErrorKind::Permission,
-                format!(
-                    "caller session `{caller_session_id}` has no registered handle policy to grant context_refs"
-                ),
-            )),
-        }
+        authorize_context_refs_fail_closed(
+            caller_session_id,
+            &self.parent_session_id,
+            policy.as_ref(),
+            context_refs,
+            || {
+                Err(LoomError::new(
+                    ErrorKind::Permission,
+                    format!(
+                        "caller session `{caller_session_id}` has no registered handle policy to grant context_refs"
+                    ),
+                ))
+            },
+        )
     }
 
     async fn delegate_foreground(
@@ -394,71 +385,31 @@ impl SubagentToolHost for RuntimeSubagentToolHost {
         let mut outcome = self
             .runtime
             .delegate_with_definition(
-                launcher.as_ref(),
-                self.runner.as_ref(),
+                ChildExecution::new(launcher.as_ref(), self.runner.as_ref()),
                 spec,
                 prompt,
-                &definition,
-                depth,
+                ChildTarget::new(&definition, depth),
                 cancel,
-                progress,
-                events_ref,
+                ForegroundCallbacks {
+                    progress,
+                    events: events_ref,
+                },
             )
             .await?;
-        let def_name = {
-            let name = definition.name.trim();
-            (!name.is_empty()).then_some(name)
-        };
-        let mut envelope = outcome
-            .result
-            .resolved_envelope(&outcome.child_session_id, def_name);
-        if let Some(diff) = outcome
-            .result
-            .diff_summary
-            .as_deref()
-            .filter(|d| !d.is_empty())
-        {
-            envelope.changes_or_outputs.push(diff.to_string());
-        }
-        let budget = self
-            .runtime
-            .return_budget_for_parent(&parent_session_id)
-            .narrowed_by(definition.return_budget)
-            .narrowed_by(manifest_cap);
-        let rendered = envelope.render_untrusted_markdown();
-        let bounded = if let Some(existing_artifact) = outcome.result.spilled_artifact.clone() {
-            let original_chars = outcome
-                .result
-                .spilled_original_chars
-                .unwrap_or_else(|| rendered.chars().count());
-            self.grant_spilled_blob_to_parent(&parent_session_id, &existing_artifact.id);
-            fit_spilled_subagent_payload(
-                &rendered,
-                &outcome.child_session_id,
-                false,
-                budget.max_chars,
-                &existing_artifact,
-                original_chars,
-            )
-        } else {
-            let bounded = bound_subagent_payload(
-                &rendered,
-                &outcome.child_session_id,
-                DELEGATE_TOOL_NAME,
-                false,
-                budget.max_chars,
-                budget.blob_store.as_deref(),
-            )
-            .await;
-            if let Some(artifact) = &bounded.artifact {
-                self.grant_spilled_blob_to_parent(&parent_session_id, &artifact.id);
-                outcome.result.spilled_artifact = Some(artifact.clone());
-                outcome.result.spilled_original_chars = Some(bounded.original_chars);
-            }
-            bounded
-        };
-        outcome.result.final_text = bounded.text;
-        outcome.result.envelope = Some(envelope);
+        let base_budget = self.runtime.return_budget_for_parent(&parent_session_id);
+        finalize_foreground_outcome(
+            &mut outcome,
+            base_budget,
+            ForegroundEnvelopeOptions {
+                definition: &definition,
+                manifest_return_budget: manifest_cap,
+                source: DELEGATE_TOOL_NAME,
+                diff_prefix: None,
+                include_session_header: false,
+            },
+            |blob_id| self.grant_spilled_blob_to_parent(&parent_session_id, blob_id),
+        )
+        .await;
         Ok(outcome)
     }
 
@@ -481,11 +432,10 @@ impl SubagentToolHost for RuntimeSubagentToolHost {
                 self.runner.clone(),
                 spec,
                 prompt,
-                &definition,
-                depth,
-                progress,
-                self.events.clone(),
-                self.notification_sink.clone(),
+                ChildTarget::new(&definition, depth),
+                BackgroundCallbacks::new(self.notification_sink.clone())
+                    .with_progress(progress)
+                    .with_events(self.events.clone()),
             )
             .await
     }

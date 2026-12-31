@@ -11,10 +11,11 @@ use loom_core::{
     ToolContext, ToolExposure, ToolResult, ToolScope,
 };
 use loom_subagent::{
-    BackgroundHandle, ChildSessionSpec, ChildSummary, DELEGATE_TOOL_NAME, DefinitionSource,
-    DelegateTool, ScopedHandlePolicy, SendInputOutcome, StopMode, SubagentDefinition,
-    SubagentOutcome, SubagentProgress, SubagentToolHost, bound_subagent_payload,
-    fit_spilled_subagent_payload,
+    BackgroundHandle, ChildExecution, ChildSessionSpec, ChildSummary, ChildTarget,
+    DELEGATE_TOOL_NAME, DefinitionSource, DelegateTool, ForegroundCallbacks,
+    ForegroundEnvelopeOptions, ScopedHandlePolicy, SendInputOutcome, StopMode, SubagentDefinition,
+    SubagentOutcome, SubagentProgress, SubagentToolHost, finalize_foreground_outcome,
+    narrow_spec_context_budget,
 };
 use serde_json::{Value, json};
 
@@ -307,7 +308,7 @@ impl Tool for CodingDelegateTool {
 impl SubagentHost {
     pub(crate) async fn delegate_foreground_with_worktree(
         &self,
-        spec: ChildSessionSpec,
+        mut spec: ChildSessionSpec,
         prompt: &str,
         worktree: bool,
         cancel: CancellationToken,
@@ -319,14 +320,15 @@ impl SubagentHost {
         if let Some(manifest) = &spec.context_manifest {
             self.authorize_context_refs_for(&parent_session_id, &manifest.context_refs)?;
         }
+        let parent_budget = self.parent_context_budget_for(&parent_session_id);
+        let _ = narrow_spec_context_budget(&mut spec, parent_budget, prompt);
         let manifest_cap = spec.context_manifest.as_ref().and_then(|m| m.return_budget);
         let context = self.context_for(&parent_session_id)?;
-        let blob_store = self
-            .blob_store_for_parent(&parent_session_id)
-            .unwrap_or_else(|| workspace_blob_store(&context));
         let runtime = self.runtime();
-        if runtime.return_budget().blob_store.is_none() {
-            runtime.set_blob_store(Some(workspace_blob_store(&context)));
+        if runtime.return_budget().blob_store.is_none()
+            && let Ok(root) = self.context()
+        {
+            runtime.set_blob_store(Some(workspace_blob_store(&root)));
         }
         let events = telemetry_status_event_sink(
             self.clone(),
@@ -338,74 +340,36 @@ impl SubagentHost {
         let runner = self.background_runner(worktree);
         let mut outcome = runtime
             .delegate_with_definition(
-                launcher.as_ref(),
-                runner.as_ref(),
+                ChildExecution::new(launcher.as_ref(), runner.as_ref()),
                 spec,
                 prompt,
-                &definition,
-                depth,
+                ChildTarget::new(&definition, depth),
                 cancel,
-                progress,
-                Some(events.as_ref()),
+                ForegroundCallbacks {
+                    progress,
+                    events: Some(events.as_ref()),
+                },
             )
             .await?;
-        let def_name = {
-            let name = definition.name.trim();
-            (!name.is_empty()).then_some(name)
-        };
-        let mut envelope = outcome
-            .result
-            .resolved_envelope(&outcome.child_session_id, def_name);
-        if let Some(diff) = outcome
-            .result
-            .diff_summary
-            .as_deref()
-            .filter(|d| !d.is_empty())
-        {
-            envelope
-                .changes_or_outputs
-                .push(format!("--- subagent diff ---\n{diff}"));
+        let mut base_budget = runtime.return_budget_for_parent(&parent_session_id);
+        if base_budget.blob_store.is_none() {
+            base_budget.blob_store = self
+                .blob_store_for_parent(&parent_session_id)
+                .or_else(|| Some(workspace_blob_store(&context)));
         }
-        let budget = runtime
-            .return_budget()
-            .narrowed_by(definition.return_budget)
-            .narrowed_by(manifest_cap);
-        let rendered = format!(
-            "subagent session: {}\n{}",
-            outcome.child_session_id,
-            envelope.render_untrusted_markdown()
-        );
-        let bounded = if let Some(existing_artifact) = outcome.result.spilled_artifact.clone() {
-            let original_chars = outcome
-                .result
-                .spilled_original_chars
-                .unwrap_or_else(|| rendered.chars().count());
-            fit_spilled_subagent_payload(
-                &rendered,
-                &outcome.child_session_id,
-                false,
-                budget.max_chars,
-                &existing_artifact,
-                original_chars,
-            )
-        } else {
-            let bounded = bound_subagent_payload(
-                &rendered,
-                &outcome.child_session_id,
-                DELEGATE_TOOL_NAME,
-                false,
-                budget.max_chars,
-                Some(blob_store.as_ref()),
-            )
-            .await;
-            if let Some(artifact) = &bounded.artifact {
-                outcome.result.spilled_artifact = Some(artifact.clone());
-                outcome.result.spilled_original_chars = Some(bounded.original_chars);
-            }
-            bounded
-        };
-        outcome.result.final_text = bounded.text;
-        outcome.result.envelope = Some(envelope);
+        finalize_foreground_outcome(
+            &mut outcome,
+            base_budget,
+            ForegroundEnvelopeOptions {
+                definition: &definition,
+                manifest_return_budget: manifest_cap,
+                source: DELEGATE_TOOL_NAME,
+                diff_prefix: Some("--- subagent diff ---\n"),
+                include_session_header: true,
+            },
+            |blob_id| self.grant_blob_to_parent_session(&parent_session_id, blob_id),
+        )
+        .await;
         Ok(outcome)
     }
 }

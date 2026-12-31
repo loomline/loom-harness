@@ -32,11 +32,8 @@ async fn shutdown_cancels_running_children_and_rejects_new_work() {
             runner.clone(),
             fresh_spec(),
             "run",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink.clone(),
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink.clone()).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -63,11 +60,8 @@ async fn shutdown_cancels_running_children_and_rejects_new_work() {
             runner.clone(),
             fresh_spec(),
             "new work",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap_err();
@@ -99,11 +93,8 @@ async fn cancel_all_background_cancels_without_shutting_down() {
             runner.clone(),
             fresh_spec(),
             "run",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -139,11 +130,8 @@ async fn background_delegate_without_spawner_errors_clearly() {
             runner.clone(),
             fresh_spec(),
             "work",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap_err();
@@ -168,11 +156,8 @@ async fn background_delegate_validates_before_spawning() {
             runner.clone(),
             fresh_spec(),
             "   ",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink.clone(),
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink.clone()),
         )
         .await
         .unwrap_err();
@@ -186,11 +171,8 @@ async fn background_delegate_validates_before_spawning() {
             runner.clone(),
             fresh_spec(),
             "work",
-            &bad,
-            1,
-            None,
-            None,
-            sink.clone(),
+            loom_subagent::ChildTarget::new(&bad, 1),
+            loom_subagent::BackgroundCallbacks::new(sink.clone()),
         )
         .await
         .unwrap_err();
@@ -207,11 +189,8 @@ async fn background_delegate_validates_before_spawning() {
             runner.clone(),
             fresh_spec(),
             "work",
-            &SubagentDefinition::named("subagent"),
-            2,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 2),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap_err();
@@ -228,8 +207,14 @@ async fn registered_resumable_child_resumes_on_send_input() {
     let (mut rx, sink) = notification_channel();
     let spec = fresh_spec();
     let launch = Arc::new(IdLauncher::new());
-    rt.register_resumable_child("c1", spec, launch, runner.clone(), None, None, sink)
-        .unwrap();
+    rt.register_resumable_child(
+        "c1",
+        spec,
+        launch,
+        runner.clone(),
+        loom_subagent::BackgroundCallbacks::new(sink),
+    )
+    .unwrap();
     rt.send_input("c1", "next").unwrap();
     let note = recv_notification(&mut rx).await;
     assert_eq!(

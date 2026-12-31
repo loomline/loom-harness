@@ -47,47 +47,40 @@ pub fn apply_overrides(
     let mut diagnostics = Vec::new();
     let name = loaded.definition.name.clone();
     let origin = loaded.origin_path.as_deref();
+    let mut ctx = OverrideContext {
+        overridden_fields: &mut loaded.overridden_fields,
+        name: &name,
+        origin,
+        diagnostics: &mut diagnostics,
+    };
 
     if let Some(ov) = user_override {
         if let Some(enabled) = ov.enabled {
             loaded.definition.enabled = enabled;
             loaded.disabled_by_user = !enabled;
-            record_overridden(&mut loaded.overridden_fields, "enabled");
+            record_overridden(ctx.overridden_fields, "enabled");
         }
         if let Some(model) = &ov.model {
-            apply_non_empty_string_override(
-                &mut loaded.definition.model,
-                &mut loaded.overridden_fields,
-                "model",
-                model,
-                &name,
-                origin,
-                "user",
-                &mut diagnostics,
-            );
+            ctx.apply_non_empty_string(&mut loaded.definition.model, "model", model, "user");
         }
         if let Some(thought_level) = &ov.thought_level {
-            apply_non_empty_string_override(
+            ctx.apply_non_empty_string(
                 &mut loaded.definition.thought_level,
-                &mut loaded.overridden_fields,
                 "thought_level",
                 thought_level,
-                &name,
-                origin,
                 "user",
-                &mut diagnostics,
             );
         }
         if let Some(background) = ov.background {
             loaded.definition.background = Some(background);
-            record_overridden(&mut loaded.overridden_fields, "background");
+            record_overridden(ctx.overridden_fields, "background");
         }
     }
 
     if let Some(ov) = project_override {
         if !trust_project {
             if !ov.is_empty() {
-                diagnostics.push(DefinitionDiagnostic::ignored(
+                ctx.diagnostics.push(DefinitionDiagnostic::ignored(
                     Some(&name),
                     origin,
                     None,
@@ -100,7 +93,7 @@ pub fn apply_overrides(
         }
         if let Some(enabled) = ov.enabled {
             if enabled && loaded.disabled_by_user {
-                diagnostics.push(DefinitionDiagnostic::warning(
+                ctx.diagnostics.push(DefinitionDiagnostic::warning(
                     Some(&name),
                     origin,
                     Some("enabled"),
@@ -110,64 +103,59 @@ pub fn apply_overrides(
                 ));
             } else {
                 loaded.definition.enabled = enabled;
-                record_overridden(&mut loaded.overridden_fields, "enabled");
+                record_overridden(ctx.overridden_fields, "enabled");
             }
         }
         if let Some(model) = &ov.model {
-            apply_non_empty_string_override(
-                &mut loaded.definition.model,
-                &mut loaded.overridden_fields,
-                "model",
-                model,
-                &name,
-                origin,
-                "project",
-                &mut diagnostics,
-            );
+            ctx.apply_non_empty_string(&mut loaded.definition.model, "model", model, "project");
         }
         if let Some(thought_level) = &ov.thought_level {
-            apply_non_empty_string_override(
+            ctx.apply_non_empty_string(
                 &mut loaded.definition.thought_level,
-                &mut loaded.overridden_fields,
                 "thought_level",
                 thought_level,
-                &name,
-                origin,
                 "project",
-                &mut diagnostics,
             );
         }
         if let Some(background) = ov.background {
             loaded.definition.background = Some(background);
-            record_overridden(&mut loaded.overridden_fields, "background");
+            record_overridden(ctx.overridden_fields, "background");
         }
     }
 
     diagnostics
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_non_empty_string_override(
-    target: &mut Option<String>,
-    overridden_fields: &mut Vec<String>,
-    field: &str,
-    value: &str,
-    name: &str,
-    origin: Option<&std::path::Path>,
-    layer: &str,
-    diagnostics: &mut Vec<DefinitionDiagnostic>,
-) {
-    if value.trim().is_empty() {
-        diagnostics.push(DefinitionDiagnostic::error(
-            Some(name),
-            origin,
-            Some(field),
-            format!("{layer} override for subagent `{name}` field `{field}` must not be empty"),
-        ));
-        return;
+struct OverrideContext<'a> {
+    overridden_fields: &'a mut Vec<String>,
+    name: &'a str,
+    origin: Option<&'a std::path::Path>,
+    diagnostics: &'a mut Vec<DefinitionDiagnostic>,
+}
+
+impl OverrideContext<'_> {
+    fn apply_non_empty_string(
+        &mut self,
+        target: &mut Option<String>,
+        field: &str,
+        value: &str,
+        layer: &str,
+    ) {
+        if value.trim().is_empty() {
+            self.diagnostics.push(DefinitionDiagnostic::error(
+                Some(self.name),
+                self.origin,
+                Some(field),
+                format!(
+                    "{layer} override for subagent `{}` field `{field}` must not be empty",
+                    self.name
+                ),
+            ));
+            return;
+        }
+        *target = Some(value.to_string());
+        record_overridden(self.overridden_fields, field);
     }
-    *target = Some(value.to_string());
-    record_overridden(overridden_fields, field);
 }
 
 fn record_overridden(fields: &mut Vec<String>, field: &str) {

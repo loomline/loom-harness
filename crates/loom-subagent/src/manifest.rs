@@ -13,9 +13,188 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_artifacts::{BlobStore, ContextHandleRef, normalize_blob_id};
-use loom_core::{ArtifactRef, ErrorKind, LoomError};
-use loom_session::{EntryKind, SessionEntry, SessionStore};
+use loom_core::{ArtifactRef, ContentBlock, ErrorKind, LoomError, MediaSource, Role};
+use loom_session::{EntryKind, Session, SessionEntry, SessionStore};
 use serde::{Deserialize, Serialize};
+
+/// Custom entry namespace used for trusted subagent lifecycle and grant records.
+pub const SUBAGENT_CUSTOM_NAMESPACE: &str = "subagent";
+
+/// Trusted custom-entry `record` tag persisted whenever a child creates a blob
+/// via [`ScopedBlobStore::put`] or receives a spilled descendant blob.
+/// Never writable by model-controlled tool output.
+pub const BLOB_GRANT_RECORD: &str = "blob_grant";
+
+/// Build the trusted `EntryKind::Custom` record granting `blob_id` to a session.
+pub fn blob_grant_entry_kind(blob_id: &str) -> Result<EntryKind, LoomError> {
+    let normalized = normalize_blob_id(blob_id)?;
+    Ok(EntryKind::Custom {
+        namespace: Some(SUBAGENT_CUSTOM_NAMESPACE.to_string()),
+        data: serde_json::json!({
+            "record": BLOB_GRANT_RECORD,
+            "blob_id": normalized,
+        }),
+    })
+}
+
+/// Append a trusted `blob_grant` record to `session_id` in `store`.
+pub fn persist_blob_grant_entry(
+    store: &dyn SessionStore,
+    session_id: &str,
+    blob_id: &str,
+) -> Result<SessionEntry, LoomError> {
+    let kind = blob_grant_entry_kind(blob_id)?;
+    store.append(session_id, kind)
+}
+
+/// Allow structured host-attached media artifacts carried on `Role::User`
+/// messages. Raw text and `Role::Tool` / `Role::Assistant` outputs are never
+/// scanned.
+pub fn allow_user_media_artifacts(blocks: &[ContentBlock], policy: &ScopedHandlePolicy) {
+    for block in blocks {
+        if let ContentBlock::Media {
+            source: MediaSource::Artifact(reference),
+            ..
+        } = block
+        {
+            policy.allow_handle(ContextHandleRef::Blob(reference.id.clone()));
+        }
+    }
+}
+
+/// Seed a child's [`ScopedHandlePolicy`] from trusted persisted entries in
+/// `session`: its own entry ids, trusted `EntryKind::Custom { namespace:
+/// Some("subagent"), record: "blob_grant" }` records, and structured
+/// host-attached `Role::User` media artifacts.
+///
+/// Raw text, `Role::Tool`, and `Role::Assistant` outputs are NEVER scanned for
+/// `blob:` handles. Callers pass any manifest `context_refs` separately via
+/// [`ScopedHandlePolicy::from_manifest`] or [`ScopedHandlePolicy::allow_handles`].
+pub fn seed_policy_from_child_session(
+    session: &Session,
+    policy: &ScopedHandlePolicy,
+) -> HashSet<String> {
+    let mut recorded_blobs = HashSet::new();
+    for entry in &session.entries {
+        policy.allow_handle(ContextHandleRef::SessionEntry(entry.id.clone()));
+        match &entry.kind {
+            EntryKind::Custom {
+                namespace: Some(namespace),
+                data,
+            } if namespace == SUBAGENT_CUSTOM_NAMESPACE
+                && data.get("record").and_then(serde_json::Value::as_str)
+                    == Some(BLOB_GRANT_RECORD) =>
+            {
+                if let Some(raw_id) = data.get("blob_id").and_then(serde_json::Value::as_str)
+                    && let Ok(normalized) = normalize_blob_id(raw_id)
+                {
+                    recorded_blobs.insert(normalized.clone());
+                    policy.allow_handle(ContextHandleRef::Blob(normalized));
+                }
+            }
+            EntryKind::Message { message } if message.role == Role::User => {
+                allow_user_media_artifacts(&message.content, policy);
+            }
+            _ => {}
+        }
+    }
+    recorded_blobs
+}
+
+/// Build a [`BlobPutObserver`] that persists a trusted `blob_grant` entry for
+/// each newly created blob in `session_id` after `store.append` succeeds,
+/// allowing the resulting entry id in `policy`. Failed appends are logged and
+/// never pre-committed to `initial_recorded_blobs`, so a later `put` retries.
+pub fn make_granting_blob_put_observer(
+    store: Arc<dyn SessionStore>,
+    session_id: String,
+    policy: ScopedHandlePolicy,
+    initial_recorded_blobs: HashSet<String>,
+) -> BlobPutObserver {
+    let recorded_blobs = Arc::new(Mutex::new(initial_recorded_blobs));
+    Arc::new(move |artifact: &ArtifactRef| {
+        let normalized = normalize_blob_id(&artifact.id)
+            .unwrap_or_else(|_| artifact.id.trim().to_ascii_lowercase());
+        if recorded_blobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&normalized)
+        {
+            return;
+        }
+        match persist_blob_grant_entry(store.as_ref(), &session_id, &normalized) {
+            Ok(entry) => {
+                recorded_blobs
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(normalized);
+                policy.allow_handle(ContextHandleRef::SessionEntry(entry.id));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    child_session_id = %session_id,
+                    blob_id = %normalized,
+                    error = %error,
+                    "failed to persist child blob_grant entry; will retry on subsequent put"
+                );
+            }
+        }
+    })
+}
+
+/// Fail-closed authorization for `context_refs` requested by
+/// `caller_session_id`.
+///
+/// Ambient authority is granted ONLY when `caller_session_id == root_session_id`
+/// and no explicit caller policy is present. Every non-root caller requires an
+/// explicit policy (or one returned by `reconstruct`) and fails closed with
+/// [`ErrorKind::Permission`] when unavailable.
+pub fn authorize_context_refs_fail_closed(
+    caller_session_id: &str,
+    root_session_id: &str,
+    explicit_policy: Option<&ScopedHandlePolicy>,
+    context_refs: &[ContextHandleRef],
+    reconstruct: impl FnOnce() -> Result<ScopedHandlePolicy, LoomError>,
+) -> Result<(), LoomError> {
+    if context_refs.is_empty() {
+        return Ok(());
+    }
+    if let Some(policy) = explicit_policy {
+        return policy.authorize_handles(context_refs);
+    }
+    if caller_session_id == root_session_id {
+        return Ok(());
+    }
+    let policy = reconstruct()?;
+    policy.authorize_handles(context_refs)
+}
+
+/// Derive a child session's [`ScopedHandlePolicy`] from the caller's policy
+/// fail-closed. Untracked non-root callers cannot grant any `context_refs`.
+pub fn derive_delegated_handle_policy(
+    caller_session_id: &str,
+    root_session_id: &str,
+    caller_policy: Option<&ScopedHandlePolicy>,
+    manifest: Option<&ChildContextManifest>,
+) -> Result<ScopedHandlePolicy, LoomError> {
+    if let Some(policy) = caller_policy {
+        return policy.try_for_grandchild(manifest);
+    }
+    if caller_session_id == root_session_id {
+        return Ok(ScopedHandlePolicy::from_manifest(manifest));
+    }
+    if let Some(manifest) = manifest
+        && !manifest.context_refs.is_empty()
+    {
+        return Err(LoomError::new(
+            ErrorKind::Permission,
+            format!(
+                "caller session `{caller_session_id}` has no registered handle policy to grant context_refs"
+            ),
+        ));
+    }
+    Ok(ScopedHandlePolicy::new())
+}
 
 fn normalize_handle(handle: ContextHandleRef) -> ContextHandleRef {
     match handle {

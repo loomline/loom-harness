@@ -178,6 +178,7 @@ impl Drop for FinishCleanup {
             &setup.events,
             SubAgentEvent::started(self.child_session_id.clone(), setup.spec.mode),
         );
+        self.inner.notify_spawned(&self.child_session_id);
         self.inner.emit_hook_sync(HookEvent::SubagentSpawned {
             child_session_id: self.child_session_id.clone(),
         });
@@ -416,6 +417,7 @@ impl BackgroundRun {
                         Some(notification.text.clone()),
                     ),
                 );
+                inner.notify_completed(&child_session_id, hook_status);
                 inner.emit_hook_sync(HookEvent::SubagentEnded {
                     child_session_id: child_session_id.clone(),
                     status: hook_status.to_string(),
@@ -440,6 +442,7 @@ impl BackgroundRun {
                     &events,
                     SubAgentEvent::failed(child_session_id.clone(), notification.text.clone()),
                 );
+                inner.notify_completed(&child_session_id, hook_status);
                 inner.emit_hook_sync(HookEvent::SubagentEnded {
                     child_session_id: child_session_id.clone(),
                     status: hook_status.to_string(),

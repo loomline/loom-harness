@@ -330,11 +330,7 @@ fn child_execution_spec_enforces_non_transitive_grants_and_broker_gate() {
     assert_eq!(path, "/root/audit_worker_1");
 
     let spec = ChildExecutionSpec::new(
-        "child-1",
-        "root-1",
-        "root-1",
-        1,
-        2,
+        loom_subagent::ChildLineage::new("child-1", "root-1", "root-1", 1, 2),
         parent_snapshot,
         manifest,
         SubagentDefinition::named("auditor"),
@@ -746,11 +742,8 @@ async fn reusable_tools_queue_vs_steer_stop_subtree_and_list() {
             runner,
             gc_spec,
             "grandchild work",
-            &SubagentDefinition::named("worker"),
-            2,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("worker"), 2),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -861,8 +854,7 @@ async fn lifecycle_hooks_emit_spawned_progress_ended_and_isolate_errors() {
             ChildSessionSpec::new("root", ChildSessionMode::Fresh),
             "do work",
             CancellationToken::new(),
-            None,
-            None,
+            loom_subagent::ForegroundCallbacks::default(),
         )
         .await
         .expect("failing observer hook must not break child run");

@@ -781,10 +781,7 @@ async fn lock_free_mode_switch_updates_worktree_overlay_and_live_metadata() {
     let session_id = host.session().session_id().to_string();
     assert!(state.subagent().runtime().ensure_tracked_child(
         "child-1",
-        &session_id,
-        None,
-        1,
-        None,
+        loom_subagent::TrackedChildMeta::new(&session_id, None, 1, None),
         ChildState::Idle,
         ChildPhase::Finished,
     ));

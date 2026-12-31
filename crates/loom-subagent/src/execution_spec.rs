@@ -12,6 +12,7 @@ use loom_core::{ErrorKind, LoomError, PermissionDecision, PermissionPolicy, Perm
 use serde::{Deserialize, Serialize};
 
 use crate::budget::ReturnBudget;
+use crate::contracts::ChildSessionSpec;
 use crate::definition::SubagentDefinition;
 use crate::host::SubagentPermissionSnapshot;
 use crate::manifest::{ChildContextManifest, ScopedHandlePolicy};
@@ -156,6 +157,56 @@ pub fn narrow_context_budget(parent: Option<usize>, child: Option<usize>) -> Opt
     }
 }
 
+/// Narrow `spec.context_manifest.context_budget` monotonically against
+/// `parent_budget`. Creates a manifest with `default_brief` only when a
+/// positive effective ceiling needs to be persisted on `spec`.
+pub fn narrow_spec_context_budget(
+    spec: &mut ChildSessionSpec,
+    parent_budget: Option<usize>,
+    default_brief: &str,
+) -> Option<usize> {
+    let requested = spec
+        .context_manifest
+        .as_ref()
+        .and_then(|manifest| manifest.context_budget);
+    let effective = narrow_context_budget(parent_budget, requested);
+    if effective.is_some() {
+        let manifest = spec
+            .context_manifest
+            .get_or_insert_with(|| ChildContextManifest::new(default_brief));
+        manifest.context_budget = effective;
+    }
+    effective
+}
+
+/// Session tree identity and depth bounds for a [`ChildExecutionSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildLineage {
+    pub child_session_id: String,
+    pub parent_session_id: String,
+    pub root_session_id: String,
+    pub depth: usize,
+    pub max_depth: usize,
+}
+
+impl ChildLineage {
+    pub fn new(
+        child_session_id: impl Into<String>,
+        parent_session_id: impl Into<String>,
+        root_session_id: impl Into<String>,
+        depth: usize,
+        max_depth: usize,
+    ) -> Self {
+        Self {
+            child_session_id: child_session_id.into(),
+            parent_session_id: parent_session_id.into(),
+            root_session_id: root_session_id.into(),
+            depth,
+            max_depth,
+        }
+    }
+}
+
 /// Authority and execution derivation contract for a single child session.
 #[derive(Clone)]
 pub struct ChildExecutionSpec {
@@ -176,13 +227,8 @@ pub struct ChildExecutionSpec {
 }
 
 impl ChildExecutionSpec {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        child_session_id: impl Into<String>,
-        parent_session_id: impl Into<String>,
-        root_session_id: impl Into<String>,
-        depth: usize,
-        max_depth: usize,
+        lineage: ChildLineage,
         permission_snapshot: SubagentPermissionSnapshot,
         context_manifest: ChildContextManifest,
         definition: SubagentDefinition,
@@ -194,11 +240,11 @@ impl ChildExecutionSpec {
             .narrowed_by(definition.return_budget)
             .narrowed_by(context_manifest.return_budget);
         Self {
-            child_session_id: child_session_id.into(),
-            parent_session_id: parent_session_id.into(),
-            root_session_id: root_session_id.into(),
-            depth,
-            max_depth,
+            child_session_id: lineage.child_session_id,
+            parent_session_id: lineage.parent_session_id,
+            root_session_id: lineage.root_session_id,
+            depth: lineage.depth,
+            max_depth: lineage.max_depth,
             agent_path: None,
             workspace_root,
             permission_snapshot,

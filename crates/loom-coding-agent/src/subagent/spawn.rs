@@ -4,7 +4,7 @@ use loom_core::{ErrorKind, LoomError};
 use loom_session::{EntryKind, Session};
 use loom_subagent::{
     ChildContextManifest, ChildSessionHandle, ChildSessionSpec, DefinitionSource,
-    ParentChildRecord, SubagentDefinition, narrow_context_budget,
+    ParentChildRecord, SubagentDefinition, narrow_spec_context_budget,
 };
 use serde_json::{Value, json};
 
@@ -182,13 +182,7 @@ impl SubagentHost {
             self.authorize_context_refs_for(&spec.parent_session_id, &manifest.context_refs)?;
         }
         let parent_context_budget = self.parent_context_budget_for(&spec.parent_session_id);
-        if parent_context_budget.is_some() {
-            let manifest = spec
-                .context_manifest
-                .get_or_insert_with(ChildContextManifest::default);
-            manifest.context_budget =
-                narrow_context_budget(parent_context_budget, manifest.context_budget);
-        }
+        let _ = narrow_spec_context_budget(&mut spec, parent_context_budget, "");
         let context = self.context_for(&spec.parent_session_id)?;
         let definition_spec = serde_json::to_value(&spec.definition).map_err(|error| {
             LoomError::new(

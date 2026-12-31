@@ -10,22 +10,21 @@ use loom_core::error::{ErrorKind, LoomError};
 use loom_core::{AgentInput, HookEvent};
 
 use crate::contracts::{
-    ChildNotificationSink, ChildPhase, ChildSessionLauncher, ChildSessionSpec, ChildState,
-    ChildStatus, ChildSummary, StopMode, SubAgentEvent,
+    ChildPhase, ChildSessionLauncher, ChildSessionSpec, ChildState, ChildStatus, ChildSummary,
+    StopMode, SubAgentEvent,
 };
-use crate::definition::SubagentDefinition;
-use crate::gate_hooks::{run_resume_gates_sync, run_spawn_gates};
+use crate::gate_hooks::{SpawnGateState, run_resume_gates_sync, run_spawn_gates};
 use crate::isolation::ChildJobGuard;
 use crate::messaging::ChildCapabilityProfile;
-use crate::runner::{ChildAgentRunner, SubagentProgress, is_agent_input_empty, split_agent_input};
+use crate::runner::{ChildAgentRunner, is_agent_input_empty, split_agent_input};
 use crate::semaphore::acquire_cancellable;
 
 use super::background::{BackgroundRun, emit_background, run_background_attempt};
 use super::{
-    BackgroundAttempt, BackgroundChildRun, BackgroundHandle, RuntimeInner, SendAction,
-    SendInputOutcome, SubAgentEventSink, SubagentRuntime, TrackedChild, session_killed_error,
-    shutdown_error, spawner_missing_error, still_stopping_error, validate_background_cap,
-    validate_depth, validate_limits,
+    BackgroundAttempt, BackgroundCallbacks, BackgroundChildRun, BackgroundHandle, ChildTarget,
+    RuntimeInner, SendAction, SendInputOutcome, SubagentRuntime, TrackedChild, TrackedChildMeta,
+    session_killed_error, shutdown_error, spawner_missing_error, still_stopping_error,
+    validate_background_cap, validate_depth, validate_limits,
 };
 
 impl SubagentRuntime {
@@ -33,19 +32,20 @@ impl SubagentRuntime {
     /// returns as soon as the child session has been launched and `Started`
     /// emitted. Both foreground and background children share the unified
     /// runtime registry.
-    #[allow(clippy::too_many_arguments)]
     pub async fn delegate_background(
         &self,
         launcher: Arc<dyn ChildSessionLauncher>,
         runner: Arc<dyn ChildAgentRunner>,
         mut spec: ChildSessionSpec,
         prompt: &str,
-        definition: &SubagentDefinition,
-        depth: usize,
-        progress: Option<SubagentProgress>,
-        events: Option<SubAgentEventSink>,
-        notification_sink: ChildNotificationSink,
+        target: ChildTarget<'_>,
+        callbacks: BackgroundCallbacks,
     ) -> Result<BackgroundHandle, LoomError> {
+        let definition = target.definition;
+        let depth = target.depth;
+        let progress = callbacks.progress;
+        let events = callbacks.events;
+        let notification_sink = callbacks.notification_sink;
         validate_limits(&self.inner.limits)?;
         validate_background_cap(self.max_background_children())?;
         if prompt.trim().is_empty() {
@@ -77,9 +77,11 @@ impl SubagentRuntime {
                 &gate_hooks,
                 gate_gen,
                 &spec,
-                &mut effective_def,
-                &mut max_turns,
-                &mut timeout_ms,
+                SpawnGateState {
+                    definition: &mut effective_def,
+                    max_turns: &mut max_turns,
+                    timeout_ms: &mut timeout_ms,
+                },
                 prompt,
                 &self.inner.shutdown_cancel,
             )
@@ -187,6 +189,7 @@ impl SubagentRuntime {
             &setup.events,
             SubAgentEvent::started(child_session_id.clone(), handle.mode),
         );
+        self.inner.notify_spawned(&child_session_id);
         self.inner
             .emit_hook_async(HookEvent::SubagentSpawned {
                 child_session_id: child_session_id.clone(),
@@ -229,17 +232,17 @@ impl SubagentRuntime {
     ///
     /// The entry starts in `Interrupted` (resumable) with `ChildPhase::Finished`
     /// and zeroed run ids. Duplicate ids are rejected.
-    #[allow(clippy::too_many_arguments)]
     pub fn register_resumable_child(
         &self,
         child_session_id: &str,
         spec: ChildSessionSpec,
         launcher: Arc<dyn ChildSessionLauncher>,
         runner: Arc<dyn ChildAgentRunner>,
-        progress: Option<SubagentProgress>,
-        events: Option<SubAgentEventSink>,
-        notification_sink: ChildNotificationSink,
+        callbacks: BackgroundCallbacks,
     ) -> Result<(), LoomError> {
+        let progress = callbacks.progress;
+        let events = callbacks.events;
+        let notification_sink = callbacks.notification_sink;
         validate_limits(&self.inner.limits)?;
         validate_background_cap(self.max_background_children())?;
         if child_session_id.trim().is_empty() {
@@ -404,6 +407,7 @@ impl SubagentRuntime {
                     &setup.events,
                     SubAgentEvent::started(child_session_id.to_string(), setup.spec.mode),
                 );
+                self.inner.notify_spawned(child_session_id);
                 self.inner.emit_hook_sync(HookEvent::SubagentSpawned {
                     child_session_id: child_session_id.to_string(),
                 });
@@ -697,17 +701,17 @@ impl SubagentRuntime {
     /// Track an existing child session (or refresh its metadata) when an
     /// external single-owner session driver starts a turn on a cold child.
     /// Returns `false` if the child is already permanently `Killed`.
-    #[allow(clippy::too_many_arguments)]
     pub fn ensure_tracked_child(
         &self,
         child_session_id: &str,
-        parent_session_id: &str,
-        definition: Option<&SubagentDefinition>,
-        depth: usize,
-        name: Option<String>,
+        meta: TrackedChildMeta<'_>,
         state: ChildState,
         phase: ChildPhase,
     ) -> bool {
+        let parent_session_id = meta.parent_session_id;
+        let definition = meta.definition;
+        let depth = meta.depth;
+        let name = meta.name;
         let mut children = self.inner.lock_children();
         if let Some(child) = children.get_mut(child_session_id) {
             if child.state == ChildState::Killed {

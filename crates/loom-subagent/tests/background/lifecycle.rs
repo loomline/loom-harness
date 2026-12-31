@@ -88,11 +88,8 @@ async fn background_delegate_returns_handle_and_completes_with_events_and_notifi
             runner.clone(),
             fresh_spec(),
             "do work",
-            &definition,
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&definition, 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -166,11 +163,8 @@ async fn background_and_foreground_runs_share_the_concurrency_limit() {
             background_runner.clone(),
             fresh_spec(),
             "background",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -186,8 +180,7 @@ async fn background_and_foreground_runs_share_the_concurrency_limit() {
         fresh_spec(),
         "foreground",
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     );
     let driver = async {
         tokio::task::yield_now().await;
@@ -224,11 +217,8 @@ async fn failed_runner_emits_failed_notification_and_state() {
             runner.clone(),
             fresh_spec(),
             "work",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -277,11 +267,8 @@ async fn timeout_cancels_child_token_and_emits_failed_notification() {
             runner.clone(),
             fresh_spec(),
             "slow work",
-            &definition,
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&definition, 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();

@@ -65,11 +65,8 @@ async fn shutdown_during_resumed_run_cancels_it_silently() {
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -132,11 +129,8 @@ async fn shutdown_wakes_resumed_run_waiting_on_semaphore() {
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -157,11 +151,8 @@ async fn shutdown_wakes_resumed_run_waiting_on_semaphore() {
             waiting.clone(),
             fresh_spec(),
             "hold one",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink2,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink2),
         )
         .await
         .unwrap();
@@ -172,11 +163,8 @@ async fn shutdown_wakes_resumed_run_waiting_on_semaphore() {
             waiting,
             fresh_spec(),
             "hold two",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink3,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink3),
         )
         .await
         .unwrap();
@@ -225,11 +213,8 @@ async fn shutdown_rejects_resumed_send_and_resumable_registration() {
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -254,7 +239,13 @@ async fn shutdown_rejects_resumed_send_and_resumable_registration() {
     ));
     let (_notifications, sink) = notification_channel();
     let error = other
-        .register_resumable_child("child-9", fresh_spec(), launcher, runner, None, None, sink)
+        .register_resumable_child(
+            "child-9",
+            fresh_spec(),
+            launcher,
+            runner,
+            loom_subagent::BackgroundCallbacks::new(sink),
+        )
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
     assert!(error.message.contains("shut down"), "{}", error.message);
@@ -311,11 +302,8 @@ async fn steer_triggers_shutdown_and_under_lock_recheck_rejects_send() {
             runner,
             fresh_spec(),
             "run",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();

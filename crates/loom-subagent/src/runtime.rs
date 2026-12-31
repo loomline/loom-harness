@@ -27,15 +27,20 @@ use crate::messaging::ChildCapabilityProfile;
 use crate::runner::split_agent_input;
 use crate::runner::{ChildAgentRunner, ChildRunResult, SubagentProgress};
 use crate::semaphore::{ActivePermitSlot, Semaphore};
-use crate::settings::{
-    DEFAULT_MAX_BACKGROUND_CHILDREN, DEFAULT_SUBAGENT_MAX_DEPTH, HARD_MAX_SUBAGENT_DEPTH,
-};
+use crate::settings::DEFAULT_SUBAGENT_MAX_DEPTH;
+use crate::settings::HARD_MAX_SUBAGENT_DEPTH;
 use loom_core::AgentInput;
 
 mod background;
+mod builder;
 mod control;
 mod control_auth;
 mod foreground;
+
+pub use builder::{
+    BackgroundCallbacks, ChildExecution, ChildTarget, ForegroundCallbacks, ForegroundEventSink,
+    SubagentLifecycleObserver, SubagentRuntimeBuilder, TrackedChildMeta,
+};
 
 /// Bounds applied to a [`SubagentRuntime`]: how many child delegations may run
 /// concurrently, how many turns each child run may take by default, and how
@@ -85,17 +90,23 @@ pub type ParentSpillObserver = Arc<dyn Fn(&str, &ArtifactRef) + Send + Sync>;
 struct SpillObservingBlobStore {
     inner: Arc<dyn BlobStore>,
     parent_session_id: String,
-    observers: Vec<ParentSpillObserver>,
+    legacy_observers: Vec<ParentSpillObserver>,
+    lifecycle_observers: Vec<Arc<dyn SubagentLifecycleObserver>>,
 }
 
 #[async_trait]
 impl BlobStore for SpillObservingBlobStore {
     async fn put(&self, bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
         let stored = self.inner.put(bytes).await?;
-        for observer in &self.observers {
-            let parent_id = self.parent_session_id.as_str();
+        let parent_id = self.parent_session_id.as_str();
+        for observer in &self.legacy_observers {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 observer(parent_id, &stored);
+            }));
+        }
+        for observer in &self.lifecycle_observers {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_parent_spill(parent_id, &stored);
             }));
         }
         Ok(stored)
@@ -178,6 +189,7 @@ struct RuntimeInner {
     gate_generation: AtomicU64,
     approval_cleanup_hooks: Mutex<Vec<ChildApprovalCleanupHook>>,
     kill_cleanup_hooks: Mutex<Vec<ChildKillCleanupHook>>,
+    observers: Mutex<Vec<Arc<dyn SubagentLifecycleObserver>>>,
     peer_grants: Mutex<HashSet<(String, String)>>,
     model_switch_slots: Mutex<HashMap<String, ModelSwitchSlot>>,
     wake_callbacks: Mutex<HashMap<String, ChildInputWakeCallback>>,
@@ -239,13 +251,20 @@ enum SendAction {
 }
 
 impl SubagentRuntime {
+    /// Start configuring a [`SubagentRuntime`] with consolidated static host
+    /// options (limits, spawner, budget, blob store, extension jobs, hooks, and
+    /// lifecycle observers).
+    pub fn builder(limits: SubagentLimits) -> SubagentRuntimeBuilder {
+        SubagentRuntimeBuilder::new(limits)
+    }
+
     pub fn new(limits: SubagentLimits) -> Self {
-        Self::with_optional_spawner(limits, None, None)
+        Self::builder(limits).build()
     }
 
     /// Build a runtime that can run background delegations through `spawner`.
     pub fn with_spawner(limits: SubagentLimits, spawner: Arc<dyn TaskSpawner>) -> Self {
-        Self::with_optional_spawner(limits, Some(spawner), None)
+        Self::builder(limits).spawner(spawner).build()
     }
 
     /// Build a runtime with a task spawner and a shared rollout budget handle.
@@ -256,41 +275,10 @@ impl SubagentRuntime {
         spawner: Arc<dyn TaskSpawner>,
         budget: Arc<RolloutBudget>,
     ) -> Self {
-        Self::with_optional_spawner(limits, Some(spawner), Some(budget))
-    }
-
-    fn with_optional_spawner(
-        limits: SubagentLimits,
-        spawner: Option<Arc<dyn TaskSpawner>>,
-        budget: Option<Arc<RolloutBudget>>,
-    ) -> Self {
-        let semaphore = Semaphore::new(limits.max_concurrent);
-        Self {
-            inner: Arc::new(RuntimeInner {
-                limits,
-                semaphore,
-                active_permits: Mutex::new(HashMap::new()),
-                permit_seq: AtomicU64::new(1),
-                spawner,
-                budget,
-                extension_jobs: OnceLock::new(),
-                hooks: Mutex::new(None),
-                gate_hooks: Mutex::new(Vec::new()),
-                gate_generation: AtomicU64::new(0),
-                approval_cleanup_hooks: Mutex::new(Vec::new()),
-                kill_cleanup_hooks: Mutex::new(Vec::new()),
-                peer_grants: Mutex::new(HashSet::new()),
-                model_switch_slots: Mutex::new(HashMap::new()),
-                wake_callbacks: Mutex::new(HashMap::new()),
-                return_budget: Mutex::new(ReturnBudget::default()),
-                parent_blob_store_resolver: Mutex::new(None),
-                parent_spill_observers: Mutex::new(Vec::new()),
-                children: Mutex::new(HashMap::new()),
-                max_background_children: AtomicUsize::new(DEFAULT_MAX_BACKGROUND_CHILDREN),
-                shutdown: AtomicBool::new(false),
-                shutdown_cancel: CancellationToken::new(),
-            }),
-        }
+        Self::builder(limits)
+            .spawner(spawner)
+            .budget(budget)
+            .build()
     }
 
     /// Cap the number of tracked in-memory background children. Admission
@@ -377,6 +365,15 @@ impl SubagentRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(hook);
+    }
+
+    /// Register a cohesive [`SubagentLifecycleObserver`] after construction.
+    pub fn add_observer(&self, observer: Arc<dyn SubagentLifecycleObserver>) {
+        self.inner
+            .observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(observer);
     }
 
     /// Register a turn-boundary [`ModelSwitchSlot`] for `child_session_id`.
@@ -525,6 +522,29 @@ impl RuntimeInner {
         (hooks, generation)
     }
 
+    fn observers_snapshot(&self) -> Vec<Arc<dyn SubagentLifecycleObserver>> {
+        self.observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(super) fn notify_spawned(&self, child_session_id: &str) {
+        for observer in self.observers_snapshot() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_spawned(child_session_id);
+            }));
+        }
+    }
+
+    pub(super) fn notify_completed(&self, child_session_id: &str, status: &str) {
+        for observer in self.observers_snapshot() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_completed(child_session_id, status);
+            }));
+        }
+    }
+
     pub(super) fn run_approval_cleanup(&self, child_session_id: &str) {
         let hooks = self
             .approval_cleanup_hooks
@@ -534,6 +554,11 @@ impl RuntimeInner {
         for hook in hooks {
             let id = child_session_id.to_string();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || hook(&id)));
+        }
+        for observer in self.observers_snapshot() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_approval_cleanup(child_session_id);
+            }));
         }
     }
 
@@ -546,6 +571,11 @@ impl RuntimeInner {
         for hook in hooks {
             let id = child_session_id.to_string();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || hook(&id)));
+        }
+        for observer in self.observers_snapshot() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_killed(child_session_id);
+            }));
         }
     }
 
@@ -658,18 +688,20 @@ impl RuntimeInner {
         {
             budget.blob_store = Some(store);
         }
-        let observers = self
+        let legacy_observers = self
             .parent_spill_observers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if !observers.is_empty()
+        let lifecycle_observers = self.observers_snapshot();
+        if (!legacy_observers.is_empty() || !lifecycle_observers.is_empty())
             && let Some(store) = budget.blob_store
         {
             budget.blob_store = Some(Arc::new(SpillObservingBlobStore {
                 inner: store,
                 parent_session_id: parent_session_id.to_string(),
-                observers,
+                legacy_observers,
+                lifecycle_observers,
             }));
         }
         budget

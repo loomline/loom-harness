@@ -34,11 +34,8 @@ async fn stop_child_cancels_silently_errors_on_unknown_and_finished() {
             runner.clone(),
             fresh_spec(),
             "run",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -110,11 +107,8 @@ async fn send_input_steers_running_child_and_queues_resume_when_not_steerable() 
             runner.clone(),
             fresh_spec(),
             "run",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink.clone(),
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink.clone()),
         )
         .await
         .unwrap();
@@ -145,11 +139,8 @@ async fn send_input_steers_running_child_and_queues_resume_when_not_steerable() 
             refusing.clone(),
             fresh_spec(),
             "run",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -197,11 +188,8 @@ async fn send_input_resumes_finished_child_without_relaunching() {
             runner.clone(),
             fresh_spec(),
             "first task",
-            &definition,
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&definition, 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -279,11 +267,8 @@ async fn send_input_rejects_resume_while_a_stopped_child_is_still_unwinding() {
             runner.clone(),
             fresh_spec(),
             "run",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();

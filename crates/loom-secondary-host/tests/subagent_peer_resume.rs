@@ -9,9 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionMode};
 use loom_subagent::{
-    ChildAgentRunner, ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionLauncher,
-    ChildSessionMode, ChildSessionSpec, ChildState, StopMode, SubagentDefinition, SubagentLimits,
-    SubagentProgress, SubagentRuntime, TaskSpawner,
+    BackgroundCallbacks, ChildAgentRunner, ChildRunResult, ChildRunSpec, ChildSessionHandle,
+    ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, ChildState, ChildTarget, StopMode,
+    SubagentDefinition, SubagentLimits, SubagentProgress, SubagentRuntime, TaskSpawner,
 };
 
 struct TokioSpawner;
@@ -78,11 +78,8 @@ async fn peer_cannot_resume_interrupted_or_failed_child_but_direct_parent_can() 
             }),
             ChildSessionSpec::new("root", ChildSessionMode::Fresh).with_name("sender"),
             "run",
-            &def,
-            1,
-            None,
-            None,
-            sink.clone(),
+            ChildTarget::new(&def, 1),
+            BackgroundCallbacks::new(sink.clone()),
         )
         .await
         .unwrap();
@@ -94,11 +91,8 @@ async fn peer_cannot_resume_interrupted_or_failed_child_but_direct_parent_can() 
             }),
             ChildSessionSpec::new("root", ChildSessionMode::Fresh).with_name("interrupted"),
             "run",
-            &def,
-            1,
-            None,
-            None,
-            sink.clone(),
+            ChildTarget::new(&def, 1),
+            BackgroundCallbacks::new(sink.clone()),
         )
         .await
         .unwrap();
@@ -110,11 +104,8 @@ async fn peer_cannot_resume_interrupted_or_failed_child_but_direct_parent_can() 
             }),
             ChildSessionSpec::new("root", ChildSessionMode::Fresh).with_name("failed"),
             "run",
-            &def,
-            1,
-            None,
-            None,
-            sink,
+            ChildTarget::new(&def, 1),
+            BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();

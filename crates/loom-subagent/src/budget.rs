@@ -12,6 +12,8 @@ use loom_core::{ArtifactRef, ContentBlock, ErrorKind, LoomError, Usage};
 use loom_session::{SubagentNotificationKind, subagent_notification_message};
 
 use crate::contracts::{ChildNotification, ChildNotificationKind};
+use crate::definition::SubagentDefinition;
+use crate::runtime::SubagentOutcome;
 
 /// Unified default character cap for subagent outputs and notifications
 /// injected into parent context across foreground returns, background
@@ -641,6 +643,97 @@ pub async fn bound_untrusted_failure_with_diff(
     envelope.summary = bounded.text;
     bounded.text = envelope.render_untrusted_markdown();
     bounded
+}
+
+/// Options controlling host-level framing when finalizing a foreground
+/// [`SubagentOutcome`] via [`finalize_foreground_outcome`].
+#[derive(Clone, Copy)]
+pub struct ForegroundEnvelopeOptions<'a> {
+    pub definition: &'a SubagentDefinition,
+    pub manifest_return_budget: Option<usize>,
+    pub source: &'a str,
+    /// Optional prefix prepended to `diff_summary` inside `changes_or_outputs`.
+    pub diff_prefix: Option<&'a str>,
+    /// When true, prepends `subagent session: <child_id>\n` to the framed report.
+    pub include_session_header: bool,
+}
+
+/// Frame and bound a foreground [`SubagentOutcome`] once against the immediate
+/// parent's effective [`ReturnBudget`], avoiding double-spilling when the
+/// runtime already spilled the child's raw payload.
+///
+/// Invokes `on_spilled_blob` with the artifact id whenever an existing or newly
+/// spilled blob is attached so non-root parents always receive a handle grant.
+pub async fn finalize_foreground_outcome(
+    outcome: &mut SubagentOutcome,
+    base_budget: ReturnBudget,
+    options: ForegroundEnvelopeOptions<'_>,
+    on_spilled_blob: impl FnOnce(&str),
+) {
+    let def_name = {
+        let name = options.definition.name.trim();
+        (!name.is_empty()).then_some(name)
+    };
+    let mut envelope = outcome
+        .result
+        .resolved_envelope(&outcome.child_session_id, def_name);
+    if let Some(diff) = outcome
+        .result
+        .diff_summary
+        .as_deref()
+        .filter(|d| !d.is_empty())
+    {
+        let entry = match options.diff_prefix {
+            Some(prefix) => format!("{prefix}{diff}"),
+            None => diff.to_string(),
+        };
+        envelope.changes_or_outputs.push(entry);
+    }
+    let budget = base_budget
+        .narrowed_by(options.definition.return_budget)
+        .narrowed_by(options.manifest_return_budget);
+    let untrusted = envelope.render_untrusted_markdown();
+    let rendered = if options.include_session_header {
+        format!(
+            "subagent session: {}\n{untrusted}",
+            outcome.child_session_id
+        )
+    } else {
+        untrusted
+    };
+    let bounded = if let Some(existing_artifact) = outcome.result.spilled_artifact.clone() {
+        let original_chars = outcome
+            .result
+            .spilled_original_chars
+            .unwrap_or_else(|| rendered.chars().count());
+        on_spilled_blob(&existing_artifact.id);
+        fit_spilled_subagent_payload(
+            &rendered,
+            &outcome.child_session_id,
+            false,
+            budget.max_chars,
+            &existing_artifact,
+            original_chars,
+        )
+    } else {
+        let bounded = bound_subagent_payload(
+            &rendered,
+            &outcome.child_session_id,
+            options.source,
+            false,
+            budget.max_chars,
+            budget.blob_store.as_deref(),
+        )
+        .await;
+        if let Some(artifact) = &bounded.artifact {
+            on_spilled_blob(&artifact.id);
+            outcome.result.spilled_artifact = Some(artifact.clone());
+            outcome.result.spilled_original_chars = Some(bounded.original_chars);
+        }
+        bounded
+    };
+    outcome.result.final_text = bounded.text;
+    outcome.result.envelope = Some(envelope);
 }
 
 /// Default reminder thresholds never fire; pass explicit thresholds to enable

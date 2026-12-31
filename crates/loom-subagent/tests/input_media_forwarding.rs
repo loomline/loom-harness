@@ -131,11 +131,8 @@ async fn send_and_queue_agent_input_forward_media_to_steer_and_resume() {
             runner.clone(),
             spec,
             "start",
-            &definition,
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&definition, 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .expect("spawn child");

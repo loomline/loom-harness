@@ -36,11 +36,8 @@ async fn zero_background_cap_fails_before_spawning() {
             runner,
             fresh_spec(),
             "work",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap_err();
@@ -71,11 +68,8 @@ async fn cap_rejects_new_child_until_completed_entries_prune() {
             first_runner,
             fresh_spec(),
             "first work",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            Some(event_sink),
-            sink.clone(),
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink.clone()).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -91,11 +85,8 @@ async fn cap_rejects_new_child_until_completed_entries_prune() {
             second_runner.clone(),
             fresh_spec(),
             "second work",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            None,
-            sink.clone(),
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink.clone()),
         )
         .await
         .unwrap_err();
@@ -126,11 +117,8 @@ async fn cap_rejects_new_child_until_completed_entries_prune() {
             second_runner,
             fresh_spec(),
             "second work",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            None,
-            notification_sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            loom_subagent::BackgroundCallbacks::new(notification_sink),
         )
         .await
         .unwrap();
@@ -162,11 +150,8 @@ async fn prune_removes_finished_children_and_keeps_active_or_unwinding_ones() {
             active_runner,
             fresh_spec(),
             "active work",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink.clone(),
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink.clone()).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -216,11 +201,8 @@ async fn pending_resume_entries_are_not_pruned() {
             runner,
             fresh_spec(),
             "run",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -253,9 +235,7 @@ async fn registered_resumable_children_survive_prune_and_cap() {
                 fresh_spec(),
                 launcher.clone(),
                 runner.clone(),
-                None,
-                None,
-                sink.clone(),
+                loom_subagent::BackgroundCallbacks::new(sink.clone()),
             )
             .unwrap();
     }
@@ -269,9 +249,7 @@ async fn registered_resumable_children_survive_prune_and_cap() {
             fresh_spec(),
             launcher.clone(),
             runner.clone(),
-            None,
-            None,
-            sink.clone(),
+            loom_subagent::BackgroundCallbacks::new(sink.clone()),
         )
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
@@ -288,11 +266,8 @@ async fn registered_resumable_children_survive_prune_and_cap() {
             runner.clone(),
             fresh_spec(),
             "new work",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap_err();
@@ -336,11 +311,8 @@ async fn sequential_background_children_stay_bounded_by_cap() {
                 runner.clone(),
                 fresh_spec(),
                 "work",
-                &SubagentDefinition::named("subagent"),
-                1,
-                None,
-                None,
-                sink.clone(),
+                loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+                loom_subagent::BackgroundCallbacks::new(sink.clone()),
             )
             .await
             .unwrap();

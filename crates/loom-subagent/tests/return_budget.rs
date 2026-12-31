@@ -185,8 +185,10 @@ async fn foreground_delegate_bounds_50k_report_and_200k_diff_and_spills_to_blob_
             ChildSessionSpec::new("parent-1", ChildSessionMode::Fresh),
             "analyze repository",
             CancellationToken::new(),
-            None,
-            Some(&move |event| recorded.lock().unwrap().push(event)),
+            loom_subagent::ForegroundCallbacks::new(
+                None,
+                Some(&move |event| recorded.lock().unwrap().push(event)),
+            ),
         )
         .await
         .expect("foreground delegation succeeds");
@@ -247,11 +249,11 @@ async fn background_notification_bounds_50k_report_and_200k_diff_without_double_
             runner,
             ChildSessionSpec::new(parent.clone(), ChildSessionMode::Fresh),
             "background analysis",
-            &loom_subagent::SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(
+                &loom_subagent::SubagentDefinition::named("subagent"),
+                1,
+            ),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .expect("background delegation starts");
@@ -325,11 +327,13 @@ async fn failure_notification_preserves_trailing_root_cause_child_id_and_spills_
             runner,
             ChildSessionSpec::new(parent.clone(), ChildSessionMode::Fresh),
             "failing background task",
-            &loom_subagent::SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(Arc::new(move |event| recorded.lock().unwrap().push(event))),
-            sink,
+            loom_subagent::ChildTarget::new(
+                &loom_subagent::SubagentDefinition::named("subagent"),
+                1,
+            ),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(Arc::new(
+                move |event| recorded.lock().unwrap().push(event),
+            ))),
         )
         .await
         .expect("background delegation starts");
@@ -470,8 +474,10 @@ async fn foreground_failure_bounds_50k_error_and_200k_diff_and_preserves_root_ca
             ChildSessionSpec::new("parent-fg", ChildSessionMode::Fresh),
             "failing foreground task",
             CancellationToken::new(),
-            None,
-            Some(&move |event| recorded.lock().unwrap().push(event)),
+            loom_subagent::ForegroundCallbacks::new(
+                None,
+                Some(&move |event| recorded.lock().unwrap().push(event)),
+            ),
         )
         .await
         .expect_err("foreground delegation fails");

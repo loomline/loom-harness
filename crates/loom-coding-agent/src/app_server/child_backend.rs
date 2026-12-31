@@ -810,10 +810,12 @@ impl SessionBackend for ChildCodingSessionBackend {
             .and_then(|m| m.name);
         if !host.runtime().ensure_tracked_child(
             &self.child_session_id,
-            &self.parent_session_id,
-            Some(&spec.definition),
-            spec.depth,
-            child_name,
+            loom_subagent::TrackedChildMeta::new(
+                &self.parent_session_id,
+                Some(&spec.definition),
+                spec.depth,
+                child_name,
+            ),
             ChildState::Running,
             ChildPhase::Starting,
         ) {

@@ -188,17 +188,17 @@ async fn subagent_runtime_narrows_return_budget_from_manifest_and_never_widens()
         .with_context_manifest(manifest.clone());
     let outcome = runtime
         .delegate_with_definition(
-            &FixedLauncher {
-                child_id: "child-narrow".to_string(),
-            },
-            &runner,
+            loom_subagent::ChildExecution::new(
+                &FixedLauncher {
+                    child_id: "child-narrow".to_string(),
+                },
+                &runner,
+            ),
             spec,
             "narrow task",
-            &SubagentDefinition::named("subagent"),
-            1,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
             CancellationToken::new(),
-            None,
-            None,
+            loom_subagent::ForegroundCallbacks::default(),
         )
         .await
         .unwrap();
@@ -232,17 +232,17 @@ async fn subagent_runtime_narrows_return_budget_from_manifest_and_never_widens()
             );
         let outcome = runtime
             .delegate_with_definition(
-                &FixedLauncher {
-                    child_id: format!("child-widen-{attempted_cap}"),
-                },
-                &runner,
+                loom_subagent::ChildExecution::new(
+                    &FixedLauncher {
+                        child_id: format!("child-widen-{attempted_cap}"),
+                    },
+                    &runner,
+                ),
                 spec,
                 "widen attempt",
-                &SubagentDefinition::named("subagent"),
-                1,
+                loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
                 CancellationToken::new(),
-                None,
-                None,
+                loom_subagent::ForegroundCallbacks::default(),
             )
             .await
             .unwrap();
@@ -279,11 +279,8 @@ async fn subagent_runtime_narrows_return_budget_from_manifest_and_never_widens()
             bg_runner,
             bg_spec,
             "bg narrow",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -518,11 +515,7 @@ fn grandchild_execution_spec_rejects_unauthorized_context_refs() {
     let child_manifest = ChildContextManifest::new("child task")
         .with_context_ref(ContextHandleRef::Blob(allowed_blob.clone()));
     let child_spec = loom_subagent::ChildExecutionSpec::new(
-        "child-1",
-        "root-1",
-        "root-1",
-        1,
-        2,
+        loom_subagent::ChildLineage::new("child-1", "root-1", "root-1", 1, 2),
         parent_snapshot,
         child_manifest,
         SubagentDefinition::named("worker"),
@@ -703,11 +696,7 @@ async fn scoped_blob_store_on_put_observer_and_context_budget_monotonic_narrowin
     let parent_snapshot =
         SubagentPermissionSnapshot::new(PermissionMode::new("default"), Vec::new(), false);
     let child_spec = loom_subagent::ChildExecutionSpec::new(
-        "child-1",
-        "root-1",
-        "root-1",
-        1,
-        2,
+        loom_subagent::ChildLineage::new("child-1", "root-1", "root-1", 1, 2),
         parent_snapshot,
         initial_manifest,
         SubagentDefinition::named("worker"),

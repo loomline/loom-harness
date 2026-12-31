@@ -43,11 +43,8 @@ async fn finalizer_runs_once_on_success_with_completed_context() {
             runner,
             fresh_spec(),
             "work",
-            &SubagentDefinition::named("worker"),
-            2,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("worker"), 2),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -91,11 +88,8 @@ async fn finalizer_diff_fills_missing_success_diff_and_failure_notification() {
             runner.clone(),
             fresh_spec(),
             "first",
-            &definition,
-            1,
-            None,
-            None,
-            sink.clone(),
+            loom_subagent::ChildTarget::new(&definition, 1),
+            loom_subagent::BackgroundCallbacks::new(sink.clone()),
         )
         .await
         .unwrap();
@@ -109,11 +103,8 @@ async fn finalizer_diff_fills_missing_success_diff_and_failure_notification() {
             runner,
             fresh_spec(),
             "second",
-            &definition,
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&definition, 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -149,11 +140,8 @@ async fn finalizer_runs_once_on_timeout_with_timed_out_kind() {
             runner,
             fresh_spec(),
             "slow",
-            &definition,
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&definition, 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -199,11 +187,8 @@ async fn finalizer_runs_once_on_background_stop_with_cancelled_kind() {
             runner,
             fresh_spec(),
             "run",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -244,15 +229,12 @@ fn foreground_timeout_and_cancel_finalize_once_before_terminal_event() {
         }
     };
     let error = futures::executor::block_on(runtime.delegate_with_definition(
-        &launcher,
-        &slow_runner,
+        loom_subagent::ChildExecution::new(&launcher, &slow_runner),
         fresh_spec(),
         "slow",
-        &slow_definition,
-        1,
+        loom_subagent::ChildTarget::new(&slow_definition, 1),
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::ToolTimeout);
@@ -271,15 +253,12 @@ fn foreground_timeout_and_cancel_finalize_once_before_terminal_event() {
         runner_cancel.cancel();
     });
     let error = futures::executor::block_on(runtime.delegate_with_definition(
-        &launcher,
-        &cancel_runner,
+        loom_subagent::ChildExecution::new(&launcher, &cancel_runner),
         fresh_spec(),
         "cancel",
-        &SubagentDefinition::named("cancel"),
-        1,
+        loom_subagent::ChildTarget::new(&SubagentDefinition::named("cancel"), 1),
         cancel,
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     ))
     .unwrap_err();
     cancel_thread.join().unwrap();
@@ -307,11 +286,8 @@ async fn abandoned_background_future_dropped_before_poll_finalizes_and_cleans_st
             runner,
             fresh_spec(),
             "abandoned",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -365,11 +341,8 @@ async fn abandoned_background_future_dropped_mid_run_finalizes_once() {
             runner,
             fresh_spec(),
             "abandoned",
-            &SubagentDefinition::named("worker"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("worker"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -408,15 +381,12 @@ fn abandoned_foreground_future_dropped_finalizes_once_and_releases_permit() {
     let definition = SubagentDefinition::named("worker");
     {
         let mut delegation = Box::pin(runtime.delegate_with_definition(
-            &launcher,
-            &runner,
+            loom_subagent::ChildExecution::new(&launcher, &runner),
             fresh_spec(),
             "abandoned",
-            &definition,
-            1,
+            loom_subagent::ChildTarget::new(&definition, 1),
             CancellationToken::new(),
-            None,
-            None,
+            loom_subagent::ForegroundCallbacks::default(),
         ));
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
@@ -431,15 +401,12 @@ fn abandoned_foreground_future_dropped_finalizes_once_and_releases_permit() {
     let recovery_control = FinalizerControl::new();
     let recovery = RecordingRunner::new(recovery_control).run_result(Ok(completed("ok", None)));
     let outcome = futures::executor::block_on(runtime.delegate_with_definition(
-        &launcher,
-        &recovery,
+        loom_subagent::ChildExecution::new(&launcher, &recovery),
         fresh_spec(),
         "recover",
-        &definition,
-        1,
+        loom_subagent::ChildTarget::new(&definition, 1),
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "ok");
@@ -464,11 +431,8 @@ async fn finalizer_panic_is_caught_and_state_is_cleaned() {
             runner,
             fresh_spec(),
             "one",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -494,15 +458,12 @@ async fn finalizer_panic_is_caught_and_state_is_cleaned() {
     let foreground_runtime = SubagentRuntime::new(SubagentLimits::new(1, 5));
     let foreground_launcher = IdLauncher::new();
     let outcome = futures::executor::block_on(foreground_runtime.delegate_with_definition(
-        &foreground_launcher,
-        &foreground,
+        loom_subagent::ChildExecution::new(&foreground_launcher, &foreground),
         fresh_spec(),
         "fg",
-        &SubagentDefinition::named("subagent"),
-        1,
+        loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "fg");
@@ -531,11 +492,8 @@ fn finalizer_runs_without_holding_children_lock_and_before_permit_release() {
         first_runner,
         fresh_spec(),
         "first",
-        &SubagentDefinition::named("subagent"),
-        1,
-        None,
-        None,
-        sink.clone(),
+        loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+        loom_subagent::BackgroundCallbacks::new(sink.clone()),
     ))
     .unwrap();
     reached_rx
@@ -564,11 +522,8 @@ fn finalizer_runs_without_holding_children_lock_and_before_permit_release() {
             second_runner,
             fresh_spec(),
             "second",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink_for_thread,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink_for_thread),
         ))
     });
     std::thread::sleep(Duration::from_millis(50));

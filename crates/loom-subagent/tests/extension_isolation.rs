@@ -483,8 +483,7 @@ async fn runtime_with_extension_jobs_cancels_child_jobs_without_touching_parent(
             ChildSessionSpec::new("parent-root", ChildSessionMode::Fresh),
             "complete",
             CancellationToken::new(),
-            None,
-            None,
+            loom_subagent::ForegroundCallbacks::default(),
         )
         .await
         .unwrap();
@@ -508,8 +507,7 @@ async fn runtime_with_extension_jobs_cancels_child_jobs_without_touching_parent(
             ChildSessionSpec::new("parent-root", ChildSessionMode::Fresh),
             "fail",
             CancellationToken::new(),
-            None,
-            None,
+            loom_subagent::ForegroundCallbacks::default(),
         )
         .await
         .unwrap_err();
@@ -533,11 +531,8 @@ async fn runtime_with_extension_jobs_cancels_child_jobs_without_touching_parent(
             bg_runner,
             ChildSessionSpec::new("parent-root", ChildSessionMode::Fresh),
             "background wait",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            noop_sink(),
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(noop_sink()),
         )
         .await
         .unwrap();
@@ -601,11 +596,8 @@ async fn runtime_abandoned_background_future_cancels_child_jobs() {
             runner,
             ChildSessionSpec::new("parent-abandon", ChildSessionMode::Fresh),
             "never polled",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            noop_sink(),
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(noop_sink()),
         )
         .await
         .unwrap();

@@ -18,7 +18,7 @@ mod worktree;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use async_trait::async_trait;
 use loom_artifacts::{BlobStore, ContextHandleRef};
@@ -31,8 +31,9 @@ use loom_resources::{ResourceSet, ResourceSnapshotHandle};
 use loom_session::SessionStore;
 use loom_subagent::{
     ChildApprovalCleanupHook, ChildServiceGrants, DiscoveryReport, LoadedDefinition, ResolvedRule,
-    RolloutBudget, ScopedHandlePolicy, SubagentDefinition, SubagentRegistry, SubagentRuntime,
-    TaskSpawner,
+    RolloutBudget, ScopedHandlePolicy, SubagentDefinition, SubagentLifecycleObserver,
+    SubagentRegistry, SubagentRuntime, TaskSpawner, authorize_context_refs_fail_closed,
+    persist_blob_grant_entry,
 };
 
 use crate::config::{Config, ResolvedModel, build_catalog, discover_coding_subagents};
@@ -304,21 +305,51 @@ fn discovery_report_for_context(context: &SubagentContext) -> Result<DiscoveryRe
     )
 }
 
+struct CodingSubagentObserver {
+    host: Arc<OnceLock<Weak<HostInner>>>,
+}
+
+impl SubagentLifecycleObserver for CodingSubagentObserver {
+    fn on_killed(&self, child_session_id: &str) {
+        if let Some(inner) = self.host.get().and_then(Weak::upgrade) {
+            host_from_inner(inner).cleanup_killed_child(child_session_id);
+        }
+    }
+
+    fn on_approval_cleanup(&self, child_session_id: &str) {
+        if let Some(inner) = self.host.get().and_then(Weak::upgrade) {
+            let handlers = inner
+                .approval_cleanup_handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for handler in handlers {
+                handler(child_session_id);
+            }
+        }
+    }
+}
+
 impl SubagentHost {
     pub fn new(context: SubagentContext) -> Result<Self, LoomError> {
         let limits = context.config.subagent.resolved();
         let report = discovery_report_for_context(&context)?;
         let registry = report.registry.clone();
         let max_background_children = context.config.subagent.resolved_max_background_children();
-        let runtime = match &context.budget {
-            Some(budget) => SubagentRuntime::with_spawner_and_budget(
-                limits,
-                Arc::new(TokioSpawner),
-                budget.clone(),
-            ),
-            None => SubagentRuntime::with_spawner(limits, Arc::new(TokioSpawner)),
-        }
-        .with_max_background_children(max_background_children);
+        let host_slot: Arc<OnceLock<Weak<HostInner>>> = Arc::new(OnceLock::new());
+        let blob_slot = Arc::clone(&host_slot);
+        let runtime = SubagentRuntime::builder(limits)
+            .spawner(Arc::new(TokioSpawner))
+            .optional_budget(context.budget.clone())
+            .max_background_children(max_background_children)
+            .parent_blob_store_resolver(Arc::new(move |parent_session_id: &str| {
+                let inner = blob_slot.get().and_then(Weak::upgrade)?;
+                host_from_inner(inner).blob_store_for_parent(parent_session_id)
+            }))
+            .observer(Arc::new(CodingSubagentObserver {
+                host: Arc::clone(&host_slot),
+            }))
+            .build();
         let host = Self {
             inner: Arc::new(HostInner {
                 runtime: Arc::new(runtime),
@@ -345,36 +376,7 @@ impl SubagentHost {
                 extension_controller: StdMutex::new(None),
             }),
         };
-        let kill_weak = Arc::downgrade(&host.inner);
-        host.inner
-            .runtime
-            .add_kill_cleanup_hook(Arc::new(move |id| {
-                if let Some(inner) = kill_weak.upgrade() {
-                    host_from_inner(inner).cleanup_killed_child(id);
-                }
-            }));
-        let approval_weak = Arc::downgrade(&host.inner);
-        host.inner
-            .runtime
-            .add_approval_cleanup_hook(Arc::new(move |id| {
-                if let Some(inner) = approval_weak.upgrade() {
-                    let handlers = inner
-                        .approval_cleanup_handlers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    for handler in handlers {
-                        handler(id);
-                    }
-                }
-            }));
-        let blob_weak = Arc::downgrade(&host.inner);
-        host.inner
-            .runtime
-            .set_parent_blob_store_resolver(Some(Arc::new(move |parent_session_id: &str| {
-                let inner = blob_weak.upgrade()?;
-                host_from_inner(inner).blob_store_for_parent(parent_session_id)
-            })));
+        let _ = host_slot.set(Arc::downgrade(&host.inner));
         Ok(host)
     }
 
@@ -649,9 +651,6 @@ impl SubagentHost {
         caller_session_id: &str,
         context_refs: &[ContextHandleRef],
     ) -> Result<(), LoomError> {
-        if context_refs.is_empty() {
-            return Ok(());
-        }
         let (root_id, store, active_policy) = {
             let guard = self
                 .inner
@@ -667,14 +666,13 @@ impl SubagentHost {
                     .map(|(_, policy)| policy.clone()),
             )
         };
-        if caller_session_id == root_id {
-            return Ok(());
-        }
-        let policy = match active_policy {
-            Some(policy) => policy,
-            None => derive::reconstruct_child_handle_policy(store.as_ref(), caller_session_id)?,
-        };
-        policy.authorize_handles(context_refs)
+        authorize_context_refs_fail_closed(
+            caller_session_id,
+            &root_id,
+            active_policy.as_ref(),
+            context_refs,
+            || derive::reconstruct_child_handle_policy(store.as_ref(), caller_session_id),
+        )
     }
 
     /// Grant `blob_id` to `parent_session_id` when it is a delegated child
@@ -706,16 +704,8 @@ impl SubagentHost {
         if let Some(policy) = &active_policy {
             policy.allow_handle(ContextHandleRef::Blob(normalized.clone()));
         }
-        if let Ok(entry) = store.append(
-            parent_session_id,
-            loom_session::EntryKind::Custom {
-                namespace: Some("subagent".to_string()),
-                data: serde_json::json!({
-                    "record": derive::BLOB_GRANT_RECORD,
-                    "blob_id": normalized,
-                }),
-            },
-        ) && let Some(policy) = &active_policy
+        if let Ok(entry) = persist_blob_grant_entry(store.as_ref(), parent_session_id, &normalized)
+            && let Some(policy) = &active_policy
         {
             policy.allow_handle(ContextHandleRef::SessionEntry(entry.id));
         }

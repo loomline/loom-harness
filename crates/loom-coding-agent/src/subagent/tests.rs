@@ -582,15 +582,12 @@ async fn dropped_foreground_future_finalizes_as_abandoned_and_cleans_worktree() 
         .with_definition(definition.clone())
         .with_depth(1);
     let mut fut = Box::pin(runtime.delegate_with_definition(
-        launcher.as_ref(),
-        runner.as_ref(),
+        loom_subagent::ChildExecution::new(launcher.as_ref(), runner.as_ref()),
         spec,
         "task",
-        &definition,
-        1,
+        loom_subagent::ChildTarget::new(&definition, 1),
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     ));
     let timed_out = tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut).await;
     assert!(
@@ -817,4 +814,116 @@ async fn steer_child_rejects_input_after_loop_before_tail_persistence() {
     );
     let result = join.await.unwrap();
     assert!(result.is_err(), "hook rejection must fail the child run");
+}
+
+#[tokio::test]
+async fn report_to_parent_fires_parent_spill_observer_and_grants_blob() {
+    use loom_artifacts::ContextHandleRef;
+    use loom_core::ArtifactRef;
+    use loom_subagent::SubagentLifecycleObserver;
+
+    struct SpillRecorder(Arc<StdMutex<Vec<(String, String)>>>);
+    impl SubagentLifecycleObserver for SpillRecorder {
+        fn on_parent_spill(&self, parent_session_id: &str, artifact: &ArtifactRef) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((parent_session_id.to_string(), artifact.id.clone()));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (host, root_id, _store) = host_for(&workspace, Arc::new(ScriptedProvider::new(vec![])));
+
+    let spills = Arc::new(StdMutex::new(Vec::new()));
+    host.runtime()
+        .add_observer(Arc::new(SpillRecorder(Arc::clone(&spills))));
+    host.runtime()
+        .set_return_budget(loom_subagent::ReturnBudget {
+            max_chars: 200,
+            ..host.runtime().return_budget()
+        });
+
+    let parent_def = host
+        .resolve_definition("general-purpose")
+        .unwrap()
+        .with_return_budget(200);
+    let parent_child = host
+        .spawn_child_with_worktree(
+            ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
+                .with_definition(parent_def.clone())
+                .with_depth(1),
+            false,
+        )
+        .await
+        .unwrap();
+    let grandchild = host
+        .spawn_child_with_worktree(
+            ChildSessionSpec::new(
+                parent_child.child_session_id.clone(),
+                ChildSessionMode::Fresh,
+            )
+            .with_definition(parent_def)
+            .with_depth(2),
+            false,
+        )
+        .await
+        .unwrap();
+
+    host.report_to_parent(&grandchild.child_session_id, &"m".repeat(1200))
+        .expect("report_to_parent succeeds");
+
+    let recorded = spills.lock().unwrap();
+    assert_eq!(recorded.len(), 1, "spills: {recorded:?}");
+    assert_eq!(recorded[0].0, parent_child.child_session_id);
+    let spilled_blob_id = recorded[0].1.clone();
+    drop(recorded);
+
+    // Non-root parent can authorize the spilled blob after reconstruction.
+    host.authorize_context_refs_for(
+        &parent_child.child_session_id,
+        &[ContextHandleRef::Blob(spilled_blob_id)],
+    )
+    .expect("spilled blob granted to non-root parent");
+}
+
+#[tokio::test]
+async fn authorize_context_refs_enforces_explicit_policy_for_root_and_rejects_untracked_child() {
+    use loom_artifacts::ContextHandleRef;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (host, root_id, _store) = host_for(&workspace, Arc::new(ScriptedProvider::new(vec![])));
+    let blob_a = ContextHandleRef::Blob("a".repeat(64));
+    let blob_b = ContextHandleRef::Blob("b".repeat(64));
+
+    // Root with no explicit policy retains ambient authority.
+    assert!(
+        host.authorize_context_refs_for(&root_id, std::slice::from_ref(&blob_a))
+            .is_ok()
+    );
+
+    // Untracked non-root session fails closed with Permission.
+    let err = host
+        .authorize_context_refs_for("unknown-child", std::slice::from_ref(&blob_a))
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Permission);
+
+    // An explicit policy installed for root is honored (never bypassed).
+    let root_policy = loom_subagent::ScopedHandlePolicy::new();
+    root_policy.allow_handle(blob_a.clone());
+    host.inner
+        .contexts
+        .lock()
+        .unwrap()
+        .child_handle_policies
+        .insert(root_id.clone(), (1, root_policy));
+    assert!(host.authorize_context_refs_for(&root_id, &[blob_a]).is_ok());
+    let err = host
+        .authorize_context_refs_for(&root_id, &[blob_b])
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Permission);
 }

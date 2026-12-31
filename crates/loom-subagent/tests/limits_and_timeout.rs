@@ -118,8 +118,7 @@ async fn zero_limits_fail_closed_before_spawning_or_acquiring() {
                 fresh_spec(),
                 "foreground",
                 CancellationToken::new(),
-                None,
-                None,
+                loom_subagent::ForegroundCallbacks::default(),
             )
             .await
             .unwrap_err();
@@ -134,11 +133,8 @@ async fn zero_limits_fail_closed_before_spawning_or_acquiring() {
                 Arc::new(RecordingRunner::new()),
                 fresh_spec(),
                 "background",
-                &SubagentDefinition::named("subagent"),
-                1,
-                None,
-                None,
-                sink,
+                loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+                loom_subagent::BackgroundCallbacks::new(sink),
             )
             .await
             .unwrap_err();
@@ -151,9 +147,7 @@ async fn zero_limits_fail_closed_before_spawning_or_acquiring() {
                 fresh_spec(),
                 Arc::new(StubLauncher::new()),
                 Arc::new(RecordingRunner::new()),
-                None,
-                None,
-                Arc::new(|_| {}),
+                loom_subagent::BackgroundCallbacks::new(Arc::new(|_| {})),
             )
             .unwrap_err();
         assert_zero_limit_error(&error, field);
@@ -197,15 +191,12 @@ async fn depth_zero_is_rejected_everywhere_before_work() {
     let runner = RecordingRunner::new();
     let error = runtime
         .delegate_with_definition(
-            &launcher,
-            &runner,
+            loom_subagent::ChildExecution::new(&launcher, &runner),
             fresh_spec(),
             "foreground",
-            &SubagentDefinition::named("subagent"),
-            0,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 0),
             CancellationToken::new(),
-            None,
-            None,
+            loom_subagent::ForegroundCallbacks::default(),
         )
         .await
         .unwrap_err();
@@ -216,14 +207,12 @@ async fn depth_zero_is_rejected_everywhere_before_work() {
 
     let error = runtime
         .delegate_with_depth(
-            &launcher,
-            &runner,
+            loom_subagent::ChildExecution::new(&launcher, &runner),
             fresh_spec(),
             "foreground",
             0,
             CancellationToken::new(),
-            None,
-            None,
+            loom_subagent::ForegroundCallbacks::default(),
         )
         .await
         .unwrap_err();
@@ -239,11 +228,8 @@ async fn depth_zero_is_rejected_everywhere_before_work() {
             Arc::new(RecordingRunner::new()),
             fresh_spec(),
             "background",
-            &SubagentDefinition::named("subagent"),
-            0,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 0),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap_err();
@@ -258,9 +244,7 @@ async fn depth_zero_is_rejected_everywhere_before_work() {
             fresh_spec().with_depth(0),
             Arc::new(StubLauncher::new()),
             Arc::new(RecordingRunner::new()),
-            None,
-            None,
-            Arc::new(|_| {}),
+            loom_subagent::BackgroundCallbacks::new(Arc::new(|_| {})),
         )
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
@@ -355,15 +339,12 @@ async fn foreground_timeout_drops_runner_future_before_events_and_permit_release
     let slow_definition = SubagentDefinition::named("slow").with_timeout_ms(20);
 
     let first = runtime.delegate_with_definition(
-        &launcher,
-        &slow,
+        loom_subagent::ChildExecution::new(&launcher, &slow),
         fresh_spec(),
         "slow",
-        &slow_definition,
-        1,
+        loom_subagent::ChildTarget::new(&slow_definition, 1),
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     );
     let second = runtime.delegate(
         &launcher,
@@ -371,8 +352,7 @@ async fn foreground_timeout_drops_runner_future_before_events_and_permit_release
         fresh_spec(),
         "next",
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     );
     let (first_result, second_result) = tokio::time::timeout(Duration::from_secs(2), async {
         futures::join!(first, second)
@@ -435,11 +415,8 @@ async fn background_timeout_drops_runner_future_before_events_notification_and_p
             slow,
             fresh_spec(),
             "slow",
-            &slow_definition,
-            1,
-            None,
-            Some(event_sink),
-            sink.clone(),
+            loom_subagent::ChildTarget::new(&slow_definition, 1),
+            loom_subagent::BackgroundCallbacks::new(sink.clone()).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -451,11 +428,8 @@ async fn background_timeout_drops_runner_future_before_events_notification_and_p
         probe,
         fresh_spec(),
         "next",
-        &default_definition,
-        1,
-        None,
-        None,
-        sink,
+        loom_subagent::ChildTarget::new(&default_definition, 1),
+        loom_subagent::BackgroundCallbacks::new(sink),
     );
     let second = tokio::time::timeout(Duration::from_secs(2), second)
         .await

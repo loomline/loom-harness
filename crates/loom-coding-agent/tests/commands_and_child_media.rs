@@ -164,10 +164,7 @@ async fn tasks_command_does_not_override_local_and_child_lists_model_and_accepts
         .child_session_id;
     host.runtime().ensure_tracked_child(
         &child_id,
-        &parent_id,
-        None,
-        1,
-        Some("viewer".to_string()),
+        loom_subagent::TrackedChildMeta::new(&parent_id, None, 1, Some("viewer".to_string())),
         loom_subagent::ChildState::Idle,
         loom_subagent::ChildPhase::Finished,
     );

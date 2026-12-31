@@ -202,10 +202,7 @@ async fn single_owner_child_runs_narrowed_wakes_idle_and_gates_killed() {
     let child_id = child_handle.child_session_id;
     host.runtime().ensure_tracked_child(
         &child_id,
-        &parent_id,
-        None,
-        1,
-        Some("reader".to_string()),
+        loom_subagent::TrackedChildMeta::new(&parent_id, None, 1, Some("reader".to_string())),
         loom_subagent::ChildState::Idle,
         loom_subagent::ChildPhase::Finished,
     );
@@ -330,10 +327,7 @@ async fn session_list_filters_parent_and_active_work_reflects_running_subagents(
         .child_session_id;
     host.runtime().ensure_tracked_child(
         &child_id,
-        &parent_id,
-        Some(&def),
-        1,
-        Some("worker".to_string()),
+        loom_subagent::TrackedChildMeta::new(&parent_id, Some(&def), 1, Some("worker".to_string())),
         loom_subagent::ChildState::Running,
         loom_subagent::ChildPhase::Running,
     );
@@ -489,10 +483,12 @@ async fn trigger_list_is_lock_free_disambiguates_duplicates_and_excludes_killed(
             .child_session_id;
         host.runtime().ensure_tracked_child(
             &cid,
-            &parent_id,
-            Some(&def),
-            1,
-            Some("worker".to_string()),
+            loom_subagent::TrackedChildMeta::new(
+                &parent_id,
+                Some(&def),
+                1,
+                Some("worker".to_string()),
+            ),
             loom_subagent::ChildState::Idle,
             loom_subagent::ChildPhase::Finished,
         );

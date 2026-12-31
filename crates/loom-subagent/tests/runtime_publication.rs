@@ -37,11 +37,8 @@ async fn shutdown_from_completed_event_sink_keeps_state_event_and_notification_c
             runner,
             fresh_spec(),
             "work",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -81,11 +78,8 @@ async fn background_started_event_sink_panic_does_not_strand_child() {
             runner,
             fresh_spec(),
             "work",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -133,11 +127,8 @@ async fn background_terminal_event_sink_panic_still_notifies_and_clears_finishin
                 runner,
                 fresh_spec(),
                 "work",
-                &SubagentDefinition::named("subagent"),
-                1,
-                None,
-                Some(panicking),
-                sink,
+                loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+                loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(panicking)),
             )
             .await
             .unwrap();
@@ -191,11 +182,9 @@ async fn notification_sink_panic_does_not_leave_child_finishing() {
             runner,
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink.clone()),
-            panicking_sink.clone(),
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(panicking_sink.clone())
+                .with_events(Some(event_sink.clone())),
         )
         .await
         .unwrap();
@@ -241,8 +230,7 @@ fn foreground_event_sink_panics_do_not_escape_or_leak_permit() {
         fresh_spec(),
         "started",
         CancellationToken::new(),
-        None,
-        Some(&started_panic),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&started_panic)),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "ok");
@@ -260,8 +248,7 @@ fn foreground_event_sink_panics_do_not_escape_or_leak_permit() {
         fresh_spec(),
         "completed",
         CancellationToken::new(),
-        None,
-        Some(&completed_panic),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&completed_panic)),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "ok2");
@@ -279,8 +266,7 @@ fn foreground_event_sink_panics_do_not_escape_or_leak_permit() {
         fresh_spec(),
         "failed",
         CancellationToken::new(),
-        None,
-        Some(&failed_panic),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&failed_panic)),
     ))
     .unwrap_err();
     assert_eq!(error, LoomError::tool("child failed"));
@@ -294,8 +280,7 @@ fn foreground_event_sink_panics_do_not_escape_or_leak_permit() {
         fresh_spec(),
         "recover",
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "recover");
@@ -323,11 +308,8 @@ async fn send_input_with_outcome_distinguishes_steered_and_resumed() {
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -379,11 +361,8 @@ async fn send_input_with_outcome_queues_resume_when_steer_refuses_running_child(
             runner.clone(),
             fresh_spec(),
             "work",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();

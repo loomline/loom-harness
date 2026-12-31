@@ -216,17 +216,21 @@ pub fn apply_spawn_patch(
     Ok(())
 }
 
+/// Mutable spawn parameters updated in place by `before_spawn` gate patches.
+pub(crate) struct SpawnGateState<'a> {
+    pub(crate) definition: &'a mut SubagentDefinition,
+    pub(crate) max_turns: &'a mut usize,
+    pub(crate) timeout_ms: &'a mut Option<u64>,
+}
+
 /// Run registered `before_spawn` hooks in priority/registration order with
 /// generation validation, cancellation racing, and fail-closed panic/error
 /// isolation.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_spawn_gates(
     hooks: &[Arc<dyn SubagentGateHook>],
     active_generation: u64,
     spec: &ChildSessionSpec,
-    definition: &mut SubagentDefinition,
-    max_turns: &mut usize,
-    timeout_ms: &mut Option<u64>,
+    state: SpawnGateState<'_>,
     prompt: &str,
     cancel: &CancellationToken,
 ) -> Result<(), LoomError> {
@@ -237,7 +241,7 @@ pub(crate) async fn run_spawn_gates(
         }
         let hook_name = hook.name().to_string();
         let outcome = {
-            let fut = AssertUnwindSafe(hook.before_spawn(spec, definition, prompt, cancel))
+            let fut = AssertUnwindSafe(hook.before_spawn(spec, state.definition, prompt, cancel))
                 .catch_unwind();
             let cancelled = cancel.cancelled();
             futures::pin_mut!(fut);
@@ -256,7 +260,7 @@ pub(crate) async fn run_spawn_gates(
                 ));
             }
             Ok(Ok(SpawnGateDecision::Narrow(patch))) => {
-                apply_spawn_patch(definition, max_turns, timeout_ms, &patch)?;
+                apply_spawn_patch(state.definition, state.max_turns, state.timeout_ms, &patch)?;
             }
             Ok(Err(error)) => return Err(error),
             Err(_) => {

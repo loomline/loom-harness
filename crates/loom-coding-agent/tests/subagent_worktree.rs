@@ -794,15 +794,12 @@ async fn foreground_store_error_propagates_and_applies_cleanup_policy() {
         let error = host
             .runtime()
             .delegate_with_definition(
-                &launcher,
-                &runner,
+                loom_subagent::ChildExecution::new(&launcher, &runner),
                 spec,
                 "task",
-                &definition,
-                1,
+                loom_subagent::ChildTarget::new(&definition, 1),
                 CancellationToken::new(),
-                None,
-                None,
+                loom_subagent::ForegroundCallbacks::default(),
             )
             .await
             .expect_err("store error must fail delegate");
@@ -888,9 +885,7 @@ async fn cleanup_failure_warning_is_attached_to_run_error() {
             spec_kill,
             Arc::new(HostWorktreeLauncher { host: host.clone() }),
             Arc::new(HostWorktreeRunner { host: host.clone() }),
-            None,
-            None,
-            Arc::new(|_| {}),
+            loom_subagent::BackgroundCallbacks::new(Arc::new(|_| {})),
         )
         .unwrap();
     host.runtime()

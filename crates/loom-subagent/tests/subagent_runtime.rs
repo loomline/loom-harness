@@ -166,8 +166,7 @@ fn single_delegation_succeeds_with_events_and_forwarded_inputs() {
         fresh_spec(),
         "find the bug",
         CancellationToken::new(),
-        Some(progress),
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(Some(progress), Some(&sink)),
     ))
     .unwrap();
 
@@ -219,8 +218,7 @@ fn empty_or_whitespace_prompt_is_rejected_before_any_work() {
             fresh_spec(),
             prompt,
             CancellationToken::new(),
-            None,
-            Some(&sink),
+            loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
         ))
         .unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidRequest);
@@ -246,8 +244,7 @@ fn spawn_failure_returns_error_without_runner_or_events() {
         fresh_spec(),
         "work",
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap_err();
 
@@ -274,8 +271,7 @@ fn runner_failure_emits_failed_and_releases_permit() {
         fresh_spec(),
         "first",
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap_err();
 
@@ -295,8 +291,7 @@ fn runner_failure_emits_failed_and_releases_permit() {
         fresh_spec(),
         "second",
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "recovered");
@@ -376,8 +371,7 @@ fn concurrency_limit_runs_second_delegation_only_after_first_releases() {
         fresh_spec(),
         "first",
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     );
     let second = runtime.delegate(
         &launcher,
@@ -385,8 +379,7 @@ fn concurrency_limit_runs_second_delegation_only_after_first_releases() {
         fresh_spec(),
         "second",
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     );
     let driver = async {
         // First delegation reached the runner and is blocked; the second must
@@ -423,8 +416,7 @@ fn cancellation_while_waiting_returns_cancelled_without_spawning_or_leaking() {
         fresh_spec(),
         "first",
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     );
     let second = runtime.delegate(
         &launcher,
@@ -432,8 +424,7 @@ fn cancellation_while_waiting_returns_cancelled_without_spawning_or_leaking() {
         fresh_spec(),
         "cancelled",
         waiting_cancel,
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     );
     let driver = async {
         assert_eq!(entered.load(Ordering::SeqCst), 1);
@@ -458,8 +449,7 @@ fn cancellation_while_waiting_returns_cancelled_without_spawning_or_leaking() {
         fresh_spec(),
         "third",
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     ))
     .unwrap();
     assert_eq!(third.result.final_text, "child-1:third:5");
@@ -516,8 +506,7 @@ fn cancellation_mid_run_propagates_to_runner_and_emits_failed() {
         fresh_spec(),
         "long task",
         cancel,
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     );
     let driver = async {
         assert_eq!(entered.load(Ordering::SeqCst), 1);
@@ -546,8 +535,7 @@ fn cancellation_mid_run_propagates_to_runner_and_emits_failed() {
         fresh_spec(),
         "retry",
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "finished");
@@ -598,8 +586,7 @@ fn limits_defaults_store_values_as_given_without_clamping() {
         fresh_spec(),
         "prompt",
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     ))
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
@@ -637,9 +624,15 @@ fn cancelled_delegation_does_not_spawn_a_child() {
     let runner = MockRunner::ok(ok_result("unused", None));
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let error =
-        block_on(runtime.delegate(&launcher, &runner, fresh_spec(), "work", cancel, None, None))
-            .unwrap_err();
+    let error = block_on(runtime.delegate(
+        &launcher,
+        &runner,
+        fresh_spec(),
+        "work",
+        cancel,
+        loom_subagent::ForegroundCallbacks::default(),
+    ))
+    .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Cancelled);
     assert_eq!(launcher.spawns(), 0);
     assert!(runner.calls().is_empty());
@@ -657,8 +650,7 @@ fn launcher_panic_becomes_internal_error_without_events_or_leaked_permit() {
         fresh_spec(),
         "work",
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Internal);
@@ -672,8 +664,7 @@ fn launcher_panic_becomes_internal_error_without_events_or_leaked_permit() {
         fresh_spec(),
         "recover",
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "ok");
@@ -691,8 +682,7 @@ fn runner_panic_emits_failed_and_releases_permit() {
         fresh_spec(),
         "work",
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Internal);
@@ -709,8 +699,7 @@ fn runner_panic_emits_failed_and_releases_permit() {
         fresh_spec(),
         "recover",
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "ok");
@@ -735,15 +724,12 @@ fn definition_is_validated_and_forwarded_to_launcher_and_runner() {
         .with_timeout_ms(500);
 
     let outcome = block_on(runtime.delegate_with_definition(
-        &launcher,
-        &runner,
+        loom_subagent::ChildExecution::new(&launcher, &runner),
         fresh_spec(),
         "review this",
-        &definition,
-        1,
+        loom_subagent::ChildTarget::new(&definition, 1),
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     ))
     .unwrap();
     assert_eq!(outcome.child_session_id, "child-9");
@@ -764,15 +750,12 @@ fn definition_is_validated_and_forwarded_to_launcher_and_runner() {
 
     let plain = SubagentDefinition::named("plain");
     block_on(runtime.delegate_with_definition(
-        &launcher,
-        &runner,
+        loom_subagent::ChildExecution::new(&launcher, &runner),
         fresh_spec(),
         "plain task",
-        &plain,
-        1,
+        loom_subagent::ChildTarget::new(&plain, 1),
         CancellationToken::new(),
-        None,
-        None,
+        loom_subagent::ForegroundCallbacks::default(),
     ))
     .unwrap();
     let calls = runner.calls();
@@ -791,14 +774,12 @@ fn depth_over_limit_rejected_before_spawn_and_events() {
     let sink = event_sink(&events);
 
     let error = block_on(runtime.delegate_with_depth(
-        &launcher,
-        &runner,
+        loom_subagent::ChildExecution::new(&launcher, &runner),
         fresh_spec(),
         "too deep",
         3,
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
@@ -809,14 +790,12 @@ fn depth_over_limit_rejected_before_spawn_and_events() {
     assert!(events.lock().unwrap().is_empty());
 
     let outcome = block_on(runtime.delegate_with_depth(
-        &launcher,
-        &runner,
+        loom_subagent::ChildExecution::new(&launcher, &runner),
         fresh_spec(),
         "at limit",
         2,
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "nested");
@@ -845,15 +824,12 @@ fn invalid_definition_fails_before_spawn() {
     definition.permission_mode = Some(PermissionMode::new("custom"));
 
     let error = block_on(runtime.delegate_with_definition(
-        &launcher,
-        &runner,
+        loom_subagent::ChildExecution::new(&launcher, &runner),
         fresh_spec(),
         "work",
-        &definition,
-        1,
+        loom_subagent::ChildTarget::new(&definition, 1),
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
@@ -883,15 +859,12 @@ fn per_run_timeout_cancels_child_emits_failed_and_releases_permit() {
     let definition = SubagentDefinition::named("slow").with_timeout_ms(20);
 
     let error = block_on(runtime.delegate_with_definition(
-        &launcher,
-        &runner,
+        loom_subagent::ChildExecution::new(&launcher, &runner),
         fresh_spec(),
         "long task",
-        &definition,
-        1,
+        loom_subagent::ChildTarget::new(&definition, 1),
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::ToolTimeout);
@@ -921,15 +894,12 @@ fn per_run_timeout_cancels_child_emits_failed_and_releases_permit() {
     events.lock().unwrap().clear();
     let recovery = MockRunner::ok(ok_result("recovered", None));
     let outcome = block_on(runtime.delegate_with_definition(
-        &launcher,
-        &recovery,
+        loom_subagent::ChildExecution::new(&launcher, &recovery),
         fresh_spec(),
         "next",
-        &SubagentDefinition::named("subagent"),
-        1,
+        loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "recovered");
@@ -952,15 +922,12 @@ fn per_run_timeout_does_not_fire_when_child_completes_first() {
     let definition = SubagentDefinition::named("fast").with_timeout_ms(5_000);
 
     let outcome = block_on(runtime.delegate_with_definition(
-        &launcher,
-        &runner,
+        loom_subagent::ChildExecution::new(&launcher, &runner),
         fresh_spec(),
         "quick task",
-        &definition,
-        1,
+        loom_subagent::ChildTarget::new(&definition, 1),
         CancellationToken::new(),
-        None,
-        Some(&sink),
+        loom_subagent::ForegroundCallbacks::new(None, Some(&sink)),
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "fast");

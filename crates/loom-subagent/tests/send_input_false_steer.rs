@@ -86,11 +86,8 @@ fn false_steer_after_terminal_state_resumes_and_reports_resumed() {
         runner.clone(),
         fresh_spec(),
         "first",
-        &SubagentDefinition::named("subagent"),
-        1,
-        None,
-        Some(event_sink),
-        sink,
+        loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+        loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
     ))
     .unwrap();
     entered_rx
@@ -148,11 +145,8 @@ async fn false_steer_while_run_unwinding_queues_single_resume_in_order() {
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -220,11 +214,8 @@ async fn multiple_false_steers_queue_resumes_in_fifo_order() {
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            None,
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink),
         )
         .await
         .unwrap();
@@ -278,11 +269,8 @@ async fn stop_child_clears_queued_resume() {
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
@@ -335,11 +323,8 @@ async fn shutdown_clears_queued_resume() {
             runner.clone(),
             fresh_spec(),
             "first",
-            &SubagentDefinition::named("subagent"),
-            1,
-            None,
-            Some(event_sink),
-            sink,
+            loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+            loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
         )
         .await
         .unwrap();
