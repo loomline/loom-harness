@@ -93,7 +93,6 @@ impl TaskNotifications {
     /// a wake input and invoke the waker if `session_id` matches the owner.
     ///
     /// Persistence strictly precedes wake queuing and callback invocation.
-    #[allow(clippy::too_many_arguments)]
     pub async fn deliver(
         &self,
         session_id: &str,

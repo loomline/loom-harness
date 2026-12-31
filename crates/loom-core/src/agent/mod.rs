@@ -30,7 +30,10 @@ use crate::tool_exec::{
 use crate::toolkit::Toolkit;
 
 mod loop_helpers;
+mod loop_model_attempt;
+mod loop_prep;
 mod loop_runner;
+mod loop_settle;
 mod model_switch;
 
 pub use model_switch::{ModelSwitchSlot, PendingModelSwitch};
