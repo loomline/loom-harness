@@ -69,18 +69,12 @@ impl SessionBackend for ThemeTestBackend {
         self.themes.lock().unwrap().clone()
     }
 
-    async fn run_command(
-        &mut self,
-        _session_id: &str,
-        _name: &str,
-        _arguments: &str,
-    ) -> Result<CommandRunResult, LoomError> {
-        *self.themes.lock().unwrap() = vec![ThemeDescriptor {
-            name: "cmd-theme".to_string(),
-            description: Some("Updated by command".to_string()),
-            data: json!({"base": "dark", "accent": "#22c55e"}),
-        }];
-        Ok(CommandRunResult::display("themes updated"))
+    fn command_facet(&self) -> Option<&dyn loom_app_server::CommandFacet> {
+        Some(self)
+    }
+
+    fn command_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::CommandFacet> {
+        Some(self)
     }
 
     async fn reload_resources(
@@ -97,6 +91,23 @@ impl SessionBackend for ThemeTestBackend {
             model_index_changed: false,
             commands_changed: false,
         })
+    }
+}
+
+#[async_trait]
+impl loom_app_server::CommandFacet for ThemeTestBackend {
+    async fn run_command(
+        &mut self,
+        _session_id: &str,
+        _name: &str,
+        _arguments: &str,
+    ) -> Result<CommandRunResult, LoomError> {
+        *self.themes.lock().unwrap() = vec![ThemeDescriptor {
+            name: "cmd-theme".to_string(),
+            description: Some("Updated by command".to_string()),
+            data: json!({"base": "dark", "accent": "#22c55e"}),
+        }];
+        Ok(CommandRunResult::display("themes updated"))
     }
 }
 

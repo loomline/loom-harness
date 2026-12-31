@@ -307,7 +307,12 @@ async fn backend_switch_leaf_wires_both_flags_and_rejects_unknown_targets() {
     let second_user_id = users[1].clone();
     let old_leaf = loaded.leaf.clone().unwrap();
 
-    let summary = backend.switch_leaf(&second_user_id, true).await.unwrap();
+    let summary = backend
+        .control_facet_mut()
+        .expect("control facet")
+        .switch_leaf(&second_user_id, true)
+        .await
+        .unwrap();
     assert_eq!(summary.as_deref(), Some("switch summary"));
     assert_eq!(provider.requests().len(), 3);
     let after = backend.store().load(&session_id).unwrap();
@@ -325,7 +330,12 @@ async fn backend_switch_leaf_wires_both_flags_and_rejects_unknown_targets() {
         }
     );
 
-    let summary = backend.switch_leaf(&first_user_id, false).await.unwrap();
+    let summary = backend
+        .control_facet_mut()
+        .expect("control facet")
+        .switch_leaf(&first_user_id, false)
+        .await
+        .unwrap();
     assert_eq!(summary, None);
     assert_eq!(
         provider.requests().len(),
@@ -337,6 +347,8 @@ async fn backend_switch_leaf_wires_both_flags_and_rejects_unknown_targets() {
     assert_eq!(after.project().unwrap(), vec![Message::user("first")]);
 
     let error = backend
+        .control_facet_mut()
+        .expect("control facet")
         .switch_leaf("missing-entry", false)
         .await
         .unwrap_err();

@@ -20,10 +20,12 @@ use super::subsession::ensure_not_killed;
 use super::{parse_params, to_value};
 use crate::backend::SessionBackend;
 use crate::error::map_loom_error;
+use crate::facets::unsupported_facet_error;
 use crate::runtime::{
-    apply_context_info, emit_diagnostics_if_changed_locked, emit_extension_content_updates_locked,
-    emit_extension_state_updates_locked, emit_themes_if_changed_locked,
-    emit_ui_descriptor_updates_locked, emit_ui_resources_locked, merge_runtime_info_identity,
+    apply_context_info, drain_extension_and_ui_updates, emit_diagnostics_if_changed_locked,
+    emit_extension_content_updates_locked, emit_extension_state_updates_locked,
+    emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, emit_ui_resources_locked,
+    merge_runtime_info_identity,
 };
 use crate::server::ConnectionState;
 
@@ -35,10 +37,9 @@ async fn backend_list_commands(
     backend: &mut dyn SessionBackend,
     session_id: &str,
 ) -> Result<Vec<CommandInfo>, LoomError> {
-    if let Some(facet) = backend.command_facet_mut() {
-        facet.list_commands(session_id).await
-    } else {
-        backend.list_commands(session_id).await
+    match backend.command_facet_mut() {
+        Some(facet) => facet.list_commands(session_id).await,
+        None => Ok(Vec::new()),
     }
 }
 
@@ -49,23 +50,43 @@ async fn backend_run_command(
     arguments: &str,
     cancel: loom_core::CancellationToken,
 ) -> Result<CommandRunResult, LoomError> {
-    if let Some(facet) = backend.command_facet_mut() {
-        facet
-            .run_command_cancellable(session_id, name, arguments, cancel)
-            .await
-    } else {
-        backend
-            .run_command_cancellable(session_id, name, arguments, cancel)
-            .await
+    match backend.command_facet_mut() {
+        Some(facet) => {
+            facet
+                .run_command_cancellable(session_id, name, arguments, cancel)
+                .await
+        }
+        None => Err(unsupported_facet_error(
+            "command",
+            "backend does not support commands",
+        )),
     }
 }
 
 fn backend_try_reload_extensions(backend: &mut dyn SessionBackend) -> Result<bool, LoomError> {
-    if let Some(facet) = backend.extension_facet_mut() {
-        facet.try_reload_extensions()
-    } else {
-        backend.try_reload_extensions()
+    match backend.extension_facet_mut() {
+        Some(facet) => facet.try_reload_extensions(),
+        None => Err(unsupported_facet_error(
+            "extension",
+            "backend does not support extensions",
+        )),
     }
+}
+
+async fn backend_list_extensions(
+    backend: &mut dyn SessionBackend,
+    session_id: &str,
+) -> Result<(u64, Vec<loom_protocol::results::ExtensionInfo>), LoomError> {
+    match backend.extension_facet_mut() {
+        Some(facet) => facet.list_extensions(session_id).await,
+        None => Ok((0, Vec::new())),
+    }
+}
+
+fn backend_take_commands_changed(backend: &mut dyn SessionBackend) -> bool {
+    backend
+        .command_facet_mut()
+        .is_some_and(|facet| facet.take_commands_changed())
 }
 
 pub(super) async fn command_list(
@@ -300,7 +321,7 @@ pub(super) async fn command_run(
     )
     .await;
     cancel_guard.clear().await;
-    let commands_changed = backend.take_commands_changed();
+    let commands_changed = backend_take_commands_changed(backend.as_mut());
     let result = match run_result {
         Ok(result) => result,
         Err(error) => {
@@ -343,9 +364,8 @@ pub(super) async fn command_run(
     let context_window = backend.context_window();
     let mut info = backend.session_info();
     apply_context_info(&mut info, context_window, context_usage);
-    let extension_updates = backend.take_extension_state_updates();
-    let content_updates = backend.take_extension_content_updates();
-    let ui_updates = backend.take_ui_descriptor_updates();
+    let (extension_updates, content_updates, ui_updates) =
+        drain_extension_and_ui_updates(backend.as_mut());
     drop(backend);
     let value = to_value(result)?;
     {
@@ -399,7 +419,7 @@ pub(super) async fn extension_list(
     let runtime = load_or_get(state, &params.session_id).await?;
     let session_id = runtime.shared.session_id.clone();
     let result = if let Ok(mut backend) = runtime.backend.try_lock() {
-        let result = backend.list_extensions(&session_id).await;
+        let result = backend_list_extensions(backend.as_mut(), &session_id).await;
         drop(backend);
         runtime.shared.state.lock().await.extensions = Some(result.clone());
         result
@@ -409,7 +429,7 @@ pub(super) async fn extension_list(
             Some(result) => result,
             None => {
                 let mut backend = runtime.backend.lock().await;
-                let result = backend.list_extensions(&session_id).await;
+                let result = backend_list_extensions(backend.as_mut(), &session_id).await;
                 drop(backend);
                 runtime.shared.state.lock().await.extensions = Some(result.clone());
                 result
@@ -441,20 +461,23 @@ pub(super) async fn extension_reload(
     let reloaded = backend_try_reload_extensions(backend.as_mut()).map_err(map_backend_error)?;
     let diagnostics = backend.resource_diagnostics();
     let commands = backend_list_commands(backend.as_mut(), &session_id).await;
-    let commands_changed = backend.take_commands_changed();
-    let extensions = backend.list_extensions(&session_id).await;
-    let models = backend.models();
+    let commands_changed = backend_take_commands_changed(backend.as_mut());
+    let extensions = backend_list_extensions(backend.as_mut(), &session_id).await;
+    let models = backend
+        .control_facet()
+        .map_or_else(Vec::new, |facet| facet.models());
     let themes = backend.themes();
     let backend_diagnostics = backend.diagnostics();
     let context_usage = backend.context_usage();
     let context_window = backend.context_window();
     let mut info = backend.session_info();
     apply_context_info(&mut info, context_window, context_usage);
-    let extension_updates = backend.take_extension_state_updates();
-    let content_updates = backend.take_extension_content_updates();
-    let ui_updates = backend.take_ui_descriptor_updates();
+    let (extension_updates, content_updates, ui_updates) =
+        drain_extension_and_ui_updates(backend.as_mut());
     let mut new_resources = if state.config.capabilities.extension_ui_enabled() {
-        backend.ui_resources()
+        backend
+            .ui_facet()
+            .map_or_else(Vec::new, |facet| facet.ui_resources())
     } else {
         Vec::new()
     };
@@ -553,7 +576,7 @@ pub(super) async fn resource_reload(
         .map_err(map_backend_error)?;
     let diagnostics = backend.resource_diagnostics();
     let commands = backend_list_commands(backend.as_mut(), &session_id).await;
-    let backend_commands_changed = backend.take_commands_changed();
+    let backend_commands_changed = backend_take_commands_changed(backend.as_mut());
     let commands_changed = result.commands_changed || backend_commands_changed;
     let themes = backend.themes();
     let backend_diagnostics = backend.diagnostics();

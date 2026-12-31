@@ -123,6 +123,16 @@ impl SessionBackend for BlockingSwitchLeafBackend {
     async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
     }
+    fn control_facet(&self) -> Option<&dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+    fn control_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::ControlFacet for BlockingSwitchLeafBackend {
     async fn switch_leaf(
         &mut self,
         _entry_id: &str,

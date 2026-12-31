@@ -200,6 +200,25 @@ impl SessionBackend for MiniBackend {
         Ok(false)
     }
 
+    fn session_info(&self) -> SessionInfo {
+        let mut info = SessionInfo::default();
+        info.model = self.model.clone();
+        info.permission_mode = self.permission_mode.clone();
+        info.thinking_level = self.thinking_level.clone();
+        info
+    }
+
+    fn control_facet(&self) -> Option<&dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+
+    fn control_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::ControlFacet for MiniBackend {
     async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
         self.model = Some(model.to_string());
         Ok(())
@@ -207,6 +226,11 @@ impl SessionBackend for MiniBackend {
 
     async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
         self.permission_mode = Some(mode.to_string());
+        Ok(())
+    }
+
+    async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
+        self.thinking_level = Some(level.to_string());
         Ok(())
     }
 
@@ -222,19 +246,6 @@ impl SessionBackend for MiniBackend {
             base_url_override: None,
             context_window_overridden: None,
         }]
-    }
-
-    fn session_info(&self) -> SessionInfo {
-        let mut info = SessionInfo::default();
-        info.model = self.model.clone();
-        info.permission_mode = self.permission_mode.clone();
-        info.thinking_level = self.thinking_level.clone();
-        info
-    }
-
-    async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
-        self.thinking_level = Some(level.to_string());
-        Ok(())
     }
 }
 

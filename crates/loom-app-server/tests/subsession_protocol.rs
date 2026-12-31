@@ -174,39 +174,12 @@ impl SessionBackend for SubsessionTestBackend {
         Ok(false)
     }
 
-    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
-        *self.model.lock().unwrap() = Some(model.to_string());
-        Ok(())
+    fn control_facet(&self) -> Option<&dyn loom_app_server::ControlFacet> {
+        Some(self)
     }
 
-    async fn set_permission_mode(&mut self, _mode: &str) -> Result<(), LoomError> {
-        Ok(())
-    }
-
-    async fn set_thinking_level(&mut self, _level: &str) -> Result<(), LoomError> {
-        Ok(())
-    }
-
-    async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
-        self.fork_profiles.lock().unwrap().push(None);
-        Ok(())
-    }
-
-    async fn fork_with_profile(
-        &mut self,
-        _from_entry_id: Option<String>,
-        profile: Option<String>,
-    ) -> Result<(), LoomError> {
-        self.fork_profiles.lock().unwrap().push(profile);
-        Ok(())
-    }
-
-    async fn switch_leaf(
-        &mut self,
-        _entry_id: &str,
-        _summarize: bool,
-    ) -> Result<Option<String>, LoomError> {
-        Ok(None)
+    fn control_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ControlFacet> {
+        Some(self)
     }
 
     fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
@@ -243,6 +216,77 @@ impl SessionBackend for SubsessionTestBackend {
             queued: self.queued_models.clone(),
             running: self.running.clone(),
         }))
+    }
+}
+
+#[async_trait]
+impl loom_app_server::ControlFacet for SubsessionTestBackend {
+    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
+        *self.model.lock().unwrap() = Some(model.to_string());
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: &str) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn set_thinking_level(&mut self, _level: &str) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
+        self.fork_profiles.lock().unwrap().push(None);
+        Ok(())
+    }
+
+    async fn fork_with_profile(
+        &mut self,
+        _from_entry_id: Option<String>,
+        profile: Option<String>,
+    ) -> Result<(), LoomError> {
+        self.fork_profiles.lock().unwrap().push(profile);
+        Ok(())
+    }
+
+    async fn switch_leaf(
+        &mut self,
+        _entry_id: &str,
+        _summarize: bool,
+    ) -> Result<Option<String>, LoomError> {
+        Ok(None)
+    }
+}
+
+fn subsession_desc(
+    child_session_id: &str,
+    parent_session_id: &str,
+    label: &str,
+    description: &str,
+    state: SubsessionState,
+    phase: SubsessionPhase,
+    interactive: bool,
+) -> SubsessionDescriptor {
+    SubsessionDescriptor {
+        child_session_id: child_session_id.to_string(),
+        parent_session_id: parent_session_id.to_string(),
+        label: label.to_string(),
+        description: description.to_string(),
+        state,
+        pause_reason: None,
+        phase,
+        started_at_ms: None,
+        ended_at_ms: None,
+        duration_ms: None,
+        model: None,
+        color: None,
+        tool_use_id: None,
+        pending_approvals: 0,
+        interactive,
+        depth: None,
+        usage: None,
+        last_activity_at_ms: None,
+        current_activity: None,
+        error: None,
     }
 }
 
@@ -829,51 +873,25 @@ async fn emit_subsession_updated_uses_each_runtimes_epoch_without_grandparent_le
     let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
         let id = request.session_id.unwrap();
         let descriptor = if id == parent_ref {
-            Some(SubsessionDescriptor {
-                child_session_id: parent_ref.clone(),
-                parent_session_id: gp_ref.clone(),
-                label: "parent".to_string(),
-                description: String::new(),
-                state: SubsessionState::Running,
-                pause_reason: None,
-                phase: SubsessionPhase::Running,
-                started_at_ms: None,
-                ended_at_ms: None,
-                duration_ms: None,
-                model: None,
-                color: None,
-                tool_use_id: None,
-                pending_approvals: 0,
-                interactive: true,
-                depth: None,
-                usage: None,
-                last_activity_at_ms: None,
-                current_activity: None,
-                error: None,
-            })
+            Some(subsession_desc(
+                &parent_ref,
+                &gp_ref,
+                "parent",
+                "",
+                SubsessionState::Running,
+                SubsessionPhase::Running,
+                true,
+            ))
         } else if id == child_ref {
-            Some(SubsessionDescriptor {
-                child_session_id: child_ref.clone(),
-                parent_session_id: parent_ref.clone(),
-                label: "child".to_string(),
-                description: String::new(),
-                state: SubsessionState::Running,
-                pause_reason: None,
-                phase: SubsessionPhase::Running,
-                started_at_ms: None,
-                ended_at_ms: None,
-                duration_ms: None,
-                model: None,
-                color: None,
-                tool_use_id: None,
-                pending_approvals: 0,
-                interactive: true,
-                depth: None,
-                usage: None,
-                last_activity_at_ms: None,
-                current_activity: None,
-                error: None,
-            })
+            Some(subsession_desc(
+                &child_ref,
+                &parent_ref,
+                "child",
+                "",
+                SubsessionState::Running,
+                SubsessionPhase::Running,
+                true,
+            ))
         } else {
             None
         };
@@ -920,28 +938,15 @@ async fn emit_subsession_updated_uses_each_runtimes_epoch_without_grandparent_le
     let child_epoch = child_sub["snapshot"]["log_epoch"].as_u64().unwrap();
     assert!(gp_epoch >= 1 && parent_epoch >= 1 && child_epoch >= 1);
 
-    let desc = SubsessionDescriptor {
-        child_session_id: child_id.clone(),
-        parent_session_id: parent_id.clone(),
-        label: "child".to_string(),
-        description: "nested".to_string(),
-        state: SubsessionState::Running,
-        pause_reason: None,
-        phase: SubsessionPhase::Running,
-        started_at_ms: None,
-        ended_at_ms: None,
-        duration_ms: None,
-        model: None,
-        color: None,
-        tool_use_id: None,
-        pending_approvals: 0,
-        interactive: true,
-        depth: None,
-        usage: None,
-        last_activity_at_ms: None,
-        current_activity: None,
-        error: None,
-    };
+    let desc = subsession_desc(
+        &child_id,
+        &parent_id,
+        "child",
+        "nested",
+        SubsessionState::Running,
+        SubsessionPhase::Running,
+        true,
+    );
     ownership.emit_subsession_updated(desc.clone()).await;
     ownership.emit_subsession_updated(desc).await;
 
@@ -977,28 +982,15 @@ async fn emit_subsession_updated_uses_each_runtimes_epoch_without_grandparent_le
     assert_eq!(grandparent_hits, 0);
 
     // Confirm no extra event was leaked to grandparent or emitted for unknown sessions.
-    let unknown_desc = SubsessionDescriptor {
-        child_session_id: "unknown-child".to_string(),
-        parent_session_id: "unknown-parent".to_string(),
-        label: "ghost".to_string(),
-        description: String::new(),
-        state: SubsessionState::Idle,
-        pause_reason: None,
-        phase: SubsessionPhase::Finished,
-        started_at_ms: None,
-        ended_at_ms: None,
-        duration_ms: None,
-        model: None,
-        color: None,
-        tool_use_id: None,
-        pending_approvals: 0,
-        interactive: false,
-        depth: None,
-        usage: None,
-        last_activity_at_ms: None,
-        current_activity: None,
-        error: None,
-    };
+    let unknown_desc = subsession_desc(
+        "unknown-child",
+        "unknown-parent",
+        "ghost",
+        "",
+        SubsessionState::Idle,
+        SubsessionPhase::Finished,
+        false,
+    );
     ownership.emit_subsession_updated(unknown_desc).await;
 
     // Also prove child_shared waiter lookup works even while child_runtime is open.

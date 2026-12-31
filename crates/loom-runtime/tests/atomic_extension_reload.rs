@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_app_server::SessionBackend;
+use loom_app_server::{ExtensionFacet, UiFacet};
 use loom_core::{CancellationToken, ErrorKind, LoomError};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AbiResourceDiscoveryHook, AdapterGeneration,

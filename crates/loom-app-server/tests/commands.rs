@@ -754,10 +754,6 @@ async fn extension_reload_routes_through_extension_facet_and_surfaces_errors() {
         fn extension_facet_mut(&mut self) -> Option<&mut dyn ExtensionFacet> {
             Some(&mut self.facet)
         }
-
-        fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
-            panic!("extension/reload must dispatch via ExtensionFacet when present");
-        }
     }
 
     let tmp = TempDir::new().unwrap();

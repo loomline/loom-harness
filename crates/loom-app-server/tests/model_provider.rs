@@ -119,6 +119,17 @@ impl SessionBackend for ProviderAwareBackend {
         Ok(false)
     }
 
+    fn control_facet(&self) -> Option<&dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+
+    fn control_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::ControlFacet for ProviderAwareBackend {
     async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
         *self.model.lock().unwrap() = Some(model.to_string());
         *self.provider.lock().unwrap() = None;

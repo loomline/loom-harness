@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_app_server::{
-    ApprovalRecorder, ChildEventSerializer, ExtensionUiBroker, ModelSwitchHandle, SessionBackend,
-    SteerSink, WakeInput,
+    ApprovalRecorder, ChildEventSerializer, CommandFacet, ControlFacet, ExtensionFacet,
+    ModelSwitchHandle, SessionBackend, SteerSink, UiFacet, WakeInput,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError,
@@ -315,10 +315,6 @@ impl SessionBackend for RuntimeSessionBackend {
         self.session.set_user_input_broker(broker);
     }
 
-    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
-        self.session.set_extension_ui_broker(broker);
-    }
-
     fn set_wake_notifier(&mut self, notifier: Arc<dyn Fn() + Send + Sync>) {
         self.session.set_wake_notifier(notifier);
     }
@@ -339,18 +335,6 @@ impl SessionBackend for RuntimeSessionBackend {
         self.session.set_extension_user_input_pending_flag(flag);
     }
 
-    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
-        self.session.take_extension_state_updates()
-    }
-
-    fn take_extension_content_updates(&mut self) -> Vec<(String, loom_core::Message)> {
-        self.session.take_extension_content_updates()
-    }
-
-    fn extension_content_drainer(&self) -> Option<loom_app_server::ExtensionContentDrainer> {
-        self.session.extension_content_drainer()
-    }
-
     fn take_context_events(&mut self) -> Vec<loom_protocol::SessionEvent> {
         self.session.request_projector().drain_context_events()
     }
@@ -358,30 +342,6 @@ impl SessionBackend for RuntimeSessionBackend {
     fn context_event_drainer(&self) -> Option<loom_app_server::ContextEventDrainer> {
         let projector = Arc::clone(self.session.request_projector());
         Some(Arc::new(move || projector.drain_context_events()))
-    }
-
-    fn client_ui_state(
-        &self,
-    ) -> (
-        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
-        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
-    ) {
-        protocol_ui_state(self.session.ui_descriptor_state())
-    }
-
-    fn take_ui_descriptor_updates(
-        &mut self,
-    ) -> Option<(
-        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
-        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
-    )> {
-        self.session
-            .take_ui_descriptor_updates()
-            .map(protocol_ui_state)
-    }
-
-    fn ui_resources(&self) -> Vec<loom_protocol::ui_descriptors::UiResourceDeclaration> {
-        self.session.ui_resources()
     }
 
     fn themes(&self) -> Vec<ThemeDescriptor> {
@@ -554,12 +514,40 @@ impl SessionBackend for RuntimeSessionBackend {
         })
     }
 
-    async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
-        self.session.set_thinking_level(level)
-    }
-
     fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
         self.approval_recorder.clone()
+    }
+
+    fn extension_facet(&self) -> Option<&dyn ExtensionFacet> {
+        Some(self)
+    }
+
+    fn extension_facet_mut(&mut self) -> Option<&mut dyn ExtensionFacet> {
+        Some(self)
+    }
+
+    fn command_facet(&self) -> Option<&dyn CommandFacet> {
+        Some(self)
+    }
+
+    fn command_facet_mut(&mut self) -> Option<&mut dyn CommandFacet> {
+        Some(self)
+    }
+
+    fn ui_facet(&self) -> Option<&dyn UiFacet> {
+        Some(self)
+    }
+
+    fn ui_facet_mut(&mut self) -> Option<&mut dyn UiFacet> {
+        Some(self)
+    }
+
+    fn control_facet(&self) -> Option<&dyn ControlFacet> {
+        Some(self)
+    }
+
+    fn control_facet_mut(&mut self) -> Option<&mut dyn ControlFacet> {
+        Some(self)
     }
 
     async fn run_turn(
@@ -672,14 +660,6 @@ impl SessionBackend for RuntimeSessionBackend {
         result
     }
 
-    fn reload_extensions(&mut self) -> bool {
-        self.session.reload_extensions()
-    }
-
-    fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
-        self.session.try_reload_extensions()
-    }
-
     async fn reload_resources(
         &mut self,
         _session_id: &str,
@@ -785,114 +765,6 @@ impl SessionBackend for RuntimeSessionBackend {
         Some(summary)
     }
 
-    fn models(&self) -> Vec<ModelSummary> {
-        model_list_summaries(self.session.model_catalog())
-    }
-
-    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
-        self.set_model_with_provider(model, None).await
-    }
-
-    async fn set_model_with_provider(
-        &mut self,
-        model: &str,
-        provider: Option<&str>,
-    ) -> Result<(), LoomError> {
-        if self
-            .session
-            .model_info_for_provider(model, provider)
-            .is_none()
-        {
-            let display = match provider {
-                Some(provider) => format!("{provider}/{model}"),
-                None => model.to_string(),
-            };
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!("unknown model: {display}"),
-            ));
-        }
-        self.session.switch_model_with_provider(model, provider)
-    }
-
-    async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
-        if !self.session.is_valid_permission_mode(mode) {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!("unknown permission mode: {mode}"),
-            ));
-        }
-        self.session.set_permission_mode(PermissionMode::new(mode))
-    }
-
-    async fn fork(&mut self, from_entry_id: Option<String>) -> Result<(), LoomError> {
-        let entry_id = match from_entry_id {
-            Some(entry_id) => entry_id,
-            None => self
-                .session
-                .load_session()?
-                .leaf
-                .ok_or_else(|| LoomError::session("session has no leaf to fork"))?,
-        };
-        self.session.fork(&entry_id).await?;
-        Ok(())
-    }
-
-    async fn switch_leaf(
-        &mut self,
-        entry_id: &str,
-        summarize: bool,
-    ) -> Result<Option<String>, LoomError> {
-        self.session.switch_leaf(entry_id, summarize).await
-    }
-
-    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
-        let infos = self.session.command_infos();
-        #[cfg(feature = "extensions")]
-        crate::app_server_complete::refresh_alias_map(&self.completer_aliases, &infos);
-        Ok(infos)
-    }
-
-    async fn run_command(
-        &mut self,
-        _session_id: &str,
-        name: &str,
-        arguments: &str,
-    ) -> Result<CommandRunResult, LoomError> {
-        self.session.run_command_outcome(name, arguments).await
-    }
-
-    async fn run_command_cancellable(
-        &mut self,
-        _session_id: &str,
-        name: &str,
-        arguments: &str,
-        cancel: CancellationToken,
-    ) -> Result<CommandRunResult, LoomError> {
-        self.session
-            .run_command_outcome_with_cancel(name, arguments, cancel)
-            .await
-    }
-
-    fn take_commands_changed(&mut self) -> bool {
-        let changed = self.session.take_commands_changed();
-        #[cfg(feature = "extensions")]
-        if changed {
-            crate::app_server_complete::refresh_alias_map(
-                &self.completer_aliases,
-                &self.session.command_infos(),
-            );
-        }
-        changed
-    }
-
-    async fn list_extensions(
-        &mut self,
-        _session_id: &str,
-    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
-        Ok(self.session.extension_infos())
-    }
-
     fn is_session_idle(&self) -> bool {
         let (_, subagents) = self.active_work();
         self.session.is_session_idle() && subagents == 0
@@ -910,6 +782,42 @@ impl SessionBackend for RuntimeSessionBackend {
             .as_ref()
             .map_or(0, |counter| counter(self.session.session_id()));
         (background_tasks, subagents)
+    }
+
+    async fn shutdown(&mut self) {
+        self.session.shutdown_core_resources();
+        self.session.shutdown_async().await;
+        self.session.release_writer_lease();
+    }
+}
+
+#[async_trait]
+impl ExtensionFacet for RuntimeSessionBackend {
+    async fn list_extensions(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
+        Ok(self.session.extension_infos())
+    }
+
+    fn reload_extensions(&mut self) -> bool {
+        self.session.reload_extensions()
+    }
+
+    fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
+        self.session.try_reload_extensions()
+    }
+
+    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
+        self.session.take_extension_state_updates()
+    }
+
+    fn take_extension_content_updates(&mut self) -> Vec<(String, loom_core::Message)> {
+        self.session.take_extension_content_updates()
+    }
+
+    fn extension_content_drainer(&self) -> Option<loom_app_server::ExtensionContentDrainer> {
+        self.session.extension_content_drainer()
     }
 
     async fn call_extension_rpc(
@@ -951,10 +859,149 @@ impl SessionBackend for RuntimeSessionBackend {
         }
         Err(loom_app_server::method_not_found_error(method))
     }
+}
 
-    async fn shutdown(&mut self) {
-        self.session.shutdown_core_resources();
-        self.session.shutdown_async().await;
-        self.session.release_writer_lease();
+#[async_trait]
+impl CommandFacet for RuntimeSessionBackend {
+    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
+        let infos = self.session.command_infos();
+        #[cfg(feature = "extensions")]
+        crate::app_server_complete::refresh_alias_map(&self.completer_aliases, &infos);
+        Ok(infos)
+    }
+
+    async fn run_command(
+        &mut self,
+        _session_id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> Result<CommandRunResult, LoomError> {
+        self.session.run_command_outcome(name, arguments).await
+    }
+
+    async fn run_command_cancellable(
+        &mut self,
+        _session_id: &str,
+        name: &str,
+        arguments: &str,
+        cancel: CancellationToken,
+    ) -> Result<CommandRunResult, LoomError> {
+        self.session
+            .run_command_outcome_with_cancel(name, arguments, cancel)
+            .await
+    }
+
+    fn take_commands_changed(&mut self) -> bool {
+        let changed = self.session.take_commands_changed();
+        #[cfg(feature = "extensions")]
+        if changed {
+            crate::app_server_complete::refresh_alias_map(
+                &self.completer_aliases,
+                &self.session.command_infos(),
+            );
+        }
+        changed
+    }
+}
+
+#[async_trait]
+impl UiFacet for RuntimeSessionBackend {
+    fn set_extension_ui_broker(
+        &mut self,
+        broker: Option<Arc<dyn loom_app_server::ExtensionUiBroker>>,
+    ) {
+        self.session.set_extension_ui_broker(broker);
+    }
+
+    fn client_ui_state(
+        &self,
+    ) -> (
+        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
+        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
+    ) {
+        protocol_ui_state(self.session.ui_descriptor_state())
+    }
+
+    fn take_ui_descriptor_updates(
+        &mut self,
+    ) -> Option<(
+        Vec<loom_protocol::ui_descriptors::UiDescriptor>,
+        Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
+    )> {
+        self.session
+            .take_ui_descriptor_updates()
+            .map(protocol_ui_state)
+    }
+
+    fn ui_resources(&self) -> Vec<loom_protocol::ui_descriptors::UiResourceDeclaration> {
+        self.session.ui_resources()
+    }
+}
+
+#[async_trait]
+impl ControlFacet for RuntimeSessionBackend {
+    fn models(&self) -> Vec<ModelSummary> {
+        model_list_summaries(self.session.model_catalog())
+    }
+
+    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
+        self.set_model_with_provider(model, None).await
+    }
+
+    async fn set_model_with_provider(
+        &mut self,
+        model: &str,
+        provider: Option<&str>,
+    ) -> Result<(), LoomError> {
+        if self
+            .session
+            .model_info_for_provider(model, provider)
+            .is_none()
+        {
+            let display = match provider {
+                Some(provider) => format!("{provider}/{model}"),
+                None => model.to_string(),
+            };
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown model: {display}"),
+            ));
+        }
+        self.session.switch_model_with_provider(model, provider)
+    }
+
+    async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
+        if !self.session.is_valid_permission_mode(mode) {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown permission mode: {mode}"),
+            ));
+        }
+        self.session.set_permission_mode(PermissionMode::new(mode))
+    }
+
+    async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
+        self.session.set_thinking_level(level)
+    }
+
+    async fn fork(&mut self, from_entry_id: Option<String>) -> Result<(), LoomError> {
+        let entry_id = match from_entry_id {
+            Some(entry_id) => entry_id,
+            None => self
+                .session
+                .load_session()?
+                .leaf
+                .ok_or_else(|| LoomError::session("session has no leaf to fork"))?,
+        };
+        self.session.fork(&entry_id).await?;
+        Ok(())
+    }
+
+    async fn switch_leaf(
+        &mut self,
+        entry_id: &str,
+        summarize: bool,
+    ) -> Result<Option<String>, LoomError> {
+        self.session.switch_leaf(entry_id, summarize).await
     }
 }

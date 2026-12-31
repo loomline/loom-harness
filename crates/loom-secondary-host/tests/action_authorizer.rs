@@ -72,6 +72,28 @@ impl SessionBackend for StubBackend {
     fn usage_summary(&self) -> Option<SessionUsageSummary> {
         None
     }
+    fn extension_facet(&self) -> Option<&dyn loom_app_server::ExtensionFacet> {
+        Some(self)
+    }
+    fn extension_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ExtensionFacet> {
+        Some(self)
+    }
+    fn command_facet(&self) -> Option<&dyn loom_app_server::CommandFacet> {
+        Some(self)
+    }
+    fn command_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::CommandFacet> {
+        Some(self)
+    }
+    fn ui_facet(&self) -> Option<&dyn loom_app_server::UiFacet> {
+        Some(self)
+    }
+    fn ui_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::UiFacet> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::CommandFacet for StubBackend {
     async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
         Ok(vec![])
     }
@@ -84,6 +106,10 @@ impl SessionBackend for StubBackend {
         self.executed.lock().unwrap().push(format!("cmd:{name}"));
         Ok(CommandRunResult::display(format!("ok:{name}")))
     }
+}
+
+#[async_trait]
+impl loom_app_server::ExtensionFacet for StubBackend {
     async fn call_extension_rpc(
         &mut self,
         method: &str,
@@ -92,6 +118,10 @@ impl SessionBackend for StubBackend {
         self.executed.lock().unwrap().push(format!("rpc:{method}"));
         Ok(json!({ "ok": true, "method": method }))
     }
+}
+
+#[async_trait]
+impl loom_app_server::UiFacet for StubBackend {
     fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
         vec![UiResourceDeclaration {
             uri: "ui://demo/panel".to_string(),

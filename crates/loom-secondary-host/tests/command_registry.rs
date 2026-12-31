@@ -164,6 +164,7 @@ async fn secondary_host_command_registry_enforces_reserved_prefix_and_mutates_vi
 
     // (a) `RuntimeSessionBackend::run_command` returns `CommandRunResult` with
     //     canonical descriptor, `output_action`, and `aliases`.
+    use loom_app_server::CommandFacet;
     let skill_result = backend.run_command("s", "deploy", "prod").await.unwrap();
     assert!(skill_result.output.contains("DEPLOY REAL BODY"));
     assert!(skill_result.output.contains("prod"));

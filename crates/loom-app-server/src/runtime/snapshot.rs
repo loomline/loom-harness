@@ -23,6 +23,28 @@ use super::state::{
 };
 use super::{RuntimeShared, SessionRuntime};
 
+pub(crate) type ExtensionAndUiUpdates = (
+    Vec<loom_protocol::ExtensionStateSnapshot>,
+    Vec<(String, Message)>,
+    Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)>,
+);
+
+pub(crate) fn drain_extension_and_ui_updates(
+    backend: &mut dyn crate::backend::SessionBackend,
+) -> ExtensionAndUiUpdates {
+    let (extension_updates, content_updates) = match backend.extension_facet_mut() {
+        Some(facet) => (
+            facet.take_extension_state_updates(),
+            facet.take_extension_content_updates(),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    let ui_updates = backend
+        .ui_facet_mut()
+        .and_then(|facet| facet.take_ui_descriptor_updates());
+    (extension_updates, content_updates, ui_updates)
+}
+
 impl SessionRuntime {
     /// Pauses the active turn after it drains already-emitted core events, so
     /// a snapshot taken while holding the returned guard cannot include a
@@ -60,13 +82,17 @@ impl SessionRuntime {
     /// via any lock-free drainer exposed by the backend.
     pub async fn flush_backend_updates_locked(&self, state: &mut RuntimeState) -> bool {
         let updates = match self.backend.try_lock() {
-            Ok(mut backend) => (
-                backend.take_extension_state_updates(),
-                backend.take_extension_content_updates(),
-                backend.take_ui_descriptor_updates(),
-                backend.take_context_events(),
-                Some(backend.diagnostics()),
-            ),
+            Ok(mut backend) => {
+                let (extension_updates, content_updates, ui_updates) =
+                    drain_extension_and_ui_updates(backend.as_mut());
+                (
+                    extension_updates,
+                    content_updates,
+                    ui_updates,
+                    backend.take_context_events(),
+                    Some(backend.diagnostics()),
+                )
+            }
             Err(_) => {
                 if let Some(drainer) = self.shared.extension_content_drainer() {
                     let content_updates = drainer();

@@ -467,6 +467,8 @@ async fn child_backend_exposes_provider_switches_provider_and_rejects_persisted_
     );
 
     child_backend
+        .control_facet_mut()
+        .expect("control facet")
         .set_model_with_provider("shared-model", Some("provider-b"))
         .await
         .expect("child set_model_with_provider");

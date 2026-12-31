@@ -344,6 +344,7 @@ async fn extension_content_drainer_reads_live_session_updates_without_locking_ba
         .clone();
     let generation = controller.host.current_generation();
     let backend = loom_runtime::RuntimeSessionBackend::new(session);
+    use loom_app_server::ExtensionFacet;
     let drainer = backend
         .extension_content_drainer()
         .expect("backend exposes lock-free extension content drainer");

@@ -499,13 +499,16 @@ async fn app_server_async_factory_enforces_overlays_wrapper_and_shutdown() {
         Some("blocked by contributor")
     );
 
+    let session_id = backend.session_id();
     let commands = backend
-        .list_commands(&backend.session_id())
+        .command_facet_mut()
+        .expect("command facet")
+        .list_commands(&session_id)
         .await
         .expect("list commands");
     assert!(commands.iter().any(|cmd| cmd.name == "diag"));
 
-    let (descriptors, _) = backend.client_ui_state();
+    let (descriptors, _) = backend.ui_facet().expect("ui facet").client_ui_state();
     assert!(
         descriptors
             .iter()

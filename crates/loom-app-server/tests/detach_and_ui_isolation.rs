@@ -128,23 +128,24 @@ impl SessionBackend for DetachBackend {
         self.broker = broker;
     }
 
-    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
-        self.ui_broker = broker;
-    }
-
     fn steering_handle(&self) -> Box<dyn SteerSink> {
         Box::new(NoopSteer)
     }
 
-    fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
-        (
-            self.ui_descriptors.clone(),
-            self.ui_render_descriptors.clone(),
-        )
+    fn command_facet(&self) -> Option<&dyn loom_app_server::CommandFacet> {
+        Some(self)
     }
 
-    fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
-        self.ui_resources.clone()
+    fn command_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::CommandFacet> {
+        Some(self)
+    }
+
+    fn ui_facet(&self) -> Option<&dyn loom_app_server::UiFacet> {
+        Some(self)
+    }
+
+    fn ui_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::UiFacet> {
+        Some(self)
     }
 
     fn task_control(&self) -> Option<Arc<dyn TaskControl>> {
@@ -162,6 +163,68 @@ impl SessionBackend for DetachBackend {
         }));
     }
 
+    async fn run_turn(
+        &mut self,
+        _input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        on_event(&AgentEvent::AgentStart);
+        on_event(&AgentEvent::TurnStart { turn: 0 });
+        self.turn_started.notify_one();
+        let broker = self.broker.clone().expect("permission broker");
+        let req = PermissionRequest::new(
+            "call-1",
+            "write",
+            json!({"path": "a.txt"}),
+            PermissionMode::default(),
+            false,
+        );
+        let outcome = broker.request_approval(&req).await;
+        if cancel.is_cancelled() {
+            self.turn_cancelled.store(true, Ordering::SeqCst);
+            on_event(&AgentEvent::AgentEnd {
+                reason: AgentEndReason::Cancelled,
+            });
+            return Ok(AgentEndReason::Cancelled);
+        }
+        assert_eq!(outcome, loom_core::PermissionDecision::Allow);
+        self.turn_completed.store(true, Ordering::SeqCst);
+        on_event(&AgentEvent::MessageEnd {
+            message: Message::assistant_text("approved and finished"),
+        });
+        on_event(&AgentEvent::TurnEnd { turn: 0 });
+        on_event(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        Ok(AgentEndReason::Completed)
+    }
+
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::UiFacet for DetachBackend {
+    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
+        self.ui_broker = broker;
+    }
+
+    fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
+        (
+            self.ui_descriptors.clone(),
+            self.ui_render_descriptors.clone(),
+        )
+    }
+
+    fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
+        self.ui_resources.clone()
+    }
+}
+
+#[async_trait]
+impl loom_app_server::CommandFacet for DetachBackend {
     async fn run_command(
         &mut self,
         _session_id: &str,
@@ -209,47 +272,6 @@ impl SessionBackend for DetachBackend {
                 .await?;
         }
         Ok(loom_protocol::results::CommandRunResult::display("ok"))
-    }
-
-    async fn run_turn(
-        &mut self,
-        _input: AgentInput,
-        cancel: CancellationToken,
-        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
-    ) -> Result<AgentEndReason, LoomError> {
-        on_event(&AgentEvent::AgentStart);
-        on_event(&AgentEvent::TurnStart { turn: 0 });
-        self.turn_started.notify_one();
-        let broker = self.broker.clone().expect("permission broker");
-        let req = PermissionRequest::new(
-            "call-1",
-            "write",
-            json!({"path": "a.txt"}),
-            PermissionMode::default(),
-            false,
-        );
-        let outcome = broker.request_approval(&req).await;
-        if cancel.is_cancelled() {
-            self.turn_cancelled.store(true, Ordering::SeqCst);
-            on_event(&AgentEvent::AgentEnd {
-                reason: AgentEndReason::Cancelled,
-            });
-            return Ok(AgentEndReason::Cancelled);
-        }
-        assert_eq!(outcome, loom_core::PermissionDecision::Allow);
-        self.turn_completed.store(true, Ordering::SeqCst);
-        on_event(&AgentEvent::MessageEnd {
-            message: Message::assistant_text("approved and finished"),
-        });
-        on_event(&AgentEvent::TurnEnd { turn: 0 });
-        on_event(&AgentEvent::AgentEnd {
-            reason: AgentEndReason::Completed,
-        });
-        Ok(AgentEndReason::Completed)
-    }
-
-    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
-        Ok(false)
     }
 }
 

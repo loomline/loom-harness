@@ -692,6 +692,8 @@ async fn non_coding_voice_domain_host_with_custom_mode_service_and_slot() {
     })
     .expect("backend created");
     backend
+        .control_facet_mut()
+        .expect("control facet")
         .set_permission_mode("hands_free")
         .await
         .expect("switch backend to hands_free");
@@ -702,10 +704,14 @@ async fn non_coding_voice_domain_host_with_custom_mode_service_and_slot() {
     assert_eq!(serialized["permission_mode"], json!("hands_free"));
 
     backend
+        .control_facet_mut()
+        .expect("control facet")
         .set_permission_mode("default")
         .await
         .expect("switch back to default");
     backend
+        .control_facet_mut()
+        .expect("control facet")
         .set_permission_mode("hands_free")
         .await
         .expect("switch back to hands_free");

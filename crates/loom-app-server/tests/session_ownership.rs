@@ -69,8 +69,11 @@ impl SessionBackend for OwnershipBackend {
     fn steering_handle(&self) -> Box<dyn SteerSink> {
         Box::new(NoopSteer)
     }
-    fn models(&self) -> Vec<ModelSummary> {
-        self.models.clone()
+    fn control_facet(&self) -> Option<&dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+    fn control_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ControlFacet> {
+        Some(self)
     }
     fn active_work(&self) -> (usize, usize) {
         self.active_work
@@ -107,6 +110,13 @@ impl SessionBackend for OwnershipBackend {
     }
     async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::ControlFacet for OwnershipBackend {
+    fn models(&self) -> Vec<ModelSummary> {
+        self.models.clone()
     }
 }
 
@@ -265,8 +275,11 @@ impl SessionBackend for NotifierCaptureBackend {
     fn steering_handle(&self) -> Box<dyn SteerSink> {
         self.inner.steering_handle()
     }
-    fn models(&self) -> Vec<ModelSummary> {
-        self.inner.models()
+    fn control_facet(&self) -> Option<&dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+    fn control_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ControlFacet> {
+        Some(self)
     }
     fn active_work(&self) -> (usize, usize) {
         self.inner.active_work()
@@ -289,6 +302,13 @@ impl SessionBackend for NotifierCaptureBackend {
     }
     async fn compact(&mut self, cancel: CancellationToken) -> Result<bool, LoomError> {
         self.inner.compact(cancel).await
+    }
+}
+
+#[async_trait]
+impl loom_app_server::ControlFacet for NotifierCaptureBackend {
+    fn models(&self) -> Vec<ModelSummary> {
+        self.inner.models.clone()
     }
 }
 

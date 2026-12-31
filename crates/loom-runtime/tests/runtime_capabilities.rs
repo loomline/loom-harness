@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use loom_app_server::SessionBackend;
+use loom_app_server::ControlFacet;
 use loom_core::{ErrorKind, LoomError, ModelEvent};
 use loom_ext::abi::{
     AbiExecutionScope, AbiSessionMutationHandler, CacheService, SERVICE_SESSION_CONTROL,

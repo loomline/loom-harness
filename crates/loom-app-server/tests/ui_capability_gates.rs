@@ -391,24 +391,12 @@ impl SessionBackend for NormalizingBackend {
         info
     }
 
-    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
-        let effective = format!("effective:{model}");
-        self.model = Some(effective.clone());
-        self.info.model = Some(effective);
-        Ok(())
+    fn control_facet(&self) -> Option<&dyn loom_app_server::ControlFacet> {
+        Some(self)
     }
 
-    async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
-        self.info.permission_mode = Some(format!("effective:{mode}"));
-        Ok(())
-    }
-
-    async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
-        Ok(())
-    }
-
-    fn models(&self) -> Vec<ModelSummary> {
-        Vec::new()
+    fn control_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ControlFacet> {
+        Some(self)
     }
 
     async fn run_turn(
@@ -428,6 +416,29 @@ impl SessionBackend for NormalizingBackend {
 
     async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::ControlFacet for NormalizingBackend {
+    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
+        let effective = format!("effective:{model}");
+        self.model = Some(effective.clone());
+        self.info.model = Some(effective);
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
+        self.info.permission_mode = Some(format!("effective:{mode}"));
+        Ok(())
+    }
+
+    async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    fn models(&self) -> Vec<ModelSummary> {
+        Vec::new()
     }
 }
 

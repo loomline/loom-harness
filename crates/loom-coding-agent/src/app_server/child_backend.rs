@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use loom_app_server::{
-    ModelSwitchHandle, ModelSwitchOutcome, SessionBackend, SteerSink, SubsessionControl,
+    CommandFacet, ControlFacet, ModelSwitchHandle, ModelSwitchOutcome, SessionBackend, SteerSink,
+    SubsessionControl,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
@@ -677,32 +678,20 @@ impl SessionBackend for ChildCodingSessionBackend {
         info
     }
 
-    fn models(&self) -> Vec<ModelSummary> {
-        loom_runtime::model_list_summaries(&self.catalog)
+    fn command_facet(&self) -> Option<&dyn CommandFacet> {
+        Some(self)
     }
 
-    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
-        self.set_model_with_provider(model, None).await
+    fn command_facet_mut(&mut self) -> Option<&mut dyn CommandFacet> {
+        Some(self)
     }
 
-    async fn set_model_with_provider(
-        &mut self,
-        model: &str,
-        provider: Option<&str>,
-    ) -> Result<(), LoomError> {
-        ChildModelSwitchHandle {
-            child_session_id: self.child_session_id.clone(),
-            parent_session_id: self.parent_session_id.clone(),
-            host: self.host.clone(),
-            registry: self.registry.clone(),
-            store: self.store.clone(),
-            config: self.config.clone(),
-            catalog: self.catalog.clone(),
-            services: self.services.clone(),
-            provider_override: self.provider_override.clone(),
-        }
-        .request_model_switch_with_provider(model, provider)
-        .map(|_| ())
+    fn control_facet(&self) -> Option<&dyn ControlFacet> {
+        Some(self)
+    }
+
+    fn control_facet_mut(&mut self) -> Option<&mut dyn ControlFacet> {
+        Some(self)
     }
 
     fn is_narrowed_child(&self) -> bool {
@@ -766,18 +755,6 @@ impl SessionBackend for ChildCodingSessionBackend {
             services: self.services.clone(),
             provider_override: self.provider_override.clone(),
         }))
-    }
-
-    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
-        // Expose only commands actually supported on promoted child sessions so
-        // `/model` opens the model picker instead of falling through to
-        // `command/run`.
-        Ok(
-            crate::commands::coding_command_infos(&self.config.disabled_builtins())
-                .into_iter()
-                .filter(|cmd| cmd.name == "model")
-                .collect(),
-        )
     }
 
     fn list_triggers(&self, prefix: Option<&str>, query: Option<&str>) -> Vec<TriggerGroup> {
@@ -916,5 +893,51 @@ impl SessionBackend for ChildCodingSessionBackend {
             return Err(session_killed_error(&self.child_session_id));
         }
         Ok(false)
+    }
+}
+
+#[async_trait]
+impl CommandFacet for ChildCodingSessionBackend {
+    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
+        // Expose only commands actually supported on promoted child sessions so
+        // `/model` opens the model picker instead of falling through to
+        // `command/run`.
+        Ok(
+            crate::commands::coding_command_infos(&self.config.disabled_builtins())
+                .into_iter()
+                .filter(|cmd| cmd.name == "model")
+                .collect(),
+        )
+    }
+}
+
+#[async_trait]
+impl ControlFacet for ChildCodingSessionBackend {
+    fn models(&self) -> Vec<ModelSummary> {
+        loom_runtime::model_list_summaries(&self.catalog)
+    }
+
+    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
+        self.set_model_with_provider(model, None).await
+    }
+
+    async fn set_model_with_provider(
+        &mut self,
+        model: &str,
+        provider: Option<&str>,
+    ) -> Result<(), LoomError> {
+        ChildModelSwitchHandle {
+            child_session_id: self.child_session_id.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            host: self.host.clone(),
+            registry: self.registry.clone(),
+            store: self.store.clone(),
+            config: self.config.clone(),
+            catalog: self.catalog.clone(),
+            services: self.services.clone(),
+            provider_override: self.provider_override.clone(),
+        }
+        .request_model_switch_with_provider(model, provider)
+        .map(|_| ())
     }
 }

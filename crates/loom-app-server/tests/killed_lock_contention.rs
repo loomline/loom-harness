@@ -87,6 +87,17 @@ impl SessionBackend for NotifySettledKillBackend {
         Ok(false)
     }
 
+    fn control_facet(&self) -> Option<&dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+
+    fn control_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::ControlFacet for NotifySettledKillBackend {
     async fn set_permission_mode(&mut self, _mode: &str) -> Result<(), LoomError> {
         self.violated.store(true, Ordering::SeqCst);
         Ok(())

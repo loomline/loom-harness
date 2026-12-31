@@ -11,10 +11,11 @@ use uuid::Uuid;
 
 use crate::runtime::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeShared, RuntimeState,
-    SessionRuntime, apply_context_info, emit_diagnostics_if_changed_locked,
-    emit_extension_content_updates_locked, emit_extension_state_updates_locked,
-    emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, merge_runtime_info_identity,
-    messages_match, projected_store_state, reconcile_pending_user_messages,
+    SessionRuntime, apply_context_info, drain_extension_and_ui_updates,
+    emit_diagnostics_if_changed_locked, emit_extension_content_updates_locked,
+    emit_extension_state_updates_locked, emit_themes_if_changed_locked,
+    emit_ui_descriptor_updates_locked, merge_runtime_info_identity, messages_match,
+    projected_store_state, reconcile_pending_user_messages,
 };
 use crate::translate::Translator;
 
@@ -263,10 +264,12 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
             return;
         }
         shared.sync_from_backend(backend.as_ref());
+        let (extension_updates, content_updates, ui_updates) =
+            drain_extension_and_ui_updates(backend.as_mut());
         (
-            backend.take_extension_state_updates(),
-            backend.take_extension_content_updates(),
-            backend.take_ui_descriptor_updates(),
+            extension_updates,
+            content_updates,
+            ui_updates,
             if shared.is_killed() {
                 Vec::new()
             } else {
@@ -385,18 +388,22 @@ async fn run_turn_task(
     if shared.is_deleted() {
         return;
     }
-    let commands = if let Some(facet) = backend.command_facet_mut() {
-        facet.list_commands(&shared.session_id).await
-    } else {
-        backend.list_commands(&shared.session_id).await
+    let commands = match backend.command_facet_mut() {
+        Some(facet) => facet.list_commands(&shared.session_id).await,
+        None => Ok(Vec::new()),
     };
     let diagnostics = backend.resource_diagnostics();
     let extensions = if runtime.extensions_enabled {
-        backend.list_extensions(&shared.session_id).await
+        match backend.extension_facet_mut() {
+            Some(facet) => facet.list_extensions(&shared.session_id).await,
+            None => Ok((0, Vec::new())),
+        }
     } else {
         Ok((0, Vec::new()))
     };
-    let models = backend.models();
+    let models = backend
+        .control_facet()
+        .map_or_else(Vec::new, |facet| facet.models());
     {
         let mut state = shared.state.lock().await;
         state.commands = Some(commands);
@@ -649,17 +656,17 @@ async fn run_turn_task(
     let context_window = backend.context_window();
     let mut info = backend.session_info();
     apply_context_info(&mut info, context_window, context_usage);
-    let extension_updates = backend.take_extension_state_updates();
-    let content_updates = backend.take_extension_content_updates();
-    let ui_updates = backend.take_ui_descriptor_updates();
+    let (extension_updates, content_updates, ui_updates) =
+        drain_extension_and_ui_updates(backend.as_mut());
     let themes = backend.themes();
     let diagnostics = backend.diagnostics();
-    let commands_changed = backend.take_commands_changed();
+    let commands_changed = backend
+        .command_facet_mut()
+        .is_some_and(|facet| facet.take_commands_changed());
     let refreshed_commands = if commands_changed {
-        let commands = if let Some(facet) = backend.command_facet_mut() {
-            facet.list_commands(&shared.session_id).await
-        } else {
-            backend.list_commands(&shared.session_id).await
+        let commands = match backend.command_facet_mut() {
+            Some(facet) => facet.list_commands(&shared.session_id).await,
+            None => Ok(Vec::new()),
         };
         Some((commands, backend.resource_diagnostics()))
     } else {
@@ -749,17 +756,17 @@ async fn run_turn_task(
         };
         if idle {
             backend.notify_settled(settled_reason, settled_error).await;
-            let updates = backend.take_extension_state_updates();
-            let content_updates = backend.take_extension_content_updates();
-            let ui_updates = backend.take_ui_descriptor_updates();
+            let (updates, content_updates, ui_updates) =
+                drain_extension_and_ui_updates(backend.as_mut());
             let settled_themes = backend.themes();
             let settled_diagnostics = backend.diagnostics();
-            let settled_commands_changed = backend.take_commands_changed();
+            let settled_commands_changed = backend
+                .command_facet_mut()
+                .is_some_and(|facet| facet.take_commands_changed());
             let settled_commands = if settled_commands_changed {
-                let commands = if let Some(facet) = backend.command_facet_mut() {
-                    facet.list_commands(&shared.session_id).await
-                } else {
-                    backend.list_commands(&shared.session_id).await
+                let commands = match backend.command_facet_mut() {
+                    Some(facet) => facet.list_commands(&shared.session_id).await,
+                    None => Ok(Vec::new()),
                 };
                 Some((commands, backend.resource_diagnostics()))
             } else {

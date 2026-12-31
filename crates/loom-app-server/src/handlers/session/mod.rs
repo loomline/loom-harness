@@ -99,20 +99,32 @@ async fn create_runtime_with_shared(
     let approval_recorder = backend.approval_recorder();
     let extensions_enabled = state.config.capabilities.extensions;
     let extension_ui_enabled = state.config.capabilities.extension_ui_enabled();
-    let commands = backend.list_commands(&session_id).await;
+    let commands = match backend.command_facet_mut() {
+        Some(facet) => facet.list_commands(&session_id).await,
+        None => Ok(Vec::new()),
+    };
     let extensions = if extensions_enabled {
-        backend.list_extensions(&session_id).await
+        match backend.extension_facet_mut() {
+            Some(facet) => facet.list_extensions(&session_id).await,
+            None => Ok((0, Vec::new())),
+        }
     } else {
         Ok((0, Vec::new()))
     };
-    let models = backend.models();
+    let models = backend
+        .control_facet()
+        .map_or_else(Vec::new, |facet| facet.models());
     let themes = backend.themes();
     let active_work = backend.active_work();
     let (initial_ui_state, initial_resources) = if extension_ui_enabled {
-        let (initial_descriptors, initial_render_descriptors) = backend.client_ui_state();
+        let (initial_descriptors, initial_render_descriptors) = backend
+            .ui_facet()
+            .map_or_else(|| (Vec::new(), Vec::new()), |facet| facet.client_ui_state());
         let ui_state =
             crate::runtime::normalize_ui_state(initial_descriptors, initial_render_descriptors);
-        let mut resources = backend.ui_resources();
+        let mut resources = backend
+            .ui_facet()
+            .map_or_else(Vec::new, |facet| facet.ui_resources());
         resources.sort_by(|left, right| left.uri.cmp(&right.uri));
         resources.dedup_by(|left, right| left.uri == right.uri);
         if loom_protocol::ui_descriptors::validate_ui_resources(&resources).is_err() {
@@ -133,7 +145,11 @@ async fn create_runtime_with_shared(
     backend.set_task_event_sink(Arc::new(move |task| {
         task_shared.emit_task_updated_sync(task);
     }));
-    shared.set_extension_content_drainer(backend.extension_content_drainer());
+    shared.set_extension_content_drainer(
+        backend
+            .extension_facet()
+            .and_then(|facet| facet.extension_content_drainer()),
+    );
     shared.set_context_event_drainer(backend.context_event_drainer());
     if load_stale
         && let Err(error) =
@@ -195,11 +211,15 @@ async fn create_runtime_with_shared(
         state
             .ownership
             .register_ui_handle(&session_id, Arc::downgrade(&runtime_ui));
-        backend.set_extension_ui_broker(Some(Arc::new(ProtocolExtensionUiBroker::with_runtime(
-            runtime_ui.clone(),
-            session_id.clone(),
-            shared.clone(),
-        ))));
+        if let Some(ui_facet) = backend.ui_facet_mut() {
+            ui_facet.set_extension_ui_broker(Some(Arc::new(
+                ProtocolExtensionUiBroker::with_runtime(
+                    runtime_ui.clone(),
+                    session_id.clone(),
+                    shared.clone(),
+                ),
+            )));
+        }
         Some(runtime_ui)
     } else {
         None
@@ -468,10 +488,12 @@ pub(super) async fn resource_message_extension_ui(
             .any(|res| res.uri == params.uri && res.extension == owner_ext)
     });
     let declared_in_backend = !declared_in_broker
-        && backend
-            .ui_resources()
-            .iter()
-            .any(|res| res.uri == params.uri && res.extension == owner_ext);
+        && backend.ui_facet().is_some_and(|facet| {
+            facet
+                .ui_resources()
+                .iter()
+                .any(|res| res.uri == params.uri && res.extension == owner_ext)
+        });
     if !declared_in_broker && !declared_in_backend {
         return Err(map_loom_error(
             loom_core::LoomError::new(
@@ -509,7 +531,7 @@ pub(super) async fn resource_message_extension_ui(
         }
         let rpc_result = match backend.extension_facet_mut() {
             Some(facet) => facet.call_extension_rpc(method, rpc_params).await,
-            None => backend.call_extension_rpc(method, rpc_params).await,
+            None => Err(crate::facets::method_not_found_error(method)),
         };
         match rpc_result {
             Ok(value) => {
@@ -532,10 +554,13 @@ pub(super) async fn resource_message_extension_ui(
                         .and_then(Value::as_str)
                         == Some(crate::facets::REASON_METHOD_NOT_FOUND) =>
             {
-                let (delivered, response) = backend
-                    .handle_ui_resource_message(&params.uri, params.message)
-                    .await
-                    .map_err(|err| map_loom_error(err, error_codes::INTERNAL_ERROR))?;
+                let (delivered, response) = match backend.ui_facet_mut() {
+                    Some(facet) => facet
+                        .handle_ui_resource_message(&params.uri, params.message)
+                        .await
+                        .map_err(|err| map_loom_error(err, error_codes::INTERNAL_ERROR))?,
+                    None => (false, None),
+                };
                 return to_value(ExtensionUiResourceMessageResult {
                     delivered,
                     response,
@@ -546,10 +571,13 @@ pub(super) async fn resource_message_extension_ui(
             }
         }
     }
-    let (delivered, response) = backend
-        .handle_ui_resource_message(&params.uri, params.message)
-        .await
-        .map_err(|err| map_loom_error(err, error_codes::INTERNAL_ERROR))?;
+    let (delivered, response) = match backend.ui_facet_mut() {
+        Some(facet) => facet
+            .handle_ui_resource_message(&params.uri, params.message)
+            .await
+            .map_err(|err| map_loom_error(err, error_codes::INTERNAL_ERROR))?,
+        None => (false, None),
+    };
     to_value(ExtensionUiResourceMessageResult {
         delivered,
         response,

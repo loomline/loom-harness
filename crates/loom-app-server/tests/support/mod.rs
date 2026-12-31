@@ -275,22 +275,20 @@ impl SessionBackend for SupportBackend {
         self.hooks.wake_inputs.lock().unwrap().drain(..).collect()
     }
 
-    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
-        self.hooks
-            .extension_updates
-            .lock()
-            .unwrap()
-            .drain(..)
-            .collect()
+    fn extension_facet(&self) -> Option<&dyn loom_app_server::ExtensionFacet> {
+        Some(self)
     }
 
-    fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
-        self.hooks
-            .extension_content_updates
-            .lock()
-            .unwrap()
-            .drain(..)
-            .collect()
+    fn extension_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ExtensionFacet> {
+        Some(self)
+    }
+
+    fn command_facet(&self) -> Option<&dyn loom_app_server::CommandFacet> {
+        Some(self)
+    }
+
+    fn command_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::CommandFacet> {
+        Some(self)
     }
 
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
@@ -340,15 +338,6 @@ impl SessionBackend for SupportBackend {
         self.run_behavior(cancel, on_event).await
     }
 
-    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
-        let gate = self.hooks.list_commands_gate.lock().unwrap().clone();
-        if let Some((started, release)) = gate {
-            started.notify_one();
-            release.notified().await;
-        }
-        Ok(Vec::new())
-    }
-
     async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         let gate = self.hooks.compact_gate.lock().unwrap().clone();
         if let Some((started, release)) = gate {
@@ -356,6 +345,39 @@ impl SessionBackend for SupportBackend {
             release.notified().await;
         }
         Ok(true)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::ExtensionFacet for SupportBackend {
+    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
+        self.hooks
+            .extension_updates
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect()
+    }
+
+    fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
+        self.hooks
+            .extension_content_updates
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect()
+    }
+}
+
+#[async_trait]
+impl loom_app_server::CommandFacet for SupportBackend {
+    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
+        let gate = self.hooks.list_commands_gate.lock().unwrap().clone();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            release.notified().await;
+        }
+        Ok(Vec::new())
     }
 }
 

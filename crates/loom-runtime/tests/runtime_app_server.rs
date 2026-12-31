@@ -99,13 +99,26 @@ async fn backend_forwards_session_controls_and_events() {
         backend.session_info().permission_mode.as_deref(),
         Some("bypass")
     );
-    assert!(!backend.models().is_empty());
+    assert!(
+        !backend
+            .control_facet()
+            .expect("control facet")
+            .models()
+            .is_empty()
+    );
     assert_eq!(backend.context_window(), Some(128_000));
 
-    let commands = backend.list_commands("session-1").await.unwrap();
+    let commands = backend
+        .command_facet_mut()
+        .expect("command facet")
+        .list_commands("session-1")
+        .await
+        .unwrap();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].name, "echo");
     let run = backend
+        .command_facet_mut()
+        .expect("command facet")
         .run_command("session-1", "echo", "hi")
         .await
         .unwrap();
@@ -116,6 +129,8 @@ async fn backend_forwards_session_controls_and_events() {
     );
     assert_eq!(run.command.as_ref().map(|c| c.name.as_str()), Some("echo"));
     let unknown = backend
+        .command_facet_mut()
+        .expect("command facet")
         .run_command("session-1", "missing", "")
         .await
         .unwrap_err();
@@ -141,13 +156,32 @@ async fn backend_forwards_session_controls_and_events() {
     let usage = backend.usage_summary().expect("usage");
     assert_eq!(usage.cost_usd, None);
 
-    let error = backend.set_model("missing").await.unwrap_err();
+    let error = backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_model("missing")
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
-    let error = backend.set_permission_mode("bogus").await.unwrap_err();
+    let error = backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_permission_mode("bogus")
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
-    assert!(backend.set_permission_mode("default").await.is_ok());
+    assert!(
+        backend
+            .control_facet_mut()
+            .expect("control facet")
+            .set_permission_mode("default")
+            .await
+            .is_ok()
+    );
 
     let error = backend
+        .control_facet_mut()
+        .expect("control facet")
         .fork(Some("missing-entry".to_string()))
         .await
         .unwrap_err();
@@ -196,6 +230,8 @@ async fn factory_resolves_requested_model_resumes_and_maps_missing_session() {
     let session_id = created.session_id();
     assert!(
         created
+            .control_facet()
+            .expect("control facet")
             .models()
             .iter()
             .any(|model| model.id == "requested-model")

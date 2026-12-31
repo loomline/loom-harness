@@ -55,6 +55,42 @@ impl SessionBackend for ResourceBackend {
 
     fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
 
+    fn extension_facet(&self) -> Option<&dyn loom_app_server::ExtensionFacet> {
+        Some(self)
+    }
+
+    fn extension_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ExtensionFacet> {
+        Some(self)
+    }
+
+    fn ui_facet(&self) -> Option<&dyn loom_app_server::UiFacet> {
+        Some(self)
+    }
+
+    fn ui_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::UiFacet> {
+        Some(self)
+    }
+
+    fn steering_handle(&self) -> Box<dyn SteerSink> {
+        Box::new(DummySteer)
+    }
+
+    async fn run_turn(
+        &mut self,
+        _input: AgentInput,
+        _cancel: CancellationToken,
+        _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        Ok(AgentEndReason::Completed)
+    }
+
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::UiFacet for ResourceBackend {
     fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
         *self.broker.lock().unwrap() = broker;
     }
@@ -77,7 +113,10 @@ impl SessionBackend for ResourceBackend {
             .map(|id| UiResourceMessage::result(id, json!({ "handled": true })));
         Ok((true, response))
     }
+}
 
+#[async_trait]
+impl loom_app_server::ExtensionFacet for ResourceBackend {
     async fn call_extension_rpc(
         &mut self,
         method: &str,
@@ -94,23 +133,6 @@ impl SessionBackend for ResourceBackend {
             ErrorKind::NotFound,
             format!("unexpected rpc: {method}"),
         ))
-    }
-
-    fn steering_handle(&self) -> Box<dyn SteerSink> {
-        Box::new(DummySteer)
-    }
-
-    async fn run_turn(
-        &mut self,
-        _input: AgentInput,
-        _cancel: CancellationToken,
-        _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
-    ) -> Result<AgentEndReason, LoomError> {
-        Ok(AgentEndReason::Completed)
-    }
-
-    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
-        Ok(false)
     }
 }
 

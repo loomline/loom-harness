@@ -111,7 +111,7 @@ async fn backend_lists_models_switches_models_and_validates_permission_modes() {
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let mut backend = make_backend(&workspace, provider, Some(64_000), Some(2048));
 
-    let models = backend.models();
+    let models = backend.control_facet().expect("control facet").models();
     let info = models
         .iter()
         .find(|model| model.id == "test-model")
@@ -120,10 +120,20 @@ async fn backend_lists_models_switches_models_and_validates_permission_modes() {
     assert_eq!(info.context_window, 64_000);
     assert_eq!(info.max_output_tokens, 2048);
 
-    backend.set_model("gpt-4o").await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_model("gpt-4o")
+        .await
+        .unwrap();
     assert_eq!(backend.model().as_deref(), Some("gpt-4o"));
 
-    let error = backend.set_model("not-in-catalog").await.unwrap_err();
+    let error = backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_model("not-in-catalog")
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
     assert!(
         error.message.contains("unknown model: not-in-catalog"),
@@ -131,13 +141,23 @@ async fn backend_lists_models_switches_models_and_validates_permission_modes() {
     );
     assert_eq!(backend.model().as_deref(), Some("gpt-4o"));
 
-    let error = backend.set_permission_mode("bogus").await.unwrap_err();
+    let error = backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_permission_mode("bogus")
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
     assert!(
         error.message.contains("unknown permission mode: bogus"),
         "{error}"
     );
-    backend.set_permission_mode("accept-edits").await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_permission_mode("accept-edits")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -151,12 +171,22 @@ async fn backend_set_permission_mode_changes_tool_enforcement() {
     ]));
     let mut backend = make_backend(&workspace, provider, None, None);
 
-    backend.set_permission_mode("dont-ask").await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_permission_mode("dont-ask")
+        .await
+        .unwrap();
     assert_eq!(
         run_backend_turn(&mut backend, "first").await,
         AgentEndReason::Completed
     );
-    backend.set_permission_mode("bypass").await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_permission_mode("bypass")
+        .await
+        .unwrap();
     assert_eq!(
         run_backend_turn(&mut backend, "second").await,
         AgentEndReason::Completed
@@ -209,7 +239,12 @@ async fn backend_fork_summarizes_abandoned_tail_and_handles_current_leaf() {
         .lines()
         .count();
 
-    backend.fork(None).await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .fork(None)
+        .await
+        .unwrap();
     assert_eq!(
         backend.store().load(&session_id).unwrap().leaf,
         Some(before_leaf)
@@ -224,7 +259,12 @@ async fn backend_fork_summarizes_abandoned_tail_and_handles_current_leaf() {
         "fork(None) must fork at the current leaf instead of being a no-op"
     );
 
-    backend.fork(Some(first_user_id.clone())).await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .fork(Some(first_user_id.clone()))
+        .await
+        .unwrap();
     let after_fork = backend.store().load(&session_id).unwrap();
     let summary_leaf = after_fork.leaf.clone().unwrap();
     assert_ne!(summary_leaf, first_user_id);
@@ -235,7 +275,12 @@ async fn backend_fork_summarizes_abandoned_tail_and_handles_current_leaf() {
     assert_eq!(provider.requests().len(), 3);
 
     // Forking at the current leaf must not invoke the summarizer again.
-    backend.fork(Some(summary_leaf.clone())).await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .fork(Some(summary_leaf.clone()))
+        .await
+        .unwrap();
     assert_eq!(
         backend.store().load(&session_id).unwrap().leaf,
         Some(summary_leaf)
@@ -291,12 +336,22 @@ async fn backend_session_info_thinking_and_context_usage() {
     assert_eq!(info.thinking_level, None);
     assert_eq!(info.context, None);
 
-    backend.set_thinking_level("high").await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_thinking_level("high")
+        .await
+        .unwrap();
     assert_eq!(
         backend.session_info().thinking_level.as_deref(),
         Some("high")
     );
-    let error = backend.set_thinking_level("bogus").await.unwrap_err();
+    let error = backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_thinking_level("bogus")
+        .await
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
     assert_eq!(
         backend.session_info().thinking_level.as_deref(),
@@ -371,6 +426,8 @@ async fn backend_reload_extensions_refreshes_resources_and_installed_packages() 
 
     assert_eq!(
         backend
+            .command_facet_mut()
+            .expect("command facet")
             .run_command(&session_id, "live", "x")
             .await
             .unwrap()
@@ -378,15 +435,30 @@ async fn backend_reload_extensions_refreshes_resources_and_installed_packages() 
         "Live x v1."
     );
     assert!(
-        !backend.reload_extensions(),
+        !backend
+            .extension_facet_mut()
+            .expect("extension facet")
+            .reload_extensions(),
         "unchanged resources are idempotent"
     );
 
     write_backend_file(&prompt_path, "---\ndescription: Live\n---\nLive $1 v2.\n");
-    assert!(backend.reload_extensions());
-    assert!(!backend.reload_extensions());
+    assert!(
+        backend
+            .extension_facet_mut()
+            .expect("extension facet")
+            .reload_extensions()
+    );
+    assert!(
+        !backend
+            .extension_facet_mut()
+            .expect("extension facet")
+            .reload_extensions()
+    );
     assert_eq!(
         backend
+            .command_facet_mut()
+            .expect("command facet")
             .run_command(&session_id, "live", "x")
             .await
             .unwrap()
@@ -399,6 +471,8 @@ async fn backend_reload_extensions_refreshes_resources_and_installed_packages() 
     write_backend_file(&prompt_path, "---\ndescription: Live\n---\nLive $1 v3.\n");
     assert_eq!(
         backend
+            .command_facet_mut()
+            .expect("command facet")
             .run_command(&session_id, "live", "x")
             .await
             .unwrap()
@@ -434,34 +508,63 @@ async fn backend_reload_extensions_refreshes_resources_and_installed_packages() 
         .await
         .unwrap();
 
-    let commands_before = backend.list_commands(&session_id).await.unwrap();
+    let commands_before = backend
+        .command_facet_mut()
+        .expect("command facet")
+        .list_commands(&session_id)
+        .await
+        .unwrap();
     assert!(
         !commands_before.iter().any(|info| info.name == "packed"),
         "{commands_before:?}"
     );
-    assert!(backend.reload_extensions());
+    assert!(
+        backend
+            .extension_facet_mut()
+            .expect("extension facet")
+            .reload_extensions()
+    );
     assert_eq!(
         backend
+            .command_facet_mut()
+            .expect("command facet")
             .run_command(&session_id, "packed", "a")
             .await
             .unwrap()
             .output,
         "Packed a."
     );
-    let commands = backend.list_commands(&session_id).await.unwrap();
+    let commands = backend
+        .command_facet_mut()
+        .expect("command facet")
+        .list_commands(&session_id)
+        .await
+        .unwrap();
     assert!(
         commands
             .iter()
             .any(|info| info.name == "packed" && info.kind == CommandKind::Template),
         "{commands:?}"
     );
-    assert!(!backend.reload_extensions());
+    assert!(
+        !backend
+            .extension_facet_mut()
+            .expect("extension facet")
+            .reload_extensions()
+    );
 
     manager
         .remove(PackageScope::Project, "backend-pkg")
         .unwrap();
-    assert!(backend.reload_extensions());
+    assert!(
+        backend
+            .extension_facet_mut()
+            .expect("extension facet")
+            .reload_extensions()
+    );
     let error = backend
+        .command_facet_mut()
+        .expect("command facet")
         .run_command(&session_id, "packed", "a")
         .await
         .unwrap_err();

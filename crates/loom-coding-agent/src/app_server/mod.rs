@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use loom_app_server::{
-    ApprovalRecorder, BackendFactory, BackendRequest, ModelSwitchHandle, SessionBackend, SteerSink,
-    WakeInput,
+    ApprovalRecorder, BackendFactory, BackendRequest, CommandFacet, ControlFacet, ExtensionFacet,
+    ModelSwitchHandle, SessionBackend, SteerSink, UiFacet, WakeInput,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
@@ -26,7 +26,7 @@ use loom_protocol::results::{
 use loom_protocol::subsession::SubsessionDescriptor;
 use loom_protocol::triggers::TriggerGroup;
 use loom_protocol::ui_descriptors::{
-    UiDescriptor, UiRenderDescriptor, UiResourceDeclaration, UiSlot,
+    UiDescriptor, UiRenderDescriptor, UiResourceDeclaration, UiResourceMessage, UiSlot,
 };
 use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
@@ -204,15 +204,6 @@ impl SessionBackend for CodingSessionBackend {
             .set_user_input_broker(broker);
     }
 
-    fn set_extension_ui_broker(
-        &mut self,
-        broker: Option<Arc<dyn loom_app_server::ExtensionUiBroker>>,
-    ) {
-        self.session
-            .runtime_backend_mut()
-            .set_extension_ui_broker(broker);
-    }
-
     fn set_wake_notifier(&mut self, notifier: Arc<dyn Fn() + Send + Sync>) {
         self.session.set_wake_notifier(notifier);
     }
@@ -236,51 +227,6 @@ impl SessionBackend for CodingSessionBackend {
         self.session
             .runtime_backend_mut()
             .set_user_input_pending_flag(flag);
-    }
-
-    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
-        self.session
-            .runtime_backend_mut()
-            .take_extension_state_updates()
-    }
-
-    fn take_extension_content_updates(&mut self) -> Vec<(String, loom_core::Message)> {
-        self.session
-            .runtime_backend_mut()
-            .take_extension_content_updates()
-    }
-
-    fn extension_content_drainer(&self) -> Option<loom_app_server::ExtensionContentDrainer> {
-        self.session.runtime_backend().extension_content_drainer()
-    }
-
-    fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
-        let (descriptors, render_descriptors) = self.session.runtime_backend().client_ui_state();
-        self.merged_ui_state(descriptors, render_descriptors)
-    }
-
-    fn take_ui_descriptor_updates(
-        &mut self,
-    ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
-        let runtime_update = self
-            .session
-            .runtime_backend_mut()
-            .take_ui_descriptor_updates();
-        let host = host_ui_descriptors(&self.session);
-        let host_changed = host != self.last_host_descriptors;
-        if runtime_update.is_none() && !host_changed {
-            return None;
-        }
-        self.last_host_descriptors = host;
-        let (descriptors, render_descriptors) = match runtime_update {
-            Some(pair) => pair,
-            None => self.session.runtime_backend().client_ui_state(),
-        };
-        Some(self.merged_ui_state(descriptors, render_descriptors))
-    }
-
-    fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
-        self.session.runtime_backend().ui_resources()
     }
 
     fn themes(&self) -> Vec<ThemeDescriptor> {
@@ -361,18 +307,40 @@ impl SessionBackend for CodingSessionBackend {
         self.session.runtime_backend().context_usage()
     }
 
-    async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
-        let result = self
-            .session
-            .runtime_backend_mut()
-            .set_thinking_level(level)
-            .await;
-        self.session.sync_config();
-        result
-    }
-
     fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
         self.session.runtime_backend().approval_recorder()
+    }
+
+    fn extension_facet(&self) -> Option<&dyn ExtensionFacet> {
+        Some(self)
+    }
+
+    fn extension_facet_mut(&mut self) -> Option<&mut dyn ExtensionFacet> {
+        Some(self)
+    }
+
+    fn command_facet(&self) -> Option<&dyn CommandFacet> {
+        Some(self)
+    }
+
+    fn command_facet_mut(&mut self) -> Option<&mut dyn CommandFacet> {
+        Some(self)
+    }
+
+    fn ui_facet(&self) -> Option<&dyn UiFacet> {
+        Some(self)
+    }
+
+    fn ui_facet_mut(&mut self) -> Option<&mut dyn UiFacet> {
+        Some(self)
+    }
+
+    fn control_facet(&self) -> Option<&dyn ControlFacet> {
+        Some(self)
+    }
+
+    fn control_facet_mut(&mut self) -> Option<&mut dyn ControlFacet> {
+        Some(self)
     }
 
     fn is_session_idle(&self) -> bool {
@@ -558,18 +526,6 @@ impl SessionBackend for CodingSessionBackend {
         result
     }
 
-    fn reload_extensions(&mut self) -> bool {
-        let result = self.session.runtime_backend_mut().reload_extensions();
-        self.session.sync_config();
-        result
-    }
-
-    fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
-        let result = self.session.runtime_backend_mut().try_reload_extensions();
-        self.session.sync_config();
-        result
-    }
-
     async fn reload_resources(
         &mut self,
         session_id: &str,
@@ -623,8 +579,181 @@ impl SessionBackend for CodingSessionBackend {
         Some(summary)
     }
 
+    async fn shutdown(&mut self) {
+        self.session.runtime_backend_mut().shutdown().await;
+    }
+}
+
+#[async_trait]
+impl ExtensionFacet for CodingSessionBackend {
+    async fn list_extensions(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
+        Ok(self.session.extension_infos())
+    }
+
+    fn reload_extensions(&mut self) -> bool {
+        let result = self
+            .session
+            .runtime_backend_mut()
+            .extension_facet_mut()
+            .is_some_and(|facet| facet.reload_extensions());
+        self.session.sync_config();
+        result
+    }
+
+    fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
+        let result = match self.session.runtime_backend_mut().extension_facet_mut() {
+            Some(facet) => facet.try_reload_extensions(),
+            None => Err(loom_app_server::unsupported_facet_error(
+                "extension",
+                "backend does not support extensions",
+            )),
+        };
+        self.session.sync_config();
+        result
+    }
+
+    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
+        self.session
+            .runtime_backend_mut()
+            .extension_facet_mut()
+            .map_or_else(Vec::new, |facet| facet.take_extension_state_updates())
+    }
+
+    fn take_extension_content_updates(&mut self) -> Vec<(String, loom_core::Message)> {
+        self.session
+            .runtime_backend_mut()
+            .extension_facet_mut()
+            .map_or_else(Vec::new, |facet| facet.take_extension_content_updates())
+    }
+
+    fn extension_content_drainer(&self) -> Option<loom_app_server::ExtensionContentDrainer> {
+        self.session
+            .runtime_backend()
+            .extension_facet()
+            .and_then(|facet| facet.extension_content_drainer())
+    }
+
+    async fn call_extension_rpc(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, LoomError> {
+        match self.session.runtime_backend_mut().extension_facet_mut() {
+            Some(facet) => facet.call_extension_rpc(method, params).await,
+            None => Err(loom_app_server::method_not_found_error(method)),
+        }
+    }
+}
+
+#[async_trait]
+impl CommandFacet for CodingSessionBackend {
+    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
+        Ok(self.session.command_infos())
+    }
+
+    async fn run_command(
+        &mut self,
+        _session_id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> Result<CommandRunResult, LoomError> {
+        self.session.run_command_outcome(name, arguments).await
+    }
+
+    async fn run_command_cancellable(
+        &mut self,
+        _session_id: &str,
+        name: &str,
+        arguments: &str,
+        cancel: CancellationToken,
+    ) -> Result<CommandRunResult, LoomError> {
+        self.session
+            .run_command_outcome_with_cancel(name, arguments, cancel)
+            .await
+    }
+
+    fn take_commands_changed(&mut self) -> bool {
+        self.session
+            .runtime_backend_mut()
+            .command_facet_mut()
+            .is_some_and(|facet| facet.take_commands_changed())
+    }
+}
+
+#[async_trait]
+impl UiFacet for CodingSessionBackend {
+    fn set_extension_ui_broker(
+        &mut self,
+        broker: Option<Arc<dyn loom_app_server::ExtensionUiBroker>>,
+    ) {
+        if let Some(facet) = self.session.runtime_backend_mut().ui_facet_mut() {
+            facet.set_extension_ui_broker(broker);
+        }
+    }
+
+    fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
+        let (descriptors, render_descriptors) = self
+            .session
+            .runtime_backend()
+            .ui_facet()
+            .map_or_else(|| (Vec::new(), Vec::new()), |facet| facet.client_ui_state());
+        self.merged_ui_state(descriptors, render_descriptors)
+    }
+
+    fn take_ui_descriptor_updates(
+        &mut self,
+    ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
+        let runtime_update = self
+            .session
+            .runtime_backend_mut()
+            .ui_facet_mut()
+            .and_then(|facet| facet.take_ui_descriptor_updates());
+        let host = host_ui_descriptors(&self.session);
+        let host_changed = host != self.last_host_descriptors;
+        if runtime_update.is_none() && !host_changed {
+            return None;
+        }
+        self.last_host_descriptors = host;
+        let (descriptors, render_descriptors) = match runtime_update {
+            Some(pair) => pair,
+            None => self
+                .session
+                .runtime_backend()
+                .ui_facet()
+                .map_or_else(|| (Vec::new(), Vec::new()), |facet| facet.client_ui_state()),
+        };
+        Some(self.merged_ui_state(descriptors, render_descriptors))
+    }
+
+    fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
+        self.session
+            .runtime_backend()
+            .ui_facet()
+            .map_or_else(Vec::new, |facet| facet.ui_resources())
+    }
+
+    async fn handle_ui_resource_message(
+        &mut self,
+        uri: &str,
+        message: UiResourceMessage,
+    ) -> Result<(bool, Option<UiResourceMessage>), LoomError> {
+        match self.session.runtime_backend_mut().ui_facet_mut() {
+            Some(facet) => facet.handle_ui_resource_message(uri, message).await,
+            None => Ok((false, None)),
+        }
+    }
+}
+
+#[async_trait]
+impl ControlFacet for CodingSessionBackend {
     fn models(&self) -> Vec<ModelSummary> {
-        self.session.runtime_backend().models()
+        self.session
+            .runtime_backend()
+            .control_facet()
+            .map_or_else(Vec::new, |facet| facet.models())
     }
 
     async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
@@ -637,27 +766,49 @@ impl SessionBackend for CodingSessionBackend {
         provider: Option<&str>,
     ) -> Result<(), LoomError> {
         self.paused.store(false, Ordering::SeqCst);
-        let result = self
-            .session
-            .runtime_backend_mut()
-            .set_model_with_provider(model, provider)
-            .await;
+        let result = match self.session.runtime_backend_mut().control_facet_mut() {
+            Some(facet) => facet.set_model_with_provider(model, provider).await,
+            None => Err(loom_app_server::unsupported_facet_error(
+                "control",
+                "backend does not support model selection",
+            )),
+        };
         self.session.sync_config();
         result
     }
 
     async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
-        let result = self
-            .session
-            .runtime_backend_mut()
-            .set_permission_mode(mode)
-            .await;
+        let result = match self.session.runtime_backend_mut().control_facet_mut() {
+            Some(facet) => facet.set_permission_mode(mode).await,
+            None => Err(loom_app_server::unsupported_facet_error(
+                "control",
+                "backend does not support permission modes",
+            )),
+        };
+        self.session.sync_config();
+        result
+    }
+
+    async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
+        let result = match self.session.runtime_backend_mut().control_facet_mut() {
+            Some(facet) => facet.set_thinking_level(level).await,
+            None => Err(loom_app_server::unsupported_facet_error(
+                "control",
+                "backend does not support thinking levels",
+            )),
+        };
         self.session.sync_config();
         result
     }
 
     async fn fork(&mut self, from_entry_id: Option<String>) -> Result<(), LoomError> {
-        let result = self.session.runtime_backend_mut().fork(from_entry_id).await;
+        let result = match self.session.runtime_backend_mut().control_facet_mut() {
+            Some(facet) => facet.fork(from_entry_id).await,
+            None => Err(loom_app_server::unsupported_facet_error(
+                "control",
+                "backend does not support fork",
+            )),
+        };
         self.session.sync_config();
         if let Some(registry) = &self.registry {
             registry.register_parent(
@@ -712,53 +863,15 @@ impl SessionBackend for CodingSessionBackend {
         entry_id: &str,
         summarize: bool,
     ) -> Result<Option<String>, LoomError> {
-        let result = self
-            .session
-            .runtime_backend_mut()
-            .switch_leaf(entry_id, summarize)
-            .await;
+        let result = match self.session.runtime_backend_mut().control_facet_mut() {
+            Some(facet) => facet.switch_leaf(entry_id, summarize).await,
+            None => Err(loom_app_server::unsupported_facet_error(
+                "control",
+                "backend does not support leaf switching",
+            )),
+        };
         self.session.sync_config();
         result
-    }
-
-    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
-        Ok(self.session.command_infos())
-    }
-
-    async fn run_command(
-        &mut self,
-        _session_id: &str,
-        name: &str,
-        arguments: &str,
-    ) -> Result<CommandRunResult, LoomError> {
-        self.session.run_command_outcome(name, arguments).await
-    }
-
-    async fn run_command_cancellable(
-        &mut self,
-        _session_id: &str,
-        name: &str,
-        arguments: &str,
-        cancel: CancellationToken,
-    ) -> Result<CommandRunResult, LoomError> {
-        self.session
-            .run_command_outcome_with_cancel(name, arguments, cancel)
-            .await
-    }
-
-    fn take_commands_changed(&mut self) -> bool {
-        self.session.runtime_backend_mut().take_commands_changed()
-    }
-
-    async fn list_extensions(
-        &mut self,
-        _session_id: &str,
-    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
-        Ok(self.session.extension_infos())
-    }
-
-    async fn shutdown(&mut self) {
-        self.session.runtime_backend_mut().shutdown().await;
     }
 }
 

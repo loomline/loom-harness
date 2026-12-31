@@ -566,7 +566,12 @@ async fn factory_default_backend_reports_accurate_session_info() {
     assert_eq!(info.permission_mode.as_deref(), Some("default"));
     assert_eq!(info.thinking_level.as_deref(), Some("low"));
     assert!(backend.approval_recorder().is_some());
-    backend.set_thinking_level("high").await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_thinking_level("high")
+        .await
+        .unwrap();
     assert_eq!(
         backend.session_info().thinking_level.as_deref(),
         Some("high")

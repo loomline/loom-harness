@@ -525,6 +525,27 @@ async fn idle_snapshot_does_not_suppress_concurrent_extension_content_persisted_
         fn set_wake_notifier(&mut self, notifier: Arc<dyn Fn() + Send + Sync>) {
             *self.waker.lock().unwrap() = Some(notifier);
         }
+        fn extension_facet(&self) -> Option<&dyn loom_app_server::ExtensionFacet> {
+            Some(self)
+        }
+        fn extension_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ExtensionFacet> {
+            Some(self)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    #[async_trait]
+    impl loom_app_server::ExtensionFacet for RaceAfterDrainBackend {
         fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
             let drained = std::mem::take(&mut *self.pending.lock().unwrap());
             // Simulate concurrent append_content persisting to the store right
@@ -548,17 +569,6 @@ async fn idle_snapshot_does_not_suppress_concurrent_extension_content_persisted_
                 self.pending.lock().unwrap().push((entry.id, message));
             }
             drained
-        }
-        async fn run_turn(
-            &mut self,
-            _input: AgentInput,
-            _cancel: CancellationToken,
-            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
-        ) -> Result<AgentEndReason, LoomError> {
-            Ok(AgentEndReason::Completed)
-        }
-        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
-            Ok(false)
         }
     }
 

@@ -54,8 +54,8 @@ pub use extension_ui::{
     filter_resources_for_client,
 };
 pub use facets::{
-    CommandFacet, ControlFacet, ExtensionFacet, REASON_METHOD_NOT_FOUND, UiFacet,
-    method_not_found_error,
+    CommandFacet, ControlFacet, ExtensionFacet, REASON_METHOD_NOT_FOUND, REASON_UNSUPPORTED_FACET,
+    UiFacet, method_not_found_error, unsupported_facet_error,
 };
 pub use handlers::{MethodHandler, MethodOutcome};
 pub use ownership::SessionOwnershipRegistry;

@@ -65,18 +65,64 @@ impl SessionBackend for LifecycleBackend {
 
     fn set_permission_broker(&mut self, _broker: Option<Arc<dyn loom_core::PermissionBroker>>) {}
 
-    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
-        self.ui_broker = broker;
+    fn extension_facet(&self) -> Option<&dyn loom_app_server::ExtensionFacet> {
+        Some(self)
+    }
+
+    fn extension_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ExtensionFacet> {
+        Some(self)
+    }
+
+    fn command_facet(&self) -> Option<&dyn loom_app_server::CommandFacet> {
+        Some(self)
+    }
+
+    fn command_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::CommandFacet> {
+        Some(self)
+    }
+
+    fn ui_facet(&self) -> Option<&dyn loom_app_server::UiFacet> {
+        Some(self)
+    }
+
+    fn ui_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::UiFacet> {
+        Some(self)
     }
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {
         Box::new(NoopSteer)
     }
 
+    async fn run_turn(
+        &mut self,
+        _input: AgentInput,
+        _cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        on_event(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        Ok(AgentEndReason::Completed)
+    }
+
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::UiFacet for LifecycleBackend {
+    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
+        self.ui_broker = broker;
+    }
+
     fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
         self.resources.clone()
     }
+}
 
+#[async_trait]
+impl loom_app_server::ExtensionFacet for LifecycleBackend {
     async fn call_extension_rpc(
         &mut self,
         _method: &str,
@@ -89,7 +135,10 @@ impl SessionBackend for LifecycleBackend {
         *self.observed_rpc_session_id.lock().unwrap() = sid.clone();
         Ok(json!({ "seen_session_id": sid }))
     }
+}
 
+#[async_trait]
+impl loom_app_server::CommandFacet for LifecycleBackend {
     async fn run_command(
         &mut self,
         _session_id: &str,
@@ -152,22 +201,6 @@ impl SessionBackend for LifecycleBackend {
             }
             _ => Ok(CommandRunResult::display("ok")),
         }
-    }
-
-    async fn run_turn(
-        &mut self,
-        _input: AgentInput,
-        _cancel: CancellationToken,
-        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
-    ) -> Result<AgentEndReason, LoomError> {
-        on_event(&AgentEvent::AgentEnd {
-            reason: AgentEndReason::Completed,
-        });
-        Ok(AgentEndReason::Completed)
-    }
-
-    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
-        Ok(false)
     }
 }
 

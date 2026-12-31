@@ -632,6 +632,7 @@ async fn idle_app_server_set_model_and_switch_handle_preserve_composite_keys() {
 
     // Idle `set_model` accepts prefixed `openai-responses/gpt-4o` and rejects
     // mismatched `anthropic/gpt-4o`.
+    use loom_app_server::ControlFacet;
     backend
         .set_model("openai-responses/gpt-4o")
         .await

@@ -10,14 +10,21 @@ use async_trait::async_trait;
 use loom_core::{ErrorKind, LoomError};
 use loom_protocol::ExtensionStateSnapshot;
 use loom_protocol::results::{CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary};
-use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
+use loom_protocol::ui_descriptors::{
+    UiDescriptor, UiRenderDescriptor, UiResourceDeclaration, UiResourceMessage,
+};
 use serde_json::{Value, json};
 
+use crate::backend::ExtensionContentDrainer;
 use crate::extension_ui::ExtensionUiBroker;
 
 /// Structured reason tag carried in `LoomError.details` when an extension RPC
 /// method is unknown or unsupported by the backend.
 pub const REASON_METHOD_NOT_FOUND: &str = "method_not_found";
+
+/// Structured reason tag carried in `LoomError.details` when a backend does not
+/// implement an optional capability facet required by an RPC method.
+pub const REASON_UNSUPPORTED_FACET: &str = "unsupported_facet";
 
 /// Builds the `NotFound` error returned when a backend does not implement a
 /// requested namespaced extension RPC (`ext/<id>/<method>`).
@@ -29,6 +36,15 @@ pub fn method_not_found_error(method: &str) -> LoomError {
     .with_details(json!({
         "reason": REASON_METHOD_NOT_FOUND,
         "method": method,
+    }))
+}
+
+/// Builds the structured `InvalidRequest` error returned when a backend omits
+/// an optional capability facet (returns `None`).
+pub fn unsupported_facet_error(facet: &str, message: impl Into<String>) -> LoomError {
+    LoomError::new(ErrorKind::InvalidRequest, message).with_details(json!({
+        "reason": REASON_UNSUPPORTED_FACET,
+        "facet": facet,
     }))
 }
 
@@ -63,6 +79,14 @@ pub trait ExtensionFacet: Send {
     /// previous call as `(message_id, message)` pairs.
     fn take_extension_content_updates(&mut self) -> Vec<(String, loom_core::Message)> {
         Vec::new()
+    }
+
+    /// Optional lock-free handle allowing snapshot paths to drain queued
+    /// client-visible extension content updates while a turn holds the backend
+    /// lock so existing subscribers receive them live before a snapshot covers
+    /// them.
+    fn extension_content_drainer(&self) -> Option<ExtensionContentDrainer> {
+        None
     }
 
     /// Dispatches a dynamic namespaced extension RPC (`ext/<id>/<method>`).
@@ -107,9 +131,17 @@ pub trait CommandFacet: Send {
     ) -> Result<CommandRunResult, LoomError> {
         self.run_command(session_id, name, arguments).await
     }
+
+    /// Returns `true` once when the session's available command list changed
+    /// since the previous call, signalling the server to refresh cached
+    /// commands and emit a transient `commands_changed` notification.
+    fn take_commands_changed(&mut self) -> bool {
+        false
+    }
 }
 
 /// Optional extension UI broker, descriptor, and `ui://` resource facet.
+#[async_trait]
 pub trait UiFacet: Send {
     /// Installs the broker used for extension custom UI documents and resources.
     fn set_extension_ui_broker(&mut self, _broker: Option<Arc<dyn ExtensionUiBroker>>) {}
@@ -129,6 +161,16 @@ pub trait UiFacet: Send {
     /// Declared optional `ui://` resources for the active session.
     fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
         Vec::new()
+    }
+
+    /// Handles a validated client-originated `ui://` resource message that was
+    /// not handled by `call_extension_rpc`. Returns `(delivered, response)`.
+    async fn handle_ui_resource_message(
+        &mut self,
+        _uri: &str,
+        _message: UiResourceMessage,
+    ) -> Result<(bool, Option<UiResourceMessage>), LoomError> {
+        Ok((false, None))
     }
 }
 

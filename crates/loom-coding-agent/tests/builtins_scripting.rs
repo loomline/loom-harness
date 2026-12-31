@@ -232,7 +232,12 @@ loom.register_command{
     let factory = app_server_factory(workspace, test_config(), Some(provider));
     let mut backend = factory(BackendRequest::default()).unwrap();
     let session_id = backend.session_id();
-    let listed = backend.list_commands(&session_id).await.unwrap();
+    let listed = backend
+        .command_facet_mut()
+        .expect("command facet")
+        .list_commands(&session_id)
+        .await
+        .unwrap();
     let mcp: Vec<_> = listed
         .iter()
         .filter(|command| command.name == "mcp")
@@ -242,6 +247,8 @@ loom.register_command{
     assert_ne!(mcp[0].source.as_deref(), Some("builtin"));
     assert_eq!(
         backend
+            .command_facet_mut()
+            .expect("command facet")
             .run_command(&session_id, "mcp", "list")
             .await
             .unwrap()

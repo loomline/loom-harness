@@ -142,10 +142,6 @@ impl SessionBackend for TestBackend {
         self.user_input_broker = broker;
     }
 
-    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
-        self.extension_ui_broker = broker;
-    }
-
     fn steering_handle(&self) -> Box<dyn SteerSink> {
         Box::new(TestSteerSink(self.hooks.steers.clone()))
     }
@@ -172,76 +168,40 @@ impl SessionBackend for TestBackend {
         self.hooks.context_usage.lock().unwrap().clone()
     }
 
-    async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
-        self.hooks
-            .set_thinking_calls
-            .lock()
-            .unwrap()
-            .push(level.to_string());
-        if let Some(error) = self.hooks.set_thinking_error.lock().unwrap().clone() {
-            return Err(error);
-        }
-        if !["off", "low", "medium", "high"].contains(&level) {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!("unknown thinking level: {level}"),
-            ));
-        }
-        *self.hooks.thinking_level.lock().unwrap() = Some(level.to_string());
-        if let Some(info) = self.hooks.session_info.lock().unwrap().as_mut() {
-            info.thinking_level = Some(level.to_string());
-        }
-        Ok(())
-    }
-
     fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
         self.hooks.approval_recorder.lock().unwrap().clone()
     }
 
-    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
-        self.model = Some(model.to_string());
-        if let Some(info) = self.hooks.session_info.lock().unwrap().as_mut() {
-            info.model = Some(model.to_string());
-        }
-        Ok(())
+    fn extension_facet(&self) -> Option<&dyn loom_app_server::ExtensionFacet> {
+        Some(self)
     }
 
-    async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
-        if let Some(info) = self.hooks.session_info.lock().unwrap().as_mut() {
-            info.permission_mode = Some(mode.to_string());
-        }
-        Ok(())
+    fn extension_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ExtensionFacet> {
+        Some(self)
     }
 
-    async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
-        Ok(())
+    fn command_facet(&self) -> Option<&dyn loom_app_server::CommandFacet> {
+        Some(self)
     }
 
-    async fn switch_leaf(
-        &mut self,
-        entry_id: &str,
-        summarize: bool,
-    ) -> Result<Option<String>, LoomError> {
-        self.hooks
-            .switch_leaf_calls
-            .lock()
-            .unwrap()
-            .push((entry_id.to_string(), summarize));
-        let outcome = if summarize {
-            switch_leaf_with_summary(
-                self.store.as_ref(),
-                &self.session_id,
-                entry_id,
-                &TestSummarizer,
-            )
-            .await?
-        } else {
-            switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?
-        };
-        Ok(outcome.summary_entry.and_then(|entry| match entry.kind {
-            EntryKind::BranchSummary { summary, .. } => Some(summary),
-            _ => None,
-        }))
+    fn command_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::CommandFacet> {
+        Some(self)
+    }
+
+    fn ui_facet(&self) -> Option<&dyn loom_app_server::UiFacet> {
+        Some(self)
+    }
+
+    fn ui_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::UiFacet> {
+        Some(self)
+    }
+
+    fn control_facet(&self) -> Option<&dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+
+    fn control_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ControlFacet> {
+        Some(self)
     }
 
     async fn run_turn(
@@ -499,6 +459,56 @@ impl SessionBackend for TestBackend {
             .unwrap_or(Ok(true))
     }
 
+    fn is_session_idle(&self) -> bool {
+        *self.hooks.session_idle.lock().unwrap()
+    }
+
+    async fn reload_resources(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<ResourceReloadResult, LoomError> {
+        *self.hooks.resource_reloads.lock().unwrap() += 1;
+        self.hooks
+            .resource_reload_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                Ok(ResourceReloadResult {
+                    added: Vec::new(),
+                    updated: Vec::new(),
+                    removed: Vec::new(),
+                    invalid: Vec::new(),
+                    generation: 1,
+                    diagnostics: Vec::new(),
+                    model_index_changed: false,
+                    commands_changed: false,
+                })
+            })
+    }
+
+    fn command_completer(&self) -> Option<Arc<dyn CommandCompleter>> {
+        self.hooks.command_completer.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl loom_app_server::ExtensionFacet for TestBackend {
+    async fn list_extensions(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
+        Ok(self.hooks.extensions.lock().unwrap().clone())
+    }
+
+    fn reload_extensions(&mut self) -> bool {
+        *self.hooks.extension_reloads.lock().unwrap() += 1;
+        *self.hooks.extension_reload_result.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl loom_app_server::CommandFacet for TestBackend {
     async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
         Ok(self.hooks.commands.lock().unwrap().clone())
     }
@@ -535,45 +545,12 @@ impl SessionBackend for TestBackend {
         let mut flag = self.hooks.commands_changed.lock().unwrap();
         std::mem::replace(&mut *flag, false)
     }
+}
 
-    async fn list_extensions(
-        &mut self,
-        _session_id: &str,
-    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
-        Ok(self.hooks.extensions.lock().unwrap().clone())
-    }
-
-    fn is_session_idle(&self) -> bool {
-        *self.hooks.session_idle.lock().unwrap()
-    }
-
-    fn reload_extensions(&mut self) -> bool {
-        *self.hooks.extension_reloads.lock().unwrap() += 1;
-        *self.hooks.extension_reload_result.lock().unwrap()
-    }
-
-    async fn reload_resources(
-        &mut self,
-        _session_id: &str,
-    ) -> Result<ResourceReloadResult, LoomError> {
-        *self.hooks.resource_reloads.lock().unwrap() += 1;
-        self.hooks
-            .resource_reload_results
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| {
-                Ok(ResourceReloadResult {
-                    added: Vec::new(),
-                    updated: Vec::new(),
-                    removed: Vec::new(),
-                    invalid: Vec::new(),
-                    generation: 1,
-                    diagnostics: Vec::new(),
-                    model_index_changed: false,
-                    commands_changed: false,
-                })
-            })
+#[async_trait]
+impl loom_app_server::UiFacet for TestBackend {
+    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
+        self.extension_ui_broker = broker;
     }
 
     fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
@@ -589,9 +566,76 @@ impl SessionBackend for TestBackend {
     fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
         self.hooks.ui_resources.lock().unwrap().clone()
     }
+}
 
-    fn command_completer(&self) -> Option<Arc<dyn CommandCompleter>> {
-        self.hooks.command_completer.lock().unwrap().clone()
+#[async_trait]
+impl loom_app_server::ControlFacet for TestBackend {
+    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
+        self.model = Some(model.to_string());
+        if let Some(info) = self.hooks.session_info.lock().unwrap().as_mut() {
+            info.model = Some(model.to_string());
+        }
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
+        if let Some(info) = self.hooks.session_info.lock().unwrap().as_mut() {
+            info.permission_mode = Some(mode.to_string());
+        }
+        Ok(())
+    }
+
+    async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
+        self.hooks
+            .set_thinking_calls
+            .lock()
+            .unwrap()
+            .push(level.to_string());
+        if let Some(error) = self.hooks.set_thinking_error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        if !["off", "low", "medium", "high"].contains(&level) {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown thinking level: {level}"),
+            ));
+        }
+        *self.hooks.thinking_level.lock().unwrap() = Some(level.to_string());
+        if let Some(info) = self.hooks.session_info.lock().unwrap().as_mut() {
+            info.thinking_level = Some(level.to_string());
+        }
+        Ok(())
+    }
+
+    async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn switch_leaf(
+        &mut self,
+        entry_id: &str,
+        summarize: bool,
+    ) -> Result<Option<String>, LoomError> {
+        self.hooks
+            .switch_leaf_calls
+            .lock()
+            .unwrap()
+            .push((entry_id.to_string(), summarize));
+        let outcome = if summarize {
+            switch_leaf_with_summary(
+                self.store.as_ref(),
+                &self.session_id,
+                entry_id,
+                &TestSummarizer,
+            )
+            .await?
+        } else {
+            switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?
+        };
+        Ok(outcome.summary_entry.and_then(|entry| match entry.kind {
+            EntryKind::BranchSummary { summary, .. } => Some(summary),
+            _ => None,
+        }))
     }
 }
 

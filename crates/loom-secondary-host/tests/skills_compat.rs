@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use loom_app_server::SessionBackend;
+use loom_app_server::{CommandFacet, SessionBackend};
 use loom_core::LoomError;
 use loom_embed::{
     DefaultResourceLoader, EmbeddingBuilder, ResourceDiagnosticCode, ResourceLoadOptions,

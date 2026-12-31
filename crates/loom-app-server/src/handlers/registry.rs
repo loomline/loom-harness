@@ -72,7 +72,7 @@ pub(super) async fn dispatch_extension_rpc(
     let mut backend = runtime.backend.lock().await;
     let result = match backend.extension_facet_mut() {
         Some(facet) => facet.call_extension_rpc(&request.method, params).await,
-        None => backend.call_extension_rpc(&request.method, params).await,
+        None => Err(crate::facets::method_not_found_error(&request.method)),
     };
     result.map_err(map_extension_rpc_error)
 }

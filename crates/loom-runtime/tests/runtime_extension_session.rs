@@ -683,7 +683,7 @@ async fn hook_contribution_metadata_stage_once_and_point_preserved_through_runti
 #[tokio::test]
 async fn backend_call_extension_rpc_enforces_capability_and_mints_lease() {
     use async_trait::async_trait;
-    use loom_app_server::SessionBackend;
+    use loom_app_server::ExtensionFacet;
     use loom_core::LoomError;
 
     struct EchoLeaseService;

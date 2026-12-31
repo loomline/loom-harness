@@ -107,13 +107,6 @@ impl SessionBackend for TestBackend {
 
     fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
 
-    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
-        self.shared
-            .set_ui_broker_calls
-            .fetch_add(1, Ordering::SeqCst);
-        *self.shared.ui_broker.lock().unwrap() = broker;
-    }
-
     fn set_wake_notifier(&mut self, _notifier: Arc<dyn Fn() + Send + Sync>) {
         self.shared
             .set_wake_notifier_calls
@@ -128,24 +121,6 @@ impl SessionBackend for TestBackend {
         self.shared.info.lock().unwrap().clone()
     }
 
-    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
-        std::mem::take(&mut *self.shared.extension_updates.lock().unwrap())
-    }
-
-    fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
-        self.shared.ui_descriptors.lock().unwrap().clone()
-    }
-
-    fn take_ui_descriptor_updates(
-        &mut self,
-    ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
-        self.shared.ui_updates.lock().unwrap().take()
-    }
-
-    fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
-        self.shared.ui_resources.lock().unwrap().clone()
-    }
-
     fn is_session_idle(&self) -> bool {
         self.shared.session_idle.load(Ordering::SeqCst)
     }
@@ -154,6 +129,70 @@ impl SessionBackend for TestBackend {
         self.shared
             .notify_settled_calls
             .fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn run_turn(
+        &mut self,
+        _input: AgentInput,
+        _cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        on_event(&AgentEvent::AgentStart);
+        on_event(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        Ok(AgentEndReason::Completed)
+    }
+
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+        Ok(false)
+    }
+
+    fn extension_facet(&self) -> Option<&dyn ExtensionFacet> {
+        if self.shared.use_facet.load(Ordering::SeqCst) {
+            Some(&self.facet)
+        } else {
+            Some(self)
+        }
+    }
+
+    fn extension_facet_mut(&mut self) -> Option<&mut dyn ExtensionFacet> {
+        if self.shared.use_facet.load(Ordering::SeqCst) {
+            Some(&mut self.facet)
+        } else {
+            Some(self)
+        }
+    }
+
+    fn command_facet(&self) -> Option<&dyn loom_app_server::CommandFacet> {
+        Some(self)
+    }
+
+    fn command_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::CommandFacet> {
+        Some(self)
+    }
+
+    fn ui_facet(&self) -> Option<&dyn loom_app_server::UiFacet> {
+        Some(self)
+    }
+
+    fn ui_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::UiFacet> {
+        Some(self)
+    }
+
+    fn control_facet(&self) -> Option<&dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+
+    fn control_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl ExtensionFacet for TestBackend {
+    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
+        std::mem::take(&mut *self.shared.extension_updates.lock().unwrap())
     }
 
     async fn list_extensions(
@@ -170,6 +209,45 @@ impl SessionBackend for TestBackend {
         true
     }
 
+    async fn call_extension_rpc(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, LoomError> {
+        *self.shared.last_rpc.lock().unwrap() = Some((method.to_string(), params.clone()));
+        if method == "ext/demo/ping" {
+            return Ok(json!({ "pong": true, "params": params }));
+        }
+        Err(method_not_found_error(method))
+    }
+}
+
+#[async_trait]
+impl loom_app_server::UiFacet for TestBackend {
+    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
+        self.shared
+            .set_ui_broker_calls
+            .fetch_add(1, Ordering::SeqCst);
+        *self.shared.ui_broker.lock().unwrap() = broker;
+    }
+
+    fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
+        self.shared.ui_descriptors.lock().unwrap().clone()
+    }
+
+    fn take_ui_descriptor_updates(
+        &mut self,
+    ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
+        self.shared.ui_updates.lock().unwrap().take()
+    }
+
+    fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
+        self.shared.ui_resources.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl loom_app_server::CommandFacet for TestBackend {
     async fn run_command(
         &mut self,
         _session_id: &str,
@@ -225,7 +303,10 @@ impl SessionBackend for TestBackend {
         };
         Ok(loom_protocol::results::CommandRunResult::display(output))
     }
+}
 
+#[async_trait]
+impl loom_app_server::ControlFacet for TestBackend {
     async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
         self.shared.info.lock().unwrap().model = Some(model.to_string());
         Ok(())
@@ -253,51 +334,6 @@ impl SessionBackend for TestBackend {
         self.store
             .set_leaf(&self.session_id, &entry_id.to_string())?;
         Ok(None)
-    }
-
-    async fn run_turn(
-        &mut self,
-        _input: AgentInput,
-        _cancel: CancellationToken,
-        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
-    ) -> Result<AgentEndReason, LoomError> {
-        on_event(&AgentEvent::AgentStart);
-        on_event(&AgentEvent::AgentEnd {
-            reason: AgentEndReason::Completed,
-        });
-        Ok(AgentEndReason::Completed)
-    }
-
-    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
-        Ok(false)
-    }
-
-    fn extension_facet(&self) -> Option<&dyn ExtensionFacet> {
-        if self.shared.use_facet.load(Ordering::SeqCst) {
-            Some(&self.facet)
-        } else {
-            None
-        }
-    }
-
-    fn extension_facet_mut(&mut self) -> Option<&mut dyn ExtensionFacet> {
-        if self.shared.use_facet.load(Ordering::SeqCst) {
-            Some(&mut self.facet)
-        } else {
-            None
-        }
-    }
-
-    async fn call_extension_rpc(
-        &mut self,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, LoomError> {
-        *self.shared.last_rpc.lock().unwrap() = Some((method.to_string(), params.clone()));
-        if method == "ext/demo/ping" {
-            return Ok(json!({ "pong": true, "params": params }));
-        }
-        Err(method_not_found_error(method))
     }
 }
 

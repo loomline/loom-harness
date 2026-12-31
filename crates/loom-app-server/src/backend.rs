@@ -12,16 +12,12 @@ use loom_core::{
 use loom_protocol::methods;
 use loom_protocol::params::StreamingBehavior;
 use loom_protocol::results::{
-    CancelStatus, CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary,
-    ResourceDiagnosticInfo, ResourceReloadResult, SessionPromptResult,
+    CancelStatus, ResourceDiagnosticInfo, ResourceReloadResult, SessionPromptResult,
 };
 use loom_protocol::subsession::SubsessionDescriptor;
 use loom_protocol::triggers::TriggerGroup;
-use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
-use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
+use loom_protocol::{ContextUsage, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
-
-use crate::extension_ui::ExtensionUiBroker;
 
 /// Matcher for a previously approved tool request that should be allowed
 /// without prompting again.
@@ -640,10 +636,6 @@ pub trait SessionBackend: Send {
     /// `ask_user` tool). Backends without interactive input can ignore it.
     fn set_user_input_broker(&mut self, _broker: Option<Arc<dyn UserInputBroker>>) {}
 
-    /// Installs the broker for extension custom UI documents. Backends without
-    /// extension UI can ignore it.
-    fn set_extension_ui_broker(&mut self, _broker: Option<Arc<dyn ExtensionUiBroker>>) {}
-
     /// Installs the callback a backend invokes whenever it has queued wake
     /// inputs ready for [`Self::take_wake_inputs`]. The callback may be called
     /// from any thread or task and must not block or hold locks the runtime
@@ -676,27 +668,6 @@ pub trait SessionBackend: Send {
     /// extension-initiated input admission.
     fn set_user_input_pending_flag(&mut self, _flag: Arc<AtomicBool>) {}
 
-    /// Drains extension state changes appended since the previous call so the
-    /// runtime can emit replayable `extension_state` events in seq order.
-    fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
-        Vec::new()
-    }
-
-    /// Drains client-visible extension content entries (`user_only` / `both`)
-    /// appended since the previous call as `(message_id, message)` pairs so
-    /// subscribed clients receive live `message_start`/`message_end` events.
-    fn take_extension_content_updates(&mut self) -> Vec<(String, loom_core::Message)> {
-        Vec::new()
-    }
-
-    /// Optional lock-free handle allowing snapshot paths to drain queued
-    /// client-visible extension content updates while a turn holds the backend
-    /// lock so existing subscribers receive them live before a snapshot covers
-    /// them.
-    fn extension_content_drainer(&self) -> Option<ExtensionContentDrainer> {
-        None
-    }
-
     /// Drains durable context observability events (epoch switches and cache
     /// miss diagnostics) queued since the last drain.
     fn take_context_events(&mut self) -> Vec<loom_protocol::SessionEvent> {
@@ -707,45 +678,6 @@ pub trait SessionBackend: Send {
     /// while a turn holds the backend lock.
     fn context_event_drainer(&self) -> Option<ContextEventDrainer> {
         None
-    }
-
-    /// Current declarative UI descriptors and structured render descriptors
-    /// for the active branch. Hosts that do not publish descriptors return
-    /// empty lists.
-    fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
-        (Vec::new(), Vec::new())
-    }
-
-    /// Drains a full descriptor replacement when descriptor state changed.
-    /// The runtime validates, filters by client capabilities, stores the
-    /// replacement for snapshots, and emits a replayable `ui_descriptors`
-    /// event.
-    fn take_ui_descriptor_updates(
-        &mut self,
-    ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
-        None
-    }
-
-    /// Declared optional `ui://` resources for the active session. Clients
-    /// without rich UI resource support receive only plain-text fallbacks.
-    fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
-        Vec::new()
-    }
-
-    /// Handles a validated client-originated `ui://` resource message that was
-    /// not handled by `call_extension_rpc`. Returns `(delivered, response)`.
-    async fn handle_ui_resource_message(
-        &mut self,
-        _uri: &str,
-        _message: loom_protocol::ui_descriptors::UiResourceMessage,
-    ) -> Result<
-        (
-            bool,
-            Option<loom_protocol::ui_descriptors::UiResourceMessage>,
-        ),
-        LoomError,
-    > {
-        Ok((false, None))
     }
 
     /// UI themes advertised by the session for snapshots and `themes_changed`
@@ -905,143 +837,6 @@ pub trait SessionBackend: Send {
         })
     }
 
-    /// Switch the session's active model. Backends that cannot switch models
-    /// keep the default error.
-    async fn set_model(&mut self, _model: &str) -> Result<(), LoomError> {
-        Err(LoomError::new(
-            ErrorKind::InvalidRequest,
-            "backend does not support model selection",
-        ))
-    }
-
-    /// Switch the session's active model, optionally pinned to `provider` to
-    /// disambiguate identical model ids across providers. Defaults to
-    /// [`Self::set_model`] when `provider` is `None` and fails closed when an
-    /// explicit provider is unsupported.
-    async fn set_model_with_provider(
-        &mut self,
-        model: &str,
-        provider: Option<&str>,
-    ) -> Result<(), LoomError> {
-        match provider {
-            None => self.set_model(model).await,
-            Some(_) => Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                "backend does not support explicit provider selection",
-            )),
-        }
-    }
-
-    /// Switch the session's permission mode.
-    async fn set_permission_mode(&mut self, _mode: &str) -> Result<(), LoomError> {
-        Err(LoomError::new(
-            ErrorKind::InvalidRequest,
-            "backend does not support permission modes",
-        ))
-    }
-
-    /// Move the session leaf to `from_entry_id` (or fork at the current leaf
-    /// when `None`).
-    async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
-        Err(LoomError::new(
-            ErrorKind::InvalidRequest,
-            "backend does not support fork",
-        ))
-    }
-
-    /// Fork the session with an optional host-defined profile name. Defaults
-    /// to [`Self::fork`].
-    async fn fork_with_profile(
-        &mut self,
-        from_entry_id: Option<String>,
-        _profile: Option<String>,
-    ) -> Result<(), LoomError> {
-        self.fork(from_entry_id).await
-    }
-
-    /// Move the active leaf to `entry_id` append-only, optionally generating a
-    /// branch summary for the abandoned branch. Returns the generated summary
-    /// text when one was appended. Unknown targets must fail with
-    /// [`ErrorKind::InvalidRequest`].
-    async fn switch_leaf(
-        &mut self,
-        _entry_id: &str,
-        _summarize: bool,
-    ) -> Result<Option<String>, LoomError> {
-        Err(LoomError::new(
-            ErrorKind::InvalidRequest,
-            "backend does not support leaf switching",
-        ))
-    }
-
-    /// Models selectable through `session/set_model` for this backend.
-    fn models(&self) -> Vec<ModelSummary> {
-        Vec::new()
-    }
-
-    /// Commands, skill triggers, and prompt templates exposed by the session
-    /// for `command/list`.
-    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
-        Ok(Vec::new())
-    }
-
-    /// Runs a command for `command/run`. Backends report an unknown command as
-    /// [`ErrorKind::NotFound`] and malformed input as
-    /// [`ErrorKind::InvalidRequest`].
-    async fn run_command(
-        &mut self,
-        _session_id: &str,
-        name: &str,
-        _arguments: &str,
-    ) -> Result<CommandRunResult, LoomError> {
-        Err(LoomError::new(
-            ErrorKind::NotFound,
-            format!("unknown command: {name}"),
-        ))
-    }
-
-    /// Runs a command with a cancellation token signalled on disconnect or
-    /// `session/cancel`. Defaults to [`Self::run_command`].
-    async fn run_command_cancellable(
-        &mut self,
-        session_id: &str,
-        name: &str,
-        arguments: &str,
-        _cancel: CancellationToken,
-    ) -> Result<CommandRunResult, LoomError> {
-        self.run_command(session_id, name, arguments).await
-    }
-
-    /// Returns `true` once when the session's available command list changed
-    /// since the previous call, signalling the server to refresh cached
-    /// commands and emit a transient `commands_changed` notification.
-    fn take_commands_changed(&mut self) -> bool {
-        false
-    }
-
-    /// Loaded extensions for `extension/list`, with the host's reload
-    /// generation. The default returns an empty listing.
-    async fn list_extensions(
-        &mut self,
-        _session_id: &str,
-    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
-        Ok((0, Vec::new()))
-    }
-
-    /// Reload host extensions (for example after script file changes). Returns
-    /// `true` when a new extension generation was published. Hosts may call
-    /// this before mutating operations such as `command/run`.
-    fn reload_extensions(&mut self) -> bool {
-        false
-    }
-
-    /// Fallible extension reload surfaced by `extension/reload`. Defaults to
-    /// delegating to [`Self::reload_extensions`] so backends without fallible
-    /// reload validation continue to work unchanged.
-    fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
-        Ok(self.reload_extensions())
-    }
-
     /// Reload session resources (disk roots, verified packages, and active
     /// extension resource contributions/hooks) without requiring an extension
     /// host.
@@ -1083,13 +878,6 @@ pub trait SessionBackend: Send {
         None
     }
 
-    async fn set_thinking_level(&mut self, _level: &str) -> Result<(), LoomError> {
-        Err(LoomError::new(
-            ErrorKind::InvalidRequest,
-            "backend does not support thinking levels",
-        ))
-    }
-
     fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
         None
     }
@@ -1119,8 +907,18 @@ pub trait SessionBackend: Send {
         None
     }
 
+    /// Mutable access to the optional extension UI facet.
+    fn ui_facet_mut(&mut self) -> Option<&mut dyn crate::facets::UiFacet> {
+        None
+    }
+
     /// Optional session control facet (model, permission mode, thinking, branching).
     fn control_facet(&self) -> Option<&dyn crate::facets::ControlFacet> {
+        None
+    }
+
+    /// Mutable access to the optional session control facet.
+    fn control_facet_mut(&mut self) -> Option<&mut dyn crate::facets::ControlFacet> {
         None
     }
 
@@ -1210,16 +1008,6 @@ pub trait SessionBackend: Send {
     /// Lists host-supplied trigger/mention completion groups for `trigger/list`.
     fn list_triggers(&self, _prefix: Option<&str>, _query: Option<&str>) -> Vec<TriggerGroup> {
         Vec::new()
-    }
-
-    /// Dispatches a dynamic namespaced extension RPC (`ext/<id>/<method>`).
-    /// Backends without extension RPC support return a `method_not_found` error.
-    async fn call_extension_rpc(
-        &mut self,
-        method: &str,
-        _params: serde_json::Value,
-    ) -> Result<serde_json::Value, LoomError> {
-        Err(crate::facets::method_not_found_error(method))
     }
 
     /// Gracefully shuts down host resources owned by this backend before the

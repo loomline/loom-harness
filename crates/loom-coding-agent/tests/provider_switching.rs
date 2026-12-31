@@ -82,7 +82,12 @@ async fn set_model_rebuilds_provider_for_new_model_provider() {
     let factory = app_server_factory(workspace, config, None);
     let mut backend = factory(BackendRequest::default()).unwrap();
 
-    backend.set_model("model-b").await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_model("model-b")
+        .await
+        .unwrap();
     run_turn(&mut backend, "hello").await;
 
     assert!(
@@ -104,7 +109,12 @@ async fn resume_then_switch_to_another_provider_adapter() {
     let factory = app_server_factory(workspace.clone(), config.clone(), None);
     let mut backend = factory(BackendRequest::default()).unwrap();
     let session_id = backend.session_id();
-    backend.set_model("model-b").await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_model("model-b")
+        .await
+        .unwrap();
     drop(backend);
 
     let factory = app_server_factory(workspace, config, None);
@@ -114,7 +124,12 @@ async fn resume_then_switch_to_another_provider_adapter() {
         ..Default::default()
     })
     .unwrap();
-    resumed.set_model("model-a").await.unwrap();
+    resumed
+        .control_facet_mut()
+        .expect("control facet")
+        .set_model("model-a")
+        .await
+        .unwrap();
     run_turn(&mut resumed, "back to a").await;
 
     assert!(
@@ -136,7 +151,12 @@ async fn resume_uses_persisted_model_provider_adapter() {
     let factory = app_server_factory(workspace.clone(), config.clone(), None);
     let mut backend = factory(BackendRequest::default()).unwrap();
     let session_id = backend.session_id();
-    backend.set_model("model-b").await.unwrap();
+    backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_model("model-b")
+        .await
+        .unwrap();
     drop(backend);
 
     let factory = app_server_factory(workspace, config, None);

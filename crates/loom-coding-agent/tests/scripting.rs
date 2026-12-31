@@ -725,7 +725,13 @@ async fn extension_resources_commands_and_metadata_flow_to_protocol() {
 
     let factory = app_server_factory(workspace.clone(), test_config(), Some(provider));
     let mut backend = factory(BackendRequest::default()).unwrap();
-    let commands = backend.list_commands(&backend.session_id()).await.unwrap();
+    let session_id = backend.session_id();
+    let commands = backend
+        .command_facet_mut()
+        .expect("command facet")
+        .list_commands(&session_id)
+        .await
+        .unwrap();
     let kinds: Vec<_> = commands
         .iter()
         .map(|command| (command.name.as_str(), command.kind))
@@ -734,9 +740,10 @@ async fn extension_resources_commands_and_metadata_flow_to_protocol() {
     assert!(kinds.contains(&("skill:review", loom_protocol::results::CommandKind::Skill)));
     assert!(kinds.contains(&("summarize", loom_protocol::results::CommandKind::Template)));
 
-    let session_id = backend.session_id();
     assert_eq!(
         backend
+            .command_facet_mut()
+            .expect("command facet")
             .run_command(&session_id, "hello", "bob")
             .await
             .unwrap()
@@ -745,6 +752,8 @@ async fn extension_resources_commands_and_metadata_flow_to_protocol() {
     );
     assert_eq!(
         backend
+            .command_facet_mut()
+            .expect("command facet")
             .run_command(&session_id, "summarize", "rust")
             .await
             .unwrap()
@@ -752,12 +761,19 @@ async fn extension_resources_commands_and_metadata_flow_to_protocol() {
         "Summarize rust in one line."
     );
     let error = backend
+        .command_facet_mut()
+        .expect("command facet")
         .run_command(&session_id, "missing", "")
         .await
         .unwrap_err();
     assert_eq!(error.kind, loom_core::ErrorKind::NotFound);
 
-    let (generation, extensions) = backend.list_extensions(&session_id).await.unwrap();
+    let (generation, extensions) = backend
+        .extension_facet_mut()
+        .expect("extension facet")
+        .list_extensions(&session_id)
+        .await
+        .unwrap();
     assert_eq!(generation, 1);
     let builtin_names: Vec<&str> = extensions
         .iter()

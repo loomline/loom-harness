@@ -492,11 +492,18 @@ async fn factory_provider_override_and_switch_handle_ignore_env_hijack_on_prefix
 
     // Idle set_model accepts prefixed model and rejects mismatched provider/model.
     backend
+        .control_facet_mut()
+        .expect("control facet")
         .set_model("openai-responses/gpt-4o-mini")
         .await
         .expect("idle set_model accepts openai-responses/gpt-4o-mini");
     assert_eq!(backend.model().as_deref(), Some("gpt-4o-mini"));
-    let err = backend.set_model("anthropic/gpt-4o").await.unwrap_err();
+    let err = backend
+        .control_facet_mut()
+        .expect("control facet")
+        .set_model("anthropic/gpt-4o")
+        .await
+        .unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
 
     // Mid-turn handle switches without env hijack and normalizes bare model id.
@@ -517,4 +524,25 @@ async fn factory_provider_override_and_switch_handle_ignore_env_hijack_on_prefix
     }
     let err = handle.request_model_switch("anthropic/gpt-4o").unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
+
+    assert!(backend.permission_mode_switch_handle().is_some());
+    assert!(backend.extension_facet().is_some());
+    assert!(backend.command_facet().is_some());
+    assert!(backend.ui_facet().is_some());
+    assert!(backend.control_facet().is_some());
+    let rpc_err = backend
+        .extension_facet_mut()
+        .expect("extension facet")
+        .call_extension_rpc("ext/missing/ping", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_err.kind, ErrorKind::NotFound);
+    assert_eq!(
+        rpc_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some(loom_app_server::REASON_METHOD_NOT_FOUND)
+    );
 }

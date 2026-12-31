@@ -497,8 +497,11 @@ async fn snapshot_before_wake_drain_does_not_duplicate_extension_content_updates
         fn set_wake_notifier(&mut self, notifier: Arc<dyn Fn() + Send + Sync>) {
             *self.waker.lock().unwrap() = Some(notifier);
         }
-        fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
-            std::mem::take(&mut *self.pending.lock().unwrap())
+        fn extension_facet(&self) -> Option<&dyn loom_app_server::ExtensionFacet> {
+            Some(self)
+        }
+        fn extension_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ExtensionFacet> {
+            Some(self)
         }
         async fn run_turn(
             &mut self,
@@ -510,6 +513,13 @@ async fn snapshot_before_wake_drain_does_not_duplicate_extension_content_updates
         }
         async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
+        }
+    }
+
+    #[async_trait]
+    impl loom_app_server::ExtensionFacet for ContentQueueBackend {
+        fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
+            std::mem::take(&mut *self.pending.lock().unwrap())
         }
     }
 
@@ -621,8 +631,11 @@ async fn snapshot_during_turn_delivers_extension_content_live_to_existing_subscr
         fn steering_handle(&self) -> Box<dyn SteerSink> {
             Box::new(NullSteer)
         }
-        fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
-            std::mem::take(&mut *self.pending.lock().unwrap())
+        fn extension_facet(&self) -> Option<&dyn loom_app_server::ExtensionFacet> {
+            Some(self)
+        }
+        fn extension_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ExtensionFacet> {
+            Some(self)
         }
         async fn run_turn(
             &mut self,
@@ -657,6 +670,13 @@ async fn snapshot_during_turn_delivers_extension_content_live_to_existing_subscr
         }
         async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
+        }
+    }
+
+    #[async_trait]
+    impl loom_app_server::ExtensionFacet for GatedContentBackend {
+        fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
+            std::mem::take(&mut *self.pending.lock().unwrap())
         }
     }
 
@@ -779,14 +799,11 @@ async fn snapshot_during_turn_drains_extension_content_live_without_duplicates()
         fn steering_handle(&self) -> Box<dyn SteerSink> {
             Box::new(NullSteer)
         }
-        fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
-            std::mem::take(&mut *self.pending.lock().unwrap())
+        fn extension_facet(&self) -> Option<&dyn loom_app_server::ExtensionFacet> {
+            Some(self)
         }
-        fn extension_content_drainer(&self) -> Option<loom_app_server::ExtensionContentDrainer> {
-            let pending = self.pending.clone();
-            Some(Arc::new(move || {
-                std::mem::take(&mut *pending.lock().unwrap())
-            }))
+        fn extension_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ExtensionFacet> {
+            Some(self)
         }
         async fn run_turn(
             &mut self,
@@ -821,6 +838,19 @@ async fn snapshot_during_turn_drains_extension_content_live_without_duplicates()
         }
         async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
+        }
+    }
+
+    #[async_trait]
+    impl loom_app_server::ExtensionFacet for DrainerContentBackend {
+        fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
+            std::mem::take(&mut *self.pending.lock().unwrap())
+        }
+        fn extension_content_drainer(&self) -> Option<loom_app_server::ExtensionContentDrainer> {
+            let pending = self.pending.clone();
+            Some(Arc::new(move || {
+                std::mem::take(&mut *pending.lock().unwrap())
+            }))
         }
     }
 

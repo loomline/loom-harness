@@ -170,6 +170,17 @@ impl SessionBackend for ControlBackend {
         Ok(false)
     }
 
+    fn control_facet(&self) -> Option<&dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+
+    fn control_facet_mut(&mut self) -> Option<&mut dyn loom_app_server::ControlFacet> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl loom_app_server::ControlFacet for ControlBackend {
     async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
         self.model = Some(model.to_string());
         Ok(())
@@ -418,15 +429,22 @@ async fn default_command_and_extension_hooks_return_empty_state() {
     assert_eq!(extensions["generation"], 0);
     assert_eq!(extensions["extensions"], json!([]));
 
-    let unknown = client
+    let unsupported = client
         .call_err(
             "command/run",
             json!({"session_id": session_id, "name": "missing"}),
         )
         .await;
-    assert_eq!(unknown["code"], -32002);
-    assert_eq!(unknown["message"], "unknown command: missing");
-    assert_eq!(unknown["data"]["kind"], "not_found");
+    assert_eq!(
+        unsupported["code"],
+        loom_protocol::error_codes::INVALID_PARAMS
+    );
+    assert_eq!(unsupported["message"], "backend does not support commands");
+    assert_eq!(
+        unsupported["data"]["details"]["reason"],
+        loom_app_server::REASON_UNSUPPORTED_FACET
+    );
+    assert_eq!(unsupported["data"]["details"]["facet"], "command");
 }
 
 #[tokio::test]

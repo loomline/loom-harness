@@ -137,7 +137,12 @@ async fn builtin_mcp_command_flows_through_app_server_command_methods() {
     let mut backend = factory(BackendRequest::default()).unwrap();
     let session_id = backend.session_id();
 
-    let commands = backend.list_commands(&session_id).await.unwrap();
+    let commands = backend
+        .command_facet_mut()
+        .expect("command facet")
+        .list_commands(&session_id)
+        .await
+        .unwrap();
     let mcp = commands
         .iter()
         .find(|command| command.name == "mcp")
@@ -146,12 +151,19 @@ async fn builtin_mcp_command_flows_through_app_server_command_methods() {
     assert_eq!(mcp.source.as_deref(), Some("builtin"));
 
     let result = backend
+        .command_facet_mut()
+        .expect("command facet")
         .run_command(&session_id, "mcp", "list")
         .await
         .unwrap();
     assert!(result.output.contains("mcp.json"), "{}", result.output);
 
-    let (_, extensions) = backend.list_extensions(&session_id).await.unwrap();
+    let (_, extensions) = backend
+        .extension_facet_mut()
+        .expect("extension facet")
+        .list_extensions(&session_id)
+        .await
+        .unwrap();
     assert!(
         extensions
             .iter()
