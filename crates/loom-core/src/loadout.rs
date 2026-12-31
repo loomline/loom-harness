@@ -39,6 +39,17 @@ pub struct ToolLoadout {
     base_active: BTreeSet<String>,
 }
 
+pub(crate) struct ToolLoadoutSnapshot {
+    pub(crate) descriptors: Vec<ToolDescriptor>,
+    pub(crate) groups: Vec<ToolGroup>,
+    pub(crate) ceiling: BTreeSet<String>,
+    pub(crate) denied: BTreeSet<String>,
+    pub(crate) enabled: BTreeSet<String>,
+    pub(crate) hidden_declarations: BTreeSet<String>,
+    pub(crate) description_overrides: BTreeMap<String, String>,
+    pub(crate) active_groups: BTreeSet<String>,
+}
+
 impl ToolLoadout {
     /// Construct a loadout with every non-Hidden tool in the ceiling and no
     /// denials or explicit activations. Groups with `default_active` start
@@ -74,26 +85,16 @@ impl ToolLoadout {
         loadout
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_snapshot(
-        descriptors: Vec<ToolDescriptor>,
-        groups: Vec<ToolGroup>,
-        ceiling: BTreeSet<String>,
-        denied: BTreeSet<String>,
-        enabled: BTreeSet<String>,
-        hidden_declarations: BTreeSet<String>,
-        description_overrides: BTreeMap<String, String>,
-        active_groups: BTreeSet<String>,
-    ) -> Self {
+    pub(crate) fn from_snapshot(snapshot: ToolLoadoutSnapshot) -> Self {
         let mut loadout = Self {
-            descriptors,
-            groups,
-            ceiling,
-            denied,
-            enabled,
-            hidden_declarations,
-            description_overrides,
-            active_groups,
+            descriptors: snapshot.descriptors,
+            groups: snapshot.groups,
+            ceiling: snapshot.ceiling,
+            denied: snapshot.denied,
+            enabled: snapshot.enabled,
+            hidden_declarations: snapshot.hidden_declarations,
+            description_overrides: snapshot.description_overrides,
+            active_groups: snapshot.active_groups,
             base_active: BTreeSet::new(),
         };
         loadout.base_active = loadout

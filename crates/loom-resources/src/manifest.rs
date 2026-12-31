@@ -11,7 +11,9 @@ use serde::Deserialize;
 
 use crate::diagnostics::ResourceDiagnostic;
 use crate::filter::ResourceKind;
-use crate::manifest_path::{has_wildcard, resolve_manifest_path, verify_root_manifest_confined};
+use crate::manifest_path::{
+    ManifestPathRequest, has_wildcard, resolve_manifest_path, verify_root_manifest_confined,
+};
 use crate::model::SkillOriginScope;
 use crate::resources::{ResourceError, push_diagnostic_error};
 use crate::roots::{
@@ -467,16 +469,16 @@ fn resolve_manifest_file(
         // Inherited manifests load before this manifest's own entries so child
         // manifests override inherited bases.
         for inherit_raw in &raw.inherits {
-            let resolved_inherit = resolve_manifest_path(
-                inherit_raw,
+            let resolved_inherit = resolve_manifest_path(ManifestPathRequest {
+                raw: inherit_raw,
                 manifest_dir,
-                state.report_path,
-                manifest_path,
-                state.spec,
-                state.canonical_boundary,
-                true,
-                true,
-            )?;
+                report_path: state.report_path,
+                current_manifest: manifest_path,
+                spec: state.spec,
+                canonical_boundary: state.canonical_boundary,
+                must_exist: true,
+                expect_file: true,
+            })?;
             resolve_manifest_file(&resolved_inherit, depth + 1, state)?;
         }
 
@@ -495,16 +497,16 @@ fn resolve_manifest_file(
                 state.report_path,
                 manifest_path,
             )?;
-            let resolved_entry = resolve_manifest_path(
-                &raw_path,
+            let resolved_entry = resolve_manifest_path(ManifestPathRequest {
+                raw: &raw_path,
                 manifest_dir,
-                state.report_path,
-                manifest_path,
-                state.spec,
-                state.canonical_boundary,
-                false,
-                false,
-            )?;
+                report_path: state.report_path,
+                current_manifest: manifest_path,
+                spec: state.spec,
+                canonical_boundary: state.canonical_boundary,
+                must_exist: false,
+                expect_file: false,
+            })?;
             state.acc.entries.push(ManifestEntryResolved {
                 path: resolved_entry,
                 layout,

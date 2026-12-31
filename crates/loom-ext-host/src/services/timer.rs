@@ -54,6 +54,18 @@ struct TimerEntry {
     state: Arc<Mutex<TimerScheduleState>>,
 }
 
+/// Parameters for scheduling a timer via [`LazyTimerService::schedule`].
+#[derive(Debug, Clone)]
+pub struct ScheduleTimerRequest {
+    pub extension_id: String,
+    pub generation: u64,
+    pub scope: AbiExecutionScope,
+    pub tag: String,
+    pub delay_ms: u64,
+    pub interval_ms: Option<u64>,
+    pub payload: Value,
+}
+
 /// Lazy generation- and session-scoped timer service backed by Tokio tasks.
 pub struct LazyTimerService {
     next_id: AtomicU64,
@@ -110,18 +122,17 @@ impl LazyTimerService {
         out
     }
 
-    /// Schedules a new one-shot or repeating timer bound to `call`'s identity.
-    #[allow(clippy::too_many_arguments)]
-    pub fn schedule(
-        &self,
-        extension_id: String,
-        generation: u64,
-        scope: AbiExecutionScope,
-        tag: String,
-        delay_ms: u64,
-        interval_ms: Option<u64>,
-        payload: Value,
-    ) -> Result<String, ServiceError> {
+    /// Schedules a new one-shot or repeating timer bound to `request`'s identity.
+    pub fn schedule(&self, request: ScheduleTimerRequest) -> Result<String, ServiceError> {
+        let ScheduleTimerRequest {
+            extension_id,
+            generation,
+            scope,
+            tag,
+            delay_ms,
+            interval_ms,
+            payload,
+        } = request;
         if tag.trim().is_empty() {
             return Err(ServiceError::InvalidParams(
                 "timer.schedule requires non-empty string `tag`".to_string(),
@@ -410,15 +421,15 @@ impl ServiceHandler for LazyTimerService {
                         )
                     })?;
                 let payload = call.params.get("payload").cloned().unwrap_or(Value::Null);
-                let timer_id = self.schedule(
-                    call.extension_id,
-                    call.generation,
-                    call.scope,
-                    tag.to_string(),
+                let timer_id = self.schedule(ScheduleTimerRequest {
+                    extension_id: call.extension_id,
+                    generation: call.generation,
+                    scope: call.scope,
+                    tag: tag.to_string(),
                     delay_ms,
                     interval_ms,
                     payload,
-                )?;
+                })?;
                 Ok(json!({ "timer_id": timer_id }))
             }
             "reset" => {

@@ -89,16 +89,17 @@ impl RuntimeSession {
                 api_key_store.get(key)
             }
         };
-        let resolve_req = crate::resolver::ModelResolveRequest::switch(
-            &new_config,
-            &new_catalog,
-            &env_keys,
-            Some(&self.resolved.provider),
-            model,
-            provider,
-            false,
-            &env,
-        );
+        let resolve_req =
+            crate::resolver::ModelResolveRequest::switch(crate::resolver::ModelSwitchParams {
+                config: &new_config,
+                catalog: &new_catalog,
+                env_keys: &env_keys,
+                active_provider: Some(&self.resolved.provider),
+                requested_model: model,
+                explicit_provider: provider,
+                require_catalog_entry: false,
+                env: &env,
+            });
         let mut new_resolved = self.services.model_resolver().resolve(&resolve_req)?;
         new_config.model = Some(new_resolved.model.clone());
         new_config.provider = Some(new_resolved.provider.clone());
@@ -647,16 +648,18 @@ impl RuntimeSession {
                 let max_output_tokens = compaction_config.max_output_tokens;
                 let cache_prefix = self.summarizer_cache_prefix();
                 let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
-                    Arc::clone(&self.provider),
-                    &self.resolved,
-                    self.hook_config.context.summarizer_budget.clone(),
-                    Some(cancel.clone()),
-                    Some(self.config.retry.resolved()),
-                    Some(cache_prefix),
-                    Some(
-                        loom_core::ExecutionRef::new(&self.session_id, "runtime", "compact")
-                            .with_branch(Some(self.branch_id.clone())),
-                    ),
+                    crate::services::SummarizerRequest {
+                        provider: Arc::clone(&self.provider),
+                        resolved: &self.resolved,
+                        budget: self.hook_config.context.summarizer_budget.clone(),
+                        cancel: Some(cancel.clone()),
+                        retry: Some(self.config.retry.resolved()),
+                        cache_prefix: Some(cache_prefix),
+                        execution: Some(
+                            loom_core::ExecutionRef::new(&self.session_id, "runtime", "compact")
+                                .with_branch(Some(self.branch_id.clone())),
+                        ),
+                    },
                 );
                 let resolver = compaction_middleware_resolver(&self.compaction_middlewares);
                 Arc::new(
@@ -803,16 +806,18 @@ impl RuntimeSession {
         }
         let cache_prefix = self.summarizer_cache_prefix();
         let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
-            Arc::clone(&self.provider),
-            &self.resolved,
-            self.hook_config.context.summarizer_budget.clone(),
-            Some(cancel),
-            Some(self.config.retry.resolved()),
-            Some(cache_prefix),
-            Some(
-                loom_core::ExecutionRef::new(&self.session_id, "runtime", "branch-summary")
-                    .with_branch(Some(self.branch_id.clone())),
-            ),
+            crate::services::SummarizerRequest {
+                provider: Arc::clone(&self.provider),
+                resolved: &self.resolved,
+                budget: self.hook_config.context.summarizer_budget.clone(),
+                cancel: Some(cancel),
+                retry: Some(self.config.retry.resolved()),
+                cache_prefix: Some(cache_prefix),
+                execution: Some(
+                    loom_core::ExecutionRef::new(&self.session_id, "runtime", "branch-summary")
+                        .with_branch(Some(self.branch_id.clone())),
+                ),
+            },
         );
         let compaction = self.config.compaction_config(&self.resolved.info);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
@@ -883,16 +888,18 @@ impl RuntimeSession {
         }
         let cache_prefix = self.summarizer_cache_prefix();
         let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
-            Arc::clone(&self.provider),
-            &self.resolved,
-            self.hook_config.context.summarizer_budget.clone(),
-            Some(cancel),
-            Some(self.config.retry.resolved()),
-            Some(cache_prefix),
-            Some(
-                loom_core::ExecutionRef::new(&self.session_id, "runtime", "branch-summary")
-                    .with_branch(Some(self.branch_id.clone())),
-            ),
+            crate::services::SummarizerRequest {
+                provider: Arc::clone(&self.provider),
+                resolved: &self.resolved,
+                budget: self.hook_config.context.summarizer_budget.clone(),
+                cancel: Some(cancel),
+                retry: Some(self.config.retry.resolved()),
+                cache_prefix: Some(cache_prefix),
+                execution: Some(
+                    loom_core::ExecutionRef::new(&self.session_id, "runtime", "branch-summary")
+                        .with_branch(Some(self.branch_id.clone())),
+                ),
+            },
         );
         let compaction = self.config.compaction_config(&self.resolved.info);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());

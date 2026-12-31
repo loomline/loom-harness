@@ -317,16 +317,16 @@ async fn external_host_custom_background_hook_receives_waker_resume_and_branch_c
         .with_blob_store(blobs);
     let paths = SessionPaths::new(ws.path(), ".sec-host");
 
-    let (mut session, _report) = RuntimeSession::resume_load(
+    let (mut session, _report) = RuntimeSession::resume_load(loom_runtime::ResumeLoadRequest {
         paths,
         config,
-        resolved,
-        &session_a,
-        Some(provider),
+        resolved_model: resolved,
+        session_id: session_a.clone(),
+        provider: Some(provider),
         options,
         hooks,
-        false,
-    )
+        takeover: false,
+    })
     .unwrap();
 
     // on_resume ran and its returned entry was committed atomically.
@@ -462,16 +462,16 @@ async fn runtime_session_wires_task_waker_resume_reconciliation_and_branch_cance
         .with_task_registry(Arc::clone(&registry));
     let paths = SessionPaths::new(ws.path(), ".sec-host");
 
-    let (mut session, _report) = RuntimeSession::resume_load(
+    let (mut session, _report) = RuntimeSession::resume_load(loom_runtime::ResumeLoadRequest {
         paths,
         config,
-        resolved,
-        &session_a,
-        Some(provider),
+        resolved_model: resolved,
+        session_id: session_a.clone(),
+        provider: Some(provider),
         options,
-        RuntimeHooks::new(),
-        false,
-    )
+        hooks: RuntimeHooks::new(),
+        takeover: false,
+    })
     .unwrap();
 
     let after_resume = store.load(&session_a).unwrap();

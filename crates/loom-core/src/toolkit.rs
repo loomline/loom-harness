@@ -972,7 +972,7 @@ impl Toolkit {
             enabled.extend(overlay.enabled.iter().cloned());
         }
         let active_groups: BTreeSet<String> = shared.active_groups.iter().cloned().collect();
-        ToolLoadout::from_snapshot(
+        ToolLoadout::from_snapshot(crate::loadout::ToolLoadoutSnapshot {
             descriptors,
             groups,
             ceiling,
@@ -981,7 +981,7 @@ impl Toolkit {
             hidden_declarations,
             description_overrides,
             active_groups,
-        )
+        })
     }
 
     /// Derive a toolkit view applying `loadout` as a narrow-only overlay. The

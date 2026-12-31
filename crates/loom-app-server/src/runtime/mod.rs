@@ -203,6 +203,20 @@ impl Drop for SessionRuntime {
     }
 }
 
+struct AssembleRuntimeArgs {
+    session_id: String,
+    store: Arc<dyn SessionStore>,
+    ownership: Arc<SessionOwnershipRegistry>,
+    outbound_close: CancellationToken,
+    max_journal_events: usize,
+    model: Option<String>,
+    usage: Option<SessionUsageSummary>,
+    log_epoch: u64,
+    seq: u64,
+    journal: VecDeque<SessionEventParams>,
+    journal_file: Option<JournalFile>,
+}
+
 impl RuntimeShared {
     pub fn new(
         session_id: String,
@@ -213,19 +227,19 @@ impl RuntimeShared {
         let outbound_close = CancellationToken::new();
         let ownership = Arc::new(SessionOwnershipRegistry::new());
         ownership.add_subscriber(&session_id, outbound, outbound_close.clone());
-        Self::assemble(
+        Self::assemble(AssembleRuntimeArgs {
             session_id,
             store,
             ownership,
             outbound_close,
-            max_journal_events.max(1),
-            None,
-            None,
-            next_log_epoch(),
-            0,
-            VecDeque::new(),
-            None,
-        )
+            max_journal_events: max_journal_events.max(1),
+            model: None,
+            usage: None,
+            log_epoch: next_log_epoch(),
+            seq: 0,
+            journal: VecDeque::new(),
+            journal_file: None,
+        })
     }
 
     /// Constructs shared runtime state, restoring epoch, seq, and journal tail
@@ -254,6 +268,7 @@ impl RuntimeShared {
 
     /// Constructs shared runtime state backed by a server-level
     /// [`SessionOwnershipRegistry`] for multi-client event fan-out.
+    // Called directly by `loom-coding-agent`; keep public signature stable.
     #[allow(clippy::too_many_arguments)]
     pub fn with_ownership_and_journal(
         session_id: String,
@@ -272,35 +287,35 @@ impl RuntimeShared {
             }
             None => (None, next_log_epoch(), 0, VecDeque::new()),
         };
-        Ok(Self::assemble(
+        Ok(Self::assemble(AssembleRuntimeArgs {
             session_id,
             store,
             ownership,
-            CancellationToken::new(),
+            outbound_close: CancellationToken::new(),
             max_journal_events,
             model,
             usage,
             log_epoch,
             seq,
-            entries,
-            journal,
-        ))
+            journal: entries,
+            journal_file: journal,
+        }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn assemble(
-        session_id: String,
-        store: Arc<dyn SessionStore>,
-        ownership: Arc<SessionOwnershipRegistry>,
-        outbound_close: CancellationToken,
-        max_journal_events: usize,
-        model: Option<String>,
-        usage: Option<SessionUsageSummary>,
-        log_epoch: u64,
-        seq: u64,
-        journal: VecDeque<SessionEventParams>,
-        journal_file: Option<JournalFile>,
-    ) -> Self {
+    fn assemble(args: AssembleRuntimeArgs) -> Self {
+        let AssembleRuntimeArgs {
+            session_id,
+            store,
+            ownership,
+            outbound_close,
+            max_journal_events,
+            model,
+            usage,
+            log_epoch,
+            seq,
+            journal,
+            journal_file,
+        } = args;
         Self {
             session_id,
             log_epoch,

@@ -108,7 +108,8 @@ pub use hooks::{
     ScopeMetadataProvider, ToolBuildContext,
 };
 pub use recovery::{
-    ContinuationPolicy, ReadSnapshot, RecoveryMode, ResumeReport, SuspensionResumePlan,
+    ContinuationPolicy, ReadSnapshot, RecoveryMode, ResumeLoadRequest, ResumeReport,
+    SuspensionResumePlan,
 };
 pub use resources::ResourceReloadReport;
 pub use seams::{

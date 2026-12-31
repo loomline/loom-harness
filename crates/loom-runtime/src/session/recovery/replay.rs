@@ -329,15 +329,15 @@ pub(super) async fn execute_replay_safe_retries<F: FnMut(&AgentEvent) + ?Sized>(
             })),
         };
         let outcome = agent
-            .execute_resumed_tool(
-                retry.intent.tool_call_id.clone(),
-                retry.intent.tool_name.clone(),
-                retry.arguments,
-                op_exec,
-                resume_ctx,
-                cancel.clone(),
-                None,
-            )
+            .execute_resumed_tool(loom_core::ResumedToolRequest {
+                call_id: retry.intent.tool_call_id.clone(),
+                tool_name: retry.intent.tool_name.clone(),
+                arguments: retry.arguments,
+                execution: op_exec,
+                resume: resume_ctx,
+                cancel: cancel.clone(),
+                updates: None,
+            })
             .await?;
         match outcome {
             ResumedToolOutcome::Completed { result } => {

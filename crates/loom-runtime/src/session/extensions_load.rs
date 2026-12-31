@@ -143,18 +143,31 @@ fn extra_resource_package_dirs(hooks: &super::RuntimeHooks) -> Vec<PathBuf> {
 }
 
 #[cfg(feature = "packages")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn discover_package_layer_for(
-    layout: &WorkspaceLayout,
-    config: &crate::config::RuntimeConfig,
-    base: &ResourceSet,
-    capabilities: HostCapabilities,
-    validator: Option<Arc<dyn PackageValidator>>,
-    extra_dirs: Vec<PathBuf>,
-    filters: &loom_resources::ResourceFilterSet,
-    skills_enabled: bool,
-    declarative_resources_only: bool,
-) -> PackageLayer {
+pub(crate) struct PackageLayerDiscovery<'a> {
+    pub(crate) layout: &'a WorkspaceLayout,
+    pub(crate) config: &'a crate::config::RuntimeConfig,
+    pub(crate) base: &'a ResourceSet,
+    pub(crate) capabilities: HostCapabilities,
+    pub(crate) validator: Option<Arc<dyn PackageValidator>>,
+    pub(crate) extra_dirs: Vec<PathBuf>,
+    pub(crate) filters: &'a loom_resources::ResourceFilterSet,
+    pub(crate) skills_enabled: bool,
+    pub(crate) declarative_resources_only: bool,
+}
+
+#[cfg(feature = "packages")]
+pub(crate) fn discover_package_layer_for(req: PackageLayerDiscovery<'_>) -> PackageLayer {
+    let PackageLayerDiscovery {
+        layout,
+        config,
+        base,
+        capabilities,
+        validator,
+        extra_dirs,
+        filters,
+        skills_enabled,
+        declarative_resources_only,
+    } = req;
     // Pure in-memory sessions have an empty workspace root and must not treat
     // CWD-relative paths as a trusted project package root.
     let project_trusted = config.trust_project && !layout.workspace_root().as_os_str().is_empty();
@@ -335,17 +348,17 @@ pub(crate) fn discover_session_package_resources(
                 extra_resource_package_dirs(hooks)
             }
         };
-        let layer = discover_package_layer_for(
-            services.layout(),
+        let layer = discover_package_layer_for(PackageLayerDiscovery {
+            layout: services.layout(),
             config,
             base,
             capabilities,
-            services.package_validator(),
+            validator: services.package_validator(),
             extra_dirs,
-            &hooks.prompt.resource_filters,
-            hooks.prompt.skills_config.enabled,
-            extensions_disabled,
-        );
+            filters: &hooks.prompt.resource_filters,
+            skills_enabled: hooks.prompt.skills_config.enabled,
+            declarative_resources_only: extensions_disabled,
+        });
         layer.raw_resources
     }
 }
@@ -383,17 +396,17 @@ fn discover_packages(
 ) -> DiscoveredPackages {
     #[cfg(feature = "packages")]
     {
-        let layer = discover_package_layer_for(
-            inputs.services.layout(),
-            inputs.config,
-            &inputs.resources,
-            capabilities.clone(),
-            inputs.services.package_validator(),
-            extra_package_dirs(inputs.hooks),
-            &inputs.hooks.prompt.resource_filters,
-            inputs.hooks.prompt.skills_config.enabled,
-            false,
-        );
+        let layer = discover_package_layer_for(PackageLayerDiscovery {
+            layout: inputs.services.layout(),
+            config: inputs.config,
+            base: &inputs.resources,
+            capabilities: capabilities.clone(),
+            validator: inputs.services.package_validator(),
+            extra_dirs: extra_package_dirs(inputs.hooks),
+            filters: &inputs.hooks.prompt.resource_filters,
+            skills_enabled: inputs.hooks.prompt.skills_config.enabled,
+            declarative_resources_only: false,
+        });
         let resolved_skills = if inputs.hooks.prompt.skills_config.enabled {
             layer
                 .resources
@@ -437,17 +450,17 @@ fn discover_packages_without_extensions(
         inputs.services.custom_permission_modes(),
         &[],
     );
-    let layer = discover_package_layer_for(
-        inputs.services.layout(),
-        inputs.config,
-        &inputs.resources,
+    let layer = discover_package_layer_for(PackageLayerDiscovery {
+        layout: inputs.services.layout(),
+        config: inputs.config,
+        base: &inputs.resources,
         capabilities,
-        inputs.services.package_validator(),
-        extra_resource_package_dirs(inputs.hooks),
-        &inputs.hooks.prompt.resource_filters,
-        inputs.hooks.prompt.skills_config.enabled,
-        true,
-    );
+        validator: inputs.services.package_validator(),
+        extra_dirs: extra_resource_package_dirs(inputs.hooks),
+        filters: &inputs.hooks.prompt.resource_filters,
+        skills_enabled: inputs.hooks.prompt.skills_config.enabled,
+        declarative_resources_only: true,
+    });
     (layer.raw_resources, layer.subagents)
 }
 

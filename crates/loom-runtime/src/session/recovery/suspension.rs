@@ -788,15 +788,15 @@ impl RuntimeSession {
                 self.agent
                     .with_execution_context(invocation_ctx, Some(op_port), Some(effect_port));
             let outcome = agent
-                .execute_resumed_tool(
-                    plan.tool_call_id.clone(),
-                    tool_name.clone(),
-                    plan.tool_arguments,
-                    plan.execution.clone(),
-                    resume_ctx,
-                    cancel.clone(),
-                    None,
-                )
+                .execute_resumed_tool(loom_core::ResumedToolRequest {
+                    call_id: plan.tool_call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    arguments: plan.tool_arguments,
+                    execution: plan.execution.clone(),
+                    resume: resume_ctx,
+                    cancel: cancel.clone(),
+                    updates: None,
+                })
                 .await?;
             match outcome {
                 ResumedToolOutcome::Suspended { .. } => {

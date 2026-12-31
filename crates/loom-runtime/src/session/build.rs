@@ -310,13 +310,15 @@ impl RuntimeSession {
                     loom_core::ExecutionRef::new(self.session_id.clone(), "runtime", "session")
                         .with_branch(Some(self.branch_id.clone()));
                 let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
-                    Arc::clone(provider),
-                    resolved,
-                    self.hook_config.context.summarizer_budget.clone(),
-                    None,
-                    Some(self.config.retry.resolved()),
-                    Some(cache_prefix),
-                    Some(execution),
+                    crate::services::SummarizerRequest {
+                        provider: Arc::clone(provider),
+                        resolved,
+                        budget: self.hook_config.context.summarizer_budget.clone(),
+                        cancel: None,
+                        retry: Some(self.config.retry.resolved()),
+                        cache_prefix: Some(cache_prefix),
+                        execution: Some(execution),
+                    },
                 );
                 let config = self.config.compaction_config(&resolved.info);
                 let max_output_tokens = config.max_output_tokens;

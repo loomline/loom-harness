@@ -127,17 +127,17 @@ pub(crate) fn validate_yaml_frontmatter(
     let extra = parse_yaml_extra(fields)
         .map_err(|msg| SkillBuildError::parse(Some(name.clone()), diag_path.to_path_buf(), msg))?;
 
-    let frontmatter_digest = compute_frontmatter_digest(
-        &name,
-        &description,
-        license.as_deref(),
-        compatibility.as_deref(),
-        &metadata,
-        allowed_tools.as_deref(),
-        &extra,
+    let frontmatter_digest = compute_frontmatter_digest(&FrontmatterDigestInput {
+        name: &name,
+        description: &description,
+        license: license.as_deref(),
+        compatibility: compatibility.as_deref(),
+        metadata: &metadata,
+        allowed_tools: allowed_tools.as_deref(),
+        extra: &extra,
         disable_model_invocation,
         disable_slash_command,
-    );
+    });
 
     Ok(ValidatedFrontmatter {
         name,
@@ -617,47 +617,38 @@ pub(crate) fn collect_warnings(
     warnings
 }
 
-#[derive(Serialize)]
-struct CanonicalFrontmatterSnapshot<'a> {
-    name: &'a str,
-    description: &'a str,
-    license: Option<&'a str>,
-    compatibility: Option<&'a str>,
-    metadata: &'a BTreeMap<String, String>,
-    allowed_tools: Option<&'a [String]>,
-    extra: &'a BTreeMap<String, serde_json::Value>,
-    disable_model_invocation: bool,
-    disable_slash_command: bool,
+/// Snapshot-visible skill metadata hashed by [`compute_frontmatter_digest`].
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct FrontmatterDigestInput<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub license: Option<&'a str>,
+    pub compatibility: Option<&'a str>,
+    pub metadata: &'a BTreeMap<String, String>,
+    pub allowed_tools: Option<&'a [String]>,
+    pub extra: &'a BTreeMap<String, serde_json::Value>,
+    pub disable_model_invocation: bool,
+    pub disable_slash_command: bool,
 }
 
 /// Compute a deterministic SHA-256 hex digest over canonical JSON of all
 /// snapshot-visible skill metadata and invocation fields.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_frontmatter_digest(
-    name: &str,
-    description: &str,
-    license: Option<&str>,
-    compatibility: Option<&str>,
-    metadata: &BTreeMap<String, String>,
-    allowed_tools: Option<&[String]>,
-    extra: &BTreeMap<String, serde_json::Value>,
-    disable_model_invocation: bool,
-    disable_slash_command: bool,
-) -> String {
-    let canonical_extra: BTreeMap<String, serde_json::Value> = extra
+pub fn compute_frontmatter_digest(input: &FrontmatterDigestInput<'_>) -> String {
+    let canonical_extra: BTreeMap<String, serde_json::Value> = input
+        .extra
         .iter()
         .map(|(k, v)| (k.clone(), canonicalize_json(v.clone())))
         .collect();
-    let payload = CanonicalFrontmatterSnapshot {
-        name,
-        description,
-        license,
-        compatibility,
-        metadata,
-        allowed_tools,
+    let payload = FrontmatterDigestInput {
+        name: input.name,
+        description: input.description,
+        license: input.license,
+        compatibility: input.compatibility,
+        metadata: input.metadata,
+        allowed_tools: input.allowed_tools,
         extra: &canonical_extra,
-        disable_model_invocation,
-        disable_slash_command,
+        disable_model_invocation: input.disable_model_invocation,
+        disable_slash_command: input.disable_slash_command,
     };
     let bytes = serde_json::to_vec(&payload).expect("canonical frontmatter snapshot serializes");
     sha256_hex(&bytes)

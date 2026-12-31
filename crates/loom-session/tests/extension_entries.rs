@@ -14,27 +14,26 @@ fn message_entry(id: &str, parent: Option<&str>, message: Message) -> SessionEnt
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn input_entry(
-    id: &str,
-    parent: Option<&str>,
-    extension: &str,
-    source: &str,
-    trigger: &str,
+struct InputSpec<'a> {
+    extension: &'a str,
+    source: &'a str,
+    trigger: &'a str,
     visibility: ExtensionInputVisibility,
-    idempotency_key: &str,
+    idempotency_key: &'a str,
     message: Message,
-) -> SessionEntry {
+}
+
+fn input_entry(id: &str, parent: Option<&str>, spec: InputSpec<'_>) -> SessionEntry {
     SessionEntry::new(
         id,
         parent.map(str::to_string),
         EntryKind::ExtensionInput {
-            extension: extension.to_string(),
-            source: source.to_string(),
-            trigger: trigger.to_string(),
-            visibility,
-            idempotency_key: idempotency_key.to_string(),
-            message,
+            extension: spec.extension.to_string(),
+            source: spec.source.to_string(),
+            trigger: spec.trigger.to_string(),
+            visibility: spec.visibility,
+            idempotency_key: spec.idempotency_key.to_string(),
+            message: spec.message,
         },
     )
 }
@@ -75,12 +74,14 @@ fn extension_input_and_state_wire_format_and_roundtrip() {
     let input = input_entry(
         "i1",
         Some("u1"),
-        "loom-goal",
-        "extension:loom-goal",
-        "auto_continue",
-        ExtensionInputVisibility::ModelOnly,
-        "key-1",
-        Message::user("continue"),
+        InputSpec {
+            extension: "loom-goal",
+            source: "extension:loom-goal",
+            trigger: "auto_continue",
+            visibility: ExtensionInputVisibility::ModelOnly,
+            idempotency_key: "key-1",
+            message: Message::user("continue"),
+        },
     );
     let json = serde_json::to_string(&input).unwrap();
     assert_eq!(
@@ -190,22 +191,26 @@ fn model_projection_projects_extension_input_and_stamps_provenance() {
     let stamped = input_entry(
         "i1",
         Some("u1"),
-        "alpha",
-        "",
-        "auto_continue",
-        ExtensionInputVisibility::ModelOnly,
-        "k1",
-        Message::user("continue"),
+        InputSpec {
+            extension: "alpha",
+            source: "",
+            trigger: "auto_continue",
+            visibility: ExtensionInputVisibility::ModelOnly,
+            idempotency_key: "k1",
+            message: Message::user("continue"),
+        },
     );
     let sourced = input_entry(
         "i2",
         Some("i1"),
-        "alpha",
-        "extension:alpha:custom",
-        "reminder",
-        ExtensionInputVisibility::User,
-        "k2",
-        Message::user("reminder"),
+        InputSpec {
+            extension: "alpha",
+            source: "extension:alpha:custom",
+            trigger: "reminder",
+            visibility: ExtensionInputVisibility::User,
+            idempotency_key: "k2",
+            message: Message::user("reminder"),
+        },
     );
     let preserved_provenance = MessageProvenance {
         source: "manual".to_string(),
@@ -215,12 +220,14 @@ fn model_projection_projects_extension_input_and_stamps_provenance() {
     let preset = input_entry(
         "i3",
         Some("i2"),
-        "alpha",
-        "",
-        "preset",
-        ExtensionInputVisibility::User,
-        "k3",
-        Message::user("preset").with_provenance(preserved_provenance.clone()),
+        InputSpec {
+            extension: "alpha",
+            source: "",
+            trigger: "preset",
+            visibility: ExtensionInputVisibility::User,
+            idempotency_key: "k3",
+            message: Message::user("preset").with_provenance(preserved_provenance.clone()),
+        },
     );
     let entries = vec![
         message_entry("u1", None, Message::user("q")),
@@ -282,22 +289,26 @@ fn client_projection_filters_only_model_only_extension_input() {
     let visible = input_entry(
         "i_user",
         Some("u1"),
-        "alpha",
-        "",
-        "user_visible",
-        ExtensionInputVisibility::User,
-        "k1",
-        Message::user("visible"),
+        InputSpec {
+            extension: "alpha",
+            source: "",
+            trigger: "user_visible",
+            visibility: ExtensionInputVisibility::User,
+            idempotency_key: "k1",
+            message: Message::user("visible"),
+        },
     );
     let hidden = input_entry(
         "i_model",
         Some("i_user"),
-        "alpha",
-        "",
-        "model_only",
-        ExtensionInputVisibility::ModelOnly,
-        "k2",
-        Message::user("hidden"),
+        InputSpec {
+            extension: "alpha",
+            source: "",
+            trigger: "model_only",
+            visibility: ExtensionInputVisibility::ModelOnly,
+            idempotency_key: "k2",
+            message: Message::user("hidden"),
+        },
     );
     let state = state_entry("s1", Some("i_model"), "alpha", "goal", json!(1), None);
     let entries = vec![
@@ -379,12 +390,14 @@ fn compaction_boundary_applies_to_model_and_client_projection() {
         input_entry(
             "i1",
             Some("u1"),
-            "alpha",
-            "",
-            "before_boundary",
-            ExtensionInputVisibility::ModelOnly,
-            "k1",
-            Message::user("before"),
+            InputSpec {
+                extension: "alpha",
+                source: "",
+                trigger: "before_boundary",
+                visibility: ExtensionInputVisibility::ModelOnly,
+                idempotency_key: "k1",
+                message: Message::user("before"),
+            },
         ),
         message_entry("a1", Some("i1"), Message::assistant_text("a1")),
         SessionEntry::new(
@@ -401,12 +414,14 @@ fn compaction_boundary_applies_to_model_and_client_projection() {
         input_entry(
             "i2",
             Some("u2"),
-            "alpha",
-            "",
-            "after_boundary",
-            ExtensionInputVisibility::ModelOnly,
-            "k2",
-            Message::user("after"),
+            InputSpec {
+                extension: "alpha",
+                source: "",
+                trigger: "after_boundary",
+                visibility: ExtensionInputVisibility::ModelOnly,
+                idempotency_key: "k2",
+                message: Message::user("after"),
+            },
         ),
         message_entry("a2", Some("i2"), Message::assistant_text("a2")),
     ];
@@ -490,12 +505,14 @@ fn tree_kind_names_and_labels_for_extension_entries() {
         input_entry(
             "i1",
             Some("u1"),
-            "loom-goal",
-            "",
-            "auto_continue",
-            ExtensionInputVisibility::ModelOnly,
-            "k1",
-            Message::user("continue"),
+            InputSpec {
+                extension: "loom-goal",
+                source: "",
+                trigger: "auto_continue",
+                visibility: ExtensionInputVisibility::ModelOnly,
+                idempotency_key: "k1",
+                message: Message::user("continue"),
+            },
         ),
         state_entry(
             "s1",
@@ -523,12 +540,14 @@ fn tree_kind_names_and_labels_for_extension_entries() {
         input_entry(
             "i2",
             Some("s3"),
-            "loom-goal",
-            "",
-            &long_trigger,
-            ExtensionInputVisibility::User,
-            "k2",
-            Message::user("long"),
+            InputSpec {
+                extension: "loom-goal",
+                source: "",
+                trigger: &long_trigger,
+                visibility: ExtensionInputVisibility::User,
+                idempotency_key: "k2",
+                message: Message::user("long"),
+            },
         ),
     ];
     let s = session(entries, Some("i2"));

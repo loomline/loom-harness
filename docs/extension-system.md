@@ -181,45 +181,23 @@ pub trait RuntimeAdapter: Send + Sync {
 
     async fn load_generation(
         &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError>;
-
-    async fn load_generation_with_scope(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        _scope: &AbiExecutionScope,
-    ) -> Result<Box<dyn AdapterGeneration>, LoomError>;
-
-    async fn load_generation_with_leases(
-        &self,
-        generation: u64,
-        specs: &[ExtensionLoadSpec],
-        host_capabilities: &BTreeSet<String>,
-        router: Arc<dyn HostServiceRouter>,
-        scope: &AbiExecutionScope,
-        _leases: &BTreeMap<String, CallLease>,
+        request: LoadGenerationRequest,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError>;
 }
 ```
 
 - `support_matrix()` returns a machine-checkable `RuntimeSupportMatrix` (`supported_hooks`, `supported_middlewares`, feature booleans for providers/resources/subagents/session_mutations/rpc_methods/compaction_handler/mcp_servers/custom_points, and `unsupported_capabilities`). `CompositeExtensionHost` checks both capabilities and contributed hooks/middlewares/custom points against this matrix before committing a generation, failing at load for unsupported items.
 - `preview` must be **lazy**: it does not run lifecycle callbacks, produces no side effects, and the service router is deny-all; it only returns candidate contributions and load diagnostics.
-- `AdapterGeneration` carries `generation`, `contributions`, `load_errors`, `set_active_scope` / `set_active_view`, `scoped_contributions`, `with_call_lease` / `with_call_leases`, `set_generation_leases`, `take_runtime_errors`, `dispatch_lifecycle` / `dispatch_lifecycle_with_leases`, `dispatch_bus` / `dispatch_bus_with_leases`, and `shutdown`.
+- `AdapterGeneration` carries `generation`, `contributions`, `load_errors`, `set_active_scope` / `set_active_view`, `scoped_contributions(ScopedContributionsRequest)`, `set_generation_leases`, `take_runtime_errors`, `dispatch_lifecycle(LifecycleDispatchRequest)`, `dispatch_bus(BusDispatchRequest)`, and `shutdown`.
 - Lifecycle events cover session start/shutdown/fork/tree navigation, agent and turn, model, tool, `SystemPromptAssembled`, `AgentSettled`, `ExtensionInputResult`, `ModelComplete`, `SubagentSpawned`/`SubagentProgress`/`SubagentEnded`, `BoardPosted`, `TimerFired`, `TaskSpawned`/`TaskProgress`/`TaskEnded`, and `Custom`.
-- `CompositeExtensionHost::partition_and_validate` calls `AbiManifest::check_api_version(ABI_API_VERSION)` (using `api_version_range` when declared) uniformly across all three adapters before invoking `load_generation_with_leases`.
+- `CompositeExtensionHost::partition_and_validate` calls `AbiManifest::check_api_version(ABI_API_VERSION)` (using `api_version_range` when declared) uniformly across all three adapters before invoking `load_generation(LoadGenerationRequest)`.
 - The three adapters share one capability model, scope semantics, and `loom_ext::abi::wire` decision contracts; unsupported contributions/points are rejected at load/handshake, never silently downgraded.
 
 ### 3.5 Generation
 
 `CompositeExtensionHost` holds the single monotonically increasing generation clock. One load/reload produces one **complete and immutable** generation:
 
-1. **Prepare (`prepare_reload` / `prepare_reload_inner`).** Acquires `OwnedMutexGuard` over `reload_lock`, discovers and partitions specs **once** by `manifest.runtime` or `default_runtime` (no double `preview + load`), validates `manifest.validate()`, `manifest.check_api_version(ABI_API_VERSION)`, and `RuntimeSupportMatrix`, computes candidate capability grants (including `optional_requires` when runtime-supported, host-supported, and consented), stages `candidate_host_caps`, isolates staged UI writes in `ScopedUiService`, loads the candidate generation once via `load_generation_with_leases`, validates contributions centrally (`validate_contribution_capabilities` + `validate_custom_point_registry`), wraps hooks in `FilteredPointHook`, mints generation-scoped leases via `set_generation_leases` / `with_call_leases`, and applies `ReloadPolicy`. Returns a `PreparedReload` carrying candidate `&ExtensionContributionSet` so the runtime can run candidate `resource_discovery` hooks read-only, merge resources, select providers, call pre-commit `on_reloaded`, and validate agent rebuild before touching the live generation.
+1. **Prepare (`prepare_reload` / `prepare_reload_inner`).** Acquires `OwnedMutexGuard` over `reload_lock`, discovers and partitions specs **once** by `manifest.runtime` or `default_runtime` (no double `preview + load`), validates `manifest.validate()`, `manifest.check_api_version(ABI_API_VERSION)`, and `RuntimeSupportMatrix`, computes candidate capability grants (including `optional_requires` when runtime-supported, host-supported, and consented), stages `candidate_host_caps`, isolates staged UI writes in `ScopedUiService`, loads the candidate generation once via `load_generation(LoadGenerationRequest)`, validates contributions centrally (`validate_contribution_capabilities` + `validate_custom_point_registry`), wraps hooks in `FilteredPointHook`, installs generation-scoped leases via `set_generation_leases`, and applies `ReloadPolicy`. Returns a `PreparedReload` carrying candidate `&ExtensionContributionSet` so the runtime can run candidate `resource_discovery` hooks read-only, merge resources, select providers, call pre-commit `on_reloaded`, and validate agent rebuild before touching the live generation.
 2. **Abort on failure (`abort_reload`).** If any step before commit fails (manifest, resource merge, provider selection, `on_reloaded`, or agent rebuild), `abort_reload(prepared).await` tears down candidate RPC child processes and Lua VMs, revokes staged grants/leases/jobs/timers, and drops staged UI entries. Both `StagingRollbackGuard` (during `prepare_reload_inner` awaits) and `PreparedReload::drop` provide a synchronous `Drop` backstop revoking router grants/leases, cancelling candidate timers, discarding staged UI, and spawning async adapter teardown while keeping the reload lock held. The **old generation, old resources, old `host_capabilities`, and old UI stay active** without split-brain, and the error propagates via `Result`.
 3. **Commit (`commit_reload`).** Quiesces the old generation (`session_shutdown(Reload)`, bus drain, old job cancellation, old timer cancellation, old UI cleanup, adapter shutdown) and revokes old leases, then performs a **synchronous atomic in-memory commit** with zero `.await` points across: UI store commit (`commit_generation_store`), host capabilities swap, `admission.set_extension_predicates(...)`, `router.sync_generation(...)`, and `active` snapshot swap. Only after the in-memory commit completes does it run async broker UI notifications (`apply_broker_plan`), `session_start`, and cancelled-job notifications. In `loom-runtime`, pre-commit `on_reloaded` must avoid mutating live host state; post-commit host mutations run in `on_committed`.
 
@@ -287,7 +265,7 @@ Interception capability is defined by the [hooks system](hooks.md) and the [midd
 
 ### 5.3 One wire schema shared by three runtimes
 
-`loom_ext::abi::wire` defines the serde decision and payload contracts shared verbatim by Native, Lua, and RPC: `WireError`, `WireToolResult`, `ModelRequestPatch`, `ModelCallDecision`, `ToolCallDecision`, `WireToolSpec`, `WireToolCallPayload`, `WireModelSelectionAction`, `WireToolLoadoutPatch`, `WireSessionMutationDecision`, `ToolGate`, `ToolResultAction`, `TurnControl`, `TurnEndAction`, `Verdict`, `InputClaimOutcome`, `PendingBoundaryEntry`, and `parse_tool_suspend_payload`. Unsupported hooks, middleware points, or capabilities are rejected at load/handshake via `RuntimeSupportMatrix`. The wire channel uses strict single-document JSON; non-conforming output is an error and is never auto-promoted to context.
+`loom_ext::abi::wire` defines the serde decision and payload contracts shared verbatim by Native, Lua, and RPC: `WireError`, `WireToolResult`, `ModelRequestPatch`, `ModelCallDecision`, `ToolCallDecision`, `WireToolSpec`, `WireToolCallPayload`, `WireModelSelectionAction`, `WireToolLoadoutPatch`, `WireSessionMutationDecision`, `ToolGate`, `ToolResultAction`, `TurnControl`, `TurnEndAction`, `Verdict`, `InputClaimOutcome`, `PendingBoundaryEntry`, `ToolSuspendContext`, and `parse_tool_suspend_payload`. Unsupported hooks, middleware points, or capabilities are rejected at load/handshake via `RuntimeSupportMatrix`. The wire channel uses strict single-document JSON; non-conforming output is an error and is never auto-promoted to context.
 
 ### 5.4 Capability tiers
 
@@ -334,7 +312,7 @@ It does **not** provide process isolation, nor does it limit what trusted code c
 ### 6.3 Approval integration
 
 - `PermissionRequest` carries extension identity, `extension_generation`, and `ToolOrigin`; approval binds the canonical argument digest after all argument rewrites and re-validation.
-- Persistent tool suspension supports all three `SuspensionRequest` kinds (`confirmation_required`, `credential_required`, `user_input`) with a host-derived `interaction_id` (`suspend:<extension_id>:<operation_id>:<attempt>:<call_id>`), optional bounded `checkpoint` (`MAX_SUSPEND_CHECKPOINT_BYTES = 64 KiB`), and `ToolResumeContext` on re-entry. Lua and RPC tools trigger suspension by returning a structured `{ suspend = { ... } }` payload validated by `loom_ext::abi::wire::parse_tool_suspend_payload`. On resume, generation, policy, argument digest, and one-time grant are re-checked for all three kinds.
+- Persistent tool suspension supports all three `SuspensionRequest` kinds (`confirmation_required`, `credential_required`, `user_input`) with a host-derived `interaction_id` (`suspend:<extension_id>:<operation_id>:<attempt>:<call_id>`), optional bounded `checkpoint` (`MAX_SUSPEND_CHECKPOINT_BYTES = 64 KiB`), and `ToolResumeContext` on re-entry. Lua and RPC tools trigger suspension by returning a structured `{ suspend = { ... } }` payload validated by `loom_ext::abi::wire::parse_tool_suspend_payload(payload, ToolSuspendContext { ... })`. On resume, generation, policy, argument digest, and one-time grant are re-checked for all three kinds.
 - Non-tool privileged actions (extension RPC methods via `invoke_extension_rpc`, privileged commands, MCP configuration changes) enforce capability and scope checks or route through the permission service rather than bypassing policy.
 - Execution identity and provenance are host-stamped; model parameters, extension payloads, and client metadata cannot elevate identity or permissions.
 

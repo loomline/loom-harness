@@ -20,5 +20,5 @@ pub use runtime_types::{
     DEFAULT_MAX_CONSECUTIVE_TURNS, DEFAULT_MAX_PENDING_INPUTS, DEFAULT_MODEL_JOB_TIMEOUT_MS,
     ExtensionRuntimeSettings, ExtensionWakeInput, SessionControlRequest,
 };
-pub use timer::{LazyTimerService, TimerFiredSink, TimerInfo};
+pub use timer::{LazyTimerService, ScheduleTimerRequest, TimerFiredSink, TimerInfo};
 pub use ui::{ScopedUiService, UiBrokerBackend};

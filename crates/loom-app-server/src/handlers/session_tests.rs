@@ -391,12 +391,14 @@ async fn error_turn_clears_queued_follow_up_without_starting_second_turn() {
         crate::turn::activate_turn_locked(
             &runtime,
             &mut state,
-            "turn-1".to_string(),
-            AgentInput::text("first"),
-            cancel,
-            index,
-            false,
-            false,
+            crate::turn::ActivateTurnArgs {
+                turn_id: "turn-1".to_string(),
+                input: AgentInput::text("first"),
+                cancel,
+                index,
+                wake: false,
+                entry_backed: false,
+            },
         )
         .await;
         state.active.as_mut().and_then(|active| active.task.take())

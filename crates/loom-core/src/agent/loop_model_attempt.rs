@@ -22,8 +22,8 @@ use crate::middleware::MiddlewareRegistry;
 use crate::observability::SPAN_MODEL_CALL;
 use crate::projector::{
     AssembleRequestArgs, AssembledModelRequest, ModelRequestAssembly, NextEvent, RequestProjector,
-    StartStreamOutcome, assemble_model_request, next_or_cancel, record_model_error,
-    start_model_stream,
+    StartModelStreamArgs, StartStreamOutcome, assemble_model_request, next_or_cancel,
+    record_model_error, start_model_stream,
 };
 use crate::prompt::SystemPrompt;
 use crate::provider::ModelProvider;
@@ -269,7 +269,7 @@ pub(super) fn run_model_attempts<'a>(
                 attempt = request.attempt.attempt,
                 error = tracing::field::Empty,
             );
-            let mut model_stream = match start_model_stream(
+            let mut model_stream = match start_model_stream(StartModelStreamArgs {
                 provider,
                 middlewares,
                 hooks,
@@ -277,8 +277,8 @@ pub(super) fn run_model_attempts<'a>(
                 request,
                 gate_approved,
                 cancel,
-                &model_span,
-            )
+                model_span: &model_span,
+            })
             .await
             {
                 StartStreamOutcome::Stream(stream) => stream,

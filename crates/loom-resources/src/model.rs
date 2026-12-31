@@ -14,7 +14,7 @@ use crate::body::{
     DEFAULT_MAX_SKILL_FILE_BYTES, SkillBodyReader, expand_skill_args, read_verified_skill_body,
     read_verified_skill_body_sync,
 };
-use crate::builder::compute_frontmatter_digest;
+use crate::builder::{FrontmatterDigestInput, compute_frontmatter_digest};
 use crate::filter::ResourceScope;
 
 pub(crate) const SKILL_PATH_GUIDANCE: &str = "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.";
@@ -386,17 +386,17 @@ impl Skill {
             SkillBodySource::File {
                 frontmatter_digest, ..
             } => frontmatter_digest.clone(),
-            _ => compute_frontmatter_digest(
-                &self.name,
-                &self.description,
-                self.license.as_deref(),
-                self.compatibility.as_deref(),
-                &self.metadata,
-                self.allowed_tools.as_deref(),
-                &self.extra,
-                self.disable_model_invocation,
-                self.disable_slash_command,
-            ),
+            _ => compute_frontmatter_digest(&FrontmatterDigestInput {
+                name: &self.name,
+                description: &self.description,
+                license: self.license.as_deref(),
+                compatibility: self.compatibility.as_deref(),
+                metadata: &self.metadata,
+                allowed_tools: self.allowed_tools.as_deref(),
+                extra: &self.extra,
+                disable_model_invocation: self.disable_model_invocation,
+                disable_slash_command: self.disable_slash_command,
+            }),
         }
     }
 

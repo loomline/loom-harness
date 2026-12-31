@@ -188,11 +188,13 @@ impl RuntimeSessionLogService {
         let entry = loom_session::append_extension_content(
             self.store.as_ref(),
             &call.scope.session_id,
-            &call.extension_id,
-            custom_type,
-            visibility,
-            provenance,
-            content,
+            loom_session::ExtensionContentInput {
+                extension: &call.extension_id,
+                custom_type,
+                visibility,
+                provenance,
+                content,
+            },
         )
         .map_err(map_loom_error)?;
         if let Some(message) = live_message {

@@ -601,33 +601,35 @@ pub fn render_tool_call(
     GenericToolRenderer.render_header(name, arguments, theme, width)
 }
 
+/// Parameters for [`render_tool_output`].
+#[derive(Debug, Clone, Copy)]
+pub struct ToolOutputRender<'a> {
+    pub name: &'a str,
+    pub arguments: &'a Value,
+    pub output: &'a str,
+    pub is_error: bool,
+    pub duration_ms: Option<u64>,
+    pub expanded: bool,
+    pub theme: &'a Theme,
+    pub width: usize,
+}
+
 /// Render generic tool output with collapsed/expanded line limits and error
 /// styling. The generic renderer collapses to four lines; expanded output caps
 /// at 400 lines.
-// Public API mirrors `ToolView` fields and config; each argument is distinct.
-#[allow(clippy::too_many_arguments)]
-pub fn render_tool_output(
-    name: &str,
-    arguments: &Value,
-    output: &str,
-    is_error: bool,
-    duration_ms: Option<u64>,
-    expanded: bool,
-    theme: &Theme,
-    width: usize,
-) -> Vec<Line<'static>> {
+pub fn render_tool_output(request: ToolOutputRender<'_>) -> Vec<Line<'static>> {
     let view = ToolView {
-        name,
-        arguments,
+        name: request.name,
+        arguments: request.arguments,
         status: ToolStatus::Done,
-        output: Some(output),
-        is_error,
-        duration_ms,
+        output: Some(request.output),
+        is_error: request.is_error,
+        duration_ms: request.duration_ms,
         truncated: false,
         structured_output: None,
         diff_layout: DiffLayout::default(),
     };
-    GenericToolRenderer.render_output(&view, expanded, theme, width)
+    GenericToolRenderer.render_output(&view, request.expanded, request.theme, request.width)
 }
 
 /// Render a complete tool entry with the generic renderer: call header, then

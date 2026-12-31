@@ -184,11 +184,11 @@ pub use provider::{
     UNCONFIGURED_PROVIDER_NAME, UnconfiguredProvider, build_provider, build_provider_with_auth,
     effective_cache_retention, effective_prompt_cache, is_missing_credentials_error,
 };
-pub use resolver::{CatalogModelResolver, ModelResolveRequest, ModelResolver};
+pub use resolver::{CatalogModelResolver, ModelResolveRequest, ModelResolver, ModelSwitchParams};
 pub use services::{
     Clock, DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS, DEFAULT_SESSIONS_SUBDIR, SessionEventSink,
-    SessionOptions, SessionServices, SystemClock, UserInputSlot, options_api_key_store,
-    session_services,
+    SessionOptions, SessionServices, SummarizerRequest, SystemClock, UserInputSlot,
+    options_api_key_store, session_services,
 };
 pub use session::build_policy::LivePermissionSource;
 #[cfg(feature = "app-server")]
@@ -199,12 +199,12 @@ pub use session::{
     ContextHooks, ContextUsage, ContinuationPolicy, DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT,
     HostUiDescriptorsProvider, LifecycleHooks, PermissionHooks, PromptAndSkillsHooks,
     PromptAssembler, PromptContext, ReadSnapshot, RecoveryMode, ResolvedCommandCatalog,
-    ResourceReloadPolicy, ResourceReloadReport, ResumeReport, RuntimeCommandHandler,
-    RuntimeCompactionHandler, RuntimeHooks, RuntimeSession, ScopeMetadataProvider,
-    SecurityErasureReport, SecurityErasureRequest, SessionAttachContext, SessionContribution,
-    SessionContributor, SessionHooks, SessionStatus, SkillsRuntimeConfig, StatelessCommandAdapter,
-    SteerHandle, SuspensionResumePlan, TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE,
-    ToolHooks, UiAndCommandHooks, attach_session_contributors,
+    ResourceReloadPolicy, ResourceReloadReport, ResumeLoadRequest, ResumeReport,
+    RuntimeCommandHandler, RuntimeCompactionHandler, RuntimeHooks, RuntimeSession,
+    ScopeMetadataProvider, SecurityErasureReport, SecurityErasureRequest, SessionAttachContext,
+    SessionContribution, SessionContributor, SessionHooks, SessionStatus, SkillsRuntimeConfig,
+    StatelessCommandAdapter, SteerHandle, SuspensionResumePlan, TOOLKIT_ACTIVATION_KEY,
+    TOOLKIT_METADATA_NAMESPACE, ToolHooks, UiAndCommandHooks, attach_session_contributors,
     attach_session_contributors_with_timeout, build_skill_tool, build_skill_tool_from_handle,
     cleanup_contributions_reverse, is_reserved_skill_prefix, latest_relevant_usage,
     latest_relevant_usage_and_delta, merge_contributions_into_hooks, should_compact_for_threshold,

@@ -4,7 +4,7 @@ use loom_core::{ErrorKind, ErrorPhase, LoomError};
 use loom_providers::{ModelCatalog, ModelRef};
 
 use crate::catalog::{
-    EnvKeys, ResolvedModel, lookup_model_for_provider, resolve_model,
+    EnvKeys, ResolvedModel, SwitchModelRequest, lookup_model_for_provider, resolve_model,
     resolve_switched_model_with_provider, resolved_thinking,
 };
 use crate::config::RuntimeConfig;
@@ -19,6 +19,18 @@ pub struct ModelResolveRequest<'a> {
     pub requested_model: Option<&'a str>,
     pub explicit_provider: Option<&'a str>,
     pub active_provider: Option<&'a str>,
+    pub require_catalog_entry: bool,
+    pub env: &'a (dyn Fn(&str) -> Option<String> + Sync),
+}
+
+/// Parameters for [`ModelResolveRequest::switch`].
+pub struct ModelSwitchParams<'a> {
+    pub config: &'a RuntimeConfig,
+    pub catalog: &'a ModelCatalog,
+    pub env_keys: &'a EnvKeys,
+    pub active_provider: Option<&'a str>,
+    pub requested_model: &'a str,
+    pub explicit_provider: Option<&'a str>,
     pub require_catalog_entry: bool,
     pub env: &'a (dyn Fn(&str) -> Option<String> + Sync),
 }
@@ -44,27 +56,17 @@ impl<'a> ModelResolveRequest<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn switch(
-        config: &'a RuntimeConfig,
-        catalog: &'a ModelCatalog,
-        env_keys: &'a EnvKeys,
-        active_provider: Option<&'a str>,
-        requested_model: &'a str,
-        explicit_provider: Option<&'a str>,
-        require_catalog_entry: bool,
-        env: &'a (dyn Fn(&str) -> Option<String> + Sync),
-    ) -> Self {
+    pub fn switch(params: ModelSwitchParams<'a>) -> Self {
         Self {
-            config,
-            catalog,
-            env_keys,
+            config: params.config,
+            catalog: params.catalog,
+            env_keys: params.env_keys,
             default_model: "",
-            requested_model: Some(requested_model),
-            explicit_provider,
-            active_provider,
-            require_catalog_entry,
-            env,
+            requested_model: Some(params.requested_model),
+            explicit_provider: params.explicit_provider,
+            active_provider: params.active_provider,
+            require_catalog_entry: params.require_catalog_entry,
+            env: params.env,
         }
     }
 
@@ -105,16 +107,16 @@ impl ModelResolver for CatalogModelResolver {
     fn resolve(&self, request: &ModelResolveRequest<'_>) -> Result<ResolvedModel, LoomError> {
         let mut working_config = request.config.clone();
         let mut resolved = if let Some(requested) = request.requested_model {
-            resolve_switched_model_with_provider(
-                &mut working_config,
-                request.catalog,
-                request.env_keys,
-                request.active_provider,
+            resolve_switched_model_with_provider(SwitchModelRequest {
+                config: &mut working_config,
+                catalog: request.catalog,
+                env_keys: request.env_keys,
+                active_provider: request.active_provider,
                 requested,
-                request.explicit_provider,
-                request.require_catalog_entry,
-                request.env,
-            )?
+                explicit_provider: request.explicit_provider,
+                require_catalog_entry: request.require_catalog_entry,
+                env: request.env,
+            })?
         } else {
             if let Some(explicit_provider) = request
                 .explicit_provider

@@ -27,7 +27,7 @@ use crate::runtime::{
     ActiveTurnState, QueuedTurn, SessionRuntime, apply_context_info, merge_runtime_info_identity,
 };
 use crate::server::ConnectionState;
-use crate::turn::activate_turn_locked;
+use crate::turn::{ActivateTurnArgs, activate_turn_locked};
 
 fn map_subsession_error(session_id: &str, error: loom_core::LoomError) -> RpcError {
     if error
@@ -472,12 +472,14 @@ async fn try_prompt(
         activate_turn_locked(
             &runtime,
             &mut runtime_state,
-            turn_id,
-            input,
-            cancel,
-            index,
-            false,
-            false,
+            ActivateTurnArgs {
+                turn_id,
+                input,
+                cancel,
+                index,
+                wake: false,
+                entry_backed: false,
+            },
         )
         .await;
     } else if params.streaming_behavior == StreamingBehavior::Steer

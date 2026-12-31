@@ -140,13 +140,15 @@ impl Tool for IsolatedTool {
                 let suspend_val = map.get("suspend").expect("checked above");
                 let request = match loom_ext::abi::parse_tool_suspend_payload(
                     suspend_val,
-                    &call_id,
-                    &tool_name,
-                    &operation_id,
-                    attempt,
-                    &argument_digest,
-                    self.vm.extension_id(),
-                    self.vm.generation(),
+                    loom_ext::abi::ToolSuspendContext {
+                        call_id: &call_id,
+                        tool_name: &tool_name,
+                        operation_id: &operation_id,
+                        attempt,
+                        argument_digest: &argument_digest,
+                        extension_id: self.vm.extension_id(),
+                        extension_generation: self.vm.generation(),
+                    },
                 ) {
                     Ok(req) => req,
                     Err(err) => {

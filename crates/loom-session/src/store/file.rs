@@ -155,21 +155,20 @@ impl FileSessionStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_commit_unlocked(
-        &self,
-        id: &str,
-        path: &Path,
-        session: &Session,
-        contents: &str,
-        valid_bytes: usize,
-        force_rewrite: bool,
-        writer_epoch: u64,
-        branch_id: &str,
-        kinds: Vec<EntryKind>,
-        explicit_parent: Option<&EntryId>,
-        durability: DurabilityLevel,
-    ) -> Result<CommitReceipt, LoomError> {
+    fn write_commit_unlocked(&self, args: WriteCommitArgs<'_>) -> Result<CommitReceipt, LoomError> {
+        let WriteCommitArgs {
+            id,
+            path,
+            session,
+            contents,
+            valid_bytes,
+            force_rewrite,
+            writer_epoch,
+            branch_id,
+            kinds,
+            explicit_parent,
+            durability,
+        } = args;
         if !branch_id.is_empty() && branch_id.trim().is_empty() {
             return Err(LoomError::session("commit branch_id must not be blank"));
         }
@@ -262,6 +261,20 @@ impl FileSessionStore {
             entries: new_entries,
         })
     }
+}
+
+struct WriteCommitArgs<'a> {
+    id: &'a str,
+    path: &'a Path,
+    session: &'a Session,
+    contents: &'a str,
+    valid_bytes: usize,
+    force_rewrite: bool,
+    writer_epoch: u64,
+    branch_id: &'a str,
+    kinds: Vec<EntryKind>,
+    explicit_parent: Option<&'a EntryId>,
+    durability: DurabilityLevel,
 }
 
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
@@ -469,19 +482,19 @@ impl SessionStore for FileSessionStore {
                 session.commit_seq
             )));
         }
-        self.write_commit_unlocked(
+        self.write_commit_unlocked(WriteCommitArgs {
             id,
-            &path,
-            &session,
-            &contents,
+            path: &path,
+            session: &session,
+            contents: &contents,
             valid_bytes,
             force_rewrite,
             writer_epoch,
             branch_id,
-            entries,
-            parent_id,
+            kinds: entries,
+            explicit_parent: parent_id,
             durability,
-        )
+        })
     }
 
     fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
@@ -519,19 +532,19 @@ impl SessionStore for FileSessionStore {
             return Ok(None);
         };
         let branch = session.branch_id.clone();
-        let mut receipt = self.write_commit_unlocked(
+        let mut receipt = self.write_commit_unlocked(WriteCommitArgs {
             id,
-            &path,
-            &session,
-            &contents,
+            path: &path,
+            session: &session,
+            contents: &contents,
             valid_bytes,
             force_rewrite,
             writer_epoch,
-            &branch,
-            vec![kind],
-            None,
-            DurabilityLevel::Process,
-        )?;
+            branch_id: &branch,
+            kinds: vec![kind],
+            explicit_parent: None,
+            durability: DurabilityLevel::Process,
+        })?;
         Ok(receipt.entries.pop())
     }
 
@@ -564,19 +577,19 @@ impl SessionStore for FileSessionStore {
             return Err(LoomError::session(format!("unknown leaf entry: {leaf}")));
         }
         let branch = session.branch_id.clone();
-        self.write_commit_unlocked(
+        self.write_commit_unlocked(WriteCommitArgs {
             id,
-            &path,
-            &session,
-            &contents,
+            path: &path,
+            session: &session,
+            contents: &contents,
             valid_bytes,
             force_rewrite,
             writer_epoch,
-            &branch,
-            Vec::new(),
-            Some(leaf),
-            DurabilityLevel::Process,
-        )?;
+            branch_id: &branch,
+            kinds: Vec::new(),
+            explicit_parent: Some(leaf),
+            durability: DurabilityLevel::Process,
+        })?;
         Ok(())
     }
 
@@ -593,19 +606,19 @@ impl SessionStore for FileSessionStore {
             )));
         }
         let branch = session.branch_id.clone();
-        let receipt = self.write_commit_unlocked(
+        let receipt = self.write_commit_unlocked(WriteCommitArgs {
             id,
-            &path,
-            &session,
-            &contents,
+            path: &path,
+            session: &session,
+            contents: &contents,
             valid_bytes,
             force_rewrite,
             writer_epoch,
-            &branch,
-            Vec::new(),
-            Some(entry_id),
-            DurabilityLevel::Process,
-        )?;
+            branch_id: &branch,
+            kinds: Vec::new(),
+            explicit_parent: Some(entry_id),
+            durability: DurabilityLevel::Process,
+        })?;
         session.leaf = Some(entry_id.clone());
         session.commit_seq = receipt.commit_seq;
         session.writer_epoch = receipt.writer_epoch;
@@ -641,19 +654,19 @@ impl SessionStore for FileSessionStore {
             )));
         }
         let branch = session.branch_id.clone();
-        let mut receipt = self.write_commit_unlocked(
+        let mut receipt = self.write_commit_unlocked(WriteCommitArgs {
             id,
-            &path,
-            &session,
-            &contents,
+            path: &path,
+            session: &session,
+            contents: &contents,
             valid_bytes,
             force_rewrite,
             writer_epoch,
-            &branch,
-            vec![kind],
-            Some(entry_id),
-            DurabilityLevel::Process,
-        )?;
+            branch_id: &branch,
+            kinds: vec![kind],
+            explicit_parent: Some(entry_id),
+            durability: DurabilityLevel::Process,
+        })?;
         Ok(receipt.entries.pop().expect("single entry committed"))
     }
 
@@ -680,19 +693,19 @@ impl SessionStore for FileSessionStore {
         }
         let branch = session.branch_id.clone();
         let kinds = kind.into_iter().collect();
-        let mut receipt = self.write_commit_unlocked(
+        let mut receipt = self.write_commit_unlocked(WriteCommitArgs {
             id,
-            &path,
-            &session,
-            &contents,
+            path: &path,
+            session: &session,
+            contents: &contents,
             valid_bytes,
             force_rewrite,
             writer_epoch,
-            &branch,
+            branch_id: &branch,
             kinds,
-            Some(entry_id),
-            DurabilityLevel::Process,
-        )?;
+            explicit_parent: Some(entry_id),
+            durability: DurabilityLevel::Process,
+        })?;
         Ok(receipt.entries.pop())
     }
 

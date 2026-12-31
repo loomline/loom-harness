@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use loom_core::{ContentBlock, ContextTrust, ErrorKind, MessageProvenance};
 use loom_session::{
-    EntryKind, ExtensionContentVisibility, ExtensionReadEntry, FileSessionStore, ParsedLine,
-    Session, SessionEntry, SessionStore, append_extension_content, is_client_visible_entry,
-    parse_entry_line, read_extension_entries, session_tree, switch_leaf,
+    EntryKind, ExtensionContentInput, ExtensionContentVisibility, ExtensionReadEntry,
+    FileSessionStore, ParsedLine, Session, SessionEntry, SessionStore, append_extension_content,
+    is_client_visible_entry, parse_entry_line, read_extension_entries, session_tree, switch_leaf,
 };
 use serde_json::json;
 
@@ -311,11 +311,13 @@ fn append_extension_content_validates_inputs() {
             append_extension_content(
                 &store,
                 &id,
-                "",
-                "note",
-                ExtensionContentVisibility::Both,
-                prov.clone(),
-                vec![ContentBlock::text("x")],
+                ExtensionContentInput {
+                    extension: "",
+                    custom_type: "note",
+                    visibility: ExtensionContentVisibility::Both,
+                    provenance: prov.clone(),
+                    content: vec![ContentBlock::text("x")],
+                },
             ),
             "extension id",
         ),
@@ -323,11 +325,13 @@ fn append_extension_content_validates_inputs() {
             append_extension_content(
                 &store,
                 &id,
-                "bad id",
-                "note",
-                ExtensionContentVisibility::Both,
-                prov.clone(),
-                vec![ContentBlock::text("x")],
+                ExtensionContentInput {
+                    extension: "bad id",
+                    custom_type: "note",
+                    visibility: ExtensionContentVisibility::Both,
+                    provenance: prov.clone(),
+                    content: vec![ContentBlock::text("x")],
+                },
             ),
             "extension id",
         ),
@@ -335,11 +339,13 @@ fn append_extension_content_validates_inputs() {
             append_extension_content(
                 &store,
                 &id,
-                "acme.x",
-                "note",
-                ExtensionContentVisibility::Both,
-                prov.clone(),
-                vec![ContentBlock::text("x")],
+                ExtensionContentInput {
+                    extension: "acme.x",
+                    custom_type: "note",
+                    visibility: ExtensionContentVisibility::Both,
+                    provenance: prov.clone(),
+                    content: vec![ContentBlock::text("x")],
+                },
             ),
             "extension id",
         ),
@@ -347,11 +353,13 @@ fn append_extension_content_validates_inputs() {
             append_extension_content(
                 &store,
                 &id,
-                "acme",
-                "",
-                ExtensionContentVisibility::Both,
-                prov.clone(),
-                vec![ContentBlock::text("x")],
+                ExtensionContentInput {
+                    extension: "acme",
+                    custom_type: "",
+                    visibility: ExtensionContentVisibility::Both,
+                    provenance: prov.clone(),
+                    content: vec![ContentBlock::text("x")],
+                },
             ),
             "custom_type",
         ),
@@ -359,11 +367,13 @@ fn append_extension_content_validates_inputs() {
             append_extension_content(
                 &store,
                 &id,
-                "acme",
-                "bad type",
-                ExtensionContentVisibility::Both,
-                prov.clone(),
-                vec![ContentBlock::text("x")],
+                ExtensionContentInput {
+                    extension: "acme",
+                    custom_type: "bad type",
+                    visibility: ExtensionContentVisibility::Both,
+                    provenance: prov.clone(),
+                    content: vec![ContentBlock::text("x")],
+                },
             ),
             "custom_type",
         ),
@@ -371,11 +381,13 @@ fn append_extension_content_validates_inputs() {
             append_extension_content(
                 &store,
                 &id,
-                "acme",
-                &"t".repeat(65),
-                ExtensionContentVisibility::Both,
-                prov.clone(),
-                vec![ContentBlock::text("x")],
+                ExtensionContentInput {
+                    extension: "acme",
+                    custom_type: &"t".repeat(65),
+                    visibility: ExtensionContentVisibility::Both,
+                    provenance: prov.clone(),
+                    content: vec![ContentBlock::text("x")],
+                },
             ),
             "custom_type",
         ),
@@ -383,11 +395,13 @@ fn append_extension_content_validates_inputs() {
             append_extension_content(
                 &store,
                 &id,
-                "acme",
-                "note",
-                ExtensionContentVisibility::Both,
-                prov.clone(),
-                Vec::new(),
+                ExtensionContentInput {
+                    extension: "acme",
+                    custom_type: "note",
+                    visibility: ExtensionContentVisibility::Both,
+                    provenance: prov.clone(),
+                    content: Vec::new(),
+                },
             ),
             "content",
         ),
@@ -395,11 +409,13 @@ fn append_extension_content_validates_inputs() {
             append_extension_content(
                 &store,
                 &id,
-                "acme",
-                "note",
-                ExtensionContentVisibility::Both,
-                provenance("   ", ContextTrust::Trusted, "note"),
-                vec![ContentBlock::text("x")],
+                ExtensionContentInput {
+                    extension: "acme",
+                    custom_type: "note",
+                    visibility: ExtensionContentVisibility::Both,
+                    provenance: provenance("   ", ContextTrust::Trusted, "note"),
+                    content: vec![ContentBlock::text("x")],
+                },
             ),
             "source",
         ),
@@ -407,11 +423,13 @@ fn append_extension_content_validates_inputs() {
             append_extension_content(
                 &store,
                 &id,
-                "acme",
-                "note",
-                ExtensionContentVisibility::Both,
-                provenance("extension:acme", ContextTrust::Trusted, " "),
-                vec![ContentBlock::text("x")],
+                ExtensionContentInput {
+                    extension: "acme",
+                    custom_type: "note",
+                    visibility: ExtensionContentVisibility::Both,
+                    provenance: provenance("extension:acme", ContextTrust::Trusted, " "),
+                    content: vec![ContentBlock::text("x")],
+                },
             ),
             "kind",
         ),
@@ -426,11 +444,13 @@ fn append_extension_content_validates_inputs() {
     let entry = append_extension_content(
         &store,
         &id,
-        "acme_1-b",
-        "note.card:1",
-        ExtensionContentVisibility::UserOnly,
-        prov.clone(),
-        vec![ContentBlock::text("x")],
+        ExtensionContentInput {
+            extension: "acme_1-b",
+            custom_type: "note.card:1",
+            visibility: ExtensionContentVisibility::UserOnly,
+            provenance: prov.clone(),
+            content: vec![ContentBlock::text("x")],
+        },
     )
     .unwrap();
     assert!(matches!(
@@ -467,11 +487,13 @@ fn extension_content_is_branch_aware_and_read_entries_include_content() {
     let main_content = append_extension_content(
         &store,
         &id,
-        "acme",
-        "main",
-        ExtensionContentVisibility::Both,
-        prov.clone(),
-        vec![ContentBlock::text("main content")],
+        ExtensionContentInput {
+            extension: "acme",
+            custom_type: "main",
+            visibility: ExtensionContentVisibility::Both,
+            provenance: prov.clone(),
+            content: vec![ContentBlock::text("main content")],
+        },
     )
     .unwrap();
     let a1 = store
@@ -489,11 +511,13 @@ fn extension_content_is_branch_aware_and_read_entries_include_content() {
     let fork_content = append_extension_content(
         &store,
         &id,
-        "acme",
-        "fork",
-        ExtensionContentVisibility::UserOnly,
-        prov.clone(),
-        vec![ContentBlock::text("fork content")],
+        ExtensionContentInput {
+            extension: "acme",
+            custom_type: "fork",
+            visibility: ExtensionContentVisibility::UserOnly,
+            provenance: prov.clone(),
+            content: vec![ContentBlock::text("fork content")],
+        },
     )
     .unwrap();
     let forked = store.load(&id).unwrap();

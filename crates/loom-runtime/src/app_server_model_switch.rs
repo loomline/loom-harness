@@ -78,16 +78,17 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
                 api_key_store.get(key)
             }
         };
-        let resolve_req = crate::resolver::ModelResolveRequest::switch(
-            &new_config,
-            &new_catalog,
-            &env_keys,
-            Some(&active_provider),
-            model,
-            explicit_provider,
-            true,
-            &env,
-        );
+        let resolve_req =
+            crate::resolver::ModelResolveRequest::switch(crate::resolver::ModelSwitchParams {
+                config: &new_config,
+                catalog: &new_catalog,
+                env_keys: &env_keys,
+                active_provider: Some(&active_provider),
+                requested_model: model,
+                explicit_provider,
+                require_catalog_entry: true,
+                env: &env,
+            });
         let mut new_resolved = self.services.model_resolver().resolve(&resolve_req)?;
         new_config.model = Some(new_resolved.model.clone());
         new_config.provider = Some(new_resolved.provider.clone());

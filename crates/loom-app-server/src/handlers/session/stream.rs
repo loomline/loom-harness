@@ -20,7 +20,7 @@ use crate::handlers::{parse_params, to_value};
 use crate::ownership::check_expected_revision;
 use crate::runtime::{ActiveTurnState, RuntimeState};
 use crate::server::{ConnectionState, Outbound};
-use crate::turn::activate_turn_locked;
+use crate::turn::{ActivateTurnArgs, activate_turn_locked};
 
 pub(in crate::handlers) async fn load(
     state: &Arc<ConnectionState>,
@@ -441,12 +441,14 @@ pub(in crate::handlers) async fn continue_work(
     activate_turn_locked(
         &runtime,
         &mut runtime_state,
-        invocation_id,
-        input,
-        cancel,
-        index,
-        false,
-        false,
+        ActivateTurnArgs {
+            turn_id: invocation_id,
+            input,
+            cancel,
+            index,
+            wake: false,
+            entry_backed: false,
+        },
     )
     .await;
     Ok(result_value)

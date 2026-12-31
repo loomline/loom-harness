@@ -579,16 +579,16 @@ async fn sibling_outcome_persists_and_resume_load_closes_only_orphan() {
     )]]));
     let config = bypass_config("gpt-4o-mini");
     let resolved = env.resolved(&config, "gpt-4o-mini");
-    let (mut session, report) = RuntimeSession::resume_load(
-        env.paths(),
+    let (mut session, report) = RuntimeSession::resume_load(loom_runtime::ResumeLoadRequest {
+        paths: env.paths(),
         config,
-        resolved,
-        &session_id,
-        Some(provider.clone()),
-        env.options(),
-        RuntimeHooks::new(),
-        false,
-    )
+        resolved_model: resolved,
+        session_id: session_id.clone(),
+        provider: Some(provider.clone()),
+        options: env.options(),
+        hooks: RuntimeHooks::new(),
+        takeover: false,
+    })
     .unwrap();
 
     assert_eq!(report.closed_orphan_operations, vec!["op-2".to_string()]);
@@ -688,16 +688,16 @@ async fn single_writer_fencing_and_takeover_fences_previous_owner() {
     assert_eq!(raw_err.kind, ErrorKind::Conflict);
 
     // Takeover fences session1.
-    let (session2, report) = RuntimeSession::resume_load(
-        env.paths(),
+    let (session2, report) = RuntimeSession::resume_load(loom_runtime::ResumeLoadRequest {
+        paths: env.paths(),
         config,
-        resolved,
-        &sid,
-        Some(Arc::new(ScriptedProvider::new(vec![]))),
-        env.options(),
-        RuntimeHooks::new(),
-        true,
-    )
+        resolved_model: resolved,
+        session_id: sid.clone(),
+        provider: Some(Arc::new(ScriptedProvider::new(vec![]))),
+        options: env.options(),
+        hooks: RuntimeHooks::new(),
+        takeover: true,
+    })
     .unwrap();
     assert!(report.writer_epoch >= 2);
     assert_ne!(session1.writer_lease(), session2.writer_lease());

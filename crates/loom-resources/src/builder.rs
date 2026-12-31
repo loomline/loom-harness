@@ -7,17 +7,17 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+pub use crate::builder_fields::{
+    FrontmatterDigestInput, MAX_SKILL_COMPATIBILITY_LEN, MAX_SKILL_EXTRA_BYTES,
+    MAX_SKILL_EXTRA_KEYS, MAX_SKILL_METADATA_BYTES, MAX_SKILL_METADATA_ENTRIES,
+    MAX_VIRTUAL_RESOURCE_BYTES, MAX_VIRTUAL_RESOURCE_ENTRIES, WARN_SKILL_BODY_BYTES,
+    WARN_SKILL_BODY_LINES, compute_frontmatter_digest,
+};
 use crate::builder_fields::{
     KNOWN_JSON_METADATA_KEYS, canonicalize_json, collect_warnings, merge_json_virtual_resources,
     normalize_allowed_tools, parse_json_allowed_tools, parse_json_bool, parse_json_metadata_map,
     parse_json_optional_string, parse_optional_compatibility, parse_optional_license,
     validate_extra_map, validate_metadata_map, validate_virtual_resources,
-};
-pub use crate::builder_fields::{
-    MAX_SKILL_COMPATIBILITY_LEN, MAX_SKILL_EXTRA_BYTES, MAX_SKILL_EXTRA_KEYS,
-    MAX_SKILL_METADATA_BYTES, MAX_SKILL_METADATA_ENTRIES, MAX_VIRTUAL_RESOURCE_BYTES,
-    MAX_VIRTUAL_RESOURCE_ENTRIES, WARN_SKILL_BODY_BYTES, WARN_SKILL_BODY_LINES,
-    compute_frontmatter_digest,
 };
 pub(crate) use crate::builder_fields::{sha256_hex, validate_yaml_frontmatter};
 use crate::diagnostics::ResourceDiagnostic;

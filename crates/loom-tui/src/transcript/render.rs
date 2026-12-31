@@ -10,7 +10,7 @@ use crate::theme::Theme;
 use crate::tool::ToolRendererRegistry;
 use crate::width::{display_width, sanitize_text, wrap_line};
 
-use super::activity_group::{render_activity_group, render_collapsed_summary};
+use super::activity_group::{ActivityGroupRender, render_activity_group, render_collapsed_summary};
 use super::descriptors::RenderDescriptorMap;
 use super::error_card::ErrorCard;
 use super::render_items::{render_custom_item, render_summary};
@@ -104,19 +104,19 @@ pub(crate) fn render_cell(
             entries,
             started_at,
             ..
-        } => render_activity_group(
+        } => render_activity_group(ActivityGroupRender {
             active_label,
             done_label,
             entries,
-            *started_at,
-            options.tools_expanded,
-            options.diff_layout,
+            started_at: *started_at,
+            expanded: options.tools_expanded,
+            diff_layout: options.diff_layout,
             spinner_tick,
             theme,
             width,
             renderers,
             descriptors,
-        ),
+        }),
         CellKind::CompactionSummary {
             header,
             text,

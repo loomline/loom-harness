@@ -328,21 +328,32 @@ pub(crate) enum StartStreamOutcome {
     Cancelled,
 }
 
+pub(crate) struct StartModelStreamArgs<'a> {
+    pub provider: &'a Arc<dyn ModelProvider>,
+    pub middlewares: &'a MiddlewareRegistry,
+    pub hooks: &'a HookRegistry,
+    pub invocation: &'a InvocationContext,
+    pub request: ModelRequest,
+    pub gate_approved: bool,
+    pub cancel: &'a CancellationToken,
+    pub model_span: &'a tracing::Span,
+}
+
 /// Start one model stream through the middleware onion, guaranteeing that
 /// `normalize_request_messages` runs at the innermost provider boundary right
 /// before `provider.stream(req)` and emitting `model.attempt_start` /
 /// `model.attempt_end` around every physical provider attempt (including retries).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn start_model_stream(
-    provider: &Arc<dyn ModelProvider>,
-    middlewares: &MiddlewareRegistry,
-    hooks: &HookRegistry,
-    invocation: &InvocationContext,
-    request: ModelRequest,
-    gate_approved: bool,
-    cancel: &CancellationToken,
-    model_span: &tracing::Span,
-) -> StartStreamOutcome {
+pub(crate) async fn start_model_stream(args: StartModelStreamArgs<'_>) -> StartStreamOutcome {
+    let StartModelStreamArgs {
+        provider,
+        middlewares,
+        hooks,
+        invocation,
+        request,
+        gate_approved,
+        cancel,
+        model_span,
+    } = args;
     let provider_for_call = Arc::clone(provider);
     let hooks_for_call = hooks.clone();
     let invocation_for_call = invocation.clone();

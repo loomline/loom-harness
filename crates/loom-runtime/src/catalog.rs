@@ -572,22 +572,35 @@ fn prepare_model_switch_config(
     Ok(false)
 }
 
+pub(crate) struct SwitchModelRequest<'a> {
+    pub(crate) config: &'a mut RuntimeConfig,
+    pub(crate) catalog: &'a ModelCatalog,
+    pub(crate) env_keys: &'a EnvKeys,
+    pub(crate) active_provider: Option<&'a str>,
+    pub(crate) requested: &'a str,
+    pub(crate) explicit_provider: Option<&'a str>,
+    pub(crate) require_catalog_entry: bool,
+    pub(crate) env: &'a dyn Fn(&str) -> Option<String>,
+}
+
 /// Resolve an explicit runtime model switch (`switch_model` / `set_model`)
 /// with an optional explicit `provider`.
 /// Preserves `provider/model` prefixes and active-provider ownership for bare
 /// sibling switches, while ignoring startup model/provider env vars so they
 /// cannot hijack an explicit switch target (only `env_keys.base_url` applies).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_switched_model_with_provider(
-    config: &mut RuntimeConfig,
-    catalog: &ModelCatalog,
-    env_keys: &EnvKeys,
-    active_provider: Option<&str>,
-    requested: &str,
-    explicit_provider: Option<&str>,
-    require_catalog_entry: bool,
-    env: &dyn Fn(&str) -> Option<String>,
+    req: SwitchModelRequest<'_>,
 ) -> Result<ResolvedModel, LoomError> {
+    let SwitchModelRequest {
+        config,
+        catalog,
+        env_keys,
+        active_provider,
+        requested,
+        explicit_provider,
+        require_catalog_entry,
+        env,
+    } = req;
     if requested.trim().is_empty() {
         return Err(LoomError::config("model must not be empty"));
     }
@@ -623,16 +636,16 @@ pub(crate) fn resolve_switched_model(
     require_catalog_entry: bool,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ResolvedModel, LoomError> {
-    resolve_switched_model_with_provider(
+    resolve_switched_model_with_provider(SwitchModelRequest {
         config,
         catalog,
         env_keys,
         active_provider,
         requested,
-        None,
+        explicit_provider: None,
         require_catalog_entry,
         env,
-    )
+    })
 }
 
 /// Map a recorded persisted `ModelChange` onto a resumed config so callers

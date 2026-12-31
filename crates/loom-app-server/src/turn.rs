@@ -117,22 +117,34 @@ fn spawn_turn_task(
     ))
 }
 
+/// Parameters for installing and spawning a turn under the runtime state lock.
+pub struct ActivateTurnArgs {
+    pub turn_id: String,
+    pub input: AgentInput,
+    pub cancel: CancellationToken,
+    pub index: Arc<AtomicUsize>,
+    pub wake: bool,
+    pub entry_backed: bool,
+}
+
 /// Emits the setup user message and spawns the turn task while the caller
 /// holds the runtime state lock and the matching active turn is installed.
 /// Running under the lock means `session/delete` always sees the task handle
 /// (or the deleting flag) and can never delete storage underneath a starting
 /// turn.
-#[allow(clippy::too_many_arguments)]
 pub async fn activate_turn_locked(
     runtime: &Arc<SessionRuntime>,
     state: &mut RuntimeState,
-    turn_id: String,
-    input: AgentInput,
-    cancel: CancellationToken,
-    index: Arc<AtomicUsize>,
-    wake: bool,
-    entry_backed: bool,
+    args: ActivateTurnArgs,
 ) {
+    let ActivateTurnArgs {
+        turn_id,
+        input,
+        cancel,
+        index,
+        wake,
+        entry_backed,
+    } = args;
     let shared = runtime.shared.clone();
     if shared.is_deleted() {
         return;
@@ -236,12 +248,14 @@ pub(crate) async fn promote_follow_up_locked(
     activate_turn_locked(
         runtime,
         state,
-        queued.turn_id,
-        queued.input,
-        next_cancel,
-        next_index,
-        queued.wake,
-        queued.entry_backed,
+        ActivateTurnArgs {
+            turn_id: queued.turn_id,
+            input: queued.input,
+            cancel: next_cancel,
+            index: next_index,
+            wake: queued.wake,
+            entry_backed: queued.entry_backed,
+        },
     )
     .await;
     runtime.shared.sync_user_input_pending(state);
@@ -357,12 +371,14 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
         activate_turn_locked(
             runtime,
             &mut state,
-            turn_id,
-            input,
-            cancel,
-            index,
-            true,
-            entry_backed,
+            ActivateTurnArgs {
+                turn_id,
+                input,
+                cancel,
+                index,
+                wake: true,
+                entry_backed,
+            },
         )
         .await;
     }

@@ -10,7 +10,7 @@ use loom_ext::abi::{
     SERVICE_TIMER, SESSION_CONTROL, SESSION_HANDOFF, SUBAGENT_CONTROL, ServiceCall, ServiceError,
     ServiceHandler, TIMER_SCHEDULE,
 };
-use loom_ext_host::{LazyTimerService, ScopedServiceRouter};
+use loom_ext_host::{LazyTimerService, ScheduleTimerRequest, ScopedServiceRouter};
 use serde_json::{Value, json};
 
 struct StubService {
@@ -73,15 +73,15 @@ async fn lazy_timer_service_resets_watchdog_fires_and_cancels_on_gen_and_session
 
     let root_scope = AbiExecutionScope::root("sess-1");
     let tid = timer
-        .schedule(
-            "ext-a".to_string(),
-            1,
-            root_scope.clone(),
-            "watchdog".to_string(),
-            45,
-            None,
-            json!({ "check": 1 }),
-        )
+        .schedule(ScheduleTimerRequest {
+            extension_id: "ext-a".to_string(),
+            generation: 1,
+            scope: root_scope.clone(),
+            tag: "watchdog".to_string(),
+            delay_ms: 45,
+            interval_ms: None,
+            payload: json!({ "check": 1 }),
+        })
         .unwrap();
     assert_eq!(timer.active_count(), 1);
     assert_eq!(timer.list_timers("ext-a", "sess-1").len(), 1);
@@ -109,30 +109,30 @@ async fn lazy_timer_service_resets_watchdog_fires_and_cancels_on_gen_and_session
 
     // Cancel on generation reload.
     let gen_timer = timer
-        .schedule(
-            "ext-a".to_string(),
-            1,
-            root_scope.clone(),
-            "gen-watch".to_string(),
-            60,
-            None,
-            json!({}),
-        )
+        .schedule(ScheduleTimerRequest {
+            extension_id: "ext-a".to_string(),
+            generation: 1,
+            scope: root_scope.clone(),
+            tag: "gen-watch".to_string(),
+            delay_ms: 60,
+            interval_ms: None,
+            payload: json!({}),
+        })
         .unwrap();
     assert_eq!(timer.cancel_generation(1), 1);
     assert_eq!(timer.active_count(), 0);
 
     // Cancel on session shutdown.
     let _sess_timer = timer
-        .schedule(
-            "ext-a".to_string(),
-            2,
-            AbiExecutionScope::root("sess-2"),
-            "sess-watch".to_string(),
-            60,
-            None,
-            json!({}),
-        )
+        .schedule(ScheduleTimerRequest {
+            extension_id: "ext-a".to_string(),
+            generation: 2,
+            scope: AbiExecutionScope::root("sess-2"),
+            tag: "sess-watch".to_string(),
+            delay_ms: 60,
+            interval_ms: None,
+            payload: json!({}),
+        })
         .unwrap();
     assert_eq!(timer.cancel_session("sess-2"), 1);
     assert_eq!(timer.active_count(), 0);

@@ -42,13 +42,15 @@ use super::RuntimeSession;
 use super::build::{
     AgentRebuildOverrides, PreparedAgentRebuild, select_provider_with_contributions,
 };
+#[cfg(all(feature = "extensions", feature = "packages"))]
+use super::extensions_load::{
+    PackageLayerDiscovery, discover_package_layer_for, extra_package_dirs,
+};
 #[cfg(feature = "extensions")]
 use super::extensions_load::{
     ResourceMergeInputs, append_policy_diagnostics, host_capabilities, model_catalog_json,
     try_merge_session_resources,
 };
-#[cfg(all(feature = "extensions", feature = "packages"))]
-use super::extensions_load::{discover_package_layer_for, extra_package_dirs};
 
 #[cfg(feature = "extensions")]
 #[allow(dead_code)]
@@ -214,17 +216,17 @@ impl RuntimeSession {
             package_subagents,
             capabilities,
         ) = if self.config.extensions_host_enabled() {
-            let layer = discover_package_layer_for(
-                self.services.layout(),
-                &self.config,
-                &base,
-                base_capabilities.clone(),
-                self.services.package_validator(),
-                extra_package_dirs(&self.hook_config),
-                &self.hook_config.prompt.resource_filters,
-                self.hook_config.prompt.skills_config.enabled,
-                false,
-            );
+            let layer = discover_package_layer_for(PackageLayerDiscovery {
+                layout: self.services.layout(),
+                config: &self.config,
+                base: &base,
+                capabilities: base_capabilities.clone(),
+                validator: self.services.package_validator(),
+                extra_dirs: extra_package_dirs(&self.hook_config),
+                filters: &self.hook_config.prompt.resource_filters,
+                skills_enabled: self.hook_config.prompt.skills_config.enabled,
+                declarative_resources_only: false,
+            });
             let capabilities = if self.hook_config.prompt.skills_config.enabled {
                 base_capabilities.with_skills(
                     layer

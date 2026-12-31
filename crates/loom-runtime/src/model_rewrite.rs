@@ -262,16 +262,16 @@ async fn validate_runtime_model_rewrite(
         })));
     }
 
-    validate_s2_s3_invariants(
+    validate_s2_s3_invariants(S2S3Check {
         ctx,
         rewrite,
-        &orig_msgs,
-        &curr_msgs,
-        &orig_tail,
-        &curr_tail,
-        msg_diff != MessageDiffClass::Equivalent,
-        tail_diff != MessageDiffClass::Equivalent,
-    )?;
+        orig_msgs: &orig_msgs,
+        curr_msgs: &curr_msgs,
+        orig_tail: &orig_tail,
+        curr_tail: &curr_tail,
+        msgs_changed: msg_diff != MessageDiffClass::Equivalent,
+        tail_changed: tail_diff != MessageDiffClass::Equivalent,
+    })?;
 
     if semantic_rewrite && !ctx.gate_hooks.is_empty() {
         recheck_model_request_gate(ctx, rewrite).await?;
@@ -587,17 +587,28 @@ fn validate_effective_capabilities(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_s2_s3_invariants(
-    ctx: &RuntimeModelRewriteContext,
-    rewrite: &ModelCallRewrite,
-    orig_msgs: &[Message],
-    curr_msgs: &[Message],
-    orig_tail: &[Message],
-    curr_tail: &[Message],
-    msgs_semantically_changed: bool,
-    tail_semantically_changed: bool,
-) -> Result<(), LoomError> {
+struct S2S3Check<'a> {
+    ctx: &'a RuntimeModelRewriteContext,
+    rewrite: &'a ModelCallRewrite,
+    orig_msgs: &'a [Message],
+    curr_msgs: &'a [Message],
+    orig_tail: &'a [Message],
+    curr_tail: &'a [Message],
+    msgs_changed: bool,
+    tail_changed: bool,
+}
+
+fn validate_s2_s3_invariants(check: S2S3Check<'_>) -> Result<(), LoomError> {
+    let S2S3Check {
+        ctx,
+        rewrite,
+        orig_msgs,
+        curr_msgs,
+        orig_tail,
+        curr_tail,
+        msgs_changed: msgs_semantically_changed,
+        tail_changed: tail_semantically_changed,
+    } = check;
     let formatter = ctx
         .provenance_formatter
         .as_ref()

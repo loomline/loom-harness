@@ -26,11 +26,11 @@ pub use body::{
     read_verified_skill_body_sync,
 };
 pub use builder::{
-    BuiltSkill, DiskSkillNameRule, InlineSkillInput, MAX_SKILL_COMPATIBILITY_LEN,
-    MAX_SKILL_EXTRA_BYTES, MAX_SKILL_EXTRA_KEYS, MAX_SKILL_FRONTMATTER_BYTES,
-    MAX_SKILL_METADATA_BYTES, MAX_SKILL_METADATA_ENTRIES, MAX_VIRTUAL_RESOURCE_BYTES,
-    MAX_VIRTUAL_RESOURCE_ENTRIES, SkillBuildError, SkillBuilder, WARN_SKILL_BODY_BYTES,
-    WARN_SKILL_BODY_LINES, compute_frontmatter_digest,
+    BuiltSkill, DiskSkillNameRule, FrontmatterDigestInput, InlineSkillInput,
+    MAX_SKILL_COMPATIBILITY_LEN, MAX_SKILL_EXTRA_BYTES, MAX_SKILL_EXTRA_KEYS,
+    MAX_SKILL_FRONTMATTER_BYTES, MAX_SKILL_METADATA_BYTES, MAX_SKILL_METADATA_ENTRIES,
+    MAX_VIRTUAL_RESOURCE_BYTES, MAX_VIRTUAL_RESOURCE_ENTRIES, SkillBuildError, SkillBuilder,
+    WARN_SKILL_BODY_BYTES, WARN_SKILL_BODY_LINES, compute_frontmatter_digest,
 };
 pub use bundle::{
     ALLOWED_BUNDLE_SUBDIRS, BundleManifestOptions, BundleManifestRender,

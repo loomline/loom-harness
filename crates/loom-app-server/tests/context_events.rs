@@ -224,6 +224,11 @@ async fn app_server_journals_context_epoch_switched_and_enriches_context_usage()
         50_000
     );
 
+    // Drop client and await server shutdown so the background journal worker
+    // flushes all durable lines before reading the file.
+    drop(client);
+    let _ = handle.await;
+
     // Verify durable journal persisted ContextEpochSwitched (non-transient).
     let journal_path = tmp
         .path()
@@ -234,9 +239,6 @@ async fn app_server_journals_context_epoch_switched_and_enriches_context_usage()
         journal_text.contains("\"context_epoch_switched\""),
         "journal missing context_epoch_switched: {journal_text}"
     );
-
-    drop(client);
-    let _ = handle.await;
 }
 
 #[tokio::test]

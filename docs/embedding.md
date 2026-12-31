@@ -47,7 +47,7 @@ Both `loom-runtime` and `loom-embed` expose granular feature flags:
   services (`board:read`, `board:write`, `artifacts:read`, `artifacts:write`,
   `session:handoff`). Single-agent hosts omit `collab` completely.
 - `app-server`: enables `loom-app-server`, `RuntimeSessionBackend`,
-  `app_server_factory`, UI broker bridging, and `serve_app_server`.
+  `AppServerFactoryBuilder`, UI broker bridging, and `serve_app_server`.
 - `scripting` (`loom-embed` only): implies `["extensions", "packages",
   "dep:loom-script"]` and installs `loom_script::LuaRuntimeAdapter` and
   `LuaPackageValidator` as the defaults.
@@ -140,7 +140,7 @@ services resolve through `loom-runtime` defaults against the explicit paths.
 | `with_config(RuntimeConfig)` | Full runtime config value | `RuntimeConfig::default()` (requires a configured model) |
 | `with_state_dir_name(name)` | Project state directory name under the workspace | Required; no default (path and session APIs return `ErrorKind::Config` when unset or blank) |
 | `with_config_dir(Path)` | Explicit user config/resource/package/MCP/extension root used by the workspace layout | None; user-scope paths are disabled instead of guessing `$HOME` |
-| `with_hooks(RuntimeHooks)` | Host seams: tools/groups/base-tools provider, tool policy, prompt parts/assembler, context-file policy, hooks/middleware, permission overlay/broker, command handlers, compaction opt-in/handler, extension provider/host/features/package dirs/resource filters/policy, env keys, background-input hook, model/config validator, extension load policy/preview, rebuild/session-switch/shutdown hooks, capability tools, summarizer budget | `RuntimeHooks::default()` (empty host seams; automatic session compaction is off) |
+| `with_hooks(RuntimeHooks)` | Grouped host seams (`tools`, `prompt`, `permissions`, `context`, `lifecycle`, `ui`): tools/groups/base-tools provider, tool policy, prompt parts/assembler, context-file policy, hooks/middleware, permission overlay/broker, command handlers, compaction opt-in/handler, resource filters/policy, env keys, background-input hook, model/config validator, extension load policy, rebuild/session-switch/shutdown hooks, capability tools, summarizer budget | `RuntimeHooks::default()` (empty host seams; automatic session compaction is off) |
 | `with_provider(Arc<dyn ModelProvider>)` | Model provider override | Built from `RuntimeConfig` providers and the injected API key store |
 | `with_provider_factory(Arc<ProviderFactory>)` | Wire-adapter factory used for provider construction, validation, and default builtin catalog | `ProviderFactory::builtin()` |
 | `with_model_catalog(ModelCatalog)` | Base model catalog before `RuntimeConfig` provider models, `models` overrides, and virtual models | `provider_factory.builtin_catalog()` (`ModelCatalog::builtin()` when no custom factory is set) |
@@ -176,7 +176,7 @@ services resolve through `loom-runtime` defaults against the explicit paths.
 
 ### Compaction
 
-Automatic session compaction is opt-in: `RuntimeHooks::session_compaction`
+Automatic session compaction is opt-in: `RuntimeHooks::context.session_compaction`
 defaults to `false`, so `run_turn` does not install or run the generic
 session-backed compaction middleware unless the host enables it. Enable
 automatic threshold compaction with
@@ -234,16 +234,17 @@ The runtime still enforces structural checks and refuses unknown runtimes
 before consulting the validator.
 
 `without_extensions()` or `with_extension_host(ExtensionHostOption::Disabled)`
-sets `SessionOptions.extension_host = None` and keeps turns working with no
+disables extensions on `SessionOptions` and keeps turns working with no
 extension host loaded. `RuntimeConfig.extensions_enabled = Some(false)`
 disables all extension loading, including injected and preloaded hosts;
 disabled sessions construct and call no host or provider. Preloaded hosts
-supplied through `RuntimeHooks::with_extension_host` are first-class and follow
-the same disable switch, package discovery, reload/resource merge, and session
-switch/ephemeral reset paths as factory hosts. Hosts that compose
-`RuntimeSession` directly can share an interactive broker through
-`SessionOptions::with_user_input_slot`; preloaded hosts and hook providers come
-from `RuntimeHooks`.
+supplied through `SessionOptions::with_extension_host` /
+`SessionOptions::with_extension_host_spec` follow the same disable switch,
+package discovery, reload/resource merge, and session switch/ephemeral reset
+paths as factory hosts. Persistent grant store, custom permission modes,
+context report observer, response observer, extension features, and the
+user-input slot live exclusively on `SessionOptions` (no duplication with
+`RuntimeHooks` sub-groups).
 
 ### Model catalog and provider factory
 
@@ -280,10 +281,9 @@ workspace layout and `project_trusted`; `DefaultResourceLoader` calls
 method, `on_event(&AgentEvent)`. A session built with `with_event_sink` invokes
 the sink exactly once for every event emitted by `run_turn`, after the turn's
 caller callback. App-server sessions created by the builder's factory use the
-same sink. `EmbeddedSession::run_prompt`,
-`run_prompt_with_events`, `run_prompt_with_cancel`,
-`run_prompt_with_events_and_cancel`, `run_turn`, and `run_turn_with_cancel`
-are wrappers over `RuntimeSession::run_turn`.
+same sink. `EmbeddedSession::run_prompt` and
+`EmbeddedSession::run_turn(TurnRequest)` (with `.with_cancel(...)` and
+`.with_on_event(...)`) are wrappers over `RuntimeSession::run_turn`.
 
 ### Settled dispatch and extension control
 
@@ -336,10 +336,9 @@ calls closed with a `Config` error.
   workspace-backed builders; catalog errors yield an empty model list.
   `try_server_config()` has the same checks and surfaces catalog errors eagerly.
 - `session_factory() -> Result<BackendFactory, LoomError>` fails closed on a
-  missing state dir name and otherwise calls
-  `loom_runtime::app_server_factory` with the builder's explicit
-  `SessionPaths`, `RuntimeConfig`, `SessionOptions`, `RuntimeHooks`, and
-  provider override. Requests resolve the model from the catalog and injected
+  missing state dir name and otherwise builds the factory through
+  `loom_runtime::AppServerFactoryBuilder::new(paths, config)` with the
+  builder's `SessionOptions`, `RuntimeHooks`, and optional provider override. Requests resolve the model from the catalog and injected
   API key store, resume persisted sessions (including a persisted
   `ModelChange`), and map missing sessions to `ErrorKind::NotFound`.
 - `serve_app_server(reader, writer)` runs `loom_app_server::serve` over any

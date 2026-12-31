@@ -45,8 +45,9 @@ pub use erasure::{
     validate_erasure_targets,
 };
 pub use extension::{
-    ExtensionReadEntry, ExtensionStateSnapshot, append_extension_content, extension_namespace,
-    extension_states, find_extension_input, parse_extension_namespace, read_extension_entries,
+    ExtensionContentInput, ExtensionReadEntry, ExtensionStateSnapshot, append_extension_content,
+    extension_namespace, extension_states, find_extension_input, parse_extension_namespace,
+    read_extension_entries,
 };
 pub use history::{
     DEFAULT_HISTORY_SEARCH_MAX_RESULTS, DEFAULT_HISTORY_SEARCH_MAX_TOKENS, HistorySearchHit,

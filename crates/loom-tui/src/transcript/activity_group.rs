@@ -342,21 +342,35 @@ pub(super) fn group_tool_mut<'a>(
     None
 }
 
+pub(super) struct ActivityGroupRender<'a> {
+    pub(super) active_label: &'a str,
+    pub(super) done_label: &'a str,
+    pub(super) entries: &'a [ActivityEntry],
+    pub(super) started_at: Option<Instant>,
+    pub(super) expanded: bool,
+    pub(super) diff_layout: crate::diff::DiffLayout,
+    pub(super) spinner_tick: u64,
+    pub(super) theme: &'a Theme,
+    pub(super) width: usize,
+    pub(super) renderers: &'a ToolRendererRegistry,
+    pub(super) descriptors: &'a RenderDescriptorMap,
+}
+
 /// Render a collapsed or expanded [`CellKind::ActivityGroup`].
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_activity_group(
-    active_label: &str,
-    done_label: &str,
-    entries: &[ActivityEntry],
-    started_at: Option<Instant>,
-    expanded: bool,
-    diff_layout: crate::diff::DiffLayout,
-    spinner_tick: u64,
-    theme: &Theme,
-    width: usize,
-    renderers: &ToolRendererRegistry,
-    descriptors: &RenderDescriptorMap,
-) -> Vec<Line<'static>> {
+pub(super) fn render_activity_group(render: ActivityGroupRender<'_>) -> Vec<Line<'static>> {
+    let ActivityGroupRender {
+        active_label,
+        done_label,
+        entries,
+        started_at,
+        expanded,
+        diff_layout,
+        spinner_tick,
+        theme,
+        width,
+        renderers,
+        descriptors,
+    } = render;
     let mut tool_indices = Vec::new();
     let mut any_running = false;
     let mut any_error = false;

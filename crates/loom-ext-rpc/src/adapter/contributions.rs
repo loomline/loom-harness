@@ -224,13 +224,15 @@ impl Tool for RpcAbiTool {
                     if let Some(suspend_val) = result.suspend.as_ref().filter(|v| !v.is_null()) {
                         let req = match loom_ext::abi::parse_tool_suspend_payload(
                             suspend_val,
-                            host_call_id,
-                            &self.name,
-                            &operation_id,
-                            attempt,
-                            &argument_digest,
-                            self.transport.extension_id(),
-                            self.transport.generation(),
+                            loom_ext::abi::ToolSuspendContext {
+                                call_id: host_call_id,
+                                tool_name: &self.name,
+                                operation_id: &operation_id,
+                                attempt,
+                                argument_digest: &argument_digest,
+                                extension_id: self.transport.extension_id(),
+                                extension_generation: self.transport.generation(),
+                            },
                         ) {
                             Ok(req) => req,
                             Err(err) => {

@@ -32,7 +32,7 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
       agent/           pi-style loop (mod.rs, loop_runner.rs), steering queue, AgentConfig/AgentBuilder, tool/permission gating, canonical info spans
       execution/       ExecutionRef, ExecutionFrame, ExecutionControl, ReadonlyContext/Context/ModelAttemptContext, StateDelta/ExecutionEffects, OperationCommitPort/EffectCommitPort, SuspensionRequest, canonical_arguments_digest
       observability.rs Canonical span name constants (SPAN_*), ObservabilityRecord, ObservabilitySink, secret/lease redaction helpers
-      tool.rs          Object-safe Tool trait, ToolSpec, ToolContext (+ updates/ToolUpdateSender), ToolDefinition, ToolExposure/ToolAnnotations/ToolOrigin, schema_for
+      tool.rs          Object-safe Tool trait, ToolSpec, ToolContext (+ updates/ToolUpdateSender), ToolDefinition, ToolExposure/ToolAnnotations/ToolOrigin, schema_for, `delegate_tool_methods!` macro
       loadout.rs       ToolDescriptor, ToolLoadout ceiling/narrowing/search/activation
       nested_tool.rs   NestedToolTracker, bounded records/depth, unique call ids, origin attribution
       tool_validate.rs Tool argument coercion and jsonschema validation (returns structured InvalidRequest errors)
@@ -67,8 +67,8 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
   loom-compaction/     CompactionHandler trait, CompactionMiddleware, token estimators, media token constants
   loom-structured/     run_structured<T> schema loop (final_answer tool + text fallback, 3 attempts)
   loom-subagent/       SubagentDefinition (Markdown + YAML frontmatter), host-parameterized discovery with
-                       `agents.json` manifests and dependency confinement, SubagentRuntime bounded permit-yielding
-                       delegation (`max_depth = 10`, `max_concurrent = 4`), ChildSessionLauncher/ChildAgentRunner,
+                       `agents.json` manifests and dependency confinement, SubagentRuntime::builder (`SubagentLifecycleObserver`)
+                       bounded permit-yielding delegation (`max_depth = 10`, `max_concurrent = 4`), ChildSessionLauncher/ChildAgentRunner,
                        ChildExecutionSpec, ScopedHandleReader (`blob:` + `entry:`), ChildReturnEnvelope (6K budget),
                        unified `send_message`, `stop_subagent`, `list_subagents`, `define_subagent`, `before_spawn`/
                        `before_resume` hooks, `subagent.*` lifecycle hooks, restart reconciliation, host derivation
@@ -84,10 +84,11 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
   loom-ext/            Pure zero-I/O microkernel extension ABI (abi/: origin, manifest, capability, scope, service,
                        contribution, adapter, policy, runtime_types, wire, custom_points); re-exported from crate root
   loom-ext-host/       Optional microkernel extension host: CompositeExtensionHost (single-load atomic
-                       PreparedReload via prepare_reload/commit_reload/abort_reload with staged ScopedUiService
-                       isolation, `dispatch_custom_point`, atomic `invoke_extension_rpc`), ScopedServiceRouter
-                       (production `CallLease` enforcement), StaticRustAdapter (task-local lease wrappers), and
-                       lazy zero-OS-thread host services (admission, bus, cache, jobs, UI, timers)
+                       PreparedReload via prepare_reload/commit_reload/abort_reload with GenerationParticipant
+                       rollback/quiesce and staged ScopedUiService isolation, `dispatch_custom_point`, atomic
+                       `invoke_extension_rpc`), ScopedServiceRouter (production `CallLease` enforcement),
+                       StaticRustAdapter (immutable per-call lease wrappers), and lazy zero-OS-thread host
+                       services (admission, bus, cache, jobs, UI, timers)
   loom-packages/       Package sources, PackageManager, content-addressed lockfile (digests/dependencies/rollback/local links/provenance),
                        single-pass `package_tree_manifest` per-file SHA-256 digests, pure resource package recognition,
                        lockfile-driven PackageExtensionSource (loom_ext_host::ExtensionSource), static inspect,
@@ -169,8 +170,8 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
                        resource package decoupling, atomic commit execution ports, observability sinks &
                        `DiagnosticSnapshot` (`observability.rs`), permission grants & audit observer,
                        provider-backed summarizer, extension orchestration, collaboration ABI services (board,
-                       milestones, subagent control, handoff), MCP lifecycle, `tool_search`, host seams,
-                       RuntimeSession, and RuntimeSessionBackend
+                       milestones, subagent control, handoff), MCP lifecycle, `tool_search`, grouped `RuntimeHooks` /
+                       `SessionTransition` / `SharedSlot`, RuntimeSession, and `AppServerFactoryBuilder` / RuntimeSessionBackend
   loom-secondary-host/ Offline secondary-host fixture crate: runtime sessions, host seams, fake extension host,
                        goal extension load smoke, manifest boundary assertions (no loom-coding-agent or
                        loom-script dependency; harness-only without scripting feature)
@@ -296,8 +297,8 @@ frontends.
   subagent or git-worktree schema.
   `loom_runtime::RuntimeSessionBackend` implements
   `loom_app_server::SessionBackend` over `RuntimeSession`;
-  `app_server_factory` creates or resumes sessions from explicit paths,
-  config, options, hooks, and an optional provider override. The runtime owns
+  `AppServerFactoryBuilder` builds sync or async factories from explicit paths,
+  config, options, hooks, and optional provider/approval-recorder overrides. The runtime owns
   JSONL persistence, event forwarding, steering persistence, model switching,
   manual/optional compaction, branching, and metadata; app-specific tools,
   built-ins, UI descriptors, bundled packages, and application prompt text

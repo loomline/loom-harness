@@ -456,6 +456,18 @@ impl From<WireSessionMutationDecision> for SessionMutationDecision {
 /// Maximum serialized JSON byte size permitted for a tool suspension `checkpoint`.
 pub const MAX_SUSPEND_CHECKPOINT_BYTES: usize = 64 * 1024;
 
+/// Host-authoritative metadata stamped onto a parsed tool suspension request.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolSuspendContext<'a> {
+    pub call_id: &'a str,
+    pub tool_name: &'a str,
+    pub operation_id: &'a str,
+    pub attempt: u32,
+    pub argument_digest: &'a str,
+    pub extension_id: &'a str,
+    pub extension_generation: u64,
+}
+
 /// Parses a structured `{ suspend = { ... } }` tool return payload into a
 /// stamped [`loom_core::SuspensionRequest`].
 ///
@@ -466,17 +478,19 @@ pub const MAX_SUSPEND_CHECKPOINT_BYTES: usize = 64 * 1024;
 /// `operation_id`, `attempt`, `extension_id`, `extension_generation`, and
 /// canonical `argument_digest` so plugins cannot spoof provenance or collide
 /// with another tool call's suspension.
-#[allow(clippy::too_many_arguments)]
 pub fn parse_tool_suspend_payload(
     payload: &serde_json::Value,
-    call_id: &str,
-    tool_name: &str,
-    operation_id: &str,
-    attempt: u32,
-    argument_digest: &str,
-    extension_id: &str,
-    extension_generation: u64,
+    ctx: ToolSuspendContext<'_>,
 ) -> Result<loom_core::SuspensionRequest, LoomError> {
+    let ToolSuspendContext {
+        call_id,
+        tool_name,
+        operation_id,
+        attempt,
+        argument_digest,
+        extension_id,
+        extension_generation,
+    } = ctx;
     let invalid = |msg: String| LoomError::new(ErrorKind::InvalidRequest, msg);
     let obj = payload
         .as_object()

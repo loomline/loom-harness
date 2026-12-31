@@ -393,15 +393,17 @@ pub async fn run_hook_and_middleware_conformance(
     // 5. Malformed payloads must fail closed with identical error kind.
     let malformed_failures = run_malformed_matrix(
         runtime_kind,
-        &before_tool,
-        &after_tool,
-        &model_req,
-        &claim_hook,
-        &turn_end_hook,
-        &compact_before_hook,
-        &model_select_hook,
-        &loadout_hook,
-        &mw,
+        MalformedMatrixTargets {
+            before_tool: &before_tool,
+            after_tool: &after_tool,
+            model_req: &model_req,
+            claim_hook: &claim_hook,
+            turn_end_hook: &turn_end_hook,
+            compact_before_hook: &compact_before_hook,
+            model_select_hook: &model_select_hook,
+            loadout_hook: &loadout_hook,
+            mw: &mw,
+        },
     )
     .await;
 
@@ -710,19 +712,33 @@ async fn run_tool_call_matrix(
     tool_call
 }
 
-#[allow(clippy::too_many_arguments)]
+struct MalformedMatrixTargets<'a> {
+    before_tool: &'a Arc<dyn Hook>,
+    after_tool: &'a Arc<dyn Hook>,
+    model_req: &'a Arc<dyn Hook>,
+    claim_hook: &'a Arc<dyn Hook>,
+    turn_end_hook: &'a Arc<dyn Hook>,
+    compact_before_hook: &'a Arc<dyn Hook>,
+    model_select_hook: &'a Arc<dyn Hook>,
+    loadout_hook: &'a Arc<dyn Hook>,
+    mw: &'a Arc<dyn loom_core::Middleware>,
+}
+
 async fn run_malformed_matrix(
     runtime_kind: &str,
-    before_tool: &Arc<dyn Hook>,
-    after_tool: &Arc<dyn Hook>,
-    model_req: &Arc<dyn Hook>,
-    claim_hook: &Arc<dyn Hook>,
-    turn_end_hook: &Arc<dyn Hook>,
-    compact_before_hook: &Arc<dyn Hook>,
-    model_select_hook: &Arc<dyn Hook>,
-    loadout_hook: &Arc<dyn Hook>,
-    mw: &Arc<dyn loom_core::Middleware>,
+    targets: MalformedMatrixTargets<'_>,
 ) -> BTreeMap<String, String> {
+    let MalformedMatrixTargets {
+        before_tool,
+        after_tool,
+        model_req,
+        claim_hook,
+        turn_end_hook,
+        compact_before_hook,
+        model_select_hook,
+        loadout_hook,
+        mw,
+    } = targets;
     let mut failures = BTreeMap::new();
 
     let ctx = loom_core::ReadonlyContext::default();

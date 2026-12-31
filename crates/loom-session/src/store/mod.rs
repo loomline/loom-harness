@@ -143,6 +143,7 @@ pub trait SessionStore: Send + Sync {
     }
     /// Atomically commit zero or more entries and advance the branch head as a
     /// single `CommitRecord` envelope.
+    // Trait method implemented by `loom-coding-agent` and external stores; keep signature stable.
     #[allow(clippy::too_many_arguments)]
     fn commit_batch(
         &self,

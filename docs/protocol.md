@@ -1689,22 +1689,16 @@ Result: `{"artifacts": [{"id": "...", "scope_id": "...", "name": "...", "kind": 
 
 Clients preview selected entries through the existing `artifact/read` RPC.
 
-The host binds the coding agent through the `SessionBackend` trait and
-`BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,
-permission, user-input, and extension UI broker slots, a steering handle,
-`run_turn`, `compact`, and optional control hooks (`session_info`,
-`context_window`, `context_usage`, `set_model`, `set_permission_mode`,
-`set_thinking_level`, `fork`, `switch_leaf`, `plan`, `models`, `usage_summary`,
-`list_commands`, `run_command` (returning `CommandRunResult`), `reload_resources`,
-`resource_diagnostics`, `take_commands_changed`, `list_extensions`,
-`reload_extensions` / `try_reload_extensions`, `approval_recorder`); the
-default implementations return empty metadata or an unsupported-operation error
-(the default `run_command` returns a `not_found` error for every command,
-`reload_resources` returns an empty `ResourceReloadResult`,
-`reload_extensions` / `try_reload_extensions` return `false`,
-`approval_recorder` returns `None`, which rejects `approved_always`, and
-`set_extension_ui_broker` is a no-op). `ApprovalRecorder::remember_tool_approval`
-persists a remembered approval and returns a `RememberedApproval` matcher.
+The host binds sessions through the decomposed `SessionBackend` trait and
+`BackendFactory`: `SessionBackend` covers core identity, store, turn execution,
+compaction, steering, and session/model metadata, while optional extension,
+command, UI, and control capabilities are exposed through `ExtensionFacet`,
+`CommandFacet`, `UiFacet`, and `ControlFacet` (missing facets fail closed via
+`unsupported_facet_error`). Default implementations return empty metadata or
+an unsupported-operation error (`approval_recorder` returns `None`, rejecting
+`approved_always`, and `set_extension_ui_broker` is a no-op).
+`ApprovalRecorder::remember_tool_approval` persists a remembered approval and
+returns a `RememberedApproval` matcher.
 `ExtensionUiBroker::show`/`update`/`close`/`wait` are installed by the host
 runtime in `create_runtime` and keep their pending registry independent of
 backend and runtime locks so backends can wait for client resolution from

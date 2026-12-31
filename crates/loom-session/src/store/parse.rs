@@ -64,15 +64,17 @@ pub(crate) fn parse_committed_contents(
                 validate_and_apply_commit(
                     line_number,
                     commit,
-                    &mut pending_entries,
-                    &mut entries,
-                    &mut committed_ids,
-                    &mut branches,
-                    &mut commits,
-                    &mut leaf,
-                    &mut branch_id,
-                    &mut last_commit_seq,
-                    &mut writer_epoch,
+                    CommitApplyState {
+                        pending_entries: &mut pending_entries,
+                        entries: &mut entries,
+                        committed_ids: &mut committed_ids,
+                        branches: &mut branches,
+                        commits: &mut commits,
+                        leaf: &mut leaf,
+                        branch_id: &mut branch_id,
+                        last_commit_seq: &mut last_commit_seq,
+                        writer_epoch: &mut writer_epoch,
+                    },
                 )?;
                 valid_bytes += consumed + pending_bytes_between(contents, valid_bytes, rest);
             }
@@ -108,20 +110,34 @@ fn pending_bytes_between(contents: &str, valid_bytes: usize, rest: &str) -> usiz
     rest_offset.saturating_sub(valid_bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CommitApplyState<'a> {
+    pending_entries: &'a mut Vec<SessionEntry>,
+    entries: &'a mut Vec<SessionEntry>,
+    committed_ids: &'a mut HashSet<EntryId>,
+    branches: &'a mut BTreeMap<String, Option<EntryId>>,
+    commits: &'a mut Vec<CommitRecord>,
+    leaf: &'a mut Option<EntryId>,
+    branch_id: &'a mut String,
+    last_commit_seq: &'a mut CommitSeq,
+    writer_epoch: &'a mut u64,
+}
+
 fn validate_and_apply_commit(
     line_number: usize,
     commit: CommitRecord,
-    pending_entries: &mut Vec<SessionEntry>,
-    entries: &mut Vec<SessionEntry>,
-    committed_ids: &mut HashSet<EntryId>,
-    branches: &mut BTreeMap<String, Option<EntryId>>,
-    commits: &mut Vec<CommitRecord>,
-    leaf: &mut Option<EntryId>,
-    branch_id: &mut String,
-    last_commit_seq: &mut CommitSeq,
-    writer_epoch: &mut u64,
+    state: CommitApplyState<'_>,
 ) -> Result<(), LoomError> {
+    let CommitApplyState {
+        pending_entries,
+        entries,
+        committed_ids,
+        branches,
+        commits,
+        leaf,
+        branch_id,
+        last_commit_seq,
+        writer_epoch,
+    } = state;
     if commit.schema_version > CURRENT_SCHEMA_VERSION {
         return Err(LoomError::session(format!(
             "invalid session record at line {line_number}: unsupported schema version {}",

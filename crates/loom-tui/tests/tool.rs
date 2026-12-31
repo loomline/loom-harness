@@ -3,8 +3,8 @@ mod common;
 use common::{assert_fits, assert_no_control, line_text, lines_to_text};
 use loom_tui::tool::{render_output_text, tool_span};
 use loom_tui::{
-    GenericToolRenderer, Theme, ToolRenderer, ToolRendererRegistry, ToolStatus, ToolView,
-    render_tool, render_tool_call, render_tool_output, render_tool_with,
+    GenericToolRenderer, Theme, ToolOutputRender, ToolRenderer, ToolRendererRegistry, ToolStatus,
+    ToolView, render_tool, render_tool_call, render_tool_output, render_tool_with,
 };
 use ratatui::text::Line;
 use serde_json::{Value, json};
@@ -156,16 +156,16 @@ fn generic_output_collapses_after_four_lines_and_expands() {
         .collect::<Vec<_>>()
         .join("\n");
 
-    let collapsed = render_tool_output(
-        "custom_tool",
-        &args,
-        &output,
-        false,
-        None,
-        false,
-        &theme,
-        80,
-    );
+    let collapsed = render_tool_output(ToolOutputRender {
+        name: "custom_tool",
+        arguments: &args,
+        output: &output,
+        is_error: false,
+        duration_ms: None,
+        expanded: false,
+        theme: &theme,
+        width: 80,
+    });
     assert_eq!(
         lines_to_text(&collapsed),
         "line 0\nline 1\nline 2\nline 3\n… 6 more lines (click or Ctrl+O to expand)"
@@ -174,7 +174,16 @@ fn generic_output_collapses_after_four_lines_and_expands() {
     assert_eq!(summary.style.fg, theme.dim.fg);
     assert!(summary.spans.iter().all(|span| span.style == theme.dim));
 
-    let expanded = render_tool_output("custom_tool", &args, &output, false, None, true, &theme, 80);
+    let expanded = render_tool_output(ToolOutputRender {
+        name: "custom_tool",
+        arguments: &args,
+        output: &output,
+        is_error: false,
+        duration_ms: None,
+        expanded: true,
+        theme: &theme,
+        width: 80,
+    });
     assert_eq!(expanded.len(), 10);
     assert!(lines_to_text(&expanded).ends_with("line 9"));
 }
@@ -187,7 +196,16 @@ fn expanded_output_has_line_cap() {
         .map(|index| format!("row {index}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let lines = render_tool_output("custom_tool", &args, &output, false, None, true, &theme, 80);
+    let lines = render_tool_output(ToolOutputRender {
+        name: "custom_tool",
+        arguments: &args,
+        output: &output,
+        is_error: false,
+        duration_ms: None,
+        expanded: true,
+        theme: &theme,
+        width: 80,
+    });
     assert_eq!(lines.len(), 401);
     assert_eq!(line_text(&lines[399]), "row 399");
     assert_eq!(line_text(&lines[400]), "… 50 more lines (truncated)");
@@ -198,16 +216,16 @@ fn expanded_output_has_line_cap() {
 fn error_output_is_styled_and_metadata_reports_error_and_duration() {
     let theme = Theme::dark();
     let args = json!({"query": "boom"});
-    let lines = render_tool_output(
-        "custom_tool",
-        &args,
-        "boom\nsecond",
-        true,
-        Some(42),
-        false,
-        &theme,
-        80,
-    );
+    let lines = render_tool_output(ToolOutputRender {
+        name: "custom_tool",
+        arguments: &args,
+        output: "boom\nsecond",
+        is_error: true,
+        duration_ms: Some(42),
+        expanded: false,
+        theme: &theme,
+        width: 80,
+    });
     assert_eq!(lines_to_text(&lines), "error: boom\nsecond\nerror · 42 ms");
     let first = &lines[0];
     assert!(first.spans.iter().all(|span| span.style == theme.error));
@@ -228,16 +246,16 @@ fn error_output_is_styled_and_metadata_reports_error_and_duration() {
 fn duration_without_error_renders_dim_metadata() {
     let theme = Theme::dark();
     let args = json!({"query": "ok"});
-    let lines = render_tool_output(
-        "custom_tool",
-        &args,
-        "ok",
-        false,
-        Some(7),
-        false,
-        &theme,
-        80,
-    );
+    let lines = render_tool_output(ToolOutputRender {
+        name: "custom_tool",
+        arguments: &args,
+        output: "ok",
+        is_error: false,
+        duration_ms: Some(7),
+        expanded: false,
+        theme: &theme,
+        width: 80,
+    });
     assert_eq!(lines_to_text(&lines), "ok\n7 ms");
     let meta = lines.last().unwrap();
     assert!(meta.spans.iter().all(|span| span.style.fg == theme.dim.fg));
@@ -248,13 +266,42 @@ fn empty_output_adds_nothing() {
     let theme = Theme::dark();
     let args = json!({"query": "src"});
     assert!(
-        render_tool_output("custom_tool", &args, "", false, None, false, &theme, 80).is_empty()
+        render_tool_output(ToolOutputRender {
+            name: "custom_tool",
+            arguments: &args,
+            output: "",
+            is_error: false,
+            duration_ms: None,
+            expanded: false,
+            theme: &theme,
+            width: 80,
+        })
+        .is_empty()
     );
     assert!(
-        render_tool_output("custom_tool", &args, "\n\n", false, None, false, &theme, 80).is_empty()
+        render_tool_output(ToolOutputRender {
+            name: "custom_tool",
+            arguments: &args,
+            output: "\n\n",
+            is_error: false,
+            duration_ms: None,
+            expanded: false,
+            theme: &theme,
+            width: 80,
+        })
+        .is_empty()
     );
     // Error with empty output still reports the error metadata line.
-    let error = render_tool_output("custom_tool", &args, "", true, None, false, &theme, 80);
+    let error = render_tool_output(ToolOutputRender {
+        name: "custom_tool",
+        arguments: &args,
+        output: "",
+        is_error: true,
+        duration_ms: None,
+        expanded: false,
+        theme: &theme,
+        width: 80,
+    });
     assert_eq!(lines_to_text(&error), "error");
 }
 
@@ -263,14 +310,32 @@ fn output_lines_wrap_and_keep_style() {
     let theme = Theme::dark();
     let args = json!({"query": "long"});
     let long = "x".repeat(95);
-    let lines = render_tool_output("custom_tool", &args, &long, false, None, true, &theme, 20);
+    let lines = render_tool_output(ToolOutputRender {
+        name: "custom_tool",
+        arguments: &args,
+        output: &long,
+        is_error: false,
+        duration_ms: None,
+        expanded: true,
+        theme: &theme,
+        width: 20,
+    });
     assert_eq!(lines.len(), 5);
     assert_fits(&lines, 20);
     assert!(lines.iter().all(|line| line.style == theme.base));
     let rejoined: String = lines.iter().map(line_text).collect();
     assert_eq!(rejoined, long);
 
-    let err_lines = render_tool_output("custom_tool", &args, &long, true, None, true, &theme, 20);
+    let err_lines = render_tool_output(ToolOutputRender {
+        name: "custom_tool",
+        arguments: &args,
+        output: &long,
+        is_error: true,
+        duration_ms: None,
+        expanded: true,
+        theme: &theme,
+        width: 20,
+    });
     let first = &err_lines[0];
     assert!(first.style == theme.error);
     assert!(first.spans.iter().all(|span| span.style == theme.error));
@@ -281,16 +346,16 @@ fn output_lines_wrap_and_keep_style() {
 fn output_sanitizes_escapes_and_tabs() {
     let theme = Theme::dark();
     let args = json!({"query": "dirty"});
-    let lines = render_tool_output(
-        "custom_tool",
-        &args,
-        "a\tb \x1b[31mred\x1b[0m\x1b]0;title\x07",
-        false,
-        None,
-        true,
-        &theme,
-        80,
-    );
+    let lines = render_tool_output(ToolOutputRender {
+        name: "custom_tool",
+        arguments: &args,
+        output: "a\tb \x1b[31mred\x1b[0m\x1b]0;title\x07",
+        is_error: false,
+        duration_ms: None,
+        expanded: true,
+        theme: &theme,
+        width: 80,
+    });
     assert_no_control(&lines);
     assert_eq!(lines_to_text(&lines), "a    b red");
 }

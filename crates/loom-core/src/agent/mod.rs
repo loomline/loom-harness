@@ -262,6 +262,18 @@ impl AgentBuilder {
     }
 }
 
+/// Parameters for executing a single resumed tool call via
+/// [`Agent::execute_resumed_tool`].
+pub struct ResumedToolRequest {
+    pub call_id: String,
+    pub tool_name: String,
+    pub arguments: serde_json::Value,
+    pub execution: crate::execution::ExecutionRef,
+    pub resume: ToolResumeContext,
+    pub cancel: CancellationToken,
+    pub updates: Option<ToolUpdateSender>,
+}
+
 /// Outcome of executing a single resumed tool call via
 /// [`Agent::execute_resumed_tool`].
 #[derive(Debug, Clone)]
@@ -552,17 +564,19 @@ impl Agent {
     /// `operation_id` while running schema validation, TOCTOU digest checks,
     /// tool-call middleware, timeout/cancel/panic isolation, and durable
     /// intent/outcome/effect commits.
-    #[allow(clippy::too_many_arguments)]
     pub async fn execute_resumed_tool(
         &self,
-        call_id: String,
-        tool_name: String,
-        mut arguments: serde_json::Value,
-        execution: crate::execution::ExecutionRef,
-        resume: ToolResumeContext,
-        cancel: CancellationToken,
-        updates: Option<ToolUpdateSender>,
+        request: ResumedToolRequest,
     ) -> Result<ResumedToolOutcome, LoomError> {
+        let ResumedToolRequest {
+            call_id,
+            tool_name,
+            mut arguments,
+            execution,
+            resume,
+            cancel,
+            updates,
+        } = request;
         let (tools, origins) = match self.toolkit.as_ref() {
             Some(toolkit) => {
                 let pairs = toolkit.active_tools_with_origins();

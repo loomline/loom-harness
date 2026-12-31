@@ -893,15 +893,15 @@ fn execute_resumed_tool_commits_cancelled_outcome_when_cancelled() {
             checkpoint: None,
         };
         let outcome = agent
-            .execute_resumed_tool(
-                "call-cancel".to_string(),
-                "resumable".to_string(),
-                json!({}),
-                exec,
+            .execute_resumed_tool(loom_core::ResumedToolRequest {
+                call_id: "call-cancel".to_string(),
+                tool_name: "resumable".to_string(),
+                arguments: json!({}),
+                execution: exec,
                 resume,
                 cancel,
-                None,
-            )
+                updates: None,
+            })
             .await
             .expect("cancelled resumed tool returns Ok(Cancelled)");
         assert!(matches!(outcome, ResumedToolOutcome::Cancelled));
@@ -971,15 +971,15 @@ fn execute_resumed_tool_rejects_schema_coercion_mutation_changing_digest() {
             checkpoint: None,
         };
         let err = agent
-            .execute_resumed_tool(
-                "call-coerce-drift".to_string(),
-                "int_tool".to_string(),
-                json!({"n": "5"}),
-                exec,
+            .execute_resumed_tool(loom_core::ResumedToolRequest {
+                call_id: "call-coerce-drift".to_string(),
+                tool_name: "int_tool".to_string(),
+                arguments: json!({"n": "5"}),
+                execution: exec,
                 resume,
-                CancellationToken::new(),
-                None,
-            )
+                cancel: CancellationToken::new(),
+                updates: None,
+            })
             .await
             .expect_err("coercion changing approved argument digest must fail closed");
         assert_eq!(err.kind, ErrorKind::Conflict);

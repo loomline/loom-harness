@@ -126,9 +126,9 @@ pub use theme::{
     parse_osc11_background, query_background_from_terminal, resolve_theme,
 };
 pub use tool::{
-    GenericToolRenderer, MAX_TOOL_LINE_BYTES, ToolGroupHint, ToolRenderer, ToolRendererRegistry,
-    ToolStatus, ToolView, pretruncate_line, render_output_text, render_output_text_tail,
-    render_tool, render_tool_call, render_tool_output, render_tool_with,
+    GenericToolRenderer, MAX_TOOL_LINE_BYTES, ToolGroupHint, ToolOutputRender, ToolRenderer,
+    ToolRendererRegistry, ToolStatus, ToolView, pretruncate_line, render_output_text,
+    render_output_text_tail, render_tool, render_tool_call, render_tool_output, render_tool_with,
 };
 pub use transcript::{
     AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions, Transcript, TranscriptItem,

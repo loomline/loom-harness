@@ -100,19 +100,31 @@ fn validate_custom_type(custom_type: &str) -> Result<(), LoomError> {
     Ok(())
 }
 
+/// Payload for [`append_extension_content`].
+#[derive(Debug, Clone)]
+pub struct ExtensionContentInput<'a> {
+    pub extension: &'a str,
+    pub custom_type: &'a str,
+    pub visibility: ExtensionContentVisibility,
+    pub provenance: MessageProvenance,
+    pub content: Vec<ContentBlock>,
+}
+
 /// Append an extension content entry with explicit provenance. The entry is
-/// projected according to `visibility`; model-facing projections render it as
-/// a synthetic user message and preserve `provenance` verbatim.
-#[allow(clippy::too_many_arguments)]
+/// projected according to `input.visibility`; model-facing projections render it
+/// as a synthetic user message and preserve `input.provenance` verbatim.
 pub fn append_extension_content(
     store: &dyn SessionStore,
     session_id: &str,
-    extension: &str,
-    custom_type: &str,
-    visibility: ExtensionContentVisibility,
-    provenance: MessageProvenance,
-    content: Vec<ContentBlock>,
+    input: ExtensionContentInput<'_>,
 ) -> Result<SessionEntry, LoomError> {
+    let ExtensionContentInput {
+        extension,
+        custom_type,
+        visibility,
+        provenance,
+        content,
+    } = input;
     validate_extension_id(extension)?;
     validate_custom_type(custom_type)?;
     if content.is_empty() {

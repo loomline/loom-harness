@@ -42,6 +42,7 @@ pub mod toolkit_search;
 
 pub use agent::{
     Agent, AgentBuilder, AgentConfig, ModelSwitchSlot, PendingModelSwitch, ResumedToolOutcome,
+    ResumedToolRequest,
 };
 pub use artifact::ArtifactRef;
 pub use cancellation::CancellationToken;

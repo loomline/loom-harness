@@ -426,11 +426,13 @@ async fn live_extension_content_update_emits_message_events_without_reload() {
     let entry = loom_session::append_extension_content(
         &env.store(),
         &session_id,
-        "demo",
-        "note",
-        loom_session::ExtensionContentVisibility::UserOnly,
-        prov.clone(),
-        vec![loom_core::ContentBlock::text("live extension note")],
+        loom_session::ExtensionContentInput {
+            extension: "demo",
+            custom_type: "note",
+            visibility: loom_session::ExtensionContentVisibility::UserOnly,
+            provenance: prov.clone(),
+            content: vec![loom_core::ContentBlock::text("live extension note")],
+        },
     )
     .unwrap();
     let msg = loom_core::Message::new(

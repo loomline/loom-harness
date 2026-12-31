@@ -96,17 +96,30 @@ fn normalize_manifest_path_checking_popped_symlinks(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct ManifestPathRequest<'a> {
+    pub(crate) raw: &'a str,
+    pub(crate) manifest_dir: &'a Path,
+    pub(crate) report_path: &'a Path,
+    pub(crate) current_manifest: &'a Path,
+    pub(crate) spec: &'a ManifestSpec,
+    pub(crate) canonical_boundary: Option<&'a Path>,
+    pub(crate) must_exist: bool,
+    pub(crate) expect_file: bool,
+}
+
 pub(crate) fn resolve_manifest_path(
-    raw: &str,
-    manifest_dir: &Path,
-    report_path: &Path,
-    current_manifest: &Path,
-    spec: &ManifestSpec,
-    canonical_boundary: Option<&Path>,
-    must_exist: bool,
-    expect_file: bool,
+    req: ManifestPathRequest<'_>,
 ) -> Result<PathBuf, ManifestError> {
+    let ManifestPathRequest {
+        raw,
+        manifest_dir,
+        report_path,
+        current_manifest,
+        spec,
+        canonical_boundary,
+        must_exist,
+        expect_file,
+    } = req;
     if raw.is_empty() || raw.contains('\0') {
         return Err(ManifestError::in_file(
             report_path,
@@ -136,16 +149,7 @@ pub(crate) fn resolve_manifest_path(
 
     let raw_path = Path::new(raw);
     if let Some(boundary) = canonical_boundary {
-        return resolve_confined_relative_path(
-            raw,
-            raw_path,
-            manifest_dir,
-            boundary,
-            report_path,
-            current_manifest,
-            must_exist,
-            expect_file,
-        );
+        return resolve_confined_relative_path(raw_path, boundary, &req);
     }
 
     if raw_path.is_absolute() {
@@ -231,17 +235,20 @@ fn resolve_tilde_path(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_confined_relative_path(
-    raw: &str,
     raw_path: &Path,
-    manifest_dir: &Path,
     canonical_boundary: &Path,
-    report_path: &Path,
-    current_manifest: &Path,
-    must_exist: bool,
-    expect_file: bool,
+    req: &ManifestPathRequest<'_>,
 ) -> Result<PathBuf, ManifestError> {
+    let ManifestPathRequest {
+        raw,
+        manifest_dir,
+        report_path,
+        current_manifest,
+        must_exist,
+        expect_file,
+        ..
+    } = *req;
     if raw_path.is_absolute() {
         return Err(ManifestError::in_file(
             report_path,

@@ -395,8 +395,19 @@ fn mcp_register_excluded_from_defaults_and_contribution_validates() {
 
 #[test]
 fn parse_tool_suspend_payload_host_derives_interaction_id_and_bounds_checkpoint() {
-    use loom_ext::abi::{MAX_SUSPEND_CHECKPOINT_BYTES, parse_tool_suspend_payload};
+    use loom_ext::abi::{
+        MAX_SUSPEND_CHECKPOINT_BYTES, ToolSuspendContext, parse_tool_suspend_payload,
+    };
 
+    let ctx = ToolSuspendContext {
+        call_id: "call-1",
+        tool_name: "my_tool",
+        operation_id: "op-9",
+        attempt: 2,
+        argument_digest: "sha256:abc",
+        extension_id: "ext.a",
+        extension_generation: 7,
+    };
     let req = parse_tool_suspend_payload(
         &json!({
             "kind": "confirmation",
@@ -404,13 +415,7 @@ fn parse_tool_suspend_payload_host_derives_interaction_id_and_bounds_checkpoint(
             "reason": "approve?",
             "checkpoint": { "step": 1 }
         }),
-        "call-1",
-        "my_tool",
-        "op-9",
-        2,
-        "sha256:abc",
-        "ext.a",
-        7,
+        ctx,
     )
     .expect("valid suspend payload");
     assert_eq!(req.interaction_id(), "suspend:ext.a:op-9:2:call-1");
@@ -423,13 +428,7 @@ fn parse_tool_suspend_payload_host_derives_interaction_id_and_bounds_checkpoint(
             "prompt": "ok?",
             "checkpoint": { "blob": oversized }
         }),
-        "call-1",
-        "my_tool",
-        "op-9",
-        2,
-        "sha256:abc",
-        "ext.a",
-        7,
+        ctx,
     )
     .expect_err("oversized checkpoint must be rejected");
     assert_eq!(err.kind, ErrorKind::InvalidRequest);

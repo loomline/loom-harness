@@ -149,16 +149,16 @@ async fn resume_load_never_auto_executes_replay_safe_intents_and_continue_retrie
     )]]));
     let config = bypass_config("gpt-4o-mini");
     let resolved = env.resolved(&config, "gpt-4o-mini");
-    let (mut session, report) = RuntimeSession::resume_load(
-        env.paths(),
+    let (mut session, report) = RuntimeSession::resume_load(loom_runtime::ResumeLoadRequest {
+        paths: env.paths(),
         config,
-        resolved,
-        &session_id,
-        Some(provider.clone()),
-        env.options(),
-        RuntimeHooks::new().with_base_tools(tools),
-        false,
-    )
+        resolved_model: resolved,
+        session_id: session_id.clone(),
+        provider: Some(provider.clone()),
+        options: env.options(),
+        hooks: RuntimeHooks::new().with_base_tools(tools),
+        takeover: false,
+    })
     .unwrap();
 
     assert_eq!(
@@ -240,17 +240,18 @@ async fn continue_work_enforces_max_restarts_and_fails_closed_on_policy_or_diges
         argument_contains: None,
         reason: Some("denied by updated policy".to_string()),
     });
-    let (mut denied_session, _report) = RuntimeSession::resume_load(
-        env.paths(),
-        deny_config,
-        resolved.clone(),
-        &session_id,
-        Some(provider.clone()),
-        env.options(),
-        RuntimeHooks::new().with_base_tools(tools.clone()),
-        false,
-    )
-    .unwrap();
+    let (mut denied_session, _report) =
+        RuntimeSession::resume_load(loom_runtime::ResumeLoadRequest {
+            paths: env.paths(),
+            config: deny_config,
+            resolved_model: resolved.clone(),
+            session_id: session_id.clone(),
+            provider: Some(provider.clone()),
+            options: env.options(),
+            hooks: RuntimeHooks::new().with_base_tools(tools.clone()),
+            takeover: false,
+        })
+        .unwrap();
 
     let err = denied_session
         .continue_work(
@@ -269,19 +270,19 @@ async fn continue_work_enforces_max_restarts_and_fails_closed_on_policy_or_diges
     drop(denied_session);
 
     // Retry with allowing policy succeeds once, then second restart hits max_restarts.
-    let (mut ok_session, _) = RuntimeSession::resume_load(
-        env.paths(),
-        config.clone(),
-        resolved.clone(),
-        &session_id,
-        Some(Arc::new(ScriptedProvider::new(vec![
+    let (mut ok_session, _) = RuntimeSession::resume_load(loom_runtime::ResumeLoadRequest {
+        paths: env.paths(),
+        config: config.clone(),
+        resolved_model: resolved.clone(),
+        session_id: session_id.clone(),
+        provider: Some(Arc::new(ScriptedProvider::new(vec![
             vec![ModelEvent::Message(Message::assistant_text("ok1"))],
             vec![ModelEvent::Message(Message::assistant_text("ok2"))],
         ]))),
-        env.options(),
-        RuntimeHooks::new().with_base_tools(tools),
-        false,
-    )
+        options: env.options(),
+        hooks: RuntimeHooks::new().with_base_tools(tools),
+        takeover: false,
+    })
     .unwrap();
     let (_inv, reason) = ok_session
         .continue_work(
@@ -323,14 +324,14 @@ async fn continue_work_enforces_max_restarts_and_fails_closed_on_policy_or_diges
     let bad_session_id =
         seed_interrupted_intents(&env, json!({"v": "tampered"}), "sha256:wrong".into());
     let calls_after_tamper = Arc::new(AtomicUsize::new(0));
-    let (mut tampered_session, _) = RuntimeSession::resume_load(
-        env.paths(),
+    let (mut tampered_session, _) = RuntimeSession::resume_load(loom_runtime::ResumeLoadRequest {
+        paths: env.paths(),
         config,
-        resolved,
-        &bad_session_id,
-        Some(Arc::new(ScriptedProvider::new(vec![]))),
-        env.options(),
-        RuntimeHooks::new().with_base_tools(vec![Arc::new(CountingReplayTool {
+        resolved_model: resolved,
+        session_id: bad_session_id.clone(),
+        provider: Some(Arc::new(ScriptedProvider::new(vec![]))),
+        options: env.options(),
+        hooks: RuntimeHooks::new().with_base_tools(vec![Arc::new(CountingReplayTool {
             name: "safe_op",
             safety: ReplaySafety::ReplaySafe {
                 idempotency_key: "idem-safe-1".to_string(),
@@ -338,8 +339,8 @@ async fn continue_work_enforces_max_restarts_and_fails_closed_on_policy_or_diges
             calls: calls_after_tamper.clone(),
             seen_checkpoints: Arc::new(std::sync::Mutex::new(Vec::new())),
         }) as Arc<dyn Tool>]),
-        false,
-    )
+        takeover: false,
+    })
     .unwrap();
     let digest_err = tampered_session
         .continue_work(
@@ -376,16 +377,16 @@ async fn fenced_writer_emits_zero_user_message_events_on_initial_prompt() {
     let sid = session1.session_id().to_string();
 
     // Fence session1 via takeover by session2.
-    let _session2 = RuntimeSession::resume_load(
-        env.paths(),
+    let _session2 = RuntimeSession::resume_load(loom_runtime::ResumeLoadRequest {
+        paths: env.paths(),
         config,
-        resolved,
-        &sid,
-        Some(Arc::new(ScriptedProvider::new(vec![]))),
-        env.options().with_acquire_writer_lease(true),
-        RuntimeHooks::new(),
-        true,
-    )
+        resolved_model: resolved,
+        session_id: sid.clone(),
+        provider: Some(Arc::new(ScriptedProvider::new(vec![]))),
+        options: env.options().with_acquire_writer_lease(true),
+        hooks: RuntimeHooks::new(),
+        takeover: true,
+    })
     .unwrap();
 
     let mut events = Vec::new();

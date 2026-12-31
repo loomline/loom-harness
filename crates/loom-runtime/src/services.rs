@@ -1032,51 +1032,59 @@ impl SessionServices {
         retry: Option<loom_core::RetryConfig>,
         cache_prefix: Option<SummarizerCachePrefix>,
     ) -> Arc<dyn Summarizer> {
-        self.summarizer_with_cache_prefix_and_execution(
+        self.summarizer_with_cache_prefix_and_execution(SummarizerRequest {
             provider,
             resolved,
             budget,
             cancel,
             retry,
             cache_prefix,
-            None,
-        )
+            execution: None,
+        })
     }
 
     /// Like [`Self::summarizer_with_cache_prefix`], also attaching parent
     /// execution lineage so auxiliary compaction calls preserve
     /// `session_id`, `branch_id`, `agent_id`, and `invocation_id`.
-    #[allow(clippy::too_many_arguments)]
     pub fn summarizer_with_cache_prefix_and_execution(
         &self,
-        provider: Arc<dyn ModelProvider>,
-        resolved: &ResolvedModel,
-        budget: Option<Arc<RolloutBudget>>,
-        cancel: Option<CancellationToken>,
-        retry: Option<loom_core::RetryConfig>,
-        cache_prefix: Option<SummarizerCachePrefix>,
-        execution: Option<loom_core::ExecutionRef>,
+        req: SummarizerRequest<'_>,
     ) -> Arc<dyn Summarizer> {
         if let Some(summarizer) = &self.summarizer {
             return summarizer.clone();
         }
-        let mut summarizer =
-            ProviderSummarizer::new(provider, resolved.model.clone(), resolved.params.clone())
-                .with_budget(budget);
-        if let Some(cancel) = cancel {
+        let mut summarizer = ProviderSummarizer::new(
+            req.provider,
+            req.resolved.model.clone(),
+            req.resolved.params.clone(),
+        )
+        .with_budget(req.budget);
+        if let Some(cancel) = req.cancel {
             summarizer = summarizer.with_cancel(cancel);
         }
-        if let Some(retry) = retry {
+        if let Some(retry) = req.retry {
             summarizer = summarizer.with_retry(retry);
         }
-        if let Some(prefix) = cache_prefix {
+        if let Some(prefix) = req.cache_prefix {
             summarizer = summarizer.with_cache_prefix(prefix);
         }
-        if let Some(execution) = execution {
+        if let Some(execution) = req.execution {
             summarizer = summarizer.with_execution(execution);
         }
         Arc::new(summarizer)
     }
+}
+
+/// Parameters for constructing a session [`Summarizer`] via
+/// [`SessionServices::summarizer_with_cache_prefix_and_execution`].
+pub struct SummarizerRequest<'a> {
+    pub provider: Arc<dyn ModelProvider>,
+    pub resolved: &'a ResolvedModel,
+    pub budget: Option<Arc<RolloutBudget>>,
+    pub cancel: Option<CancellationToken>,
+    pub retry: Option<loom_core::RetryConfig>,
+    pub cache_prefix: Option<SummarizerCachePrefix>,
+    pub execution: Option<loom_core::ExecutionRef>,
 }
 
 /// Constructor helper taking explicit session paths.

@@ -352,6 +352,19 @@ pub(crate) fn complete_resume_load(session: &RuntimeSession) -> Result<ResumeRep
     })
 }
 
+/// Parameters for cold-loading an existing persisted session via
+/// [`RuntimeSession::resume_load`].
+pub struct ResumeLoadRequest {
+    pub paths: SessionPaths,
+    pub config: RuntimeConfig,
+    pub resolved_model: ResolvedModel,
+    pub session_id: String,
+    pub provider: Option<Arc<dyn ModelProvider>>,
+    pub options: SessionOptions,
+    pub hooks: RuntimeHooks,
+    pub takeover: bool,
+}
+
 /// Internal request bundle for opening an existing persisted session.
 pub(crate) struct OpenExistingRequest {
     pub(crate) paths: SessionPaths,
@@ -502,33 +515,22 @@ impl RuntimeSession {
         })
     }
 
-    /// Cold-load a session with explicit writer ownership (or `takeover` to
-    /// fence an existing owner), validate projections, close orphan
+    /// Cold-load a session with explicit writer ownership (or `request.takeover`
+    /// to fence an existing owner), validate projections, close orphan
     /// `OperationIntent` records as `Interrupted { outcome_unknown: true }`,
     /// and collect unresolved suspensions.
     ///
     /// Never executes tools, retries, or model calls.
-    #[allow(clippy::too_many_arguments)]
-    pub fn resume_load(
-        paths: SessionPaths,
-        config: RuntimeConfig,
-        resolved_model: ResolvedModel,
-        session_id: impl Into<String>,
-        provider: Option<Arc<dyn ModelProvider>>,
-        options: SessionOptions,
-        hooks: RuntimeHooks,
-        takeover: bool,
-    ) -> Result<(Self, ResumeReport), LoomError> {
-        let session_id = session_id.into();
+    pub fn resume_load(request: ResumeLoadRequest) -> Result<(Self, ResumeReport), LoomError> {
         let (session, _existing) = Self::open_existing(OpenExistingRequest {
-            paths,
-            config,
-            resolved_model,
-            session_id,
-            provider,
-            options,
-            hooks,
-            takeover,
+            paths: request.paths,
+            config: request.config,
+            resolved_model: request.resolved_model,
+            session_id: request.session_id,
+            provider: request.provider,
+            options: request.options,
+            hooks: request.hooks,
+            takeover: request.takeover,
         })?;
         let report = complete_resume_load(&session)?;
         Ok((session, report))

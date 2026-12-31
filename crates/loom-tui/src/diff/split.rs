@@ -79,6 +79,16 @@ pub(super) fn render_split_enhanced(
     let highlighted = highlight_parsed_lines(parsed, options, theme);
     let word_diffs = compute_block_word_diffs(parsed, options.word_diff);
 
+    let layout = SplitRowLayout {
+        left_col_width,
+        left_code_w,
+        right_code_w,
+        old_digits,
+        new_digits,
+        show_gutter: options.line_numbers,
+        styles: &styles,
+        theme,
+    };
     let mut out = Vec::new();
     let mut idx = 0usize;
     while idx < parsed.len() {
@@ -115,19 +125,7 @@ pub(super) fn render_split_enhanced(
                     syntax: &highlighted[idx],
                     word_diff: None,
                 };
-                emit_split_row(
-                    &mut out,
-                    Some(&left),
-                    Some(&right),
-                    left_col_width,
-                    left_code_w,
-                    right_code_w,
-                    old_digits,
-                    new_digits,
-                    options.line_numbers,
-                    &styles,
-                    theme,
-                );
+                emit_split_row(&mut out, Some(&left), Some(&right), &layout);
                 idx += 1;
             }
             DiffLineKind::Del | DiffLineKind::Add => {
@@ -173,19 +171,7 @@ pub(super) fn render_split_enhanced(
                             word_diff: word_diffs[i].as_deref(),
                         }
                     });
-                    emit_split_row(
-                        &mut out,
-                        left.as_ref(),
-                        right.as_ref(),
-                        left_col_width,
-                        left_code_w,
-                        right_code_w,
-                        old_digits,
-                        new_digits,
-                        options.line_numbers,
-                        &styles,
-                        theme,
-                    );
+                    emit_split_row(&mut out, left.as_ref(), right.as_ref(), &layout);
                 }
             }
         }
@@ -196,20 +182,33 @@ pub(super) fn render_split_enhanced(
     Some(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_split_row(
-    out: &mut Vec<Line<'static>>,
-    left: Option<&SideSpec<'_>>,
-    right: Option<&SideSpec<'_>>,
+struct SplitRowLayout<'a> {
     left_col_width: usize,
     left_code_w: usize,
     right_code_w: usize,
     old_digits: usize,
     new_digits: usize,
     show_gutter: bool,
-    styles: &DiffStyles,
-    theme: &Theme,
+    styles: &'a DiffStyles,
+    theme: &'a Theme,
+}
+
+fn emit_split_row(
+    out: &mut Vec<Line<'static>>,
+    left: Option<&SideSpec<'_>>,
+    right: Option<&SideSpec<'_>>,
+    layout: &SplitRowLayout<'_>,
 ) {
+    let SplitRowLayout {
+        left_col_width,
+        left_code_w,
+        right_code_w,
+        old_digits,
+        new_digits,
+        show_gutter,
+        styles,
+        theme,
+    } = *layout;
     let left_wrapped = wrap_side(left, left_code_w, theme);
     let right_wrapped = wrap_side(right, right_code_w, theme);
     let row_count = left_wrapped.len().max(right_wrapped.len()).max(1);
