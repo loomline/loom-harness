@@ -306,7 +306,7 @@ async fn coding_host_session_syncs_hook_registry_across_reload_model_switch_rese
             .unwrap();
     // Disable disk-only fingerprint gating so in-memory `SwappableSource` is
     // re-discovered on `try_reload_extensions()`.
-    prepared.hooks.extension_load_policy = None;
+    prepared.hooks.lifecycle.extension_load_policy = None;
     let mut session = prepared.start().unwrap();
     let first_id = session.session_id().to_string();
 

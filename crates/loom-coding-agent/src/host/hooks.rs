@@ -352,7 +352,7 @@ fn base_tools(
         ));
     }
     if !disabled.is_tool("ask_user") {
-        tools.push(Arc::new(AskUserTool::new(Arc::clone(user_input_slot))));
+        tools.push(Arc::new(AskUserTool::new(user_input_slot.clone())));
     }
     let subagent = state.subagent().clone();
     let subagent_tool_host: Arc<dyn loom_subagent::SubagentToolHost> = Arc::new(subagent.clone());
@@ -435,20 +435,17 @@ pub(crate) fn build_runtime_hooks(
     if config.permissions.readonly_shell.unwrap_or(true) {
         hooks = hooks.with_readonly_shell_classifier(loom_policy::ReadOnlyShellPolicy::default());
     }
-    hooks = hooks.with_grant_store(crate::permission_modes::project_grant_store(
-        &workspace,
-        &prompt_config_dir,
-    ));
     let policy_state = state.clone();
-    hooks.provider_policy = Some(Arc::new(move |resolved: &crate::config::ResolvedModel| {
-        policy_state
-            .config()
-            .disabled_builtins()
-            .ensure_provider_enabled(&resolved.provider)
-    }));
+    hooks.lifecycle.provider_policy =
+        Some(Arc::new(move |resolved: &crate::config::ResolvedModel| {
+            policy_state
+                .config()
+                .disabled_builtins()
+                .ensure_provider_enabled(&resolved.provider)
+        }));
     let provider_state = state.clone();
     let provider_slot = user_input_slot.clone();
-    hooks.base_tools_provider = Some(Arc::new(move |context: &ToolBuildContext<'_>| {
+    hooks.tools.base_tools_provider = Some(Arc::new(move |context: &ToolBuildContext<'_>| {
         let live_config = provider_state.config();
         let description = delegate_description_for(&provider_state, &live_config, context);
         base_tools(
@@ -459,9 +456,9 @@ pub(crate) fn build_runtime_hooks(
             description,
         )
     }));
-    hooks.tool_groups = groups;
+    hooks.tools.groups = groups;
     hooks = hooks.with_context_tools(loom_runtime::ContextToolsConfig::enabled());
-    hooks.tool_policy = Arc::new(CodingHostToolPolicy {
+    hooks.tools.policy = Arc::new(CodingHostToolPolicy {
         state: state.clone(),
     });
     let assembler_config_dir = prompt_config_dir.clone();
@@ -469,8 +466,8 @@ pub(crate) fn build_runtime_hooks(
     let prompt_state = state.clone();
     config.validate_resources()?;
     hooks = hooks.with_skills_config(config.skills_runtime_config());
-    hooks.skills_metadata_max_bytes = Some(skills_metadata_max_bytes);
-    hooks.prompt_assembler = Some(Arc::new(move |context: &PromptContext<'_>| {
+    hooks.prompt.skills_metadata_max_bytes = Some(skills_metadata_max_bytes);
+    hooks.prompt.prompt_assembler = Some(Arc::new(move |context: &PromptContext<'_>| {
         let live_trust = prompt_state.config().trust_project;
         let mut prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_skills_body(
             context.workspace,
@@ -537,13 +534,14 @@ pub(crate) fn build_runtime_hooks(
             Arc::new(BudgetMiddleware::new(budget)),
         ));
     }
-    hooks.compaction_handler = Some(Arc::new(DynamicCompactionHandler {
+    hooks.context.compaction_handler = Some(Arc::new(DynamicCompactionHandler {
         state: state.clone(),
     }));
-    hooks.permission_broker = permission_broker;
-    hooks.default_permission_mode = Some(PermissionMode::DEFAULT.to_string());
-    hooks.protected_paths = crate::permission::coding_protected_paths(Some(&prompt_config_dir));
-    hooks.permission_overlay = Some(Arc::new(ChildWorktreePermissionOverlay {
+    hooks.permissions.broker = permission_broker;
+    hooks.permissions.default_mode = Some(PermissionMode::DEFAULT.to_string());
+    hooks.permissions.protected_paths =
+        crate::permission::coding_protected_paths(Some(&prompt_config_dir));
+    hooks = hooks.with_permission_overlay(Arc::new(ChildWorktreePermissionOverlay {
         state: state.clone(),
         config_dir: prompt_config_dir.clone(),
     }));
@@ -560,21 +558,25 @@ pub(crate) fn build_runtime_hooks(
     for provider in &session_options.extra_ui_descriptors {
         hooks = hooks.add_host_ui_descriptors(Arc::clone(provider));
     }
-    hooks.env_keys = Some(
+    hooks.lifecycle.env_keys = Some(
         EnvKeys::new("LOOM_MODEL", "LOOM_PROVIDER", "LOOM_BASE_URL")
             .with_provider_base_url("anthropic", "ANTHROPIC_BASE_URL"),
     );
-    hooks.background_input_hook = Some(Arc::new(CodingBackgroundInputHook {
+    hooks.lifecycle.background_input_hook = Some(Arc::new(CodingBackgroundInputHook {
         state: state.clone(),
     }));
-    hooks.model_config_validator = Some(Arc::new(CodingSubagentValidator::new(state.clone())));
-    hooks.extension_load_policy = Some(Arc::new(CodingExtensionLoadPolicy::new(state.clone())));
-    hooks.summarizer_budget = state.budget();
-    hooks.session_switch_hook = Some(Arc::new(CodingSessionSwitchHook::new(state.clone())));
+    hooks.lifecycle.model_config_validator =
+        Some(Arc::new(CodingSubagentValidator::new(state.clone())));
+    hooks.lifecycle.extension_load_policy =
+        Some(Arc::new(CodingExtensionLoadPolicy::new(state.clone())));
+    hooks.context.summarizer_budget = state.budget();
+    hooks.lifecycle.session_switch_hook =
+        Some(Arc::new(CodingSessionSwitchHook::new(state.clone())));
     hooks
+        .lifecycle
         .rebuild_hooks
         .push(Arc::new(CodingRebuildHook::new(state.clone())));
-    hooks.shutdown_hook = Some(Arc::new(CodingShutdownHook {
+    hooks = hooks.with_shutdown_hook(Arc::new(CodingShutdownHook {
         state: state.clone(),
     }));
     for hook in &session_options.shutdown_hooks {
@@ -583,10 +585,10 @@ pub(crate) fn build_runtime_hooks(
     for hook in &session_options.async_shutdown_hooks {
         hooks = hooks.add_async_shutdown_hook(Arc::clone(hook));
     }
-    hooks.capability_tools = crate::builtins::capability_tool_names(base_resources);
-    hooks.resource_filters = crate::config::resource_filters(config)?;
+    hooks.tools.capability_tools = crate::builtins::capability_tool_names(base_resources);
+    hooks.prompt.resource_filters = crate::config::resource_filters(config)?;
     let resource_state = state.clone();
-    hooks.resource_policy = Some(Arc::new(move |resources: &mut ResourceSet| {
+    hooks.prompt.resource_policy = Some(Arc::new(move |resources: &mut ResourceSet| {
         crate::builtin_policy::apply_resource_policy(resources, &resource_state.config());
     }));
     let meta_state = state.clone();

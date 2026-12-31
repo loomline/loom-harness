@@ -209,8 +209,8 @@ async fn multi_turn_approval_suspension_correlation_and_recovery_e2e() {
     let blobs = Arc::new(MemoryBlobStore::default());
     let ownership = Arc::new(SessionOwnershipRegistry::new());
     let mut hooks = RuntimeHooks::default();
-    hooks.base_tools.push(Arc::new(EchoOpTool));
-    hooks.permission_overlay = Some(Arc::new(PermissionOverlayFn::new(
+    hooks.tools.base_tools.push(Arc::new(EchoOpTool));
+    hooks = hooks.with_permission_overlay(Arc::new(PermissionOverlayFn::new(
         |request: &loom_core::PermissionRequest, base, _has_rule| {
             if request.tool_name == "echo_op" {
                 PermissionDecision::ask("approve echo_op")
@@ -744,15 +744,14 @@ async fn runtime_session_prompt_cache_key_and_breakpoints_hold_across_sticky_too
             ..MicroCompactionConfig::default()
         })
         .with_idle_cache_ttl(Some(Duration::from_secs(60)))
-        .with_projector_clock(Arc::new(move || *clock_reader.lock().unwrap()))
-        .with_context_report_observer(collector.clone());
+        .with_projector_clock(Arc::new(move || *clock_reader.lock().unwrap()));
 
     let mut session = RuntimeSession::new(
         paths,
         config,
         resolved,
         Some(provider.clone()),
-        options,
+        options.with_context_report_observer(collector.clone()),
         hooks,
     )
     .unwrap();

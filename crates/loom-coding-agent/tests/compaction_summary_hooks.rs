@@ -326,18 +326,14 @@ async fn coding_host_session_runs_compact_summary_inside_middleware_onion_across
                 calls: Arc::clone(&hook_calls),
                 claim: Some("manual-claimed".to_string()),
             }));
-        prepared
+        prepared.hooks = prepared
             .hooks
-            .extra_middlewares
-            .push(Arc::new(RecordingCompactionMiddleware {
+            .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
                 label: "outer".to_string(),
                 trace: Arc::clone(&trace),
                 calls: Arc::clone(&outer_calls),
-            }));
-        prepared
-            .hooks
-            .extra_middlewares
-            .push(Arc::new(RecordingCompactionMiddleware {
+            }))
+            .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
                 label: "inner".to_string(),
                 trace: Arc::clone(&trace),
                 calls: Arc::clone(&inner_calls),
@@ -406,18 +402,14 @@ async fn coding_host_session_runs_compact_summary_inside_middleware_onion_across
                 calls: Arc::clone(&hook_calls),
                 claim: Some("threshold-claimed".to_string()),
             }));
-        prepared
+        prepared.hooks = prepared
             .hooks
-            .extra_middlewares
-            .push(Arc::new(RecordingCompactionMiddleware {
+            .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
                 label: "outer".to_string(),
                 trace: Arc::clone(&trace),
                 calls: Arc::clone(&outer_calls),
-            }));
-        prepared
-            .hooks
-            .extra_middlewares
-            .push(Arc::new(RecordingCompactionMiddleware {
+            }))
+            .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
                 label: "inner".to_string(),
                 trace: Arc::clone(&trace),
                 calls: Arc::clone(&inner_calls),
@@ -495,18 +487,14 @@ async fn coding_host_session_runs_compact_summary_inside_middleware_onion_across
                 calls: Arc::clone(&hook_calls),
                 claim: Some("overflow-claimed".to_string()),
             }));
-        prepared
+        prepared.hooks = prepared
             .hooks
-            .extra_middlewares
-            .push(Arc::new(RecordingCompactionMiddleware {
+            .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
                 label: "outer".to_string(),
                 trace: Arc::clone(&trace),
                 calls: Arc::clone(&outer_calls),
-            }));
-        prepared
-            .hooks
-            .extra_middlewares
-            .push(Arc::new(RecordingCompactionMiddleware {
+            }))
+            .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
                 label: "inner".to_string(),
                 trace: Arc::clone(&trace),
                 calls: Arc::clone(&inner_calls),

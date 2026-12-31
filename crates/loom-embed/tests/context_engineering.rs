@@ -139,12 +139,12 @@ async fn in_memory_embed_host_composes_full_context_engineering_stack() {
         .with_session_store(Arc::new(MemorySessionStore::new()))
         .with_blob_store(Arc::new(MemoryBlobStore::new()))
         .with_provider(provider.clone())
+        .with_context_report_observer(observer.clone())
         .with_hooks(
             RuntimeHooks::new()
                 .with_tool(Arc::new(LargeInMemoryTool("M".repeat(2_000))))
                 .with_hook(Arc::new(EmbedGoalHook))
-                .with_context_tools(ContextToolsConfig::enabled())
-                .with_context_report_observer(observer.clone()),
+                .with_context_tools(ContextToolsConfig::enabled()),
         )
         .build_session()
         .expect("in-memory embedded session builds");

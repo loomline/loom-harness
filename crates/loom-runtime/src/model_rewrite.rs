@@ -101,7 +101,7 @@ pub struct LiveModelRewriteState {
 }
 
 /// Shared mutable handle holding an optional [`ProvenanceFormatter`].
-pub type SharedProvenanceFormatter = Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>;
+pub type SharedProvenanceFormatter = crate::slot::SharedSlot<Arc<dyn ProvenanceFormatter>>;
 
 /// Runtime catalog, model, host policies, S2/S3 gates, and `model.request`
 /// hooks used to re-validate post-`model.request` middleware rewrites.
@@ -601,7 +601,7 @@ fn validate_s2_s3_invariants(
     let formatter = ctx
         .provenance_formatter
         .as_ref()
-        .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        .and_then(|slot| slot.get());
 
     if msgs_semantically_changed && let Some(fmt) = formatter.as_deref() {
         for msg in curr_msgs {

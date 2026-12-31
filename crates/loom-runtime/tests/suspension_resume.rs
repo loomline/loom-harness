@@ -15,7 +15,7 @@ use loom_core::{
 use loom_protocol::jsonrpc::Request;
 use loom_protocol::{SessionEvent, SessionEventParams, read_frame, write_frame};
 use loom_runtime::{
-    PermissionRuleConfig, RuntimeConfig, RuntimeHooks, RuntimeSession, app_server_factory,
+    AppServerFactoryBuilder, PermissionRuleConfig, RuntimeConfig, RuntimeHooks, RuntimeSession,
 };
 use loom_session::{
     DurabilityLevel, EntryKind, SessionStore, pending_interactions, pending_suspensions,
@@ -631,7 +631,11 @@ async fn app_server_surfaces_durable_suspension_and_resumes_via_interaction_reso
     let config = bypass_config("gpt-4o-mini");
     let options = env.options();
     let hooks = RuntimeHooks::new().with_base_tools(vec![tool as Arc<dyn Tool>]);
-    let factory = app_server_factory(env.paths(), config, options, hooks, Some(provider));
+    let factory = AppServerFactoryBuilder::new(env.paths(), config)
+        .with_options(options)
+        .with_hooks(hooks)
+        .with_provider(provider)
+        .build_sync();
 
     let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
     let (server_read, server_write) = split(server_stream);

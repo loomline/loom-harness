@@ -16,11 +16,9 @@ use crate::config::RuntimeConfig;
 use crate::context::sha256_hex;
 use crate::permission::PermissionOverlay;
 use crate::permission_grants::{GrantStore, SessionGrantCache, SessionGrantKey};
-use crate::services::SessionServices;
 use crate::tools::ToolOverlayPolicy;
 
 use super::RuntimeSession;
-use super::hooks::RuntimeHooks;
 
 /// Snapshot of live permission evaluation inputs shared atomically across a
 /// session's running agent and any subagents holding a policy clone.
@@ -585,7 +583,8 @@ impl RuntimeSession {
         } else {
             let default_mode = self
                 .hook_config
-                .default_permission_mode
+                .permissions
+                .default_mode
                 .as_deref()
                 .unwrap_or(PermissionMode::DEFAULT)
                 .trim();
@@ -624,24 +623,6 @@ pub(crate) fn tool_names_from_definitions(definitions: &[ToolDefinition]) -> Vec
         .iter()
         .map(|definition| definition.name.clone())
         .collect()
-}
-
-pub(crate) fn collect_custom_permission_modes(
-    services: &SessionServices,
-    hooks: &RuntimeHooks,
-) -> Vec<String> {
-    let mut modes = Vec::new();
-    for mode in services
-        .custom_permission_modes()
-        .iter()
-        .chain(hooks.custom_permission_modes.iter())
-    {
-        let trimmed = mode.trim();
-        if !trimmed.is_empty() && !modes.iter().any(|existing: &String| existing == trimmed) {
-            modes.push(trimmed.to_string());
-        }
-    }
-    modes
 }
 
 pub(crate) fn is_allowed_permission_mode(mode: &str, custom_modes: &[String]) -> bool {

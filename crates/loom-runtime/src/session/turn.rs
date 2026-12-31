@@ -61,18 +61,22 @@ impl RuntimeSession {
             &self.catalog,
             &mut candidate_config,
             &mut candidate_resolved,
-            Some(self.last_trigger()),
-            self.hook_config
-                .env_keys
-                .as_ref()
-                .map(|keys| keys.base_url.as_str()),
-            &env,
+            selection::SelectionContext {
+                trigger: Some(self.last_trigger()),
+                base_url_env_key: self
+                    .hook_config
+                    .lifecycle
+                    .env_keys
+                    .as_ref()
+                    .map(|keys| keys.base_url.as_str()),
+                env: &env,
+            },
         )
         .await?;
         if !changed {
             return Ok(());
         }
-        if let Some(validator) = &self.hook_config.model_config_validator {
+        if let Some(validator) = &self.hook_config.lifecycle.model_config_validator {
             validator.validate(&candidate_config, &self.catalog, &candidate_resolved)?;
         }
         let _ = candidate_config.validated_context_budget(&candidate_resolved.info)?;
@@ -214,7 +218,7 @@ impl RuntimeSession {
     ) -> Result<AgentEndReason, LoomError> {
         let input: AgentInput = input.into();
         self.maybe_reload_resources_before_turn();
-        if let Some(hook) = &self.hook_config.background_input_hook {
+        if let Some(hook) = &self.hook_config.lifecycle.background_input_hook {
             hook.before_user_turn();
         }
         self.note_user_prompt();
@@ -273,7 +277,7 @@ impl RuntimeSession {
                     .match_wake_trigger(&self.session_id, &input)
             });
             if extension_trigger.is_none()
-                && let Some(hook) = &self.hook_config.background_input_hook
+                && let Some(hook) = &self.hook_config.lifecycle.background_input_hook
             {
                 hook.before_wake_turn(&input);
             }
@@ -287,7 +291,7 @@ impl RuntimeSession {
         };
         #[cfg(not(feature = "extensions"))]
         let trigger = {
-            if let Some(hook) = &self.hook_config.background_input_hook {
+            if let Some(hook) = &self.hook_config.lifecycle.background_input_hook {
                 hook.before_wake_turn(&input);
             }
             if loom_session::is_subagent_notification_message(&input.to_user_message()) {
@@ -337,7 +341,7 @@ impl RuntimeSession {
         self.request_projector.reset_turn_error_counters();
         let mut compacted_this_turn = false;
         let mut turn_guard = ActiveTurnGuard::begin(
-            Arc::clone(&self.active_cancel),
+            self.active_cancel.clone(),
             self.steer_router.clone(),
             cancel.clone(),
             Some(Arc::clone(&self.request_projector)),
@@ -588,7 +592,7 @@ impl RuntimeSession {
                                         }
                                         if delivered.origin == SteerOrigin::User {
                                             if let Some(hook) =
-                                                &self.hook_config.background_input_hook
+                                                &self.hook_config.lifecycle.background_input_hook
                                             {
                                                 hook.on_steered(message);
                                             }
@@ -1042,11 +1046,7 @@ impl RuntimeSession {
 
     /// Cancel the turn currently active on this session, if any.
     pub fn abort_active_turn(&self) -> bool {
-        let local = self
-            .active_cancel
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
+        let local = self.active_cancel.get();
         if let Some(cancel) = local {
             cancel.cancel();
             return true;

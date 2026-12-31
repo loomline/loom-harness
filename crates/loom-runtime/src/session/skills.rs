@@ -216,7 +216,7 @@ pub(crate) fn inject_skills_section(parts: &mut PromptParts, body: String) {
 impl RuntimeSession {
     /// Active [`SkillsRuntimeConfig`] for this session.
     pub fn skills_config(&self) -> &SkillsRuntimeConfig {
-        &self.hook_config.skills_config
+        &self.hook_config.prompt.skills_config
     }
 
     /// Session-scoped [`SkillLoadCache`] preserved across agent rebuilds.
@@ -256,6 +256,7 @@ impl RuntimeSession {
         let next_command_generation = current.command_generation.saturating_add(1);
         let budget = self
             .hook_config
+            .prompt
             .skills_metadata_max_bytes
             .unwrap_or(resources.metadata_budget_bytes);
         Arc::new(ResourceSnapshot::from_resources(
@@ -264,7 +265,7 @@ impl RuntimeSession {
             resources,
             self.skill_index_renderer.as_ref(),
             budget,
-            self.hook_config.skills_config.enabled,
+            self.hook_config.prompt.skills_config.enabled,
         ))
     }
 
@@ -283,11 +284,12 @@ impl RuntimeSession {
         skill: &Skill,
         args: &str,
     ) -> Result<String, LoomError> {
-        match &self.hook_config.skill_body_reader {
+        match &self.hook_config.prompt.skill_body_reader {
             Some(reader) => skill.expand_with_reader(args, reader.as_ref()).await,
             None => {
-                let reader =
-                    VerifiedSkillBodyReader::new(self.hook_config.skills_config.max_file_bytes);
+                let reader = VerifiedSkillBodyReader::new(
+                    self.hook_config.prompt.skills_config.max_file_bytes,
+                );
                 skill.expand_with_reader(args, &reader).await
             }
         }

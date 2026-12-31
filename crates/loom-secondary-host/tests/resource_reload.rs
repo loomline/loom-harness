@@ -10,7 +10,8 @@ use loom_app_client::{ClientConfig, ClientEvent, connect_stream};
 use loom_app_server::{BackendCapabilities, ServerConfig, serve};
 use loom_core::{ContentBlock, Message, ModelEvent, Role};
 use loom_embed::{
-    EmbeddingBuilder, RuntimeConfig, RuntimeHooks, SessionOptions, SessionPaths, app_server_factory,
+    AppServerFactoryBuilder, EmbeddingBuilder, RuntimeConfig, RuntimeHooks, SessionOptions,
+    SessionPaths,
 };
 use loom_protocol::params::{PromptContent, StreamingBehavior};
 use loom_protocol::{SessionEvent, methods};
@@ -81,13 +82,11 @@ async fn extensionless_secondary_host_reloads_resources_over_app_server_and_exec
         .with_blob_store(blobs.clone())
         .with_model_catalog(loom_providers::ModelCatalog::builtin())
         .without_extensions();
-    let factory = app_server_factory(
-        paths,
-        config,
-        options,
-        RuntimeHooks::new(),
-        Some(Arc::clone(&provider) as Arc<dyn loom_core::ModelProvider>),
-    );
+    let factory = AppServerFactoryBuilder::new(paths, config)
+        .with_options(options)
+        .with_hooks(RuntimeHooks::new())
+        .with_provider(Arc::clone(&provider) as Arc<dyn loom_core::ModelProvider>)
+        .build_sync();
 
     let mut server_config = ServerConfig::new(blobs);
     server_config.capabilities = BackendCapabilities {

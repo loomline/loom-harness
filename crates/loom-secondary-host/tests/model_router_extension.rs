@@ -910,8 +910,8 @@ async fn secondary_host_can_disable_and_replace_model_control_and_response_obser
         env.options()
             .with_api_key_store(Arc::clone(&keys) as Arc<dyn loom_providers::ApiKeyStore>)
             .with_response_observer(observer.clone())
-            .without_response_observer(),
-        RuntimeHooks::new().with_response_observer(replacement.clone()),
+            .with_response_observer(replacement.clone()),
+        RuntimeHooks::new(),
     );
     let r = replaced_obs_session
         .run_turn("ping-replaced", CancellationToken::new(), &mut |_| {})
@@ -930,7 +930,7 @@ async fn secondary_host_can_disable_and_replace_model_control_and_response_obser
         env.options()
             .with_api_key_store(keys)
             .without_response_observer(),
-        RuntimeHooks::new().without_response_observer(),
+        RuntimeHooks::new(),
     );
     let r = silent_session
         .run_turn("ping-silent", CancellationToken::new(), &mut |_| {})

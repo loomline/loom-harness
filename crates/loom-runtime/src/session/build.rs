@@ -31,8 +31,8 @@ use crate::tools::{ContextReadTool, ContextSearchTool, ToolOverlayPolicy, overla
 
 use super::RuntimeSession;
 pub(crate) use super::build_policy::{
-    HostToolPolicy, RuntimePermissionPolicy, collect_custom_permission_modes,
-    is_allowed_permission_mode, tool_names_from_definitions,
+    HostToolPolicy, RuntimePermissionPolicy, is_allowed_permission_mode,
+    tool_names_from_definitions,
 };
 use super::capture::{ModelRequestCaptureMiddleware, SystemPromptCaptureMiddleware};
 use super::compaction::RuntimeCompactionHandler;
@@ -229,7 +229,7 @@ impl RuntimeSession {
             let pressure_estimator: Arc<dyn loom_compaction::TokenEstimator> = Arc::new(
                 ProjectorPressureEstimator::new(Arc::clone(&self.request_projector)),
             );
-            if let Some(handler) = &self.hook_config.compaction_handler {
+            if let Some(handler) = &self.hook_config.context.compaction_handler {
                 let wrapped = Arc::new(super::skills::CacheClearingCompactionHandler::new(
                     Arc::clone(handler),
                     Arc::clone(&self.skill_load_cache),
@@ -272,7 +272,7 @@ impl RuntimeSession {
                 {
                     // Extension compaction handlers are unavailable without the `extensions` feature.
                 }
-            } else if self.hook_config.session_compaction {
+            } else if self.hook_config.context.session_compaction {
                 let prompt_cache_key =
                     crate::provider::effective_prompt_cache(&self.config, resolved)
                         .then(|| crate::context::deterministic_session_cache_key(&self.session_id));
@@ -288,7 +288,7 @@ impl RuntimeSession {
                 let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
                     Arc::clone(provider),
                     resolved,
-                    self.hook_config.summarizer_budget.clone(),
+                    self.hook_config.context.summarizer_budget.clone(),
                     None,
                     Some(self.config.retry.resolved()),
                     Some(cache_prefix),
@@ -342,13 +342,6 @@ impl RuntimeSession {
             ));
         }
         layers.extend(extension_middlewares.iter().cloned());
-        for (index, middleware) in self.hook_config.extra_middlewares.iter().enumerate() {
-            layers.push(MiddlewareLayer::new(
-                MiddlewareSlot::Extension,
-                format!("extra:{index}"),
-                Arc::clone(middleware),
-            ));
-        }
         let is_disabled = |name: &str| self.config.is_middleware_disabled(name);
         let flat = order_middlewares(layers.clone(), &is_disabled);
         let mut mw_registry = loom_core::MiddlewareRegistry::new();
@@ -448,7 +441,7 @@ impl RuntimeSession {
         let mut extension_middlewares: Vec<MiddlewareLayer> = Vec::new();
 
         let tool_policy = HostToolPolicy {
-            inner: self.hook_config.tool_policy.as_ref(),
+            inner: self.hook_config.tools.policy.as_ref(),
             config: &self.config,
         };
         #[cfg(feature = "mcp")]
@@ -503,16 +496,16 @@ impl RuntimeSession {
                 ));
             }
         }
-        let mut base_tools = match &self.hook_config.base_tools_provider {
+        let mut base_tools = match &self.hook_config.tools.base_tools_provider {
             Some(provider) => provider(&super::ToolBuildContext {
                 resources: effective_resources.as_ref(),
                 resource_snapshot: &self.resource_snapshot,
                 config: &self.config,
                 resolved: effective_resolved,
                 store: &self.store,
-                skills_config: &self.hook_config.skills_config,
+                skills_config: &self.hook_config.prompt.skills_config,
                 skill_load_cache: &self.skill_load_cache,
-                skill_body_reader: self.hook_config.skill_body_reader.as_ref(),
+                skill_body_reader: self.hook_config.prompt.skill_body_reader.as_ref(),
                 #[cfg(feature = "extensions")]
                 extension_controller: self.extension_controller.as_ref(),
                 #[cfg(feature = "extensions")]
@@ -521,7 +514,7 @@ impl RuntimeSession {
                 extension_contributions: effective_contributions,
                 candidate_package_subagents: overrides.candidate_package_subagents,
             }),
-            None => self.hook_config.base_tools.clone(),
+            None => self.hook_config.tools.base_tools.clone(),
         };
         let external_provides_skill = external_tools.iter().any(|(tool, origin)| {
             tool.name() == "skill"
@@ -532,12 +525,12 @@ impl RuntimeSession {
                 &mut base_tools,
                 &self.resource_snapshot,
                 effective_snapshot.has_model_invocable_skills,
-                &self.hook_config.skills_config,
+                &self.hook_config.prompt.skills_config,
                 &self.skill_load_cache,
-                self.hook_config.skill_body_reader.as_ref(),
+                self.hook_config.prompt.skill_body_reader.as_ref(),
             );
         }
-        if self.hook_config.context_tools.enable_context_read
+        if self.hook_config.tools.context_tools.enable_context_read
             && !base_tools.iter().any(|tool| tool.name() == "context_read")
         {
             let mut reader = ContextReadTool::new(
@@ -545,13 +538,13 @@ impl RuntimeSession {
                 Arc::clone(&self.session_id_shared),
                 Some(self.services.blob_store()),
             )
-            .with_default_limit(self.hook_config.context_tools.default_read_limit);
-            if let Some(policy) = &self.hook_config.context_tools.handle_access_policy {
+            .with_default_limit(self.hook_config.tools.context_tools.default_read_limit);
+            if let Some(policy) = &self.hook_config.tools.context_tools.handle_access_policy {
                 reader = reader.with_access_policy(Arc::clone(policy));
             }
             base_tools.push(Arc::new(reader));
         }
-        if self.hook_config.context_tools.enable_context_search
+        if self.hook_config.tools.context_tools.enable_context_search
             && !base_tools
                 .iter()
                 .any(|tool| tool.name() == "context_search")
@@ -560,7 +553,7 @@ impl RuntimeSession {
                 Arc::clone(&self.store),
                 Arc::clone(&self.session_id_shared),
             )
-            .with_max_tokens(self.hook_config.context_tools.max_search_tokens);
+            .with_max_tokens(self.hook_config.tools.context_tools.max_search_tokens);
             base_tools.push(Arc::new(searcher));
         }
         let overlay = overlay_tools(base_tools, external_tools, &tool_policy);
@@ -570,7 +563,8 @@ impl RuntimeSession {
         #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
         let mut groups: Vec<ToolGroup> = self
             .hook_config
-            .tool_groups
+            .tools
+            .groups
             .iter()
             .cloned()
             .map(|mut group| {
@@ -615,7 +609,7 @@ impl RuntimeSession {
                     self.config.disabled_tools.iter().cloned().collect();
                 Arc::new(
                     mcp.lazy_loader()
-                        .with_tool_policy(disabled, Arc::clone(&self.hook_config.tool_policy)),
+                        .with_tool_policy(disabled, Arc::clone(&self.hook_config.tools.policy)),
                 ) as Arc<dyn crate::tools::LazyGroupLoader>
             });
         #[cfg(not(feature = "mcp"))]
@@ -625,7 +619,7 @@ impl RuntimeSession {
             groups,
             !self.config.is_tool_disabled("tool_search"),
             lazy_loader,
-            self.hook_config.tool_search_index.clone(),
+            self.hook_config.tools.search_index.clone(),
         );
         // Preserve sticky activation order, dynamic tool groups/entries, and
         // monotonic catalog_generation from the previous toolkit while pruning
@@ -670,16 +664,17 @@ impl RuntimeSession {
             &self.workspace,
             self.services.config_dir(),
             self.config.trust_project,
-            &self.hook_config.context_files,
+            &self.hook_config.prompt.context_files,
         );
         let context_sections = loaded_context.prompt_sections();
         let has_skill_tool = toolkit.origin_of("skill").is_some();
-        let skills_metadata_body = if self.hook_config.skills_config.enabled && has_skill_tool {
-            effective_snapshot.rendered_model_index.body.clone()
-        } else {
-            None
-        };
-        let mut parts: PromptParts = match &self.hook_config.prompt_assembler {
+        let skills_metadata_body =
+            if self.hook_config.prompt.skills_config.enabled && has_skill_tool {
+                effective_snapshot.rendered_model_index.body.clone()
+            } else {
+                None
+            };
+        let mut parts: PromptParts = match &self.hook_config.prompt.prompt_assembler {
             Some(assembler) => {
                 let context = PromptContext {
                     workspace: &self.workspace,
@@ -687,15 +682,15 @@ impl RuntimeSession {
                     resources: effective_resources.as_ref(),
                     context: &context_sections,
                     tools: &definitions,
-                    skills_config: &self.hook_config.skills_config,
+                    skills_config: &self.hook_config.prompt.skills_config,
                     skills_metadata_body: skills_metadata_body.as_deref(),
                 };
                 assembler(&context)
             }
-            None => self.hook_config.prompt_parts.clone(),
+            None => self.hook_config.prompt.prompt_parts.clone(),
         };
-        if self.hook_config.prompt_assembler.is_none()
-            && self.hook_config.skills_config.auto_inject_prompt
+        if self.hook_config.prompt.prompt_assembler.is_none()
+            && self.hook_config.prompt.skills_config.auto_inject_prompt
             && let Some(skills_body) = skills_metadata_body
         {
             super::skills::inject_skills_section(&mut parts, skills_body);
@@ -742,6 +737,7 @@ impl RuntimeSession {
         };
         let projector: Arc<dyn loom_core::RequestProjector> = self
             .hook_config
+            .context
             .request_projector
             .clone()
             .unwrap_or_else(|| {
@@ -772,7 +768,7 @@ impl RuntimeSession {
             Arc::new(RuntimeRequestHook::new(
                 Arc::clone(&self.request_projector),
                 Arc::clone(&self.s3_budget),
-                Arc::clone(&self.provenance_formatter),
+                self.provenance_formatter.clone(),
                 Arc::clone(&self.session_id_shared),
                 crate::provider::effective_prompt_cache(&self.config, effective_resolved),
             )),
@@ -796,14 +792,14 @@ impl RuntimeSession {
         let rewrite_ctx = crate::model_rewrite::RuntimeModelRewriteContext {
             live: self.live_state.rewrite_state(),
             has_provider_override: self.provider_override.is_some() || extension_provider_active,
-            model_config_validator: self.hook_config.model_config_validator.clone(),
-            provider_policy: self.hook_config.provider_policy.clone(),
+            model_config_validator: self.hook_config.lifecycle.model_config_validator.clone(),
+            provider_policy: self.hook_config.lifecycle.provider_policy.clone(),
             gate_hooks: merged_hooks.clone(),
             s3_budget: Some(Arc::clone(&self.s3_budget)),
-            provenance_formatter: Some(Arc::clone(&self.provenance_formatter)),
+            provenance_formatter: Some(self.provenance_formatter.clone()),
         };
         if let Some(validator) = crate::model_rewrite::resolve_model_rewrite_validator(
-            &self.hook_config.model_rewrite_policy,
+            &self.hook_config.lifecycle.model_rewrite_policy,
             rewrite_ctx,
         ) {
             mw_registry = mw_registry.with_model_rewrite_validator(validator);
@@ -863,7 +859,7 @@ impl RuntimeSession {
                 .unwrap_or(&self.package_subagents),
             candidate_package_subagents: overrides.candidate_package_subagents,
         };
-        for hook in &self.hook_config.rebuild_hooks {
+        for hook in &self.hook_config.lifecycle.rebuild_hooks {
             hook.before_commit(&candidate_view)?;
         }
 
@@ -1010,7 +1006,7 @@ impl RuntimeSession {
             package_subagents: &self.package_subagents,
             candidate_package_subagents: None,
         };
-        for hook in &self.hook_config.rebuild_hooks {
+        for hook in &self.hook_config.lifecycle.rebuild_hooks {
             hook.after_commit(&committed_view);
         }
     }

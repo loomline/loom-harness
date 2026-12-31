@@ -223,16 +223,10 @@ pub(crate) fn run_async_shutdown_hooks_best_effort(
     }
 }
 
-/// Runs additive sync shutdown hooks in reverse order, followed by the host
-/// built-in hook (so LIFO ordering matches registration order).
-pub(crate) fn run_sync_shutdown_hooks(
-    host_hook: Option<&Arc<dyn ShutdownHook>>,
-    extra_hooks: &[Arc<dyn ShutdownHook>],
-) {
-    for hook in extra_hooks.iter().rev() {
-        hook.shutdown();
-    }
-    if let Some(hook) = host_hook {
+/// Runs sync shutdown hooks in reverse registration order (last-added runs
+/// first, so a host hook placed first runs last).
+pub(crate) fn run_sync_shutdown_hooks(hooks: &[Arc<dyn ShutdownHook>]) {
+    for hook in hooks.iter().rev() {
         hook.shutdown();
     }
 }
@@ -240,7 +234,7 @@ pub(crate) fn run_sync_shutdown_hooks(
 async fn cleanup_cleanups_reverse(cleanups: &[ContributionCleanup], per_hook_timeout: Duration) {
     for cleanup in cleanups.iter().rev() {
         run_async_shutdown_hooks(&cleanup.async_shutdown_hooks, per_hook_timeout).await;
-        run_sync_shutdown_hooks(None, &cleanup.shutdown_hooks);
+        run_sync_shutdown_hooks(&cleanup.shutdown_hooks);
     }
 }
 
@@ -252,7 +246,7 @@ pub async fn cleanup_contributions_reverse(
 ) {
     for contribution in contributions.iter().rev() {
         run_async_shutdown_hooks(&contribution.async_shutdown_hooks, per_hook_timeout).await;
-        run_sync_shutdown_hooks(None, &contribution.shutdown_hooks);
+        run_sync_shutdown_hooks(&contribution.shutdown_hooks);
     }
 }
 
@@ -294,28 +288,37 @@ pub fn merge_contributions_into_hooks(
 ) {
     for contribution in contributions {
         hooks
-            .permission_overlays
+            .permissions
+            .overlays
             .extend(contribution.permission_overlays);
         #[cfg(feature = "app-server")]
         hooks
+            .lifecycle
             .approval_recorder_wrappers
             .extend(contribution.approval_recorder_wrappers);
         for spec in contribution.commands {
             let exists = hooks
+                .ui
                 .command_specs
                 .keys()
                 .any(|key| key.eq_ignore_ascii_case(&spec.descriptor.name));
             if !exists {
                 hooks
+                    .ui
                     .command_specs
                     .insert(spec.descriptor.name.clone(), spec);
             }
         }
         hooks
-            .host_ui_descriptor_providers
+            .ui
+            .host_ui_descriptors
             .extend(contribution.ui_descriptors);
-        hooks.shutdown_hooks.extend(contribution.shutdown_hooks);
         hooks
+            .lifecycle
+            .shutdown_hooks
+            .extend(contribution.shutdown_hooks);
+        hooks
+            .lifecycle
             .async_shutdown_hooks
             .extend(contribution.async_shutdown_hooks);
     }
@@ -324,7 +327,7 @@ pub fn merge_contributions_into_hooks(
 /// Fails closed when a synchronous constructor is invoked with registered
 /// async [`SessionContributor`]s.
 pub(crate) fn ensure_no_session_contributors(hooks: &RuntimeHooks) -> Result<(), LoomError> {
-    if !hooks.session_contributors.is_empty() {
+    if !hooks.lifecycle.session_contributors.is_empty() {
         return Err(LoomError::new(
             ErrorKind::InvalidRequest,
             "session has async SessionContributor(s); use RuntimeSession::new_async / resume_async",
@@ -335,19 +338,40 @@ pub(crate) fn ensure_no_session_contributors(hooks: &RuntimeHooks) -> Result<(),
 
 fn ensure_shared_user_input_slot(options: &mut SessionOptions) -> UserInputSlot {
     match &options.user_input_slot {
-        Some(slot) => Arc::clone(slot),
+        Some(slot) => slot.clone(),
         None => {
-            let slot = UserInputSlot::default();
-            options.user_input_slot = Some(Arc::clone(&slot));
+            let slot = UserInputSlot::empty();
+            options.user_input_slot = Some(slot.clone());
             slot
         }
     }
 }
 
+struct OpenExistingParams<'a> {
+    paths: SessionPaths,
+    config: RuntimeConfig,
+    resolved_model: ResolvedModel,
+    session_id: String,
+    parent_session_id: Option<&'a str>,
+    provider: Option<Arc<dyn ModelProvider>>,
+    options: SessionOptions,
+    hooks: RuntimeHooks,
+    takeover: bool,
+}
+
+struct NewSessionParams<'a> {
+    paths: SessionPaths,
+    config: RuntimeConfig,
+    resolved_model: ResolvedModel,
+    parent_session_id: Option<&'a str>,
+    provider: Option<Arc<dyn ModelProvider>>,
+    options: SessionOptions,
+    hooks: RuntimeHooks,
+}
+
 impl RuntimeSession {
     /// Creates a new session asynchronously, attaching all registered
     /// [`SessionContributor`]s before returning and rolling back on error.
-    #[allow(clippy::too_many_arguments)]
     pub async fn new_async(
         paths: SessionPaths,
         config: RuntimeConfig,
@@ -356,21 +380,20 @@ impl RuntimeSession {
         options: SessionOptions,
         hooks: RuntimeHooks,
     ) -> Result<Self, LoomError> {
-        Self::new_async_inner(
+        Self::new_async_inner(NewSessionParams {
             paths,
             config,
             resolved_model,
-            None,
+            parent_session_id: None,
             provider,
             options,
             hooks,
-        )
+        })
         .await
     }
 
     /// Creates a new child/subagent session asynchronously, forwarding
     /// `parent_session_id` to every attached [`SessionContributor`].
-    #[allow(clippy::too_many_arguments)]
     pub async fn new_child_async(
         paths: SessionPaths,
         config: RuntimeConfig,
@@ -381,35 +404,35 @@ impl RuntimeSession {
         hooks: RuntimeHooks,
     ) -> Result<Self, LoomError> {
         let parent_id = parent_session_id.into();
-        Self::new_async_inner(
+        Self::new_async_inner(NewSessionParams {
             paths,
             config,
             resolved_model,
-            Some(parent_id.as_str()),
+            parent_session_id: Some(parent_id.as_str()),
             provider,
             options,
             hooks,
-        )
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn new_async_inner(
-        paths: SessionPaths,
-        config: RuntimeConfig,
-        resolved_model: ResolvedModel,
-        parent_session_id: Option<&str>,
-        provider: Option<Arc<dyn ModelProvider>>,
-        mut options: SessionOptions,
-        mut hooks: RuntimeHooks,
-    ) -> Result<Self, LoomError> {
+    async fn new_async_inner(params: NewSessionParams<'_>) -> Result<Self, LoomError> {
+        let NewSessionParams {
+            paths,
+            config,
+            resolved_model,
+            parent_session_id,
+            provider,
+            mut options,
+            mut hooks,
+        } = params;
         let user_input_slot = ensure_shared_user_input_slot(&mut options);
         let services = SessionServices::new(paths, options);
         let (config, resolved, permission_mode, permission_rules, catalog) =
             prepare_construction(&config, resolved_model, &services, &hooks)?;
         let resource_request = ResourceLoadRequest::new(services.layout(), config.trust_project)
-            .with_filters(&hooks.resource_filters)
-            .with_load_skills(hooks.skills_config.enabled);
+            .with_filters(&hooks.prompt.resource_filters)
+            .with_load_skills(hooks.prompt.skills_config.enabled);
         let resources = Arc::new(services.load_base_resources_request(&resource_request)?);
         let raw_store = services.session_store();
         let session = raw_store.create()?;
@@ -434,18 +457,18 @@ impl RuntimeSession {
         let lease_for_cleanup = lease.clone();
         let workspace = services.workspace().to_path_buf();
         let state_dir = services.layout().state_dir();
-        let timeout = hooks.async_shutdown_timeout;
+        let timeout = hooks.lifecycle.async_shutdown_timeout;
         let attached = {
             let ctx = SessionAttachContext {
                 workspace: &workspace,
                 state_dir: &state_dir,
                 session_id: &session_id,
                 parent_session_id,
-                interactive: hooks.interactive,
+                interactive: hooks.lifecycle.interactive,
                 user_input_slot,
             };
             match attach_session_contributors_with_timeout(
-                &hooks.session_contributors,
+                &hooks.lifecycle.session_contributors,
                 &ctx,
                 timeout,
             )
@@ -466,7 +489,7 @@ impl RuntimeSession {
             .map(ContributionCleanup::from_contribution)
             .collect();
         merge_contributions_into_hooks(&mut hooks, attached);
-        let result = Self::assemble(
+        let result = Self::assemble(super::SessionAssembly {
             workspace,
             config,
             catalog,
@@ -474,15 +497,15 @@ impl RuntimeSession {
             permission_mode,
             permission_rules,
             resources,
-            raw_store.clone(),
-            lease,
+            raw_store: raw_store.clone(),
+            initial_lease: lease,
             branch_id,
             services,
-            session_id.clone(),
+            session_id: session_id.clone(),
             provider,
             hooks,
-            true,
-        );
+            initial_entries: true,
+        });
         match result {
             Ok(mut session) => {
                 session.parent_session_id = parent_session_id.map(str::to_string);
@@ -502,7 +525,6 @@ impl RuntimeSession {
     /// Resumes an existing persisted session asynchronously, attaching all
     /// registered [`SessionContributor`]s before returning and rolling back on
     /// error.
-    #[allow(clippy::too_many_arguments)]
     pub async fn resume_async(
         paths: SessionPaths,
         config: RuntimeConfig,
@@ -512,90 +534,88 @@ impl RuntimeSession {
         options: SessionOptions,
         hooks: RuntimeHooks,
     ) -> Result<Self, LoomError> {
-        Self::open_existing_async(
+        Self::open_existing_async(OpenExistingParams {
             paths,
             config,
             resolved_model,
-            session_id.into(),
-            None,
+            session_id: session_id.into(),
+            parent_session_id: None,
             provider,
             options,
             hooks,
-            false,
-        )
+            takeover: false,
+        })
         .await
         .map(|(session, _)| session)
     }
 
     /// Resumes an existing child/subagent session asynchronously, forwarding
     /// `parent_session_id` to every attached [`SessionContributor`].
-    #[allow(clippy::too_many_arguments)]
     pub async fn resume_child_async(
         paths: SessionPaths,
         config: RuntimeConfig,
         resolved_model: ResolvedModel,
         session_id: impl Into<String>,
         parent_session_id: impl Into<String>,
-        provider: Option<Arc<dyn ModelProvider>>,
         options: SessionOptions,
         hooks: RuntimeHooks,
     ) -> Result<Self, LoomError> {
         let parent_id = parent_session_id.into();
-        Self::open_existing_async(
+        Self::open_existing_async(OpenExistingParams {
             paths,
             config,
             resolved_model,
-            session_id.into(),
-            Some(parent_id.as_str()),
-            provider,
+            session_id: session_id.into(),
+            parent_session_id: Some(parent_id.as_str()),
+            provider: None,
             options,
             hooks,
-            false,
-        )
+            takeover: false,
+        })
         .await
         .map(|(session, _)| session)
     }
 
     /// Asynchronous counterpart to [`RuntimeSession::resume_load`].
-    #[allow(clippy::too_many_arguments)]
     pub async fn resume_load_async(
         paths: SessionPaths,
         config: RuntimeConfig,
         resolved_model: ResolvedModel,
         session_id: impl Into<String>,
-        provider: Option<Arc<dyn ModelProvider>>,
         options: SessionOptions,
         hooks: RuntimeHooks,
         takeover: bool,
     ) -> Result<(Self, ResumeReport), LoomError> {
-        let (session, _existing) = Self::open_existing_async(
+        let (session, _existing) = Self::open_existing_async(OpenExistingParams {
             paths,
             config,
             resolved_model,
-            session_id.into(),
-            None,
-            provider,
+            session_id: session_id.into(),
+            parent_session_id: None,
+            provider: None,
             options,
             hooks,
             takeover,
-        )
+        })
         .await?;
         let report = complete_resume_load(&session)?;
         Ok((session, report))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn open_existing_async(
-        paths: SessionPaths,
-        config: RuntimeConfig,
-        resolved_model: ResolvedModel,
-        session_id: String,
-        parent_session_id: Option<&str>,
-        provider: Option<Arc<dyn ModelProvider>>,
-        mut options: SessionOptions,
-        mut hooks: RuntimeHooks,
-        takeover: bool,
+    async fn open_existing_async(
+        params: OpenExistingParams<'_>,
     ) -> Result<(Self, Session), LoomError> {
+        let OpenExistingParams {
+            paths,
+            config,
+            resolved_model,
+            session_id,
+            parent_session_id,
+            provider,
+            mut options,
+            mut hooks,
+            takeover,
+        } = params;
         let user_input_slot = ensure_shared_user_input_slot(&mut options);
         let services = SessionServices::new(paths, options);
         let (config, resolved, permission_mode, permission_rules, catalog) =
@@ -626,8 +646,8 @@ impl RuntimeSession {
         };
         let resource_request =
             loom_resources::ResourceLoadRequest::new(services.layout(), config.trust_project)
-                .with_filters(&hooks.resource_filters)
-                .with_load_skills(hooks.skills_config.enabled);
+                .with_filters(&hooks.prompt.resource_filters)
+                .with_load_skills(hooks.prompt.skills_config.enabled);
         let resources = Arc::new(
             match services.load_base_resources_request(&resource_request) {
                 Ok(loaded) => loaded,
@@ -642,18 +662,18 @@ impl RuntimeSession {
         let workspace = services.workspace().to_path_buf();
         let state_dir = services.layout().state_dir();
         let lease_for_cleanup = lease.clone();
-        let timeout = hooks.async_shutdown_timeout;
+        let timeout = hooks.lifecycle.async_shutdown_timeout;
         let attached = {
             let ctx = SessionAttachContext {
                 workspace: &workspace,
                 state_dir: &state_dir,
                 session_id: &session_id,
                 parent_session_id,
-                interactive: hooks.interactive,
+                interactive: hooks.lifecycle.interactive,
                 user_input_slot,
             };
             match attach_session_contributors_with_timeout(
-                &hooks.session_contributors,
+                &hooks.lifecycle.session_contributors,
                 &ctx,
                 timeout,
             )
@@ -673,7 +693,7 @@ impl RuntimeSession {
             .map(ContributionCleanup::from_contribution)
             .collect();
         merge_contributions_into_hooks(&mut hooks, attached);
-        match Self::assemble(
+        match Self::assemble(super::SessionAssembly {
             workspace,
             config,
             catalog,
@@ -681,15 +701,15 @@ impl RuntimeSession {
             permission_mode,
             permission_rules,
             resources,
-            raw_store.clone(),
-            lease,
+            raw_store: raw_store.clone(),
+            initial_lease: lease,
             branch_id,
             services,
             session_id,
             provider,
             hooks,
-            false,
-        ) {
+            initial_entries: false,
+        }) {
             Ok(mut session) => {
                 session.parent_session_id = parent_session_id.map(str::to_string);
                 Ok((session, loaded))
@@ -707,7 +727,7 @@ impl RuntimeSession {
     /// Contributors registered on this session, suitable for propagating to
     /// derived child/subagent sessions.
     pub fn session_contributors(&self) -> &[Arc<dyn SessionContributor>] {
-        &self.hook_config.session_contributors
+        &self.hook_config.lifecycle.session_contributors
     }
 
     /// Parent session id when constructed via [`Self::new_child_async`] or
@@ -730,8 +750,8 @@ impl RuntimeSession {
                     .swap(true, Ordering::SeqCst)
                 {
                     run_async_shutdown_hooks(
-                        &self.hook_config.async_shutdown_hooks,
-                        self.hook_config.async_shutdown_timeout,
+                        &self.hook_config.lifecycle.async_shutdown_hooks,
+                        self.hook_config.lifecycle.async_shutdown_timeout,
                     )
                     .await;
                 }
@@ -740,10 +760,7 @@ impl RuntimeSession {
                     .sync_hooks_called
                     .swap(true, Ordering::SeqCst)
                 {
-                    run_sync_shutdown_hooks(
-                        self.hook_config.shutdown_hook.as_ref(),
-                        &self.hook_config.shutdown_hooks,
-                    );
+                    run_sync_shutdown_hooks(&self.hook_config.lifecycle.shutdown_hooks);
                 }
             })
             .await;
@@ -775,7 +792,7 @@ impl RuntimeSession {
             self.live_scoped_contributions = None;
             self.shutdown_extensions();
         }
-        if let Some(hook) = &self.hook_config.background_input_hook {
+        if let Some(hook) = &self.hook_config.lifecycle.background_input_hook {
             hook.shutdown();
         }
     }
@@ -786,11 +803,11 @@ impl RuntimeSession {
             .shutdown_guard
             .async_hooks_called
             .swap(true, Ordering::SeqCst)
-            && !self.hook_config.async_shutdown_hooks.is_empty()
+            && !self.hook_config.lifecycle.async_shutdown_hooks.is_empty()
         {
             run_async_shutdown_hooks_best_effort(
-                self.hook_config.async_shutdown_hooks.clone(),
-                self.hook_config.async_shutdown_timeout,
+                self.hook_config.lifecycle.async_shutdown_hooks.clone(),
+                self.hook_config.lifecycle.async_shutdown_timeout,
             );
         }
         if !self
@@ -798,10 +815,7 @@ impl RuntimeSession {
             .sync_hooks_called
             .swap(true, Ordering::SeqCst)
         {
-            run_sync_shutdown_hooks(
-                self.hook_config.shutdown_hook.as_ref(),
-                &self.hook_config.shutdown_hooks,
-            );
+            run_sync_shutdown_hooks(&self.hook_config.lifecycle.shutdown_hooks);
         }
         self.release_writer_lease();
     }

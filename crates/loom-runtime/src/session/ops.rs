@@ -76,6 +76,7 @@ impl RuntimeSession {
         )?;
         let env_keys = self
             .hook_config
+            .lifecycle
             .env_keys
             .clone()
             .unwrap_or_else(|| EnvKeys::new("", "", ""));
@@ -105,14 +106,18 @@ impl RuntimeSession {
             &new_catalog,
             &mut new_config,
             &mut new_resolved,
-            Some("switch_model".to_string()),
-            self.hook_config
-                .env_keys
-                .as_ref()
-                .map(|keys| keys.base_url.as_str()),
-            &env,
+            selection::SelectionContext {
+                trigger: Some("switch_model".to_string()),
+                base_url_env_key: self
+                    .hook_config
+                    .lifecycle
+                    .env_keys
+                    .as_ref()
+                    .map(|keys| keys.base_url.as_str()),
+                env: &env,
+            },
         )?;
-        if let Some(validator) = &self.hook_config.model_config_validator {
+        if let Some(validator) = &self.hook_config.lifecycle.model_config_validator {
             validator.validate(&new_config, &new_catalog, &new_resolved)?;
         }
         let _ = new_config.validated_context_budget(&new_resolved.info)?;
@@ -196,6 +201,7 @@ impl RuntimeSession {
         )?;
         let env_keys = self
             .hook_config
+            .lifecycle
             .env_keys
             .clone()
             .unwrap_or_else(|| EnvKeys::new("", "", ""));
@@ -221,20 +227,25 @@ impl RuntimeSession {
             &new_catalog,
             &mut new_config,
             &mut new_resolved,
-            Some("apply_runtime_config".to_string()),
-            self.hook_config
-                .env_keys
-                .as_ref()
-                .map(|keys| keys.base_url.as_str()),
-            &env,
+            selection::SelectionContext {
+                trigger: Some("apply_runtime_config".to_string()),
+                base_url_env_key: self
+                    .hook_config
+                    .lifecycle
+                    .env_keys
+                    .as_ref()
+                    .map(|keys| keys.base_url.as_str()),
+                env: &env,
+            },
         )?;
-        if let Some(validator) = &self.hook_config.model_config_validator {
+        if let Some(validator) = &self.hook_config.lifecycle.model_config_validator {
             validator.validate(&new_config, &new_catalog, &new_resolved)?;
         }
         let _ = new_config.validated_context_budget(&new_resolved.info)?;
         let default_mode = self
             .hook_config
-            .default_permission_mode
+            .permissions
+            .default_mode
             .as_deref()
             .unwrap_or(PermissionMode::DEFAULT)
             .trim();
@@ -250,7 +261,7 @@ impl RuntimeSession {
         let mut new_permission_rules = new_config.permission_rules()?;
         super::build_policy::merge_persisted_grant_rules(
             &mut new_permission_rules,
-            self.hook_config.grant_store.as_deref(),
+            self.services.grant_store().as_deref(),
         )?;
         let (new_provider, new_provider_auth) = match &self.provider_override {
             Some(provider) => (Arc::clone(provider), self.services.provider_auth()),
@@ -613,7 +624,7 @@ impl RuntimeSession {
         #[cfg(not(feature = "extensions"))]
         let ext_compaction: Option<()> = None;
         let handler: Arc<dyn CompactionHandler> =
-            if let Some(handler) = &self.hook_config.compaction_handler {
+            if let Some(handler) = &self.hook_config.context.compaction_handler {
                 Arc::clone(handler)
             } else if let Some(_ext_handler) = ext_compaction {
                 #[cfg(feature = "extensions")]
@@ -636,7 +647,7 @@ impl RuntimeSession {
                 let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
                     Arc::clone(&self.provider),
                     &self.resolved,
-                    self.hook_config.summarizer_budget.clone(),
+                    self.hook_config.context.summarizer_budget.clone(),
                     Some(cancel.clone()),
                     Some(self.config.retry.resolved()),
                     Some(cache_prefix),
@@ -809,7 +820,7 @@ impl RuntimeSession {
         let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
             Arc::clone(&self.provider),
             &self.resolved,
-            self.hook_config.summarizer_budget.clone(),
+            self.hook_config.context.summarizer_budget.clone(),
             Some(cancel),
             Some(self.config.retry.resolved()),
             Some(cache_prefix),
@@ -906,7 +917,7 @@ impl RuntimeSession {
         let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
             Arc::clone(&self.provider),
             &self.resolved,
-            self.hook_config.summarizer_budget.clone(),
+            self.hook_config.context.summarizer_budget.clone(),
             Some(cancel),
             Some(self.config.retry.resolved()),
             Some(cache_prefix),

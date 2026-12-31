@@ -104,7 +104,10 @@ async fn builder_without_extensions_disables_host_and_completes_turn() {
     assert!(session.services().extension_host_spec().is_none());
     let mut events = Vec::new();
     let reason = session
-        .run_prompt_with_events("hello", &mut |event| events.push(event.clone()))
+        .run_turn(
+            loom_embed::TurnRequest::new("hello")
+                .with_on_event(&mut |event| events.push(event.clone())),
+        )
         .await
         .expect("turn completes without extensions");
     assert_eq!(reason, loom_embed::AgentEndReason::Completed);

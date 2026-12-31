@@ -219,7 +219,7 @@ async fn embedding_builder_replaces_all_three_tool_backends_on_virtual_workspace
     };
 
     let reason = embedded
-        .run_prompt_with_events("exercise all tools", &mut on_event)
+        .run_turn(loom_embed::TurnRequest::new("exercise all tools").with_on_event(&mut on_event))
         .await
         .expect("turn succeeded");
     assert_eq!(reason, AgentEndReason::Completed);

@@ -87,7 +87,7 @@ pub trait SessionEventSink: Send + Sync {
 /// Shared slot holding the active user-input broker. Hosts and tools capture
 /// the same slot before a session is built so backend-installed brokers reach
 /// interactive tools without the tool knowing about the session.
-pub type UserInputSlot = Arc<Mutex<Option<Arc<dyn loom_core::UserInputBroker>>>>;
+pub type UserInputSlot = crate::slot::SharedSlot<Arc<dyn loom_core::UserInputBroker>>;
 
 /// Host-supplied overrides for services a runtime session depends on.
 ///
@@ -682,7 +682,10 @@ impl SessionServices {
             context_report_observer: options.context_report_observer,
             response_observer: options.response_observer,
             approval_audit_observer: options.approval_audit_observer,
-            observability_sink: Arc::new(Mutex::new(options.observability_sink)),
+            observability_sink: match options.observability_sink {
+                Some(sink) => crate::slot::SharedSlot::new(sink),
+                None => crate::slot::SharedSlot::empty(),
+            },
             grant_store: options.grant_store,
             #[cfg(feature = "extensions")]
             extension_host,
@@ -955,21 +958,15 @@ impl SessionServices {
     }
 
     pub fn observability_sink(&self) -> Option<Arc<dyn ObservabilitySink>> {
-        self.observability_sink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.observability_sink.get()
     }
 
     pub(crate) fn observability_sink_slot(&self) -> ObservabilitySinkSlot {
-        Arc::clone(&self.observability_sink)
+        self.observability_sink.clone()
     }
 
     pub fn set_observability_sink(&self, sink: Option<Arc<dyn ObservabilitySink>>) {
-        *self
-            .observability_sink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = sink;
+        self.observability_sink.set(sink);
     }
 
     pub fn emit_observability(&self, record: ObservabilityRecord) {

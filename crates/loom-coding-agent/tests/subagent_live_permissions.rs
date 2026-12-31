@@ -36,10 +36,9 @@ fn make_session(
         RuntimeConfig::default(),
         model,
         Some(provider),
-        SessionOptions::default(),
+        SessionOptions::default().with_grant_store(grant_store),
         RuntimeHooks::new()
             .with_readonly_shell_classifier(ReadOnlyShellPolicy::default())
-            .with_grant_store(grant_store)
             .with_session_grants(shared_grants),
     )
     .unwrap()

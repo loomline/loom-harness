@@ -122,7 +122,7 @@ async fn loom_embed_reexports_and_enforces_model_rewrite_validation() {
         .unwrap();
 
     let reason = session
-        .run_prompt_with_cancel("hello", CancellationToken::new())
+        .run_turn(loom_embed::TurnRequest::new("hello").with_cancel(CancellationToken::new()))
         .await
         .unwrap();
     assert_eq!(reason, AgentEndReason::Error);

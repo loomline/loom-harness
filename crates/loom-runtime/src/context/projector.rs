@@ -87,7 +87,7 @@ pub struct RuntimeRequestProjector {
     last_middleware_report: Arc<Mutex<Option<MiddlewareReport>>>,
     catalog_generation_reader: Arc<Mutex<Option<CatalogGenerationReader>>>,
     revocation_generation_reader: Arc<Mutex<Option<CatalogGenerationReader>>>,
-    provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
+    provenance_formatter: crate::slot::SharedSlot<Arc<dyn ProvenanceFormatter>>,
     last_formatted_s2_digests: Arc<Mutex<HashSet<String>>>,
     pub(crate) telemetry: Arc<Mutex<ContextTelemetry>>,
     pub(crate) loop_counters_reader: Arc<Mutex<Option<LoopCountersReader>>>,
@@ -146,7 +146,7 @@ impl RuntimeRequestProjector {
             last_middleware_report: Arc::new(Mutex::new(None)),
             catalog_generation_reader: Arc::new(Mutex::new(None)),
             revocation_generation_reader: Arc::new(Mutex::new(None)),
-            provenance_formatter: Arc::new(Mutex::new(None)),
+            provenance_formatter: crate::slot::SharedSlot::empty(),
             last_formatted_s2_digests: Arc::new(Mutex::new(HashSet::new())),
             telemetry: Arc::new(Mutex::new(ContextTelemetry::default())),
             loop_counters_reader: Arc::new(Mutex::new(None)),
@@ -174,15 +174,12 @@ impl RuntimeRequestProjector {
     }
 
     pub fn set_provenance_formatter(&self, formatter: Option<Arc<dyn ProvenanceFormatter>>) {
-        *self
-            .provenance_formatter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = formatter;
+        self.provenance_formatter.set(formatter);
     }
 
     pub(crate) fn with_shared_provenance_formatter(
         mut self,
-        slot: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
+        slot: crate::slot::SharedSlot<Arc<dyn ProvenanceFormatter>>,
     ) -> Self {
         self.provenance_formatter = slot;
         self
@@ -1086,12 +1083,7 @@ impl RequestProjector for RuntimeRequestProjector {
         // messages before prefix hashing so stability and S2 token estimates
         // reflect the actual formatted bytes.
         let mut formatted_s2_digests = HashSet::new();
-        if let Some(formatter) = self
-            .provenance_formatter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
+        if let Some(formatter) = self.provenance_formatter.get() {
             for message in &mut projected {
                 let before = message.clone();
                 formatter.format_s2_message(message);

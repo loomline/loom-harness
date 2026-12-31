@@ -49,6 +49,7 @@ pub mod provider;
 pub mod resolver;
 pub mod services;
 pub mod session;
+pub mod slot;
 pub mod summarizer;
 pub mod token_counter;
 pub mod tools;
@@ -56,10 +57,8 @@ pub mod trust;
 
 #[cfg(feature = "app-server")]
 pub use app_server::{
-    RuntimeSessionBackend, app_server_factory, app_server_factory_async,
-    app_server_factory_async_with_approval_recorder, app_server_factory_async_with_default_model,
-    app_server_factory_with_approval_recorder, app_server_factory_with_default_model,
-    model_list_summaries, model_list_summaries_with_config,
+    AppServerFactoryBuilder, RuntimeSessionBackend, model_list_summaries,
+    model_list_summaries_with_config,
 };
 #[cfg(feature = "app-server")]
 pub use app_server_authorizer::PolicyPrivilegedActionAuthorizer;
@@ -197,18 +196,20 @@ pub use session::{ApprovalRecorderWrapper, apply_approval_recorder_wrappers};
 pub use session::{
     AsyncShutdownHook, CacheClearingCompactionHandler, CommandContext, CommandExecution,
     CommandExecutionOutcome, CommandHandler, CommandHandlerFn, CommandRegistry, CommandSpec,
-    ContextUsage, ContinuationPolicy, DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT,
-    HostUiDescriptorsProvider, PromptAssembler, PromptContext, ReadSnapshot, RecoveryMode,
-    ResolvedCommandCatalog, ResourceReloadPolicy, ResourceReloadReport, ResumeReport,
-    RuntimeCommandHandler, RuntimeCompactionHandler, RuntimeHooks, RuntimeSession,
-    ScopeMetadataProvider, SecurityErasureReport, SecurityErasureRequest, SessionAttachContext,
-    SessionContribution, SessionContributor, SessionHooks, SessionStatus, SkillsRuntimeConfig,
-    StatelessCommandAdapter, SteerHandle, SuspensionResumePlan, TOOLKIT_ACTIVATION_KEY,
-    TOOLKIT_METADATA_NAMESPACE, attach_session_contributors,
+    ContextHooks, ContextUsage, ContinuationPolicy, DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT,
+    HostUiDescriptorsProvider, LifecycleHooks, PermissionHooks, PromptAndSkillsHooks,
+    PromptAssembler, PromptContext, ReadSnapshot, RecoveryMode, ResolvedCommandCatalog,
+    ResourceReloadPolicy, ResourceReloadReport, ResumeReport, RuntimeCommandHandler,
+    RuntimeCompactionHandler, RuntimeHooks, RuntimeSession, ScopeMetadataProvider,
+    SecurityErasureReport, SecurityErasureRequest, SessionAttachContext, SessionContribution,
+    SessionContributor, SessionHooks, SessionStatus, SkillsRuntimeConfig, StatelessCommandAdapter,
+    SteerHandle, SuspensionResumePlan, TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE,
+    ToolHooks, UiAndCommandHooks, attach_session_contributors,
     attach_session_contributors_with_timeout, build_skill_tool, build_skill_tool_from_handle,
     cleanup_contributions_reverse, is_reserved_skill_prefix, latest_relevant_usage,
     latest_relevant_usage_and_delta, merge_contributions_into_hooks, should_compact_for_threshold,
 };
+pub use slot::SharedSlot;
 pub use summarizer::{ProviderSummarizer, SummarizerCachePrefix, render_transcript};
 pub use token_counter::{AnthropicTokenCounter, HeuristicTokenCounter, TokenCounter};
 pub use tools::{

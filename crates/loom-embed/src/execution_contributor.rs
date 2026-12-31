@@ -162,17 +162,18 @@ pub(crate) fn apply_sync_execution_overrides(
 ) {
     #[cfg(feature = "tools")]
     if let Some(config) = tools_config {
-        let prev_provider = hooks.base_tools_provider.take();
+        let prev_provider = hooks.tools.base_tools_provider.take();
         let workspace = workspace.to_path_buf();
         let config = config.clone();
         if let Some(provider) = prev_provider {
-            hooks.base_tools_provider = Some(Arc::new(move |ctx| {
+            hooks.tools.base_tools_provider = Some(Arc::new(move |ctx| {
                 let mut tools = provider(ctx);
                 tools.extend(loom_tools::base_tools(workspace.clone(), config.clone()));
                 tools
             }));
         } else {
             hooks
+                .tools
                 .base_tools
                 .extend(loom_tools::base_tools(workspace, config));
         }
@@ -214,7 +215,10 @@ pub(crate) fn prepare_contributors(
         let _ = (workspace, &options);
         for entry in contributors {
             if let BuilderContributor::Session(contributor) = entry {
-                hooks.session_contributors.push(Arc::clone(contributor));
+                hooks
+                    .lifecycle
+                    .session_contributors
+                    .push(Arc::clone(contributor));
             }
         }
         return;
@@ -242,11 +246,11 @@ pub(crate) fn prepare_contributors(
     #[cfg(feature = "tools")]
     {
         let has_tools_config = tools_config.is_some();
-        let prev_provider = hooks.base_tools_provider.take();
-        let prev_tools = hooks.base_tools.clone();
+        let prev_provider = hooks.tools.base_tools_provider.take();
+        let prev_tools = hooks.tools.base_tools.clone();
         let backends_for_tools = Arc::clone(&shared_backends);
         let workspace_for_tools = workspace.to_path_buf();
-        hooks.base_tools_provider = Some(Arc::new(move |ctx| {
+        hooks.tools.base_tools_provider = Some(Arc::new(move |ctx| {
             let mut tools = match &prev_provider {
                 Some(provider) => provider(ctx),
                 None => prev_tools.clone(),
@@ -267,10 +271,14 @@ pub(crate) fn prepare_contributors(
     for entry in contributors {
         match entry {
             BuilderContributor::Session(contributor) => {
-                hooks.session_contributors.push(Arc::clone(contributor));
+                hooks
+                    .lifecycle
+                    .session_contributors
+                    .push(Arc::clone(contributor));
             }
             BuilderContributor::Execution(contributor) => {
                 hooks
+                    .lifecycle
                     .session_contributors
                     .push(Arc::new(ExecutionContributorAdapter {
                         inner: Arc::clone(contributor),
@@ -287,7 +295,7 @@ pub(crate) fn ensure_no_async_contributors(
     contributors: &[BuilderContributor],
     hooks: &RuntimeHooks,
 ) -> Result<(), LoomError> {
-    if !contributors.is_empty() || !hooks.session_contributors.is_empty() {
+    if !contributors.is_empty() || !hooks.lifecycle.session_contributors.is_empty() {
         return Err(LoomError::new(
             ErrorKind::InvalidRequest,
             "builder has async contributor(s); use build_session_async / resume_session_async / session_factory_async",

@@ -11,11 +11,10 @@ use loom_core::{
 use loom_protocol::jsonrpc::{Request, RequestId};
 use loom_protocol::results::{CommandInfo, CommandKind};
 use loom_runtime::{
-    ApprovalRecorderWrapper, AsyncShutdownHook, CommandSpec, PermissionOverlay,
-    PermissionOverlayFn, RuntimeConfig, RuntimeHooks, RuntimeSession, RuntimeSessionBackend,
-    SessionAttachContext, SessionContribution, SessionContributor, SessionOptions, SessionPaths,
-    app_server_factory, app_server_factory_async, app_server_factory_async_with_approval_recorder,
-    resolve_model,
+    AppServerFactoryBuilder, ApprovalRecorderWrapper, AsyncShutdownHook, CommandSpec,
+    PermissionOverlay, PermissionOverlayFn, RuntimeConfig, RuntimeHooks, RuntimeSession,
+    RuntimeSessionBackend, SessionAttachContext, SessionContribution, SessionContributor,
+    SessionOptions, SessionPaths, resolve_model,
 };
 use loom_testing::{MemorySessionStore, ScriptedProvider};
 use loom_ui_contract::{UiDescriptor, UiSlot};
@@ -314,9 +313,10 @@ fn additive_ui_descriptors_and_command_specs_preserve_existing_entries() {
             )
         }));
 
-    assert_eq!(hooks.command_specs.len(), 2);
+    assert_eq!(hooks.ui.command_specs.len(), 2);
     assert_eq!(
         hooks
+            .ui
             .command_specs
             .get("Status")
             .unwrap()
@@ -326,6 +326,7 @@ fn additive_ui_descriptors_and_command_specs_preserve_existing_entries() {
     );
     assert_eq!(
         hooks
+            .ui
             .command_specs
             .get("audit")
             .unwrap()
@@ -443,7 +444,11 @@ async fn sync_constructors_fail_closed_when_contributors_are_registered() {
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert!(log.lock().unwrap().is_empty());
 
-    let factory = app_server_factory(env.paths.clone(), cfg, env.options(), hooks, Some(provider));
+    let factory = AppServerFactoryBuilder::new(env.paths.clone(), cfg)
+        .with_options(env.options())
+        .with_hooks(hooks)
+        .with_provider(provider)
+        .build_sync();
     let err = match (factory)(BackendRequest::default()) {
         Ok(_) => panic!("expected sync factory to reject async contributors"),
         Err(err) => err,
@@ -673,14 +678,12 @@ async fn app_server_factory_async_attaches_wraps_recorder_and_runs_shutdown_on_d
     let hooks = RuntimeHooks::new()
         .with_interactive(true)
         .add_session_contributor(contributor);
-    let factory = app_server_factory_async_with_approval_recorder(
-        env.paths.clone(),
-        cfg,
-        env.options(),
-        hooks,
-        Some(provider),
-        Arc::new(DummyRecorder { label: "base" }),
-    );
+    let factory = AppServerFactoryBuilder::new(env.paths.clone(), cfg)
+        .with_options(env.options())
+        .with_hooks(hooks)
+        .with_provider(provider)
+        .with_approval_recorder(Arc::new(DummyRecorder { label: "base" }))
+        .build_async();
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let state = Arc::new(loom_app_server::server::ConnectionState::new_async(
@@ -716,14 +719,13 @@ async fn app_server_factory_async_attaches_wraps_recorder_and_runs_shutdown_on_d
         vec!["attach:server-contrib", "server-async-shutdown"]
     );
 
-    // Also verify plain app_server_factory_async compiles and works.
-    let plain_factory = app_server_factory_async(
-        env.paths.clone(),
-        env.config(Some("default")),
-        env.options(),
-        RuntimeHooks::new(),
-        Some(Arc::new(ScriptedProvider::new(Vec::new()))),
-    );
+    // Also verify plain async builder compiles and works.
+    let plain_factory =
+        AppServerFactoryBuilder::new(env.paths.clone(), env.config(Some("default")))
+            .with_options(env.options())
+            .with_hooks(RuntimeHooks::new())
+            .with_provider(Arc::new(ScriptedProvider::new(Vec::new())))
+            .build_async();
     let backend = (plain_factory)(BackendRequest::default()).await.unwrap();
     assert!(!backend.session_id().is_empty());
 }

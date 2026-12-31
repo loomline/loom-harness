@@ -25,6 +25,7 @@ use serde_json::json;
 fn make_session(
     ws: &std::path::Path,
     config: RuntimeConfig,
+    options: SessionOptions,
     hooks: RuntimeHooks,
 ) -> RuntimeSession {
     std::fs::create_dir_all(ws).unwrap();
@@ -41,7 +42,7 @@ fn make_session(
         config,
         model,
         Some(Arc::new(ScriptedProvider::new(vec![]))),
-        SessionOptions::default(),
+        options,
         hooks,
     )
     .unwrap()
@@ -103,7 +104,12 @@ fn secondary_host_opt_in_readonly_shell_guarded_user_once_and_prefix_simulation(
     let ws = dir.path().join("ws");
 
     // Disabled by default in RuntimeSession.
-    let disabled_session = make_session(&ws, RuntimeConfig::default(), RuntimeHooks::new());
+    let disabled_session = make_session(
+        &ws,
+        RuntimeConfig::default(),
+        SessionOptions::default(),
+        RuntimeHooks::new(),
+    );
     let disabled_policy = disabled_session.live_permission_policy();
     assert!(matches!(
         disabled_policy.evaluate(&shell_req(PermissionMode::DEFAULT, "git status", None)),
@@ -114,6 +120,7 @@ fn secondary_host_opt_in_readonly_shell_guarded_user_once_and_prefix_simulation(
     let enabled_session = make_session(
         &ws,
         RuntimeConfig::default(),
+        SessionOptions::default(),
         RuntimeHooks::new().with_readonly_shell_classifier(ReadOnlyShellPolicy::default()),
     );
     let enabled_policy = enabled_session.live_permission_policy();
@@ -126,6 +133,7 @@ fn secondary_host_opt_in_readonly_shell_guarded_user_once_and_prefix_simulation(
     let re_disabled = make_session(
         &ws,
         RuntimeConfig::default(),
+        SessionOptions::default(),
         RuntimeHooks::new()
             .with_readonly_shell_classifier(ReadOnlyShellPolicy::default())
             .without_readonly_shell_classifier(),
@@ -202,9 +210,8 @@ async fn shared_session_grants_mid_turn_switch_and_branch_aware_mode_persistence
     let mut session = make_session(
         &ws,
         RuntimeConfig::default(),
-        RuntimeHooks::new()
-            .with_session_grants(shared_grants.clone())
-            .with_grant_store(grant_store),
+        SessionOptions::default().with_grant_store(grant_store),
+        RuntimeHooks::new().with_session_grants(shared_grants.clone()),
     );
     let live_policy = session.live_permission_policy();
     let session_id = session.session_id().to_string();

@@ -299,9 +299,11 @@ async fn stacked_execution_decorators_wrap_tools_and_task_backends() {
         .expect("async build succeeds");
     let mut events: Vec<AgentEvent> = Vec::new();
     let reason = session
-        .run_prompt_with_events("run bash", &mut |event: &AgentEvent| {
-            events.push(event.clone());
-        })
+        .run_turn(loom_embed::TurnRequest::new("run bash").with_on_event(
+            &mut |event: &AgentEvent| {
+                events.push(event.clone());
+            },
+        ))
         .await
         .expect("turn succeeds");
     assert_eq!(reason, AgentEndReason::Completed);

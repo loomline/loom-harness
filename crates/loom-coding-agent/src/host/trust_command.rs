@@ -126,11 +126,7 @@ impl TrustCommandHandler {
     ) -> Result<CommandExecutionOutcome, LoomError> {
         let workspace = ctx.workspace().to_path_buf();
         let canonical_ws = std::fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
-        let broker = {
-            let slot = ctx.session().extension_ui_slot();
-            let guard = slot.lock().ok();
-            guard.and_then(|g| g.clone())
-        };
+        let broker = ctx.session().extension_ui_slot().get();
         let Some(broker) = broker else {
             let status = format_trust_status(&workspace, &self.state.config(), config_dir);
             return Ok(CommandExecutionOutcome::new(format!(

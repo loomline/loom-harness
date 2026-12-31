@@ -2,7 +2,8 @@
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::Arc;
 
 use loom_core::{LoomError, ToolDefinition, ToolGroup};
 use loom_resources::ResourceSet;
@@ -162,7 +163,7 @@ pub(crate) fn resolve_session_settings(
     Ok((
         permission_rules,
         user_config_path,
-        Arc::new(Mutex::new(None)),
+        loom_runtime::UserInputSlot::empty(),
     ))
 }
 

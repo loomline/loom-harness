@@ -73,11 +73,12 @@ async fn context_report_emits_terminal_failure_report_on_pre_content_error_and_c
             LoomError::new(ErrorKind::ContentFiltered, "blocked by filter").with_retryable(false),
         )],
     ]));
-    let mut session = env.start(
+    let mut session = env.start_with_options(
         bypass_config("claude-sonnet-4-5"),
         "claude-sonnet-4-5",
         Some(provider),
-        RuntimeHooks::default().with_context_report_observer(observer.clone()),
+        env.options().with_context_report_observer(observer.clone()),
+        RuntimeHooks::default(),
     );
 
     let first = session
@@ -268,11 +269,12 @@ async fn context_report_tracks_retry_count_and_emits_on_retry_exhaustion() {
             LoomError::new(ErrorKind::Upstream, "err 2").with_retryable(true),
         )],
     ]));
-    let mut session = env.start(
+    let mut session = env.start_with_options(
         cfg,
         "claude-sonnet-4-5",
         Some(provider),
-        RuntimeHooks::default().with_context_report_observer(observer.clone()),
+        env.options().with_context_report_observer(observer.clone()),
+        RuntimeHooks::default(),
     );
 
     let r1 = session

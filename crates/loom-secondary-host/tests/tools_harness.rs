@@ -311,7 +311,7 @@ async fn secondary_host_replaces_all_three_backends_via_embedding_builder() {
     };
 
     let reason = session
-        .run_prompt_with_events("run tools", &mut on_event)
+        .run_turn(loom_embed::TurnRequest::new("run tools").with_on_event(&mut on_event))
         .await
         .expect("run prompt");
     assert_eq!(reason, AgentEndReason::Completed);

@@ -403,7 +403,7 @@ impl CodingHostState {
     }
 
     pub fn user_input_slot(&self) -> UserInputSlot {
-        Arc::clone(&self.inner.user_input_slot)
+        self.inner.user_input_slot.clone()
     }
 
     pub fn user_config_path(&self) -> PathBuf {

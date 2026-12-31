@@ -58,7 +58,7 @@ pub(crate) fn select_provider_with_contributions_and_auth(
     {
         return Ok((Arc::clone(&entry.provider), services.provider_auth()));
     }
-    if let Some(policy) = &hooks.provider_policy {
+    if let Some(policy) = &hooks.lifecycle.provider_policy {
         policy(resolved)?;
     }
     let keys = services.api_key_store();
@@ -67,10 +67,8 @@ pub(crate) fn select_provider_with_contributions_and_auth(
     if let Some(observer) = services.response_observer() {
         response_observers.push(observer);
     }
-    if let Some(observer) = &hooks.response_observer {
-        response_observers.push(Arc::clone(observer));
-    }
     let base_url_key = hooks
+        .lifecycle
         .env_keys
         .as_ref()
         .map(|env_keys| env_keys.base_url_key_for(&resolved.provider, &|k| keys.get(k)));

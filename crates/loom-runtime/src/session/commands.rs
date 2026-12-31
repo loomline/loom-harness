@@ -443,8 +443,9 @@ impl CommandRegistry {
             }
         }
 
-        // Pass 1, Tier 2: Host CommandSpec canonical names (including ActionOnly).
-        for spec in session.hook_config.command_specs.values() {
+        // Pass 1, Tier 2: Host CommandSpec canonical names (including ActionOnly
+        // and adapted stateless CommandHandlers).
+        for spec in session.hook_config.ui.command_specs.values() {
             let key = spec.descriptor.name.to_ascii_lowercase();
             if claimed.insert(key) {
                 let mut descriptor = spec.descriptor.clone();
@@ -457,31 +458,24 @@ impl CommandRegistry {
             }
         }
 
-        // Pass 1, Tier 3: Legacy stateless host CommandHandler canonical names.
-        for (name, handler) in &session.hook_config.command_handlers {
-            if claimed.insert(name.to_ascii_lowercase()) {
-                commands.push(stateless_command_info(name.clone(), handler.description()));
-            }
-        }
-
-        // Pass 1, Tier 4: Runtime built-in `/mcp` command when MCP is configured and enabled.
+        // Pass 1, Tier 3: Runtime built-in `/mcp` command when MCP is configured and enabled.
         #[cfg(feature = "mcp")]
         if session.mcp.is_some()
-            && session.hook_config.register_mcp_command
+            && session.hook_config.ui.register_mcp_command
             && claimed.insert("mcp".to_string())
         {
             commands.push(mcp_command_info());
         }
 
-        // Pass 1, Tier 5: Prompt templates canonical names.
+        // Pass 1, Tier 4: Prompt templates canonical names.
         for template in &resources.templates {
             if claimed.insert(template.name.to_ascii_lowercase()) {
                 commands.push(template_command_info(template));
             }
         }
 
-        // Pass 1, Tier 6: Skills canonical `skill:<name>` names.
-        if session.hook_config.skills_config.enabled {
+        // Pass 1, Tier 5: Skills canonical `skill:<name>` names.
+        if session.hook_config.prompt.skills_config.enabled {
             for skill in &resources.skills {
                 if skill.disable_slash_command {
                     continue;
@@ -624,9 +618,10 @@ impl CommandRegistry {
             }
         }
 
-        // Tier 2: Host CommandSpec canonical entries.
+        // Tier 2: Host CommandSpec canonical entries (including adapted stateless handlers).
         if let Some(spec) = session
             .hook_config
+            .ui
             .command_specs
             .values()
             .find(|spec| spec.descriptor.name.eq_ignore_ascii_case(name))
@@ -637,28 +632,11 @@ impl CommandRegistry {
             return execute_host_spec(session, spec, descriptor, args, cancel).await;
         }
 
-        // Tier 3: Stateless host CommandHandler canonical entries.
-        if let Some((canonical_name, handler)) = session
-            .hook_config
-            .command_handlers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(key, handler)| (key.clone(), Arc::clone(handler)))
-        {
-            let descriptor = stateless_command_info(canonical_name, handler.description());
-            let output = handler.handle(args).await?;
-            return Ok(CommandRunResult::new(
-                output,
-                Some(descriptor),
-                CommandOutputAction::Display,
-            ));
-        }
-
-        // Tier 4: Runtime built-in `/mcp` command.
+        // Tier 3: Runtime built-in `/mcp` command.
         #[cfg(feature = "mcp")]
         if name.eq_ignore_ascii_case("mcp")
             && session.mcp.is_some()
-            && session.hook_config.register_mcp_command
+            && session.hook_config.ui.register_mcp_command
         {
             let descriptor = mcp_command_info();
             let output = session.handle_mcp_command(args).await?.output;
@@ -669,7 +647,7 @@ impl CommandRegistry {
             ));
         }
 
-        // Tier 5: Prompt templates.
+        // Tier 4: Prompt templates.
         let resources = session.resource_snapshot.resources();
         if let Some(template) = resources
             .templates
@@ -684,7 +662,7 @@ impl CommandRegistry {
             ));
         }
 
-        // Tier 6: Registered collision-free aliases (host CommandSpec or skills).
+        // Tier 5: Registered collision-free aliases (host CommandSpec or skills).
         let catalog = Self::resolve(session);
         if let Some(canonical) = catalog.commands.into_iter().find(|cmd| {
             cmd.aliases
@@ -696,6 +674,7 @@ impl CommandRegistry {
             }
             if let Some(spec) = session
                 .hook_config
+                .ui
                 .command_specs
                 .values()
                 .find(|spec| spec.descriptor.name.eq_ignore_ascii_case(&canonical.name))
@@ -742,7 +721,7 @@ async fn execute_skill_by_name(
     skill_name: &str,
     args: &str,
 ) -> Result<CommandRunResult, LoomError> {
-    if !session.hook_config.skills_config.enabled {
+    if !session.hook_config.prompt.skills_config.enabled {
         return Err(LoomError::new(
             ErrorKind::NotFound,
             format!("unknown skill: {skill_name}"),

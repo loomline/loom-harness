@@ -13,9 +13,9 @@ use async_trait::async_trait;
 use loom_app_server::{ServerConfig, SessionBackend, serve};
 use loom_core::{LoomError, PermissionMode};
 use loom_embed::{
-    CommandContext, CommandExecutionOutcome, CommandSpec, DefaultResourceLoader, EmbeddingBuilder,
-    ExtensionHostSpec, ResourceLoadOptions, RuntimeCommandHandler, RuntimeConfig, RuntimeHooks,
-    RuntimeSessionBackend, SessionOptions, app_server_factory,
+    AppServerFactoryBuilder, CommandContext, CommandExecutionOutcome, CommandSpec,
+    DefaultResourceLoader, EmbeddingBuilder, ExtensionHostSpec, ResourceLoadOptions,
+    RuntimeCommandHandler, RuntimeConfig, RuntimeHooks, RuntimeSessionBackend, SessionOptions,
 };
 use loom_ext::abi::{
     AbiCommand, AbiManifest, CommandContext as AbiCommandContext, CommandOutcome,
@@ -241,13 +241,11 @@ async fn secondary_host_emits_transient_commands_changed_over_app_server() {
             ResourceLoadOptions::new(),
         )))
         .without_extensions();
-    let factory = app_server_factory(
-        paths,
-        config,
-        options,
-        hooks,
-        Some(Arc::new(ScriptedProvider::new(vec![]))),
-    );
+    let factory = AppServerFactoryBuilder::new(paths, config)
+        .with_options(options)
+        .with_hooks(hooks)
+        .with_provider(Arc::new(ScriptedProvider::new(vec![])))
+        .build_sync();
 
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let (server_read, server_write) = tokio::io::split(server_io);
@@ -502,13 +500,11 @@ async fn app_server_session_cancel_and_disconnect_abort_long_running_command() {
                 ResourceLoadOptions::new(),
             )))
             .without_extensions();
-        let factory = app_server_factory(
-            paths,
-            config,
-            options,
-            hooks,
-            Some(Arc::new(ScriptedProvider::new(vec![]))),
-        );
+        let factory = AppServerFactoryBuilder::new(paths, config)
+            .with_options(options)
+            .with_hooks(hooks)
+            .with_provider(Arc::new(ScriptedProvider::new(vec![])))
+            .build_sync();
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
         let server_config = ServerConfig::new(Arc::new(MemoryBlobStore::default()));

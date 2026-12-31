@@ -169,34 +169,53 @@ pub(crate) fn apply_selection(
     Ok(true)
 }
 
+/// Per-call context shared across synchronous and asynchronous selection hook runs.
+pub(crate) struct SelectionContext<'a> {
+    pub(crate) trigger: Option<String>,
+    pub(crate) base_url_env_key: Option<&'a str>,
+    pub(crate) env: &'a (dyn Fn(&str) -> Option<String> + Sync),
+}
+
 /// Run selection hooks synchronously, as used during construction and model
 /// switches.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_selection_hooks_sync(
     registry: &HookRegistry,
     catalog: &ModelCatalog,
     config: &mut RuntimeConfig,
     resolved: &mut ResolvedModel,
-    trigger: Option<String>,
-    base_url_env_key: Option<&str>,
-    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    context: SelectionContext<'_>,
 ) -> Result<bool, LoomError> {
-    let selection =
-        futures::executor::block_on(run_selection_hooks(registry, catalog, resolved, trigger))?;
-    apply_selection(config, catalog, resolved, selection, base_url_env_key, env)
+    let selection = futures::executor::block_on(run_selection_hooks(
+        registry,
+        catalog,
+        resolved,
+        context.trigger,
+    ))?;
+    apply_selection(
+        config,
+        catalog,
+        resolved,
+        selection,
+        context.base_url_env_key,
+        context.env,
+    )
 }
 
 /// Run selection hooks on the caller task, as used before each turn.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_selection_hooks_async(
     registry: &HookRegistry,
     catalog: &ModelCatalog,
     config: &mut RuntimeConfig,
     resolved: &mut ResolvedModel,
-    trigger: Option<String>,
-    base_url_env_key: Option<&str>,
-    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    context: SelectionContext<'_>,
 ) -> Result<bool, LoomError> {
-    let selection = run_selection_hooks(registry, catalog, resolved, trigger).await?;
-    apply_selection(config, catalog, resolved, selection, base_url_env_key, env)
+    let selection = run_selection_hooks(registry, catalog, resolved, context.trigger).await?;
+    apply_selection(
+        config,
+        catalog,
+        resolved,
+        selection,
+        context.base_url_env_key,
+        context.env,
+    )
 }

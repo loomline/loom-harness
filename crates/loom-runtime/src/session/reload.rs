@@ -202,8 +202,8 @@ impl RuntimeSession {
         extra_capabilities: &[String],
     ) -> Result<SessionReloadInputs, LoomError> {
         let request = ResourceLoadRequest::new(self.services.layout(), self.config.trust_project)
-            .with_filters(&self.hook_config.resource_filters)
-            .with_load_skills(self.hook_config.skills_config.enabled);
+            .with_filters(&self.hook_config.prompt.resource_filters)
+            .with_load_skills(self.hook_config.prompt.skills_config.enabled);
         let base = self.services.load_base_resources_request(&request)?;
         let base_capabilities = self.session_host_capabilities(&base, extra_capabilities);
         #[cfg(feature = "packages")]
@@ -221,11 +221,11 @@ impl RuntimeSession {
                 base_capabilities.clone(),
                 self.services.package_validator(),
                 extra_package_dirs(&self.hook_config),
-                &self.hook_config.resource_filters,
-                self.hook_config.skills_config.enabled,
+                &self.hook_config.prompt.resource_filters,
+                self.hook_config.prompt.skills_config.enabled,
                 false,
             );
-            let capabilities = if self.hook_config.skills_config.enabled {
+            let capabilities = if self.hook_config.prompt.skills_config.enabled {
                 base_capabilities.with_skills(
                     layer
                         .resources
@@ -416,7 +416,7 @@ impl RuntimeSession {
             &candidate_catalog,
             &mut candidate_resolved,
         );
-        if let Some(validator) = &self.hook_config.model_config_validator {
+        if let Some(validator) = &self.hook_config.lifecycle.model_config_validator {
             validator.validate(&self.config, &candidate_catalog, &candidate_resolved)?;
         }
         let _ = self
@@ -478,7 +478,7 @@ impl RuntimeSession {
             let Some(host) = self.composite_host.clone() else {
                 return Ok(false);
             };
-            let policy = self.hook_config.extension_load_policy.clone();
+            let policy = self.hook_config.lifecycle.extension_load_policy.clone();
             let fingerprint = policy
                 .as_ref()
                 .and_then(|policy| policy.source_fingerprint());

@@ -81,9 +81,7 @@ impl RuntimeCommandHandler for SetupCommandHandler {
 }
 
 pub(crate) fn attached_ui_broker(ctx: &CommandContext<'_>) -> Option<Arc<dyn ExtensionUiBroker>> {
-    let slot = ctx.session().extension_ui_slot();
-    let guard = slot.lock().ok();
-    guard.and_then(|g| g.clone())
+    ctx.session().extension_ui_slot().get()
 }
 
 pub(crate) async fn run_setup_wizard(

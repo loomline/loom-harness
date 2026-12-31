@@ -65,7 +65,7 @@ impl SessionContributor for SecondaryContributor {
             "attach:parent={}",
             ctx.parent_session_id.unwrap_or("none")
         ));
-        *self.captured_slot.lock().unwrap() = Some(Arc::clone(&ctx.user_input_slot));
+        *self.captured_slot.lock().unwrap() = Some(ctx.user_input_slot.clone());
         let events = self.events.clone();
         Ok(SessionContribution::new()
             .with_permission_overlay(Arc::new(PermissionOverlayFn::new(
@@ -135,11 +135,11 @@ async fn secondary_host_composes_overlays_approval_wrapper_and_async_contributor
     .await
     .unwrap();
     let slot = captured_slot.lock().unwrap().clone().unwrap();
-    assert!(slot.lock().unwrap().is_none());
+    assert!(!slot.is_some());
     let broker = Arc::new(DummyUserInputBroker);
     session.set_user_input_broker(Some(broker));
     assert!(
-        slot.lock().unwrap().is_some(),
+        slot.is_some(),
         "contributor must receive the exact UserInputSlot shared with RuntimeSession"
     );
 

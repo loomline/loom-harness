@@ -700,7 +700,7 @@ async fn tool_gate_unavailable_preserves_s0_digests_and_epoch_across_state_toggl
         host_config("host-model", Some("bypass")),
         "host-model",
         Some(provider.clone()),
-        env.options(),
+        env.options().with_context_report_observer(observer.clone()),
         RuntimeHooks::new()
             .with_tool(Arc::new(MutatingTool {
                 executions: mutating_execs.clone(),
@@ -709,8 +709,7 @@ async fn tool_gate_unavailable_preserves_s0_digests_and_epoch_across_state_toggl
             .with_hook(Arc::new(DomainStateGateHook {
                 restricted: restricted.clone(),
                 state_name: "audit_lock",
-            }))
-            .with_context_report_observer(observer.clone()),
+            })),
     );
 
     session

@@ -1,9 +1,6 @@
-use std::sync::{Arc, Mutex};
-
 use async_trait::async_trait;
-use loom_core::{
-    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, UserInputBroker, parse_tool_args,
-};
+use loom_core::{ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args};
+use loom_runtime::UserInputSlot;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -18,11 +15,11 @@ struct AskUserArgs {
 /// shared with the session so installing a broker after the tool list is built
 /// takes effect without rebuilding the agent.
 pub struct AskUserTool {
-    broker: Arc<Mutex<Option<Arc<dyn UserInputBroker>>>>,
+    broker: UserInputSlot,
 }
 
 impl AskUserTool {
-    pub fn new(broker: Arc<Mutex<Option<Arc<dyn UserInputBroker>>>>) -> Self {
+    pub fn new(broker: UserInputSlot) -> Self {
         Self { broker }
     }
 }
@@ -72,11 +69,7 @@ impl Tool for AskUserTool {
             Ok(args) => args,
             Err(err) => return err,
         };
-        let broker = self
-            .broker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let broker = self.broker.get();
         let Some(broker) = broker else {
             return ToolResult::error("no interactive client available to answer questions");
         };

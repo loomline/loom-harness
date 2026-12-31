@@ -253,13 +253,14 @@ async fn enable_replace_and_disable_observability_sink_with_redaction() {
     ]));
     let mut hooks = RuntimeHooks::default();
     hooks
+        .tools
         .base_tools
         .push(Arc::new(SampleTool { name: "allowed_op" }));
-    hooks.base_tools.push(Arc::new(SampleTool {
+    hooks.tools.base_tools.push(Arc::new(SampleTool {
         name: "guarded_fetch",
     }));
     hooks.hooks.add(Arc::new(SecretReasonHook));
-    hooks.permission_overlay = Some(Arc::new(PermissionOverlayFn::new(
+    hooks = hooks.with_permission_overlay(Arc::new(PermissionOverlayFn::new(
         |_req: &loom_core::PermissionRequest, _base, _has_rule| PermissionDecision::Allow,
     )));
 

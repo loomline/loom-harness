@@ -627,6 +627,10 @@ pub(crate) fn prepare_coding_host(
                 .or_else(|| Some(services.resource_loader_for_config(&config))),
             event_sink: options.session.event_sink.clone(),
             context_report_observer: None,
+            grant_store: Some(crate::permission_modes::project_grant_store(
+                &workspace,
+                &config_dir,
+            )),
             extension_host,
             extensions_disabled,
             extension_features,

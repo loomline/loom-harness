@@ -107,16 +107,15 @@ async fn post_projector_transform_context_and_before_provider_request_mutations_
         assistant_text("reply 2"),
         assistant_text("reply 3"),
     ]));
-    let hooks = RuntimeHooks::new()
-        .with_hook(Arc::new(MutatingPostProjectorHook {
-            mutate_transform_context: Arc::clone(&mutate_tc),
-            mutate_before_provider: Arc::clone(&mutate_bpr),
-        }))
-        .with_context_report_observer(observer.clone());
-    let mut session = env.start(
+    let hooks = RuntimeHooks::new().with_hook(Arc::new(MutatingPostProjectorHook {
+        mutate_transform_context: Arc::clone(&mutate_tc),
+        mutate_before_provider: Arc::clone(&mutate_bpr),
+    }));
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider.clone()),
+        env.options().with_context_report_observer(observer.clone()),
         hooks,
     );
 
@@ -240,12 +239,12 @@ async fn post_projector_hook_error_deny_and_ask_do_not_commit_ledger_or_emit_bog
         .with_hook(Arc::new(ControllableAbortHook {
             mode: Arc::clone(&mode),
         }))
-        .with_permission_broker(Arc::new(DenyBroker))
-        .with_context_report_observer(observer.clone());
-    let mut session = env.start(
+        .with_permission_broker(Arc::new(DenyBroker));
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider.clone()),
+        env.options().with_context_report_observer(observer.clone()),
         hooks,
     );
 
@@ -354,12 +353,12 @@ async fn tail_appending_deferred_tool_in_runtime_session_still_flags_s2_prefix_d
         .with_hook(Arc::new(MutatingPostProjectorHook {
             mutate_transform_context: Arc::clone(&mutate_tc),
             mutate_before_provider: Arc::new(AtomicBool::new(false)),
-        }))
-        .with_context_report_observer(observer.clone());
-    let mut session = env.start(
+        }));
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider),
+        env.options().with_context_report_observer(observer.clone()),
         hooks,
     );
     session.toolkit().register_dynamic_group(
@@ -427,13 +426,12 @@ async fn deterministic_post_projector_system_and_tool_hook_does_not_thrash_epoch
         assistant_text("r2"),
         assistant_text("r3"),
     ]));
-    let hooks = RuntimeHooks::new()
-        .with_hook(Arc::new(StableFooterAndToolHook))
-        .with_context_report_observer(observer.clone());
-    let mut session = env.start(
+    let hooks = RuntimeHooks::new().with_hook(Arc::new(StableFooterAndToolHook));
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider),
+        env.options().with_context_report_observer(observer.clone()),
         hooks,
     );
 
@@ -504,12 +502,12 @@ async fn post_projector_system_mutation_with_active_frozen_overrides_preserves_o
         .with_projector_clock(Arc::new(move || *clock_reader.lock().unwrap()))
         .with_hook(Arc::new(ToggleSystemHook {
             tag: Arc::clone(&tag),
-        }))
-        .with_context_report_observer(observer.clone());
-    let mut session = env.start(
+        }));
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider),
+        env.options().with_context_report_observer(observer.clone()),
         hooks,
     );
 
@@ -779,8 +777,8 @@ async fn tool_search_description_stays_byte_identical_across_deferred_tool_chang
     let extra_added = Arc::new(AtomicBool::new(false));
     let extra_flag = Arc::clone(&extra_added);
     let mut hooks = RuntimeHooks::new();
-    hooks.tool_groups = vec![ToolGroup::new("ops", "ops tools", ["alpha"], false)];
-    hooks.base_tools_provider = Some(Arc::new(move |_| {
+    hooks.tools.groups = vec![ToolGroup::new("ops", "ops tools", ["alpha"], false)];
+    hooks.tools.base_tools_provider = Some(Arc::new(move |_| {
         let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(DeferredTool {
             name: "alpha",
             namespace: "ops",

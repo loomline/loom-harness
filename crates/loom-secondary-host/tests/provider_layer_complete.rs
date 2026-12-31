@@ -440,11 +440,13 @@ async fn credential_refresh_middleware_retries_once_stops_on_second_401_and_is_d
         .unwrap();
     let mut seen_error = None;
     let end = session_loop
-        .run_prompt_with_events("hi", &mut |event| {
-            if let loom_core::AgentEvent::Error { error } = event {
-                seen_error = Some(error.clone());
-            }
-        })
+        .run_turn(
+            loom_embed::TurnRequest::new("hi").with_on_event(&mut |event| {
+                if let loom_core::AgentEvent::Error { error } = event {
+                    seen_error = Some(error.clone());
+                }
+            }),
+        )
         .await
         .unwrap();
     assert_eq!(end, AgentEndReason::Error);

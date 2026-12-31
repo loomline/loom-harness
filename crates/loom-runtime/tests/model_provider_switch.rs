@@ -8,7 +8,7 @@ use loom_app_server::{BackendRequest, ServerConfig, serve};
 use loom_core::{Message, ModelEvent};
 use loom_protocol::{SessionEventParams, methods, read_frame, write_frame};
 use loom_runtime::{
-    ProviderModelConfig, ProviderSettings, RuntimeConfig, RuntimeHooks, app_server_factory,
+    AppServerFactoryBuilder, ProviderModelConfig, ProviderSettings, RuntimeConfig, RuntimeHooks,
 };
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -101,13 +101,11 @@ async fn set_model_with_explicit_provider_switches_among_duplicate_model_ids() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         Message::assistant_text("ok"),
     )]]));
-    let factory = app_server_factory(
-        env.paths(),
-        duplicate_model_config(),
-        env.options(),
-        RuntimeHooks::default(),
-        Some(provider),
-    );
+    let factory = AppServerFactoryBuilder::new(env.paths(), duplicate_model_config())
+        .with_options(env.options())
+        .with_hooks(RuntimeHooks::default())
+        .with_provider(provider)
+        .build_sync();
     // Sanity check: the factory populates SessionInfo.provider for provider-a.
     let direct = factory(BackendRequest {
         session_id: None,
@@ -221,20 +219,19 @@ async fn set_model_with_explicit_provider_switches_among_duplicate_model_ids() {
         .expect("server exits cleanly on client EOF");
 
     // Switch back via the lock-free handle to provider-a directly through RuntimeSessionBackend.
-    let handle_backend = loom_runtime::app_server_factory(
-        env.paths(),
-        duplicate_model_config(),
-        env.options(),
-        RuntimeHooks::default(),
-        Some(Arc::new(ScriptedProvider::new(vec![]))),
-    )(BackendRequest {
-        session_id: Some(session_id.clone()),
-        model: None,
-        cwd: None,
-        profile: None,
-        capabilities: loom_app_server::BackendCapabilities::default(),
-    })
-    .unwrap();
+    let handle_backend =
+        loom_runtime::AppServerFactoryBuilder::new(env.paths(), duplicate_model_config())
+            .with_options(env.options())
+            .with_hooks(RuntimeHooks::default())
+            .with_provider(Arc::new(ScriptedProvider::new(vec![])))
+            .build_sync()(BackendRequest {
+            session_id: Some(session_id.clone()),
+            model: None,
+            cwd: None,
+            profile: None,
+            capabilities: loom_app_server::BackendCapabilities::default(),
+        })
+        .unwrap();
     let handle = handle_backend.model_switch_handle().unwrap();
     let outcome = handle
         .request_model_switch_with_provider("shared-model", Some("provider-a"))

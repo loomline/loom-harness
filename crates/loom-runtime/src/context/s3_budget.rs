@@ -1067,7 +1067,7 @@ fn trim_single_tier_to_budget<T, FTrunc, FMeasure, FTokens>(
 pub struct RuntimeRequestHook {
     request_projector: Arc<RuntimeRequestProjector>,
     s3_budget: Arc<Mutex<S3BudgetConfig>>,
-    provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
+    provenance_formatter: crate::slot::SharedSlot<Arc<dyn ProvenanceFormatter>>,
     session_id: Arc<Mutex<String>>,
     prompt_cache_enabled: bool,
 }
@@ -1076,7 +1076,7 @@ impl RuntimeRequestHook {
     pub fn new(
         request_projector: Arc<RuntimeRequestProjector>,
         s3_budget: Arc<Mutex<S3BudgetConfig>>,
-        provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
+        provenance_formatter: crate::slot::SharedSlot<Arc<dyn ProvenanceFormatter>>,
         session_id: Arc<Mutex<String>>,
         prompt_cache_enabled: bool,
     ) -> Self {
@@ -1098,11 +1098,7 @@ impl Hook for RuntimeRequestHook {
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         let s3_config = *self.s3_budget.lock().unwrap_or_else(|e| e.into_inner());
-        let formatter = self
-            .provenance_formatter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let formatter = self.provenance_formatter.get();
 
         // Format any explicitly untrusted S2 messages not already wrapped
         // during `RuntimeRequestProjector::project` (e.g. injected by

@@ -10,7 +10,7 @@ impl RuntimeSession {
     /// session's leased [`SessionStore`](loom_session::SessionStore) so
     /// background persistence writes under the active writer lease.
     pub(crate) fn bind_background_store(&self) {
-        if let Some(hook) = &self.hook_config.background_input_hook {
+        if let Some(hook) = &self.hook_config.lifecycle.background_input_hook {
             hook.set_store(Arc::clone(&self.store));
         }
         #[cfg(feature = "tasks")]
@@ -25,7 +25,7 @@ impl RuntimeSession {
     /// [`BackgroundInputHook`](super::BackgroundInputHook), attached
     /// `TaskRegistry` notifications, and the extension runtime.
     pub fn set_wake_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
-        if let Some(hook) = &self.hook_config.background_input_hook {
+        if let Some(hook) = &self.hook_config.lifecycle.background_input_hook {
             hook.set_wake_notifier(Some(notifier.clone()));
         }
         #[cfg(feature = "tasks")]
@@ -51,7 +51,7 @@ impl RuntimeSession {
         if let Some(registry) = &self.task_registry {
             let _ = registry.cancel_branch(session_id).await;
         }
-        if let Some(hook) = &self.hook_config.background_input_hook {
+        if let Some(hook) = &self.hook_config.lifecycle.background_input_hook {
             hook.on_branch_changed(session_id, new_head);
         }
     }
@@ -63,7 +63,7 @@ impl RuntimeSession {
         if let Some(registry) = &self.task_registry {
             let _ = registry.cancel_branch_sync(session_id);
         }
-        if let Some(hook) = &self.hook_config.background_input_hook {
+        if let Some(hook) = &self.hook_config.lifecycle.background_input_hook {
             hook.on_branch_changed(session_id, new_head);
         }
     }

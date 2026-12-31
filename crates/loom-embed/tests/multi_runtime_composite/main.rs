@@ -185,9 +185,13 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
 
     let mut events = Vec::new();
     let reason = session
-        .run_prompt_with_events("exercise all three runtimes", &mut |event| {
-            events.push(event.clone());
-        })
+        .run_turn(
+            loom_embed::TurnRequest::new("exercise all three runtimes").with_on_event(
+                &mut |event| {
+                    events.push(event.clone());
+                },
+            ),
+        )
         .await
         .expect("3-runtime turn");
     assert_eq!(reason, AgentEndReason::Completed);
@@ -450,9 +454,11 @@ async fn lua_adapter_isolated_tool_and_hook_in_composite_session() {
 
     let mut events = Vec::new();
     let reason = session
-        .run_prompt_with_events("run lua hook and tool", &mut |event| {
-            events.push(event.clone());
-        })
+        .run_turn(
+            loom_embed::TurnRequest::new("run lua hook and tool").with_on_event(&mut |event| {
+                events.push(event.clone());
+            }),
+        )
         .await
         .expect("turn succeeds");
     assert_eq!(reason, AgentEndReason::Completed);

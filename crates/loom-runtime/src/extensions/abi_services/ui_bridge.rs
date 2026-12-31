@@ -34,9 +34,7 @@ impl RuntimeUiBrokerBridge {
 
     fn host(&self) -> Result<Arc<dyn HostExtensionUiBroker>, ServiceError> {
         self.slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .get()
             .ok_or_else(|| ServiceError::ServiceUnavailable {
                 service: "ui (no UI broker configured)".to_string(),
             })

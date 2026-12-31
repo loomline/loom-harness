@@ -1,6 +1,6 @@
 //! Shared helpers for turn execution and boundary entry persistence.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use loom_core::{
     AgentEndReason, CancellationToken, ErrorKind, LoomError, PendingBoundaryEntry,
@@ -9,6 +9,7 @@ use loom_core::{
 use loom_session::{EntryKind, InvocationEndStatus, Session};
 
 use crate::execution::InvocationStateStore;
+use crate::slot::SharedSlot;
 
 use super::steer::SteerRouter;
 
@@ -16,7 +17,7 @@ use super::steer::SteerRouter;
 /// turn/steerable flags are updated even when a turn exits early on error or
 /// cancellation.
 pub(super) struct ActiveTurnGuard {
-    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    active_cancel: SharedSlot<CancellationToken>,
     turn_cancel: CancellationToken,
     steer_router: SteerRouter,
     request_projector: Option<Arc<crate::context::RuntimeRequestProjector>>,
@@ -27,7 +28,7 @@ pub(super) struct ActiveTurnGuard {
 
 impl ActiveTurnGuard {
     pub(super) fn begin(
-        active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+        active_cancel: SharedSlot<CancellationToken>,
         steer_router: SteerRouter,
         cancel: CancellationToken,
         request_projector: Option<Arc<crate::context::RuntimeRequestProjector>>,
@@ -37,7 +38,7 @@ impl ActiveTurnGuard {
         )>,
     ) -> Self {
         steer_router.begin_turn();
-        *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+        active_cancel.set(Some(cancel.clone()));
         #[cfg(feature = "extensions")]
         if let Some((controller, session_id)) = &ext {
             controller
@@ -79,15 +80,9 @@ impl ActiveTurnGuard {
             projector.discard_staged();
         }
         self.steer_router.close_and_stash();
-        {
-            let mut slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
-            if slot
-                .as_ref()
-                .is_some_and(|current| current.same_token(&self.turn_cancel))
-            {
-                *slot = None;
-            }
-        }
+        let _ = self
+            .active_cancel
+            .take_if(|current| current.same_token(&self.turn_cancel));
         #[cfg(feature = "extensions")]
         if let Some((controller, session_id)) = &self.ext {
             controller.admitter.finish_turn(session_id, interrupted);
@@ -280,11 +275,11 @@ mod tests {
 
     #[test]
     fn active_turn_guard_cancels_and_clears_without_extensions() {
-        let active_cancel = Arc::new(Mutex::new(None));
+        let active_cancel = SharedSlot::empty();
         let steer_router = SteerRouter::new(None);
         let cancel = CancellationToken::new();
         let mut guard = ActiveTurnGuard::begin(
-            Arc::clone(&active_cancel),
+            active_cancel.clone(),
             steer_router.clone(),
             cancel.clone(),
             None,
@@ -293,12 +288,12 @@ mod tests {
         );
         assert!(steer_router.steer_with_origin(AgentInput::text("buffered"), SteerOrigin::User));
 
-        let current = active_cancel.lock().unwrap().clone().expect("active token");
+        let current = active_cancel.get().expect("active token");
         current.cancel();
         assert!(cancel.is_cancelled());
 
         guard.finish(true);
-        assert!(active_cancel.lock().unwrap().is_none());
+        assert!(!active_cancel.is_some());
         assert!(!steer_router.is_accepting());
         assert_eq!(
             steer_router

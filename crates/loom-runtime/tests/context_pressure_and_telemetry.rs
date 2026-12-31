@@ -556,8 +556,13 @@ async fn transient_rate_limit_retry_emits_single_context_report_with_usage() {
     config.retry.initial_backoff_ms = Some(1);
     config.retry.max_backoff_ms = Some(5);
     config.retry.jitter = Some(false);
-    let hooks = RuntimeHooks::new().with_context_report_observer(observer.clone());
-    let mut session = env.start(config, "gpt-4o-mini", Some(provider.clone()), hooks);
+    let mut session = env.start_with_options(
+        config,
+        "gpt-4o-mini",
+        Some(provider.clone()),
+        env.options().with_context_report_observer(observer.clone()),
+        RuntimeHooks::new(),
+    );
 
     assert_eq!(
         session
@@ -951,14 +956,19 @@ async fn retryable_error_before_projection_commit_preserves_hard_limit_ledger_an
     cfg2.retry.initial_backoff_ms = Some(1);
     cfg2.retry.max_backoff_ms = Some(5);
     cfg2.retry.jitter = Some(false);
-    let hooks2 = RuntimeHooks::new()
-        .with_middleware(loom_runtime::MiddlewareLayer::new(
-            loom_runtime::MiddlewareSlot::Extension,
-            "fail_first_attempt_rate_limit",
-            Arc::new(FailFirstAttemptRateLimitMiddleware),
-        ))
-        .with_context_report_observer(observer.clone());
-    let mut session2 = env2.start(cfg2, "gpt-4o-mini", Some(provider2.clone()), hooks2);
+    let hooks2 = RuntimeHooks::new().with_middleware(loom_runtime::MiddlewareLayer::new(
+        loom_runtime::MiddlewareSlot::Extension,
+        "fail_first_attempt_rate_limit",
+        Arc::new(FailFirstAttemptRateLimitMiddleware),
+    ));
+    let mut session2 = env2.start_with_options(
+        cfg2,
+        "gpt-4o-mini",
+        Some(provider2.clone()),
+        env2.options()
+            .with_context_report_observer(observer.clone()),
+        hooks2,
+    );
 
     assert_eq!(
         session2
@@ -994,12 +1004,12 @@ async fn mid_stream_text_delta_then_error_commits_once_and_emits_single_report()
         },
         ModelEvent::Error(LoomError::provider("connection dropped mid-stream")),
     ]]));
-    let hooks = RuntimeHooks::new().with_context_report_observer(observer.clone());
-    let mut session = env.start(
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider),
-        hooks,
+        env.options().with_context_report_observer(observer.clone()),
+        RuntimeHooks::new(),
     );
 
     let reason = session

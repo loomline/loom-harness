@@ -16,6 +16,7 @@ use serde_json::json;
 fn test_session(
     dir: &std::path::Path,
     config: RuntimeConfig,
+    options: SessionOptions,
     hooks: RuntimeHooks,
 ) -> RuntimeSession {
     let paths = SessionPaths::new(dir.join("ws"), ".test");
@@ -28,15 +29,7 @@ fn test_session(
         info: fallback_model_info("m", "mock"),
     };
     let provider: Arc<dyn loom_core::ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
-    RuntimeSession::new(
-        paths,
-        config,
-        model,
-        Some(provider),
-        SessionOptions::default(),
-        hooks,
-    )
-    .unwrap()
+    RuntimeSession::new(paths, config, model, Some(provider), options, hooks).unwrap()
 }
 
 fn shell_req(mode: &str, cmd: &str, scope: Option<&str>) -> PermissionRequest {
@@ -61,6 +54,7 @@ fn session_grant_cache_is_live_fingerprinted_scope_isolated_and_blocks_user_once
     let session = test_session(
         dir.path(),
         RuntimeConfig::default(),
+        SessionOptions::default(),
         RuntimeHooks::new().with_session_grants(shared_cache.clone()),
     );
     let live_policy = session.live_permission_policy();
@@ -128,8 +122,9 @@ fn persistent_grants_publish_deny_before_write_and_allow_after_write() {
     let mut session = test_session(
         dir.path(),
         RuntimeConfig::default(),
-        RuntimeHooks::new()
+        SessionOptions::default()
             .with_grant_store(Arc::clone(&store) as Arc<dyn loom_runtime::GrantStore>),
+        RuntimeHooks::new(),
     );
     let live_policy = session.live_permission_policy();
 
@@ -175,6 +170,7 @@ fn mid_turn_mode_switch_persists_and_restores_on_resume() {
     let mut session = test_session(
         dir.path(),
         RuntimeConfig::default(),
+        SessionOptions::default(),
         RuntimeHooks::new().with_readonly_shell_classifier(ReadOnlyShellPolicy::default()),
     );
     let session_id = session.session_id().to_string();
@@ -316,7 +312,12 @@ fn runtime_approval_recorder_delegates_session_grant_invalidation_to_live_policy
     use loom_runtime::RuntimeSessionBackend;
 
     let dir = tempfile::tempdir().unwrap();
-    let session = test_session(dir.path(), RuntimeConfig::default(), RuntimeHooks::new());
+    let session = test_session(
+        dir.path(),
+        RuntimeConfig::default(),
+        SessionOptions::default(),
+        RuntimeHooks::new(),
+    );
     let live_policy = session.live_permission_policy();
     let backend = RuntimeSessionBackend::new(session);
     let recorder = backend
@@ -532,7 +533,8 @@ fn persistent_grants_reload_across_sessions_and_config_reload_preserves_session_
     let mut first = test_session(
         dir.path(),
         RuntimeConfig::default(),
-        RuntimeHooks::new().with_grant_store(grant_store.clone()),
+        SessionOptions::default().with_grant_store(grant_store.clone()),
+        RuntimeHooks::new(),
     );
     let allow_rule = PermissionRule::new("run_cmd", PermissionDecision::allow())
         .with_command("cargo test *")
@@ -545,7 +547,8 @@ fn persistent_grants_reload_across_sessions_and_config_reload_preserves_session_
     let mut reloaded = test_session(
         dir.path(),
         RuntimeConfig::default(),
-        RuntimeHooks::new().with_grant_store(grant_store),
+        SessionOptions::default().with_grant_store(grant_store),
+        RuntimeHooks::new(),
     );
     let live = reloaded.live_permission_policy();
     let req = shell_req(PermissionMode::DEFAULT, "cargo test -p a", None);

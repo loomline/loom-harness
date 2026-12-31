@@ -243,7 +243,10 @@ async fn embedded_run_turn_reports_error_reason_to_settled_handlers() {
 
     let mut events = Vec::new();
     let reason = session
-        .run_prompt_with_events("hello", &mut |event| events.push(event.clone()))
+        .run_turn(
+            loom_embed::TurnRequest::new("hello")
+                .with_on_event(&mut |event| events.push(event.clone())),
+        )
         .await
         .expect("agent error ends the turn with an error reason");
     assert_eq!(reason, AgentEndReason::Error);

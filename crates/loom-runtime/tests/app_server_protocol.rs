@@ -15,9 +15,8 @@ use loom_core::{
 use loom_protocol::jsonrpc::Request;
 use loom_protocol::{SessionEvent, SessionEventParams, read_frame, write_frame};
 use loom_runtime::{
-    RuntimeConfig, RuntimeHooks, RuntimeSessionBackend,
-    app_server::{RuntimeApprovalRecorder, app_server_factory_with_approval_recorder},
-    app_server_factory,
+    AppServerFactoryBuilder, RuntimeConfig, RuntimeHooks, RuntimeSessionBackend,
+    app_server::RuntimeApprovalRecorder,
 };
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -335,13 +334,11 @@ async fn approved_always_auto_allows_matching_request_through_runtime_backend() 
             ..ToolAnnotations::default()
         },
     )));
-    let factory = app_server_factory(
-        env.paths(),
-        approval_config(),
-        env.options(),
-        hooks,
-        Some(provider.clone()),
-    );
+    let factory = AppServerFactoryBuilder::new(env.paths(), approval_config())
+        .with_options(env.options())
+        .with_hooks(hooks)
+        .with_provider(provider.clone())
+        .build_sync();
     let server_config = ServerConfig::new(env.blob.clone());
     let (server_io, client_io) = tokio::io::duplex(256 * 1024);
     let (reader, writer) = split(server_io);
@@ -464,14 +461,12 @@ async fn factory_injected_approval_recorder_handles_approved_always_resolution()
         },
     )));
     let recorder = Arc::new(RecordingApprovalRecorder::default());
-    let factory = app_server_factory_with_approval_recorder(
-        env.paths(),
-        approval_config(),
-        env.options(),
-        hooks,
-        Some(provider),
-        recorder.clone(),
-    );
+    let factory = AppServerFactoryBuilder::new(env.paths(), approval_config())
+        .with_options(env.options())
+        .with_hooks(hooks)
+        .with_provider(provider)
+        .with_approval_recorder(recorder.clone())
+        .build_sync();
     let server_config = ServerConfig::new(env.blob.clone());
     let (server_io, client_io) = tokio::io::duplex(256 * 1024);
     let (reader, writer) = split(server_io);
@@ -540,7 +535,7 @@ async fn factory_injected_approval_recorder_handles_approved_always_resolution()
 async fn factory_default_backend_reports_accurate_session_info() {
     let env = TestEnv::new();
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
-    let factory = app_server_factory(
+    let factory = AppServerFactoryBuilder::new(
         env.paths(),
         RuntimeConfig {
             model: Some("embed-model".to_string()),
@@ -549,10 +544,11 @@ async fn factory_default_backend_reports_accurate_session_info() {
             thinking: Some("low".to_string()),
             ..RuntimeConfig::default()
         },
-        env.options(),
-        RuntimeHooks::default(),
-        Some(provider),
-    );
+    )
+    .with_options(env.options())
+    .with_hooks(RuntimeHooks::default())
+    .with_provider(provider)
+    .build_sync();
     let mut backend = factory(loom_app_server::BackendRequest {
         session_id: None,
         model: None,
@@ -583,13 +579,11 @@ async fn injected_user_input_slot_observes_backend_broker() {
     let env = TestEnv::new();
     let slot: loom_runtime::UserInputSlot = Default::default();
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
-    let factory = app_server_factory(
-        env.paths(),
-        bypass_config("gpt-4o-mini"),
-        env.options().with_user_input_slot(slot.clone()),
-        RuntimeHooks::default(),
-        Some(provider),
-    );
+    let factory = AppServerFactoryBuilder::new(env.paths(), bypass_config("gpt-4o-mini"))
+        .with_options(env.options().with_user_input_slot(slot.clone()))
+        .with_hooks(RuntimeHooks::default())
+        .with_provider(provider)
+        .build_sync();
     let mut backend = factory(loom_app_server::BackendRequest {
         session_id: None,
         model: None,
@@ -598,12 +592,12 @@ async fn injected_user_input_slot_observes_backend_broker() {
         capabilities: loom_app_server::BackendCapabilities::default(),
     })
     .expect("create backend");
-    assert!(slot.lock().unwrap().is_none());
+    assert!(!slot.is_some());
     let broker: Arc<dyn UserInputBroker> = Arc::new(RecordingUserInput::new("yes"));
     backend.set_user_input_broker(Some(broker));
-    assert!(slot.lock().unwrap().is_some());
+    assert!(slot.is_some());
     backend.set_user_input_broker(None);
-    assert!(slot.lock().unwrap().is_none());
+    assert!(!slot.is_some());
 }
 
 #[test]

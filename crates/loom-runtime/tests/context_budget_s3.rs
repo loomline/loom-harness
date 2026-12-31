@@ -468,15 +468,14 @@ async fn s3_budget_gate_enforces_five_step_hierarchy_and_records_context_report_
         .with_priority(ContextItem::PRIORITY_GOAL),
     ];
 
-    let hooks = RuntimeHooks::new()
-        .with_hook(Arc::new(RunawayS3Hook {
-            items: runaway_items,
-        }))
-        .with_context_report_observer(observer.clone());
-    let mut session = env.start(
+    let hooks = RuntimeHooks::new().with_hook(Arc::new(RunawayS3Hook {
+        items: runaway_items,
+    }));
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider.clone()),
+        env.options().with_context_report_observer(observer.clone()),
         hooks,
     );
 

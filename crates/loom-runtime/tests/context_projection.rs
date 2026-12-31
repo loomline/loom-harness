@@ -327,12 +327,12 @@ async fn multi_turn_session_preserves_intra_epoch_prefix_without_sliding_microco
         .with_microcompact_config(loom_session::MicroCompactionConfig {
             min_savings_tokens: 256,
             ..loom_session::MicroCompactionConfig::default()
-        })
-        .with_context_report_observer(observer.clone());
-    let mut session = env.start(
+        });
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider.clone()),
+        env.options().with_context_report_observer(observer.clone()),
         hooks,
     );
 
@@ -624,12 +624,12 @@ async fn tail_appending_activated_deferred_tool_sets_tool_activation_extended_wi
             "extra tools",
             Vec::<String>::new(),
             false,
-        )])
-        .with_context_report_observer(observer.clone());
-    let mut session = env.start(
+        )]);
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider.clone()),
+        env.options().with_context_report_observer(observer.clone()),
         hooks,
     );
     // Register a deferred tool dynamically so its slot sits at the tail after

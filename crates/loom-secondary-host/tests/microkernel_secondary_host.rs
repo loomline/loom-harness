@@ -665,7 +665,10 @@ async fn non_coding_voice_domain_host_with_custom_mode_service_and_slot() {
 
     let mut events = Vec::new();
     let reason = session
-        .run_prompt_with_events("announce ready", &mut |event| events.push(event.clone()))
+        .run_turn(
+            loom_embed::TurnRequest::new("announce ready")
+                .with_on_event(&mut |event| events.push(event.clone())),
+        )
         .await
         .expect("voice turn");
     assert_eq!(reason, AgentEndReason::Completed);
@@ -841,7 +844,10 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
 
     let mut events = Vec::new();
     let reason = session
-        .run_prompt_with_events("speak on both", &mut |event| events.push(event.clone()))
+        .run_turn(
+            loom_embed::TurnRequest::new("speak on both")
+                .with_on_event(&mut |event| events.push(event.clone())),
+        )
         .await
         .expect("composite turn");
     assert_eq!(reason, AgentEndReason::Completed);

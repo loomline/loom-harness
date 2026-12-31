@@ -69,16 +69,19 @@ impl TestEnv {
         provider: Option<Arc<dyn ModelProvider>>,
         hooks: RuntimeHooks,
     ) -> RuntimeSession {
+        self.start_with_options(config, model, provider, self.options(), hooks)
+    }
+
+    pub fn start_with_options(
+        &self,
+        config: RuntimeConfig,
+        model: &str,
+        provider: Option<Arc<dyn ModelProvider>>,
+        options: SessionOptions,
+        hooks: RuntimeHooks,
+    ) -> RuntimeSession {
         let resolved = self.resolved(&config, model);
-        RuntimeSession::new(
-            self.paths(),
-            config,
-            resolved,
-            provider,
-            self.options(),
-            hooks,
-        )
-        .unwrap()
+        RuntimeSession::new(self.paths(), config, resolved, provider, options, hooks).unwrap()
     }
 }
 

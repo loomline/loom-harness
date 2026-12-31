@@ -48,10 +48,14 @@ async fn bench_01_50_step_long_tool_chain_with_goal_retention() {
         .with_hook(Arc::new(
             GoalS3Hook::new("Deliver migration v2 with zero regressions")
                 .with_blocker("awaiting schema lock on replica-2"),
-        ))
-        .with_context_report_observer(observer.clone());
+        ));
 
-    let mut session = env.start(config, provider.clone(), hooks);
+    let mut session = env.start_with_options(
+        config,
+        provider.clone(),
+        env.options().with_context_report_observer(observer.clone()),
+        hooks,
+    );
     let reason = ensure_ok_reason(
         session
             .run_turn("run 50 step chain", CancellationToken::new(), &mut |_| {})
@@ -521,12 +525,13 @@ async fn bench_04_identical_action_repetition_loop_guard_nudge() {
         tool_call_event("e2", "flaky", json!({ "tag": "same" })),
         assistant_text_event("changed approach after error nudge"),
     ]));
-    let mut session_err = env_err.start(
+    let mut session_err = env_err.start_with_options(
         bench_config(),
         provider_err.clone(),
-        RuntimeHooks::new()
-            .with_tool(Arc::new(StaticTool::err("flaky", "connection refused")))
+        env_err
+            .options()
             .with_context_report_observer(observer_err.clone()),
+        RuntimeHooks::new().with_tool(Arc::new(StaticTool::err("flaky", "connection refused"))),
     );
     let reason = ensure_ok_reason(
         session_err
@@ -567,12 +572,13 @@ async fn bench_04_identical_action_repetition_loop_guard_nudge() {
         tool_call_event("p4", "poll", json!({ "tag": "status" })),
         assistant_text_event("stopped polling after non-error nudge"),
     ]));
-    let mut session_ok = env_ok.start(
+    let mut session_ok = env_ok.start_with_options(
         bench_config(),
         provider_ok.clone(),
-        RuntimeHooks::new()
-            .with_tool(Arc::new(StaticTool::ok("poll", "still pending")))
+        env_ok
+            .options()
             .with_context_report_observer(observer_ok.clone()),
+        RuntimeHooks::new().with_tool(Arc::new(StaticTool::ok("poll", "still pending"))),
     );
     let reason = ensure_ok_reason(
         session_ok
@@ -644,10 +650,14 @@ async fn bench_05_sticky_deferred_tool_activation_and_immediate_security_revocat
         ))
         .with_hook(Arc::new(RevokingLoadoutHook {
             revoke_beta: revoke_beta.clone(),
-        }))
-        .with_context_report_observer(observer.clone());
+        }));
 
-    let mut session = env.start(bench_config(), provider.clone(), hooks);
+    let mut session = env.start_with_options(
+        bench_config(),
+        provider.clone(),
+        env.options().with_context_report_observer(observer.clone()),
+        hooks,
+    );
     let r1 = ensure_ok_reason(
         session
             .run_turn(

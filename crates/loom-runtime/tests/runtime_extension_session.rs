@@ -455,14 +455,12 @@ async fn switch_session_runs_lifecycle_and_rolls_back_on_error() {
 }
 
 #[test]
-fn host_capabilities_advertise_option_and_hook_features() {
+fn host_capabilities_advertise_option_features() {
     let env = TestEnv::new();
     let ext = Arc::new(TestExt::new("fake-ext"));
     let adapter = Arc::new(RecordingAdapter::new(vec![ext]));
     let source = Arc::new(RecordingSource::new(adapter.specs()));
-    let hooks = RuntimeHooks::new()
-        .with_extension_features(["extra"])
-        .with_extension_feature("voice");
+    let hooks = RuntimeHooks::new();
     let session = start_with(
         &env,
         bypass_config("gpt-4o-mini"),
@@ -470,9 +468,13 @@ fn host_capabilities_advertise_option_and_hook_features() {
         hooks,
         optioned(&env)
             .with_extension_host_spec(spec_with(adapter.clone(), source.clone()))
-            .with_extension_features(["scripting"]),
+            .with_extension_features(["scripting", "extra"])
+            .with_extension_feature("voice"),
     );
-    assert_eq!(session.services().extension_features(), ["scripting"]);
+    assert_eq!(
+        session.services().extension_features(),
+        ["scripting", "extra", "voice"]
+    );
     let contexts = source.contexts();
     let capabilities = &contexts[0].host_capabilities;
     assert!(capabilities.supports("feature:scripting"));

@@ -175,8 +175,8 @@ async fn shared_ownership_fans_out_resolves_authoritatively_and_reconnects() {
     let blobs = Arc::new(MemoryBlobStore::default());
     let ownership = Arc::new(SessionOwnershipRegistry::new());
     let mut hooks = RuntimeHooks::default();
-    hooks.base_tools.push(Arc::new(GuardedTool));
-    hooks.permission_overlay = Some(Arc::new(PermissionOverlayFn::new(
+    hooks.tools.base_tools.push(Arc::new(GuardedTool));
+    hooks = hooks.with_permission_overlay(Arc::new(PermissionOverlayFn::new(
         |request: &loom_core::PermissionRequest, base, _has_rule| {
             if request.tool_name == "guarded_op" {
                 PermissionDecision::ask("confirm guarded_op")

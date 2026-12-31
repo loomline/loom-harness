@@ -313,12 +313,14 @@ async fn secondary_host_enables_full_context_engineering_stack_without_coding_ag
             retrieval_tokens: 1_200,
         }))
         .with_session_compaction(true)
-        .with_context_tools(ContextToolsConfig::enabled())
-        .with_context_report_observer(observer.clone());
+        .with_context_tools(ContextToolsConfig::enabled());
 
-    let options = env.options().with_summarizer(Arc::new(StubSummarizer {
-        calls: summarizer_calls.clone(),
-    }));
+    let options = env
+        .options()
+        .with_context_report_observer(observer.clone())
+        .with_summarizer(Arc::new(StubSummarizer {
+            calls: summarizer_calls.clone(),
+        }));
     let mut session = env.start(config, "host-model", Some(provider.clone()), options, hooks);
     assert!(session.toolkit().is_tool_active("context_read"));
     assert!(!session.toolkit().is_tool_active("context_search"));

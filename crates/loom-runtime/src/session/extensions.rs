@@ -123,32 +123,23 @@ impl RuntimeSession {
         &mut self,
         broker: Option<Arc<dyn loom_app_server::ExtensionUiBroker>>,
     ) {
-        *self
-            .extension_ui_slot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = broker;
+        self.extension_ui_slot.set(broker);
     }
 
     /// Install or clear the host user-input broker for interactive tools such
     /// as `ask_user`.
     pub fn set_user_input_broker(&mut self, broker: Option<Arc<dyn loom_core::UserInputBroker>>) {
-        *self
-            .user_input_slot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = broker;
+        self.user_input_slot.set(broker);
     }
 
     pub fn user_input_broker(&self) -> Option<Arc<dyn loom_core::UserInputBroker>> {
-        self.user_input_slot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.user_input_slot.get()
     }
 
     /// Shared user-input slot, so host tools constructed before the session can
     /// observe brokers installed later by a backend.
     pub fn user_input_slot(&self) -> crate::services::UserInputSlot {
-        Arc::clone(&self.user_input_slot)
+        self.user_input_slot.clone()
     }
 
     /// Install the sink receiving `(child_session_id, event)` pairs for child
@@ -157,19 +148,13 @@ impl RuntimeSession {
         &self,
         sink: Arc<dyn Fn(String, loom_core::AgentEvent) + Send + Sync>,
     ) {
-        *self
-            .child_event_sink
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(sink);
+        self.child_event_sink.set(Some(sink));
     }
 
     pub fn child_event_sink(
         &self,
     ) -> Option<Arc<dyn Fn(String, loom_core::AgentEvent) + Send + Sync>> {
-        self.child_event_sink
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.child_event_sink.get()
     }
 
     /// Install the serializer that runs child persistence and event emission
@@ -179,18 +164,12 @@ impl RuntimeSession {
         &self,
         serializer: Arc<dyn loom_app_server::ChildEventSerializer>,
     ) {
-        *self
-            .child_event_serializer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(serializer);
+        self.child_event_serializer.set(Some(serializer));
     }
 
     #[cfg(feature = "app-server")]
     pub fn child_event_serializer(&self) -> Option<Arc<dyn loom_app_server::ChildEventSerializer>> {
-        self.child_event_serializer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.child_event_serializer.get()
     }
 
     /// Run one child event's persistence and forwarding critical section under
@@ -256,6 +235,7 @@ impl RuntimeSession {
     /// diagnostics.
     pub fn skills_metadata_budget(&self) -> Option<usize> {
         self.hook_config
+            .prompt
             .skills_metadata_max_bytes
             .unwrap_or(self.resource_snapshot.resources().metadata_budget_bytes)
     }
@@ -292,6 +272,7 @@ impl RuntimeSession {
     pub fn main_scope(&self) -> AbiExecutionScope {
         let metadata = self
             .hook_config
+            .ui
             .scope_metadata_provider
             .as_ref()
             .map(|provider| provider())
@@ -313,11 +294,7 @@ impl RuntimeSession {
 
     /// Whether the session has no active turn, jobs, tasks, or queued background work.
     pub fn is_session_idle(&self) -> bool {
-        let turn_idle = self
-            .active_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none();
+        let turn_idle = !self.active_cancel.is_some();
         #[cfg(feature = "extensions")]
         let ext_idle = self
             .composite_host
@@ -334,6 +311,7 @@ impl RuntimeSession {
         let tasks_idle = true;
         let bg_idle = self
             .hook_config
+            .lifecycle
             .background_input_hook
             .as_ref()
             .is_none_or(|hook| {
@@ -346,6 +324,7 @@ impl RuntimeSession {
     pub fn background_work_summary(&self) -> BackgroundWorkSummary {
         let host = self
             .hook_config
+            .lifecycle
             .background_input_hook
             .as_ref()
             .map(|hook| hook.summary_for_session(&self.session_id))
@@ -488,7 +467,7 @@ impl RuntimeSession {
     #[cfg(feature = "app-server")]
     pub fn take_wake_inputs(&self) -> Vec<WakeInput> {
         let mut inputs = self.take_extension_wake_inputs();
-        if let Some(hook) = &self.hook_config.background_input_hook {
+        if let Some(hook) = &self.hook_config.lifecycle.background_input_hook {
             inputs.extend(hook.take_wake_inputs(&self.session_id));
         }
         #[cfg(feature = "tasks")]
@@ -521,11 +500,15 @@ impl RuntimeSession {
         {
             if let Some(controller) = &self.extension_controller {
                 controller.job_executor.set_usage_observer(
-                    self.hook_config.summarizer_budget.clone().map(|budget| {
-                        Arc::new(move |usage: &loom_core::Usage| {
-                            budget.record_usage(usage);
-                        }) as crate::extensions::UsageObserver
-                    }),
+                    self.hook_config
+                        .context
+                        .summarizer_budget
+                        .clone()
+                        .map(|budget| {
+                            Arc::new(move |usage: &loom_core::Usage| {
+                                budget.record_usage(usage);
+                            }) as crate::extensions::UsageObserver
+                        }),
                 );
                 controller.job_executor.set_model_context(Some(
                     crate::extensions::ModelRuntimeContext {
@@ -543,7 +526,7 @@ impl RuntimeSession {
                         ),
                     },
                 ));
-                let background_hook = self.hook_config.background_input_hook.clone();
+                let background_hook = self.hook_config.lifecycle.background_input_hook.clone();
                 let bg_session_id = self.session_id.clone();
                 controller
                     .admitter
@@ -891,11 +874,7 @@ impl RuntimeSession {
             target_session.branch_id.clone()
         };
         let old_branch_id = self.branch_id.clone();
-        let old_lease = self
-            .writer_lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let old_lease = self.writer_lease.get();
         let new_lease = if session_id == old_id {
             old_lease.clone()
         } else {
@@ -911,12 +890,12 @@ impl RuntimeSession {
         let old_tools = self.activated_tools.clone();
         let old_toolkit = self.toolkit.clone();
         let old_settled_wake_continuations = self.settled_wake_continuations;
-        if let Some(hook) = &self.hook_config.session_switch_hook {
+        if let Some(hook) = &self.hook_config.lifecycle.session_switch_hook {
             hook.before_switch(&old_id, session_id);
         }
         self.session_id = session_id.to_string();
         self.branch_id = new_branch_id;
-        *self.writer_lease.lock().unwrap_or_else(|e| e.into_inner()) = new_lease.clone();
+        self.writer_lease.set(new_lease.clone());
         *self
             .session_id_shared
             .lock()
@@ -933,7 +912,7 @@ impl RuntimeSession {
         if let Err(error) = self.rebuild_agent() {
             self.session_id = old_id.clone();
             self.branch_id = old_branch_id;
-            *self.writer_lease.lock().unwrap_or_else(|e| e.into_inner()) = old_lease;
+            self.writer_lease.set(old_lease);
             if session_id != old_id
                 && let Some(lease) = new_lease
             {
@@ -948,7 +927,7 @@ impl RuntimeSession {
             self.toolkit = old_toolkit;
             self.settled_wake_continuations = old_settled_wake_continuations;
             self.set_last_trigger(old_trigger);
-            if let Some(hook) = &self.hook_config.session_switch_hook {
+            if let Some(hook) = &self.hook_config.lifecycle.session_switch_hook {
                 hook.on_rollback(&old_id);
             }
             let _ = self.rebuild_agent();
@@ -1027,7 +1006,7 @@ impl RuntimeSession {
         let live_state = self.live_state.clone();
         let workspace = self.workspace.clone();
         let config_dir = self.services.config_dir().map(std::path::Path::to_path_buf);
-        let metadata_provider = self.hook_config.scope_metadata_provider.clone();
+        let metadata_provider = self.hook_config.ui.scope_metadata_provider.clone();
         Arc::new(move || {
             let current_id = session_id_shared
                 .lock()

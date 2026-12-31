@@ -42,17 +42,30 @@ impl BenchEnv {
         }
     }
 
+    pub fn options(&self) -> SessionOptions {
+        SessionOptions::new()
+            .with_session_store(self.store.clone())
+            .with_blob_store(self.blob.clone())
+    }
+
     pub fn start(
         &self,
         config: RuntimeConfig,
         provider: Arc<ScriptedProvider>,
         hooks: RuntimeHooks,
     ) -> RuntimeSession {
+        self.start_with_options(config, provider, self.options(), hooks)
+    }
+
+    pub fn start_with_options(
+        &self,
+        config: RuntimeConfig,
+        provider: Arc<ScriptedProvider>,
+        options: SessionOptions,
+        hooks: RuntimeHooks,
+    ) -> RuntimeSession {
         let paths =
             SessionPaths::new(&self.workspace, ".eval-state").with_config_dir(&self.config_dir);
-        let options = SessionOptions::new()
-            .with_session_store(self.store.clone())
-            .with_blob_store(self.blob.clone());
         let catalog = build_catalog(&config);
         let resolved = resolve_model(
             &config,

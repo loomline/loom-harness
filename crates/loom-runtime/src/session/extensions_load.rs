@@ -70,18 +70,17 @@ pub(crate) fn host_capabilities(
         .iter()
         .copied()
         .map(String::from)
-        .chain(custom_modes.iter().cloned())
-        .chain(hooks.custom_permission_modes.iter().cloned());
+        .chain(custom_modes.iter().cloned());
     #[cfg(feature = "extensions")]
     let base = default_host_capabilities();
     #[cfg(not(feature = "extensions"))]
     let base = HostCapabilities::standard();
-    let skills_enabled = hooks.skills_config.enabled;
+    let skills_enabled = hooks.prompt.skills_config.enabled;
     let auto_skill_tool = skills_enabled
-        && hooks.skills_config.auto_register_tool
+        && hooks.prompt.skills_config.auto_register_tool
         && resources.has_model_invocable_skills()
         && !config.is_tool_disabled("skill")
-        && !hooks.tool_policy.is_disabled("skill");
+        && !hooks.tools.policy.is_disabled("skill");
     base.with_modes(modes)
         .with_skills(
             resources
@@ -92,19 +91,15 @@ pub(crate) fn host_capabilities(
         )
         .with_tools(
             hooks
+                .tools
                 .base_tools
                 .iter()
                 .map(|tool| tool.name().to_string())
-                .chain(hooks.capability_tools.iter().cloned())
+                .chain(hooks.tools.capability_tools.iter().cloned())
                 .chain(auto_skill_tool.then(|| "skill".to_string()))
                 .filter(|name| skills_enabled || name != "skill"),
         )
-        .with_features(
-            features
-                .iter()
-                .cloned()
-                .chain(hooks.extension_features.iter().cloned()),
-        )
+        .with_features(features.iter().cloned())
         .with_capabilities(extra_capabilities.iter().cloned())
 }
 
@@ -114,11 +109,18 @@ pub(crate) fn host_capabilities(
 pub(crate) fn extra_package_dirs(hooks: &super::RuntimeHooks) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let policy_dirs = hooks
+        .lifecycle
         .extension_load_policy
         .as_ref()
         .map(|policy| policy.package_dirs())
         .unwrap_or_default();
-    for dir in hooks.package_dirs.iter().cloned().chain(policy_dirs) {
+    for dir in hooks
+        .lifecycle
+        .package_dirs
+        .iter()
+        .cloned()
+        .chain(policy_dirs)
+    {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
@@ -128,11 +130,11 @@ pub(crate) fn extra_package_dirs(hooks: &super::RuntimeHooks) -> Vec<PathBuf> {
 
 /// Host-supplied pure resource package roots when extensions are disabled.
 /// Never invokes `extension_load_policy` (which may materialize bundled code
-/// extensions) and excludes code packages from `hooks.package_dirs`.
+/// extensions) and excludes code packages from `hooks.lifecycle.package_dirs`.
 #[cfg(feature = "packages")]
 fn extra_resource_package_dirs(hooks: &super::RuntimeHooks) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for dir in &hooks.package_dirs {
+    for dir in &hooks.lifecycle.package_dirs {
         if is_resource_only_package_dir(dir) && !dirs.contains(dir) {
             dirs.push(dir.clone());
         }
@@ -179,7 +181,7 @@ pub(crate) fn discover_package_layer_for(
 
 #[cfg(feature = "extensions")]
 pub(crate) fn append_policy_diagnostics(resources: &mut ResourceSet, hooks: &super::RuntimeHooks) {
-    let Some(policy) = hooks.extension_load_policy.as_ref() else {
+    let Some(policy) = hooks.lifecycle.extension_load_policy.as_ref() else {
         return;
     };
     for error in policy.package_diagnostics() {
@@ -250,23 +252,23 @@ fn merge_session_resources_inner(
     let layer_empty = package_resources.is_empty()
         && package_resources.errors.is_empty()
         && package_resources.diagnostics.is_empty();
-    let has_post_processing = !hooks.resource_filters.is_empty()
-        || hooks.resource_policy.is_some()
-        || !hooks.skills_config.enabled;
+    let has_post_processing = !hooks.prompt.resource_filters.is_empty()
+        || hooks.prompt.resource_policy.is_some()
+        || !hooks.prompt.skills_config.enabled;
     if contributions.is_none() && layer_empty && !has_post_processing {
         return Ok(base);
     }
     let mut options = ResourceMergeOptions::new(base)
         .with_package_resources(package_resources)
         .with_discovery_context(resource_discovery_context(workspace, config, config_dir))
-        .with_skills_enabled(hooks.skills_config.enabled)
+        .with_skills_enabled(hooks.prompt.skills_config.enabled)
         .with_project_trusted(config.trust_project);
     #[cfg(feature = "extensions")]
     if let Some(grants) = extension_grants {
         options = options.with_extension_grants(grants.clone());
     }
-    options.filters = hooks.resource_filters.clone();
-    options.policy = hooks.resource_policy.clone();
+    options.filters = hooks.prompt.resource_filters.clone();
+    options.policy = hooks.prompt.resource_policy.clone();
     #[cfg(feature = "extensions")]
     {
         if strict_hooks {
@@ -340,8 +342,8 @@ pub(crate) fn discover_session_package_resources(
             capabilities,
             services.package_validator(),
             extra_dirs,
-            &hooks.resource_filters,
-            hooks.skills_config.enabled,
+            &hooks.prompt.resource_filters,
+            hooks.prompt.skills_config.enabled,
             extensions_disabled,
         );
         layer.raw_resources
@@ -388,11 +390,11 @@ fn discover_packages(
             capabilities.clone(),
             inputs.services.package_validator(),
             extra_package_dirs(inputs.hooks),
-            &inputs.hooks.resource_filters,
-            inputs.hooks.skills_config.enabled,
+            &inputs.hooks.prompt.resource_filters,
+            inputs.hooks.prompt.skills_config.enabled,
             false,
         );
-        let resolved_skills = if inputs.hooks.skills_config.enabled {
+        let resolved_skills = if inputs.hooks.prompt.skills_config.enabled {
             layer
                 .resources
                 .skills
@@ -442,8 +444,8 @@ fn discover_packages_without_extensions(
         capabilities,
         inputs.services.package_validator(),
         extra_resource_package_dirs(inputs.hooks),
-        &inputs.hooks.resource_filters,
-        inputs.hooks.skills_config.enabled,
+        &inputs.hooks.prompt.resource_filters,
+        inputs.hooks.prompt.skills_config.enabled,
         true,
     );
     (layer.raw_resources, layer.subagents)

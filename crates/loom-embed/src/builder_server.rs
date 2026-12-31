@@ -77,6 +77,7 @@ impl EmbeddingBuilder {
             )?;
             let env_store = services.api_key_store();
             let env_keys = session_hooks
+                .lifecycle
                 .env_keys
                 .clone()
                 .unwrap_or_else(|| EnvKeys::new("", "", ""));
@@ -203,6 +204,7 @@ impl EmbeddingBuilder {
                 )?;
                 let env_store = services.api_key_store();
                 let env_keys = session_hooks
+                    .lifecycle
                     .env_keys
                     .clone()
                     .unwrap_or_else(|| EnvKeys::new("", "", ""));
@@ -312,10 +314,7 @@ impl EmbeddingBuilder {
             capabilities.ui_rich_documents = false;
             capabilities.ui_resources = false;
         }
-        for mode in &self.custom_permission_modes {
-            capabilities = capabilities.with_permission_mode(mode.clone());
-        }
-        for mode in &self.hooks.custom_permission_modes {
+        for mode in &self.options.custom_permission_modes {
             capabilities = capabilities.with_permission_mode(mode.clone());
         }
         capabilities
@@ -328,11 +327,12 @@ impl EmbeddingBuilder {
         let paths = self.session_paths()?;
         let layout = paths.layout();
         let blob_store = self
+            .options
             .blob_store
             .clone()
             .unwrap_or_else(|| Arc::new(FileBlobStore::for_layout(&layout)));
         let mut config = ServerConfig::new(blob_store);
-        let store = self.session_store.clone().unwrap_or_else(|| {
+        let store = self.options.session_store.clone().unwrap_or_else(|| {
             Arc::new(FileSessionStore::new(
                 paths.sessions_dir(DEFAULT_SESSIONS_SUBDIR),
             ))
@@ -380,8 +380,9 @@ impl EmbeddingBuilder {
     }
 
     fn default_base_catalog(&self) -> ModelCatalog {
-        self.model_catalog.clone().unwrap_or_else(|| {
-            self.provider_factory
+        self.options.model_catalog.clone().unwrap_or_else(|| {
+            self.options
+                .provider_factory
                 .as_ref()
                 .map_or_else(ModelCatalog::builtin, |factory| factory.builtin_catalog())
         })

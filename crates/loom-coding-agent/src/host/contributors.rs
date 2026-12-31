@@ -470,16 +470,19 @@ pub(crate) fn wire_contributors_into_hooks(
     for entry in contributors {
         match entry {
             HostContributor::Session(contributor) => {
-                hooks.session_contributors.push(Arc::clone(contributor));
+                hooks
+                    .lifecycle
+                    .session_contributors
+                    .push(Arc::clone(contributor));
             }
             HostContributor::Execution(contributor) => {
-                hooks
-                    .session_contributors
-                    .push(Arc::new(ExecutionContributorAdapter::new(
+                hooks.lifecycle.session_contributors.push(Arc::new(
+                    ExecutionContributorAdapter::new(
                         Arc::clone(contributor),
                         Arc::clone(execution_backends),
                         task_slot.cloned(),
-                    )));
+                    ),
+                ));
             }
         }
     }

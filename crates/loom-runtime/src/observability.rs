@@ -143,7 +143,7 @@ pub struct DiagnosticSnapshot {
 }
 
 /// Shared dynamically replaceable sink slot.
-pub(crate) type ObservabilitySinkSlot = Arc<Mutex<Option<Arc<dyn ObservabilitySink>>>>;
+pub(crate) type ObservabilitySinkSlot = crate::slot::SharedSlot<Arc<dyn ObservabilitySink>>;
 
 /// Context observer that converts finalized [`ContextReport`]s into redacted
 /// [`ObservabilityRecord::ContextSummary`] records.
@@ -159,7 +159,7 @@ impl ObservabilityContextObserver {
 
 impl ContextReportObserver for ObservabilityContextObserver {
     fn on_report(&self, report: &ContextReport) {
-        let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        let Some(sink) = self.sink.get() else {
             return;
         };
         sink.record(
@@ -198,7 +198,7 @@ impl<P> ObservabilityPermissionPolicy<P> {
 impl<P: PermissionPolicy> PermissionPolicy for ObservabilityPermissionPolicy<P> {
     fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
         let decision = self.inner.evaluate(request);
-        if let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(sink) = self.sink.get() {
             let audit = ApprovalAuditEvent {
                 execution: request.execution.clone(),
                 frame: ExecutionFrame::Operation {

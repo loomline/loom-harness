@@ -475,7 +475,7 @@ pub(crate) struct ChildRequestWiring {
     pub(crate) request_hook: Arc<loom_runtime::RuntimeRequestHook>,
     pub(crate) s3_budget: Arc<std::sync::Mutex<loom_runtime::S3BudgetConfig>>,
     pub(crate) provenance_formatter:
-        Arc<std::sync::Mutex<Option<Arc<dyn loom_runtime::ProvenanceFormatter>>>>,
+        loom_runtime::SharedSlot<Arc<dyn loom_runtime::ProvenanceFormatter>>,
 }
 
 /// Wire request projection, S3 budget gating, provenance escaping, and
@@ -495,7 +495,7 @@ pub(crate) fn child_request_wiring(
     ));
     let formatter: Arc<dyn loom_runtime::ProvenanceFormatter> =
         Arc::new(loom_runtime::DefaultProvenanceFormatter);
-    let provenance_formatter = Arc::new(std::sync::Mutex::new(Some(Arc::clone(&formatter))));
+    let provenance_formatter = loom_runtime::SharedSlot::new(Arc::clone(&formatter));
     let projector = Arc::new(
         loom_runtime::RuntimeRequestProjector::new(
             Arc::clone(&context.store),
@@ -545,7 +545,7 @@ pub(crate) fn child_request_wiring(
     let request_hook = Arc::new(loom_runtime::RuntimeRequestHook::new(
         Arc::clone(&projector),
         Arc::clone(&s3_budget),
-        Arc::clone(&provenance_formatter),
+        provenance_formatter.clone(),
         session_id_shared,
         prompt_cache_enabled,
     ));

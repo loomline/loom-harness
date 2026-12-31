@@ -136,8 +136,8 @@ async fn custom_permission_mode_is_accepted_on_session_and_backend() {
     let resolved = env.resolved(&config, "gpt-4o-mini");
     let options = env
         .options()
-        .with_custom_permission_modes(vec!["hands_free".to_string()]);
-    let hooks = RuntimeHooks::new().with_custom_permission_modes(vec!["review_only".to_string()]);
+        .with_custom_permission_modes(vec!["hands_free".to_string(), "review_only".to_string()]);
+    let hooks = RuntimeHooks::new();
     let session = RuntimeSession::new(
         env.paths(),
         config,

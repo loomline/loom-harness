@@ -66,6 +66,7 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
         )?;
         let env_keys = self
             .hook_config
+            .lifecycle
             .env_keys
             .clone()
             .unwrap_or_else(|| EnvKeys::new("", "", ""));
@@ -95,14 +96,18 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
             &new_catalog,
             &mut new_config,
             &mut new_resolved,
-            Some("switch_model".to_string()),
-            self.hook_config
-                .env_keys
-                .as_ref()
-                .map(|keys| keys.base_url.as_str()),
-            &env,
+            crate::session::selection::SelectionContext {
+                trigger: Some("switch_model".to_string()),
+                base_url_env_key: self
+                    .hook_config
+                    .lifecycle
+                    .env_keys
+                    .as_ref()
+                    .map(|keys| keys.base_url.as_str()),
+                env: &env,
+            },
         )?;
-        if let Some(validator) = &self.hook_config.model_config_validator {
+        if let Some(validator) = &self.hook_config.lifecycle.model_config_validator {
             validator.validate(&new_config, &new_catalog, &new_resolved)?;
         }
         let _ = new_config.validated_context_budget(&new_resolved.info)?;

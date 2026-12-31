@@ -1,7 +1,7 @@
 //! Negative isolation tests for `RuntimeUiBrokerBridge` handle ownership.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_app_server::{
@@ -73,9 +73,7 @@ fn sample_doc() -> UiDocument {
 #[tokio::test]
 async fn ui_bridge_rejects_cross_session_cross_extension_and_cross_generation_handles() {
     let host = Arc::new(RecordingHostBroker::new());
-    let slot = Arc::new(Mutex::new(Some(
-        Arc::clone(&host) as Arc<dyn ExtensionUiBroker>
-    )));
+    let slot = loom_runtime::ExtensionUiSlot::new(Arc::clone(&host) as Arc<dyn ExtensionUiBroker>);
     let bridge = RuntimeUiBrokerBridge::new(slot);
 
     let owner_scope = AbiExecutionScope::root("session-a");

@@ -246,20 +246,16 @@ impl RuntimeSession {
         }
         let old_id = self.session_id.clone();
         let old_branch_id = self.branch_id.clone();
-        let old_lease = self
-            .writer_lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let old_lease = self.writer_lease.get();
         let old_groups = self.activated_groups.clone();
         let old_tools = self.activated_tools.clone();
         let old_toolkit = self.toolkit.clone();
-        if let Some(hook) = &self.hook_config.session_switch_hook {
+        if let Some(hook) = &self.hook_config.lifecycle.session_switch_hook {
             hook.before_switch(&old_id, &new_id);
         }
         self.session_id = new_id.clone();
         self.branch_id = new_branch_id;
-        *self.writer_lease.lock().unwrap_or_else(|e| e.into_inner()) = new_lease.clone();
+        self.writer_lease.set(new_lease.clone());
         *self
             .session_id_shared
             .lock()
@@ -269,7 +265,7 @@ impl RuntimeSession {
         self.toolkit = Toolkit::new(Vec::new(), Vec::new());
         if let Err(error) = self.rebuild_agent() {
             self.branch_id = old_branch_id;
-            *self.writer_lease.lock().unwrap_or_else(|e| e.into_inner()) = old_lease;
+            self.writer_lease.set(old_lease);
             if let Some(lease) = new_lease {
                 let _ = self.raw_store.release_writer(&lease);
             }
@@ -284,7 +280,7 @@ impl RuntimeSession {
             &self.resolved,
         ) {
             self.branch_id = old_branch_id;
-            *self.writer_lease.lock().unwrap_or_else(|e| e.into_inner()) = old_lease;
+            self.writer_lease.set(old_lease);
             if let Some(lease) = new_lease {
                 let _ = self.raw_store.release_writer(&lease);
             }
@@ -378,7 +374,7 @@ impl RuntimeSession {
             .session_id_shared
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = old_id.to_string();
-        if let Some(hook) = &self.hook_config.session_switch_hook {
+        if let Some(hook) = &self.hook_config.lifecycle.session_switch_hook {
             hook.on_rollback(old_id);
         }
         self.activated_groups = old_groups;

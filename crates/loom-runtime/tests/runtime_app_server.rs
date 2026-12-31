@@ -9,7 +9,7 @@ use loom_core::{
     ModelRequest, ModelStream,
 };
 use loom_runtime::{
-    CommandHandler, RuntimeConfig, RuntimeHooks, RuntimeSessionBackend, app_server_factory,
+    AppServerFactoryBuilder, CommandHandler, RuntimeConfig, RuntimeHooks, RuntimeSessionBackend,
     model_list_summaries,
 };
 use loom_testing::ScriptedProvider;
@@ -61,13 +61,11 @@ fn factory_for(
     config: RuntimeConfig,
     provider: Option<Arc<dyn ModelProvider>>,
 ) -> loom_app_server::BackendFactory {
-    app_server_factory(
-        env.paths(),
-        config,
-        env.options(),
-        RuntimeHooks::default().with_command_handler("echo", Arc::new(EchoCommand)),
-        provider,
-    )
+    AppServerFactoryBuilder::new(env.paths(), config)
+        .with_options(env.options())
+        .with_hooks(RuntimeHooks::default().with_command_handler("echo", Arc::new(EchoCommand)))
+        .with_provider_override(provider)
+        .build_sync()
 }
 
 fn request(session_id: Option<&str>, model: Option<&str>) -> BackendRequest {

@@ -159,16 +159,19 @@ impl Hook for ToggleStateGateHook {
 async fn cross_turn_provider_error_recovery_uses_runtime_error_evidence_hook() {
     let env = BenchEnv::new();
     let observer = RecordingObserver::new();
-    let hooks = RuntimeHooks::new()
-        .with_error_evidence(ErrorEvidenceConfig::default())
-        .with_context_report_observer(observer.clone());
+    let hooks = RuntimeHooks::new().with_error_evidence(ErrorEvidenceConfig::default());
 
     let failing_provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(
         LoomError::new(ErrorKind::Upstream, "gateway timeout from upstream edge")
             .with_retryable(false)
             .with_phase(ErrorPhase::Transport),
     )]]));
-    let mut session = env.start(bench_config(), failing_provider, hooks.clone());
+    let mut session = env.start_with_options(
+        bench_config(),
+        failing_provider,
+        env.options().with_context_report_observer(observer.clone()),
+        hooks.clone(),
+    );
     let session_id = session.session_id().to_string();
     let first_turn = session
         .run_turn("fetch report", CancellationToken::new(), &mut |_| {})
@@ -345,9 +348,10 @@ async fn tool_gate_unavailable_keeps_s0_byte_stable_across_state_toggle() {
         assistant_text_event("written"),
     ]));
 
-    let mut session = env.start(
+    let mut session = env.start_with_options(
         bench_config(),
         provider.clone(),
+        env.options().with_context_report_observer(observer.clone()),
         RuntimeHooks::new()
             .with_tool(Arc::new(WriteBenchTool {
                 calls: write_calls.clone(),
@@ -355,8 +359,7 @@ async fn tool_gate_unavailable_keeps_s0_byte_stable_across_state_toggle() {
             .with_tool(Arc::new(ReadOnlyBenchTool))
             .with_hook(Arc::new(ToggleStateGateHook {
                 restricted: restricted.clone(),
-            }))
-            .with_context_report_observer(observer.clone()),
+            })),
     );
 
     assert_eq!(

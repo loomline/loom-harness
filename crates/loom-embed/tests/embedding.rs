@@ -360,7 +360,10 @@ async fn builder_injects_all_services_and_isolates_environment() {
 
     let mut caller_events = Vec::new();
     let reason = session
-        .run_prompt_with_events("hello", &mut |event| caller_events.push(event.clone()))
+        .run_turn(
+            loom_embed::TurnRequest::new("hello")
+                .with_on_event(&mut |event| caller_events.push(event.clone())),
+        )
         .await
         .expect("turn");
     assert_eq!(reason, AgentEndReason::Completed);
@@ -422,7 +425,10 @@ async fn builder_injects_all_services_and_isolates_environment() {
     let first_wave_len = sink.events().len();
     let mut second_wave = Vec::new();
     resumed
-        .run_prompt_with_events("again", &mut |event| second_wave.push(event.clone()))
+        .run_turn(
+            loom_embed::TurnRequest::new("again")
+                .with_on_event(&mut |event| second_wave.push(event.clone())),
+        )
         .await
         .expect("second turn");
     let sink_events = sink.events();

@@ -24,11 +24,7 @@ pub use crate::catalog::apply_persisted_model;
 use crate::session::{RuntimeSession, SteerHandle, apply_approval_recorder_wrappers};
 use loom_providers::ModelCatalog;
 
-pub use crate::app_server_factory::{
-    app_server_factory, app_server_factory_async, app_server_factory_async_with_approval_recorder,
-    app_server_factory_async_with_default_model, app_server_factory_with_approval_recorder,
-    app_server_factory_with_default_model,
-};
+pub use crate::app_server_factory::AppServerFactoryBuilder;
 
 struct SessionSteerSink(SteerHandle);
 
@@ -194,13 +190,19 @@ impl RuntimeSessionBackend {
         if !session.workspace().as_os_str().is_empty() {
             recorder = recorder.with_workspace_root(session.workspace().to_path_buf());
         }
-        if !session.hook_config.protected_paths.is_empty() {
-            recorder =
-                recorder.with_protected_paths(session.hook_config.protected_paths.iter().cloned());
+        if !session.hook_config.permissions.protected_paths.is_empty() {
+            recorder = recorder.with_protected_paths(
+                session
+                    .hook_config
+                    .permissions
+                    .protected_paths
+                    .iter()
+                    .cloned(),
+            );
         }
         let wrapped = apply_approval_recorder_wrappers(
             Arc::new(recorder),
-            &session.hook_config.approval_recorder_wrappers,
+            &session.hook_config.lifecycle.approval_recorder_wrappers,
         );
         Self {
             session,
@@ -253,7 +255,11 @@ impl RuntimeSessionBackend {
     pub fn with_approval_recorder(mut self, recorder: Arc<dyn ApprovalRecorder>) -> Self {
         let wrapped = apply_approval_recorder_wrappers(
             recorder,
-            &self.session.hook_config.approval_recorder_wrappers,
+            &self
+                .session
+                .hook_config
+                .lifecycle
+                .approval_recorder_wrappers,
         );
         self.approval_recorder = Some(wrapped);
         self

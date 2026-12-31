@@ -310,7 +310,7 @@ pub(crate) fn complete_resume_load(session: &RuntimeSession) -> Result<ResumeRep
             },
         });
     }
-    if let Some(hook) = &session.hook_config.background_input_hook {
+    if let Some(hook) = &session.hook_config.lifecycle.background_input_hook {
         entries.extend(hook.on_resume(&session.session_id, &loaded)?);
     }
     #[cfg(feature = "tasks")]
@@ -355,10 +355,7 @@ pub(crate) fn complete_resume_load(session: &RuntimeSession) -> Result<ResumeRep
 impl RuntimeSession {
     /// Currently held writer lease, if any.
     pub fn writer_lease(&self) -> Option<WriterLease> {
-        self.writer_lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.writer_lease.get()
     }
 
     /// Active branch id for this session.
@@ -385,12 +382,7 @@ impl RuntimeSession {
     }
 
     pub(crate) fn release_writer_lease(&self) {
-        let lease = self
-            .writer_lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(lease) = lease {
+        if let Some(lease) = self.writer_lease.take() {
             let _ = self.raw_store.release_writer(&lease);
         }
     }
@@ -436,8 +428,8 @@ impl RuntimeSession {
         };
         let resource_request =
             loom_resources::ResourceLoadRequest::new(services.layout(), config.trust_project)
-                .with_filters(&hooks.resource_filters)
-                .with_load_skills(hooks.skills_config.enabled);
+                .with_filters(&hooks.prompt.resource_filters)
+                .with_load_skills(hooks.prompt.skills_config.enabled);
         let resources = Arc::new(
             match services.load_base_resources_request(&resource_request) {
                 Ok(loaded) => loaded,
@@ -451,7 +443,7 @@ impl RuntimeSession {
         );
         let workspace = services.workspace().to_path_buf();
         let lease_for_cleanup = lease.clone();
-        match Self::assemble(
+        match Self::assemble(super::SessionAssembly {
             workspace,
             config,
             catalog,
@@ -459,15 +451,15 @@ impl RuntimeSession {
             permission_mode,
             permission_rules,
             resources,
-            raw_store.clone(),
-            lease,
+            raw_store: raw_store.clone(),
+            initial_lease: lease,
             branch_id,
             services,
             session_id,
             provider,
             hooks,
-            false,
-        ) {
+            initial_entries: false,
+        }) {
             Ok(session) => Ok((session, loaded)),
             Err(error) => {
                 if let Some(lease) = lease_for_cleanup {

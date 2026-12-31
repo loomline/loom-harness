@@ -2,7 +2,7 @@
 //! `RuntimeSession` write carries the session's active [`WriterLease`] while
 //! delegating active-branch resolution atomically to the inner store.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use loom_core::{CommitSeq, LoomError};
 use loom_session::{
@@ -10,8 +10,10 @@ use loom_session::{
     Session, SessionEntry, SessionStore, SessionSummary, WriterLease,
 };
 
+use crate::slot::SharedSlot;
+
 /// Shared slot holding a session's currently owned [`WriterLease`].
-pub type SharedWriterLease = Arc<Mutex<Option<WriterLease>>>;
+pub type SharedWriterLease = SharedSlot<WriterLease>;
 
 /// Wraps a raw [`SessionStore`] and stamps the active [`WriterLease`] onto
 /// mutations targeting the leased session id via `commit_batch`.
@@ -38,8 +40,8 @@ impl LeasedSessionStore {
     }
 
     fn active_lease_for(&self, id: &str) -> Option<WriterLease> {
-        let guard = self.lease.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().filter(|l| l.session_id == id).cloned()
+        self.lease
+            .with_ref(|current| current.filter(|l| l.session_id == id).cloned())
     }
 
     fn commit_one(
@@ -310,8 +312,8 @@ mod tests {
         let other = raw.create().unwrap();
 
         let lease = raw.acquire_writer(&primary.id).unwrap();
-        let shared_lease: SharedWriterLease = Arc::new(Mutex::new(Some(lease)));
-        let leased = LeasedSessionStore::new(raw.clone(), Arc::clone(&shared_lease));
+        let shared_lease: SharedWriterLease = SharedSlot::new(lease);
+        let leased = LeasedSessionStore::new(raw.clone(), shared_lease.clone());
 
         let m1 = leased.append(&primary.id, msg("main-1")).unwrap();
         let m2 = leased.append(&primary.id, msg("main-2")).unwrap();
@@ -423,8 +425,8 @@ mod tests {
         let m2 = raw.append(&created.id, msg("main-2")).unwrap();
 
         let lease1 = raw.acquire_writer(&created.id).unwrap();
-        let shared_lease: SharedWriterLease = Arc::new(Mutex::new(Some(lease1)));
-        let leased = LeasedSessionStore::new(raw.clone(), Arc::clone(&shared_lease));
+        let shared_lease: SharedWriterLease = SharedSlot::new(lease1);
+        let leased = LeasedSessionStore::new(raw.clone(), shared_lease.clone());
 
         // Another owner takes over and switches the session to `feature`.
         let takeover = raw.takeover_writer(&created.id).unwrap();

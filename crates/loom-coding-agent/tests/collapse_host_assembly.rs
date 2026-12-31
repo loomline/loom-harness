@@ -189,25 +189,26 @@ fn prepared_parts_expose_coding_runtime_configuration_and_mcp_paths() {
     );
     assert_eq!(parts.runtime_config.model.as_deref(), Some("test-model"));
     assert_eq!(
-        parts.hooks.default_permission_mode.as_deref(),
+        parts.hooks.permissions.default_mode.as_deref(),
         Some("default")
     );
-    assert!(parts.hooks.prompt_assembler.is_some());
-    assert!(parts.hooks.compaction_handler.is_some());
-    assert!(parts.hooks.background_input_hook.is_some());
-    assert!(parts.hooks.model_config_validator.is_some());
-    assert!(parts.hooks.extension_load_policy.is_some());
-    assert!(!parts.hooks.rebuild_hooks.is_empty());
-    assert!(parts.hooks.shutdown_hook.is_some());
+    assert!(parts.hooks.prompt.prompt_assembler.is_some());
+    assert!(parts.hooks.context.compaction_handler.is_some());
+    assert!(parts.hooks.lifecycle.background_input_hook.is_some());
+    assert!(parts.hooks.lifecycle.model_config_validator.is_some());
+    assert!(parts.hooks.lifecycle.extension_load_policy.is_some());
+    assert!(!parts.hooks.lifecycle.rebuild_hooks.is_empty());
+    assert!(!parts.hooks.lifecycle.shutdown_hooks.is_empty());
     for command in ["init", "mode", "ext", "mcp", "model", "compact"] {
         assert!(
-            parts.hooks.command_specs.contains_key(command),
+            parts.hooks.ui.command_specs.contains_key(command),
             "missing command spec `{command}`"
         );
     }
     let group_names: Vec<String> = parts
         .hooks
-        .tool_groups
+        .tools
+        .groups
         .iter()
         .map(|group| group.name.clone())
         .collect();
@@ -220,7 +221,10 @@ fn prepared_parts_expose_coding_runtime_configuration_and_mcp_paths() {
     assert!(!parts.hooks.hooks.is_empty());
 
     let session_slot = parts.options.user_input_slot.clone().expect("input slot");
-    assert!(Arc::ptr_eq(&session_slot, &parts.state.user_input_slot()));
+    assert!(loom_runtime::SharedSlot::ptr_eq(
+        &session_slot,
+        &parts.state.user_input_slot()
+    ));
     assert!(!parts.options.extensions_disabled);
     assert_eq!(
         parts

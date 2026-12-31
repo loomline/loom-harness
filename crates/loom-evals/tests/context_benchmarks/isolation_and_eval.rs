@@ -643,10 +643,14 @@ async fn bench_09_runaway_extension_oversized_request_context_capped() {
             "ACTIVE_GOAL_SURVIVES_RUNAWAY_EXTENSION",
         )))
         .with_hook(Arc::new(ErrorEvidenceS3Hook))
-        .with_hook(Arc::new(RunawayExtensionHook))
-        .with_context_report_observer(observer.clone());
+        .with_hook(Arc::new(RunawayExtensionHook));
 
-    let mut session = env.start(bench_config(), provider.clone(), hooks);
+    let mut session = env.start_with_options(
+        bench_config(),
+        provider.clone(),
+        env.options().with_context_report_observer(observer.clone()),
+        hooks,
+    );
     let reason = ensure_ok_reason(
         session
             .run_turn("check s3 cap", CancellationToken::new(), &mut |_| {})

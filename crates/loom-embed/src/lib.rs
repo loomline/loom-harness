@@ -37,7 +37,7 @@ pub mod ui_bridge;
 pub use builder::ServerConfigHook;
 pub use builder::{Embedding, EmbeddingBuilder, ExtensionHostOption};
 pub use execution_contributor::{ExecutionAttachContext, ExecutionBackends, ExecutionContributor};
-pub use session::EmbeddedSession;
+pub use session::{EmbeddedSession, TurnRequest};
 #[cfg(feature = "app-server")]
 pub use ui_bridge::{ExtUiBrokerAdapter, ext_document_to_wire};
 
@@ -89,26 +89,24 @@ pub use loom_runtime::session::ShutdownHook;
 pub use loom_runtime::{
     AnthropicTokenCounter, AsyncShutdownHook, CatalogModelResolver, Clock, CommandContext,
     CommandExecution, CommandExecutionOutcome, CommandHandler, CommandRegistry, CommandSpec,
-    DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT, DiagnosticSnapshot, HeuristicTokenCounter,
-    HostUiDescriptorsProvider, InMemoryObservabilitySink, JsonlObservabilitySink,
-    LiveModelRewriteState, ModelResolveRequest, ModelResolver, ModelRewritePolicy,
-    PermissionOverlay, PermissionOverlayChain, PermissionOverlayFn, ProviderAuthConfig,
-    ProviderBuildRequest, ProviderTimeoutConfig, ResolvedCommandCatalog, ResourceReloadPolicy,
-    ResourceReloadReport, RuntimeCommandHandler, RuntimeConfig, RuntimeHooks,
+    ContextHooks, DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT, DiagnosticSnapshot, HeuristicTokenCounter,
+    HostUiDescriptorsProvider, InMemoryObservabilitySink, JsonlObservabilitySink, LifecycleHooks,
+    LiveModelRewriteState, ModelResolveRequest, ModelResolver, ModelRewritePolicy, PermissionHooks,
+    PermissionOverlay, PermissionOverlayChain, PermissionOverlayFn, PromptAndSkillsHooks,
+    ProviderAuthConfig, ProviderBuildRequest, ProviderTimeoutConfig, ResolvedCommandCatalog,
+    ResourceReloadPolicy, ResourceReloadReport, RuntimeCommandHandler, RuntimeConfig, RuntimeHooks,
     RuntimeModelRewriteContext, RuntimeSession, SessionAttachContext, SessionContribution,
     SessionContributor, SessionEventSink as EventSink, SessionOptions, SessionPaths,
-    SessionServices, SkillsRuntimeConfig, StatelessCommandAdapter, SystemClock, TokenCounter,
-    UserInputSlot, attach_session_contributors, attach_session_contributors_with_timeout,
-    build_catalog_with_base, build_skill_tool, build_skill_tool_from_handle,
-    cleanup_contributions_reverse, is_reserved_skill_prefix, merge_contributions_into_hooks,
-    options_api_key_store, resolve_model_rewrite_validator, runtime_model_rewrite_validator,
-    validate_providers_with_factory,
+    SessionServices, SharedSlot, SkillsRuntimeConfig, StatelessCommandAdapter, SystemClock,
+    TokenCounter, ToolHooks, UiAndCommandHooks, UserInputSlot, attach_session_contributors,
+    attach_session_contributors_with_timeout, build_catalog_with_base, build_skill_tool,
+    build_skill_tool_from_handle, cleanup_contributions_reverse, is_reserved_skill_prefix,
+    merge_contributions_into_hooks, options_api_key_store, resolve_model_rewrite_validator,
+    runtime_model_rewrite_validator, validate_providers_with_factory,
 };
 #[cfg(feature = "app-server")]
 pub use loom_runtime::{
-    ApprovalRecorderWrapper, RuntimeSessionBackend, app_server_factory, app_server_factory_async,
-    app_server_factory_async_with_approval_recorder, app_server_factory_async_with_default_model,
-    app_server_factory_with_approval_recorder, app_server_factory_with_default_model,
+    AppServerFactoryBuilder, ApprovalRecorderWrapper, RuntimeSessionBackend,
     apply_approval_recorder_wrappers, model_list_summaries,
 };
 #[cfg(feature = "extensions")]

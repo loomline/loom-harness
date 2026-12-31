@@ -137,42 +137,17 @@ fn default_package_validator() -> Option<Arc<dyn PackageValidator>> {
 
 /// Builder for an embedded host composed from harness crates.
 ///
-/// Every service is injectable. The builder supplies explicit
-/// [`RuntimeConfig`], [`SessionPaths`], [`SessionOptions`], and
-/// [`RuntimeHooks`] to [`loom_runtime`]. It never loads application config
-/// TOML files; hosts parse config and pass it through [`Self::with_config`].
-/// When no [`ApiKeyStore`] is injected, provider credentials and model/provider
-/// environment lookup use `loom-runtime`'s default `EnvApiKeyStore`, which
-/// reads the process environment; inject a store such as
-/// `MemoryApiKeyStore` for process-environment isolation.
+/// Embeds [`SessionOptions`] directly as the single authoritative store for
+/// injectable services, stores, observers, and host capabilities while layering
+/// extension-host defaults, execution contributors, and app-server wiring.
 #[derive(Clone)]
 pub struct EmbeddingBuilder {
     pub(crate) workspace: PathBuf,
     pub(crate) state_dir_name: Option<String>,
     pub(crate) in_memory: bool,
     config: Option<RuntimeConfig>,
-    config_dir: Option<PathBuf>,
+    pub(crate) options: SessionOptions,
     pub(crate) provider: Option<Arc<dyn ModelProvider>>,
-    pub(crate) provider_factory: Option<Arc<ProviderFactory>>,
-    pub(crate) model_catalog: Option<ModelCatalog>,
-    resource_loader: Option<Arc<dyn ResourceLoader>>,
-    pub(crate) session_store: Option<Arc<dyn SessionStore>>,
-    pub(crate) blob_store: Option<Arc<dyn BlobStore>>,
-    summarizer: Option<Arc<dyn Summarizer>>,
-    api_key_store: Option<Arc<dyn ApiKeyStore>>,
-    provider_oauth_store: Option<Arc<dyn CredentialStore>>,
-    provider_auth: Option<Arc<dyn AuthProvider>>,
-    model_resolver: Option<Arc<dyn ModelResolver>>,
-    token_counter: Option<Arc<dyn TokenCounter>>,
-    #[cfg(feature = "mcp")]
-    mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
-    #[cfg(feature = "mcp")]
-    mcp_config: Option<McpConfig>,
-    #[cfg(feature = "mcp")]
-    mcp_connect_policy: McpConnectPolicy,
-    clock: Option<Arc<dyn loom_runtime::Clock>>,
-    event_sink: Option<Arc<dyn SessionEventSink>>,
-    observability_sink: Option<Arc<dyn loom_core::ObservabilitySink>>,
     extension_host: Option<ExtensionHostOption>,
     #[cfg(feature = "extensions")]
     composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
@@ -182,12 +157,6 @@ pub struct EmbeddingBuilder {
     collab_board: Option<Arc<loom_collab::SharedBoardService>>,
     #[cfg(all(feature = "extensions", feature = "collab"))]
     collab_milestones: Option<Arc<loom_collab::MilestoneArtifactStore>>,
-    extension_features: Vec<String>,
-    pub(crate) custom_permission_modes: Vec<String>,
-    #[cfg(feature = "packages")]
-    package_validator: Option<Arc<dyn PackageValidator>>,
-    #[cfg(feature = "tasks")]
-    task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
     #[cfg(feature = "tasks")]
     pub(crate) task_backend: Option<Arc<dyn loom_tasks::TaskBackend>>,
     #[cfg(feature = "tools")]
@@ -232,28 +201,8 @@ impl EmbeddingBuilder {
             state_dir_name: None,
             in_memory: false,
             config: None,
-            config_dir: None,
+            options: SessionOptions::new(),
             provider: None,
-            provider_factory: None,
-            model_catalog: None,
-            resource_loader: None,
-            session_store: None,
-            blob_store: None,
-            summarizer: None,
-            api_key_store: None,
-            provider_oauth_store: None,
-            provider_auth: None,
-            model_resolver: None,
-            token_counter: None,
-            #[cfg(feature = "mcp")]
-            mcp_oauth_store: None,
-            #[cfg(feature = "mcp")]
-            mcp_config: None,
-            #[cfg(feature = "mcp")]
-            mcp_connect_policy: McpConnectPolicy::default(),
-            clock: None,
-            event_sink: None,
-            observability_sink: None,
             extension_host: None,
             #[cfg(feature = "extensions")]
             composite_host: None,
@@ -263,12 +212,6 @@ impl EmbeddingBuilder {
             collab_board: None,
             #[cfg(all(feature = "extensions", feature = "collab"))]
             collab_milestones: None,
-            extension_features: Vec::new(),
-            custom_permission_modes: Vec::new(),
-            #[cfg(feature = "packages")]
-            package_validator: None,
-            #[cfg(feature = "tasks")]
-            task_registry: None,
             #[cfg(feature = "tasks")]
             task_backend: None,
             #[cfg(feature = "tools")]
@@ -308,11 +251,6 @@ impl EmbeddingBuilder {
     }
 
     /// Creates a workspace-less builder for pure in-memory sessions.
-    ///
-    /// Hosts do not need a workspace root or `state_dir_name`. Both a session
-    /// store and a blob store must be injected (for example
-    /// `MemorySessionStore` and `MemoryBlobStore`), resource discovery defaults
-    /// to an empty in-memory loader, and extensions default to disabled.
     pub fn in_memory() -> Self {
         let mut builder = Self::new(PathBuf::new());
         builder.in_memory = true;
@@ -324,16 +262,27 @@ impl EmbeddingBuilder {
         &self.workspace
     }
 
-    /// Returns whether this builder was constructed in workspace-less in-memory
-    /// mode via [`Self::in_memory`].
     pub fn is_in_memory(&self) -> bool {
         self.in_memory
     }
 
-    /// Explicit project state directory name under the workspace root. The
-    /// host must supply a non-empty name for workspace-backed builders; there
-    /// is no facade default and path or session construction fails closed with
-    /// a config error when unset.
+    /// Replaces the embedded [`SessionOptions`].
+    pub fn with_options(mut self, options: SessionOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Mutates the embedded [`SessionOptions`] in place.
+    pub fn configure_options(mut self, configure: impl FnOnce(&mut SessionOptions)) -> Self {
+        configure(&mut self.options);
+        self
+    }
+
+    /// Returns a reference to the embedded [`SessionOptions`].
+    pub fn options(&self) -> &SessionOptions {
+        &self.options
+    }
+
     pub fn with_state_dir_name(mut self, name: impl Into<String>) -> Self {
         self.state_dir_name = Some(name.into());
         self
@@ -344,10 +293,8 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Sets the explicit user config/resource root used for the workspace
-    /// layout, resources, packages, MCP config, and extension directories.
     pub fn with_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.config_dir = Some(dir.into());
+        self.options = self.options.with_config_dir(dir);
         self
     }
 
@@ -356,87 +303,79 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Installs a custom [`ProviderFactory`] for catalog defaults and provider
-    /// construction. Supplying an empty [`ProviderFactory::new`] disables all
-    /// built-in wire adapters.
     pub fn with_provider_factory(mut self, factory: Arc<ProviderFactory>) -> Self {
-        self.provider_factory = Some(factory);
+        self.options = self.options.with_provider_factory(factory);
         self
     }
 
     pub fn with_model_catalog(mut self, catalog: ModelCatalog) -> Self {
-        self.model_catalog = Some(catalog);
+        self.options = self.options.with_model_catalog(catalog);
         self
     }
 
     pub fn with_resource_loader(mut self, loader: Arc<dyn ResourceLoader>) -> Self {
-        self.resource_loader = Some(loader);
+        self.options = self.options.with_resource_loader(loader);
         self
     }
 
     pub fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
-        self.session_store = Some(store);
+        self.options = self.options.with_session_store(store);
         self
     }
 
     pub fn with_blob_store(mut self, store: Arc<dyn BlobStore>) -> Self {
-        self.blob_store = Some(store);
+        self.options = self.options.with_blob_store(store);
         self
     }
 
     pub fn with_summarizer(mut self, summarizer: Arc<dyn Summarizer>) -> Self {
-        self.summarizer = Some(summarizer);
+        self.options = self.options.with_summarizer(summarizer);
         self
     }
 
     pub fn with_api_key_store(mut self, store: Arc<dyn ApiKeyStore>) -> Self {
-        self.api_key_store = Some(store);
+        self.options = self.options.with_api_key_store(store);
         self
     }
 
     pub fn with_provider_oauth_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
-        self.provider_oauth_store = Some(store);
+        self.options = self.options.with_provider_oauth_store(store);
         self
     }
 
     pub fn with_provider_auth(mut self, auth: Arc<dyn AuthProvider>) -> Self {
-        self.provider_auth = Some(auth);
+        self.options = self.options.with_provider_auth(auth);
         self
     }
 
     pub fn with_model_resolver(mut self, resolver: Arc<dyn ModelResolver>) -> Self {
-        self.model_resolver = Some(resolver);
+        self.options = self.options.with_model_resolver(resolver);
         self
     }
 
     pub fn with_token_counter(mut self, counter: Arc<dyn TokenCounter>) -> Self {
-        self.token_counter = Some(counter);
+        self.options = self.options.with_token_counter(counter);
         self
     }
 
     #[cfg(feature = "mcp")]
     pub fn with_mcp_oauth_store(mut self, store: Arc<dyn OAuthTokenStore>) -> Self {
-        self.mcp_oauth_store = Some(store);
+        self.options = self.options.with_mcp_oauth_store(store);
         self
     }
 
-    /// Supplies a host-constructed MCP configuration for sessions built from
-    /// this builder.
     #[cfg(feature = "mcp")]
     pub fn with_mcp_config(mut self, config: McpConfig) -> Self {
-        self.mcp_config = Some(config);
+        self.options = self.options.with_mcp_config(config);
         self
     }
 
-    /// Supplies parsed MCP server settings without reading files from disk.
     #[cfg(feature = "mcp")]
     pub fn with_mcp_settings(mut self, settings: McpSettings) -> Self {
-        self.mcp_config = Some(McpConfig::settings(settings));
+        self.options = self.options.with_mcp_settings(settings);
         self
     }
 
-    /// Supplies MCP config file paths. The project path is loaded only when
-    /// `project_trusted` is true.
     #[cfg(feature = "mcp")]
     pub fn with_mcp_config_paths(
         mut self,
@@ -444,52 +383,53 @@ impl EmbeddingBuilder {
         project_config_path: Option<PathBuf>,
         project_trusted: bool,
     ) -> Self {
-        self.mcp_config = Some(McpConfig::paths(
+        self.options = self.options.with_mcp_config_paths(
             user_config_path,
             project_config_path,
             project_trusted,
-        ));
+        );
         self
     }
 
     #[cfg(feature = "mcp")]
     pub fn with_mcp_connect_policy(mut self, policy: McpConnectPolicy) -> Self {
-        self.mcp_connect_policy = policy;
+        self.options = self.options.with_mcp_connect_policy(policy);
         self
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn loom_runtime::Clock>) -> Self {
-        self.clock = Some(clock);
+        self.options = self.options.with_clock(clock);
         self
     }
 
     pub fn with_event_sink(mut self, sink: Arc<dyn SessionEventSink>) -> Self {
-        self.event_sink = Some(sink);
+        self.options = self.options.with_event_sink(sink);
+        self
+    }
+
+    pub fn with_context_report_observer(
+        mut self,
+        observer: Arc<dyn loom_runtime::ContextReportObserver>,
+    ) -> Self {
+        self.options = self.options.with_context_report_observer(observer);
         self
     }
 
     pub fn with_observability_sink(mut self, sink: Arc<dyn loom_core::ObservabilitySink>) -> Self {
-        self.observability_sink = Some(sink);
+        self.options = self.options.with_observability_sink(sink);
         self
     }
 
     pub fn without_observability_sink(mut self) -> Self {
-        self.observability_sink = None;
+        self.options = self.options.without_observability_sink();
         self
     }
 
-    /// Injects host seams (tools, prompt assembly, hooks, middleware,
-    /// command handlers, compaction, permission policy) for sessions
-    /// built from this builder.
     pub fn with_hooks(mut self, hooks: RuntimeHooks) -> Self {
         self.hooks = hooks;
         self
     }
 
-    /// Installs a per-session [`RuntimeHooks`] factory used when creating or
-    /// resuming sessions through [`Self::session_factory`],
-    /// [`Self::serve_app_server`], [`Self::build_session`], or
-    /// [`Self::resume_session`].
     #[cfg(feature = "app-server")]
     pub fn with_hooks_factory<F>(mut self, factory: F) -> Self
     where
@@ -499,9 +439,6 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Installs an [`loom_app_server::ApprovalRecorder`] forwarded to every
-    /// [`loom_runtime::RuntimeSessionBackend`] created by
-    /// [`Self::session_factory`].
     #[cfg(feature = "app-server")]
     pub fn with_approval_recorder(
         mut self,
@@ -511,9 +448,6 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Installs an [`loom_runtime::app_server::ActiveSubagentCounter`] forwarded to every
-    /// [`loom_runtime::RuntimeSessionBackend`] created by
-    /// [`Self::session_factory`].
     #[cfg(feature = "app-server")]
     pub fn with_active_subagents_counter(
         mut self,
@@ -523,9 +457,6 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Installs a [`loom_app_server::SubsessionControl`] handle forwarded to
-    /// every [`loom_runtime::RuntimeSessionBackend`] created by
-    /// [`Self::session_factory`].
     #[cfg(feature = "app-server")]
     pub fn with_subsession_control(
         mut self,
@@ -535,61 +466,42 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Completely disables skills (disk discovery, `SkillTool`, S0 `# Skills`,
-    /// `/skill:*` commands, and skill metadata diagnostics).
     pub fn without_skills(mut self) -> Self {
         self.hooks = self.hooks.without_skills();
         self
     }
 
-    /// Configures skills runtime behavior (auto-registration, S0 prompt
-    /// injection, body paging/file caps, bundle manifest limits, deduplication).
     pub fn with_skills_config(mut self, config: SkillsRuntimeConfig) -> Self {
         self.hooks = self.hooks.with_skills_config(config);
         self
     }
 
-    /// Replaces the default S0 [`SkillIndexRenderer`] strategy.
     pub fn with_skill_index_renderer(mut self, renderer: Arc<dyn SkillIndexRenderer>) -> Self {
         self.hooks = self.hooks.with_skill_index_renderer(renderer);
         self
     }
 
-    /// Replaces the default [`SkillBodyReader`] strategy used by `SkillTool`
-    /// and `/skill:<name>` expansion.
     pub fn with_skill_body_reader(mut self, reader: Arc<dyn SkillBodyReader>) -> Self {
         self.hooks = self.hooks.with_skill_body_reader(reader);
         self
     }
 
-    /// Replaces the default session [`SkillLoadCache`] strategy.
     pub fn with_skill_load_cache(mut self, cache: Arc<dyn SkillLoadCache>) -> Self {
         self.hooks = self.hooks.with_skill_load_cache(cache);
         self
     }
 
-    /// Registers the standard base tool set (`read`, `write`, `edit`, `bash`,
-    /// `glob`, `grep`) bound to this builder's workspace root using default
-    /// local backends and image limits.
     #[cfg(feature = "tools")]
     pub fn with_default_tools(self) -> Self {
         self.with_tools_config(loom_tools::BaseToolsConfig::default())
     }
 
-    /// Registers the standard base tool set bound to this builder's workspace
-    /// root using the supplied [`loom_tools::BaseToolsConfig`] (for example to
-    /// replace the shell or search backend or tighten image limits).
-    ///
-    /// When [`ExecutionContributor`](crate::ExecutionContributor)s are
-    /// registered, they receive this config to wrap or replace before tools
-    /// are built.
     #[cfg(feature = "tools")]
     pub fn with_tools_config(mut self, config: loom_tools::BaseToolsConfig) -> Self {
         self.tools_config = Some(config);
         self
     }
 
-    /// Selects the extension host used by sessions built from this builder.
     pub fn with_extension_host(mut self, option: ExtensionHostOption) -> Self {
         if matches!(option, ExtensionHostOption::Disabled) {
             #[cfg(feature = "extensions")]
@@ -601,16 +513,12 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Injects a custom [`loom_runtime::ExtensionHostSpec`] for sessions built
-    /// from this builder.
     #[cfg(feature = "extensions")]
     pub fn with_extension_host_spec(mut self, spec: loom_runtime::ExtensionHostSpec) -> Self {
         self.extension_host = Some(ExtensionHostOption::Custom(Box::new(spec)));
         self
     }
 
-    /// Attaches a preloaded [`loom_runtime::RuntimeExtensionController`] to
-    /// sessions built from this builder.
     #[cfg(feature = "extensions")]
     pub fn with_extension_controller(
         mut self,
@@ -622,8 +530,6 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Attaches a microkernel [`loom_ext_host::CompositeExtensionHost`] to
-    /// sessions built from this builder.
     #[cfg(feature = "extensions")]
     pub fn with_composite_host(mut self, host: Arc<loom_ext_host::CompositeExtensionHost>) -> Self {
         self.composite_host = Some(host);
@@ -633,38 +539,34 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Sets host-provided feature names advertised as `feature:<name>` tokens
-    /// in extension host capabilities.
     pub fn with_extension_features<I, S>(mut self, features: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.extension_features = features.into_iter().map(Into::into).collect();
+        self.options = self.options.with_extension_features(features);
         self
     }
 
-    /// Adds one host-provided feature name (if not already present).
     pub fn with_extension_feature(mut self, feature: impl Into<String>) -> Self {
         let feature = feature.into();
-        if !self.extension_features.contains(&feature) {
-            self.extension_features.push(feature);
+        if !self.options.extension_features.contains(&feature) {
+            self.options.extension_features.push(feature);
         }
         self
     }
 
-    /// Registers host-specific custom permission mode names accepted alongside
-    /// `PermissionMode::BUILTIN_MODES`.
     pub fn with_custom_permission_modes<I, S>(mut self, modes: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.custom_permission_modes = modes.into_iter().map(Into::into).collect();
+        self.options = self
+            .options
+            .with_custom_permission_modes(modes.into_iter().map(Into::into).collect());
         self
     }
 
-    /// Disables extensions for sessions built from this builder.
     pub fn without_extensions(mut self) -> Self {
         self.extension_host = Some(ExtensionHostOption::Disabled);
         #[cfg(feature = "extensions")]
@@ -674,24 +576,18 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Overrides the package entry validator. When unset, the bundled Lua
-    /// validator is used if the `scripting` feature is enabled.
     #[cfg(feature = "packages")]
     pub fn with_package_validator(mut self, validator: Arc<dyn PackageValidator>) -> Self {
-        self.package_validator = Some(validator);
+        self.options = self.options.with_package_validator(validator);
         self
     }
 
-    /// Attaches an optional [`loom_tasks::TaskRegistry`] to sessions built from
-    /// this builder.
     #[cfg(feature = "tasks")]
     pub fn with_task_registry(mut self, registry: Arc<loom_tasks::TaskRegistry>) -> Self {
-        self.task_registry = Some(registry);
+        self.options = self.options.with_task_registry(registry);
         self
     }
 
-    /// Attaches a [`loom_runtime::SubagentControlPort`] wired into the
-    /// `subagent` ABI host service when extensions are enabled.
     #[cfg(feature = "extensions")]
     pub fn with_subagent_runtime(
         mut self,
@@ -701,9 +597,6 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Attaches collaboration board and optional milestone artifact stores
-    /// wired into the `board` and `artifacts` ABI host services when
-    /// extensions are enabled.
     #[cfg(all(feature = "extensions", feature = "collab"))]
     pub fn with_collab(
         mut self,
@@ -715,23 +608,18 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Effective extension host option (defaulting to [`ExtensionHostOption::Default`]).
     pub fn extension_host_option(&self) -> ExtensionHostOption {
         self.extension_host
             .clone()
             .unwrap_or(ExtensionHostOption::Default)
     }
 
-    /// Installs an ABI UI broker backend on directly built sessions.
-    /// Served app-server sessions use the protocol broker instead.
     #[cfg(feature = "app-server")]
     pub fn with_ui_broker(mut self, broker: Arc<dyn UiBrokerBackend>) -> Self {
         self.ui_broker = Some(broker);
         self
     }
 
-    /// Installs a host-facing app-server UI broker. Takes precedence over
-    /// `with_ui_broker` when both are supplied.
     #[cfg(feature = "app-server")]
     pub fn with_host_ui_broker(mut self, broker: Arc<dyn HostUiBroker>) -> Self {
         self.host_ui_broker = Some(broker);
@@ -762,16 +650,12 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Overrides the [`BackendCapabilities`] advertised by app-server
-    /// `initialize` and used for method gating.
     #[cfg(feature = "app-server")]
     pub fn with_server_capabilities(mut self, capabilities: BackendCapabilities) -> Self {
         self.server_capabilities = Some(capabilities);
         self
     }
 
-    /// Shares a server-level [`loom_app_server::SessionOwnershipRegistry`]
-    /// across multiple embedded app-server connections.
     #[cfg(feature = "app-server")]
     pub fn with_ownership(
         mut self,
@@ -781,8 +665,6 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Installs a hook to customize the built [`ServerConfig`] (for example to
-    /// register custom RPC methods or append extra ignored search names).
     #[cfg(feature = "app-server")]
     pub fn with_server_config_hook<F>(mut self, hook: F) -> Self
     where
@@ -792,8 +674,6 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Installs an [`loom_app_server::ActionAuthorizer`] gating `command/run`
-    /// and custom extension RPC (`ext/*`) dispatch.
     #[cfg(feature = "app-server")]
     pub fn with_action_authorizer(
         mut self,
@@ -803,7 +683,6 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Disables non-tool privileged action authorization (pass-through).
     #[cfg(feature = "app-server")]
     pub fn without_action_authorizer(mut self) -> Self {
         self.action_authorizer = None;
@@ -826,13 +705,9 @@ impl EmbeddingBuilder {
         Ok(name)
     }
 
-    /// Explicit paths derived from the builder's workspace, state dir name,
-    /// and config directory. Fails closed when no state dir name was supplied
-    /// for workspace-backed builders, or when required in-memory stores are
-    /// absent in [`Self::in_memory`] mode.
     pub fn session_paths(&self) -> Result<SessionPaths, LoomError> {
         let state_dir_name = if self.in_memory {
-            if self.session_store.is_none() || self.blob_store.is_none() {
+            if self.options.session_store.is_none() || self.options.blob_store.is_none() {
                 return Err(LoomError::new(
                     ErrorKind::Config,
                     "in-memory mode requires both session_store and blob_store",
@@ -843,7 +718,7 @@ impl EmbeddingBuilder {
             self.resolved_state_dir_name()?
         };
         let paths = SessionPaths::new(self.workspace.clone(), state_dir_name.to_string());
-        Ok(match &self.config_dir {
+        Ok(match &self.options.config_dir {
             Some(dir) => paths.with_config_dir(dir.clone()),
             None => paths,
         })
@@ -853,72 +728,17 @@ impl EmbeddingBuilder {
         self.config.clone().unwrap_or_default()
     }
 
-    /// Host-supplied session options matching this builder.
+    /// Resolves host-supplied [`SessionOptions`] with builder defaults for
+    /// in-memory resource loading, extension hosts, and package validation.
     pub fn session_options(&self) -> SessionOptions {
-        let mut options = SessionOptions::new();
-        if let Some(store) = &self.session_store {
-            options = options.with_session_store(store.clone());
-        }
-        if let Some(store) = &self.blob_store {
-            options = options.with_blob_store(store.clone());
-        }
-        if let Some(summarizer) = &self.summarizer {
-            options = options.with_summarizer(summarizer.clone());
-        }
-        if let Some(store) = &self.api_key_store {
-            options = options.with_api_key_store(store.clone());
-        }
-        if let Some(store) = &self.provider_oauth_store {
-            options = options.with_provider_oauth_store(store.clone());
-        }
-        if let Some(auth) = &self.provider_auth {
-            options = options.with_provider_auth(auth.clone());
-        }
-        if let Some(resolver) = &self.model_resolver {
-            options = options.with_model_resolver(resolver.clone());
-        }
-        if let Some(counter) = &self.token_counter {
-            options = options.with_token_counter(counter.clone());
-        }
-        #[cfg(feature = "mcp")]
-        if let Some(store) = &self.mcp_oauth_store {
-            options = options.with_mcp_oauth_store(store.clone());
-        }
-        #[cfg(feature = "mcp")]
-        if let Some(config) = &self.mcp_config {
-            options = options.with_mcp_config(config.clone());
-        }
-        #[cfg(feature = "mcp")]
-        {
-            options = options.with_mcp_connect_policy(self.mcp_connect_policy);
-        }
-        if let Some(dir) = &self.config_dir {
-            options = options.with_config_dir(dir.clone());
-        }
-        if let Some(clock) = &self.clock {
-            options = options.with_clock(clock.clone());
-        }
-        if let Some(factory) = &self.provider_factory {
-            options = options.with_provider_factory(factory.clone());
-        }
-        if let Some(catalog) = &self.model_catalog {
-            options = options.with_model_catalog(catalog.clone());
-        }
-        if let Some(loader) = &self.resource_loader {
-            options = options.with_resource_loader(loader.clone());
-        } else if self.in_memory {
+        let mut options = self.options.clone();
+        if options.resource_loader.is_none() && self.in_memory {
             options = options.with_resource_loader(Arc::new(EmptyResourceLoader));
-        }
-        if let Some(sink) = &self.event_sink {
-            options = options.with_event_sink(sink.clone());
-        }
-        if let Some(sink) = &self.observability_sink {
-            options = options.with_observability_sink(sink.clone());
         }
         let ext_option = self.extension_host_option();
         #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
-        let mut features = self.extension_features.clone();
-        let mut options = match &ext_option {
+        let mut features = options.extension_features.clone();
+        options = match &ext_option {
             ExtensionHostOption::Default => {
                 #[cfg(feature = "extensions")]
                 {
@@ -960,22 +780,11 @@ impl EmbeddingBuilder {
         if !features.is_empty() {
             options = options.with_extension_features(features);
         }
-        if !self.custom_permission_modes.is_empty() {
-            options = options.with_custom_permission_modes(self.custom_permission_modes.clone());
-        }
         #[cfg(feature = "packages")]
+        if options.package_validator.is_none()
+            && let Some(validator) = default_package_validator()
         {
-            options = match &self.package_validator {
-                Some(validator) => options.with_package_validator(validator.clone()),
-                None => match default_package_validator() {
-                    Some(validator) => options.with_package_validator(validator),
-                    None => options,
-                },
-            };
-        }
-        #[cfg(feature = "tasks")]
-        if let Some(registry) = &self.task_registry {
-            options = options.with_task_registry(registry.clone());
+            options = options.with_package_validator(validator);
         }
         options
     }
@@ -1081,6 +890,7 @@ impl EmbeddingBuilder {
         #[cfg(not(feature = "app-server"))]
         let hooks = self.hooks.clone();
         let env_keys = hooks
+            .lifecycle
             .env_keys
             .clone()
             .unwrap_or_else(|| EnvKeys::new("", "", ""));
@@ -1100,9 +910,6 @@ impl EmbeddingBuilder {
     }
 
     /// Creates a new session with all configured injectables.
-    ///
-    /// Fails closed when async contributors are registered; use
-    /// [`Self::build_session_async`] in that case.
     pub fn build_session(&self) -> Result<EmbeddedSession, LoomError> {
         let (paths, config, resolved, mut options, mut hooks) = self.resolve_for_builder(None)?;
         crate::execution_contributor::ensure_no_async_contributors(&self.contributors, &hooks)?;
@@ -1120,9 +927,6 @@ impl EmbeddingBuilder {
     }
 
     /// Resumes an existing session with all configured injectables.
-    ///
-    /// Fails closed when async contributors are registered; use
-    /// [`Self::resume_session_async`] in that case.
     pub fn resume_session(&self, session_id: &str) -> Result<EmbeddedSession, LoomError> {
         let (paths, config, resolved, mut options, mut hooks) =
             self.resolve_for_builder(Some(session_id))?;

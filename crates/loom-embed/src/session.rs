@@ -18,6 +18,45 @@ use loom_session::SessionStore;
 /// misbehaving extensions cannot spin indefinitely inside a single host turn.
 const MAX_SETTLED_WAKE_TURNS: usize = 16;
 
+/// Fluent request payload for [`EmbeddedSession::run_turn`].
+///
+/// Replaces telescoping `run_prompt_with_*` / `run_turn_with_*` variants so
+/// input, cancellation, and event observation compose in one place.
+pub struct TurnRequest<'a> {
+    pub input: AgentInput,
+    pub cancel: CancellationToken,
+    pub on_event: Option<&'a mut dyn FnMut(&AgentEvent)>,
+}
+
+impl<'a> TurnRequest<'a> {
+    /// Creates a turn request for `input` with a fresh cancellation token and
+    /// no caller event callback.
+    pub fn new(input: impl Into<AgentInput>) -> Self {
+        Self {
+            input: input.into(),
+            cancel: CancellationToken::new(),
+            on_event: None,
+        }
+    }
+
+    /// Attaches an explicit cancellation token for the turn and any settled
+    /// wake continuations.
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Attaches a caller callback receiving every [`AgentEvent`] emitted by
+    /// the turn and its wake continuations.
+    pub fn with_on_event<F>(mut self, on_event: &'a mut F) -> Self
+    where
+        F: FnMut(&AgentEvent),
+    {
+        self.on_event = Some(on_event);
+        self
+    }
+}
+
 /// A live session built by an [`crate::EmbeddingBuilder`].
 pub struct EmbeddedSession {
     session: RuntimeSession,
@@ -166,83 +205,32 @@ impl EmbeddedSession {
         self.session.model_info()
     }
 
-    /// Runs one prompt turn and returns its end reason. Events are delivered to
-    /// the caller callback and to any configured session event sink. After the
-    /// turn returns, extension session controls are drained and `agent_settled`
-    /// handlers run, followed by another control drain.
+    /// Runs one text prompt turn and returns its end reason. Events are
+    /// delivered to any configured session event sink. After the turn returns,
+    /// extension session controls are drained and `agent_settled` handlers run,
+    /// followed by another control drain.
     pub async fn run_prompt(
         &mut self,
         text: impl Into<String>,
     ) -> Result<AgentEndReason, LoomError> {
-        self.run_prompt_with_cancel(text, CancellationToken::new())
+        self.run_turn(TurnRequest::new(AgentInput::text(text)))
             .await
     }
 
-    /// Runs one prompt turn with an explicit cancellation token.
-    pub async fn run_prompt_with_cancel(
+    /// Runs a turn described by [`TurnRequest`]. After the turn returns,
+    /// extension session controls are drained and `agent_settled` handlers run,
+    /// followed by another control drain.
+    pub async fn run_turn(
         &mut self,
-        text: impl Into<String>,
-        cancel: CancellationToken,
+        request: TurnRequest<'_>,
     ) -> Result<AgentEndReason, LoomError> {
         let mut ignore = |_: &AgentEvent| {};
-        self.run_turn_with_settled(AgentInput::text(text), cancel, &mut ignore)
+        let on_event: &mut dyn FnMut(&AgentEvent) = match request.on_event {
+            Some(callback) => callback,
+            None => &mut ignore,
+        };
+        self.run_turn_with_settled(request.input, request.cancel, on_event)
             .await
-    }
-
-    /// Runs one prompt turn forwarding every event to `on_event` in addition to
-    /// the configured session event sink.
-    pub async fn run_prompt_with_events<F>(
-        &mut self,
-        text: impl Into<String>,
-        on_event: &mut F,
-    ) -> Result<AgentEndReason, LoomError>
-    where
-        F: FnMut(&AgentEvent) + ?Sized,
-    {
-        self.run_prompt_with_events_and_cancel(text, CancellationToken::new(), on_event)
-            .await
-    }
-
-    /// Runs one prompt turn with cancellation and a caller event callback.
-    pub async fn run_prompt_with_events_and_cancel<F>(
-        &mut self,
-        text: impl Into<String>,
-        cancel: CancellationToken,
-        on_event: &mut F,
-    ) -> Result<AgentEndReason, LoomError>
-    where
-        F: FnMut(&AgentEvent) + ?Sized,
-    {
-        self.run_turn_with_settled(AgentInput::text(text), cancel, on_event)
-            .await
-    }
-
-    /// Runs a turn with an explicit input and cancellation token. After the
-    /// turn returns, extension session controls are drained and `agent_settled`
-    /// handlers run, followed by another control drain.
-    pub async fn run_turn<F>(
-        &mut self,
-        input: impl Into<AgentInput>,
-        cancel: CancellationToken,
-        on_event: &mut F,
-    ) -> Result<AgentEndReason, LoomError>
-    where
-        F: FnMut(&AgentEvent) + ?Sized,
-    {
-        self.run_turn_with_settled(input, cancel, on_event).await
-    }
-
-    /// Alias for [`Self::run_turn`] naming the cancellation variant explicitly.
-    pub async fn run_turn_with_cancel<F>(
-        &mut self,
-        input: impl Into<AgentInput>,
-        cancel: CancellationToken,
-        on_event: &mut F,
-    ) -> Result<AgentEndReason, LoomError>
-    where
-        F: FnMut(&AgentEvent) + ?Sized,
-    {
-        self.run_turn_with_settled(input, cancel, on_event).await
     }
 
     /// Drains pending wake inputs queued by extensions or host background hooks.
@@ -300,16 +288,17 @@ impl EmbeddedSession {
         }
     }
 
-    async fn run_turn_with_settled<F>(
+    async fn run_turn_with_settled(
         &mut self,
-        input: impl Into<AgentInput>,
+        input: AgentInput,
         cancel: CancellationToken,
-        on_event: &mut F,
-    ) -> Result<AgentEndReason, LoomError>
-    where
-        F: FnMut(&AgentEvent) + ?Sized,
-    {
-        let result = self.session.run_turn(input, cancel.clone(), on_event).await;
+        on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut forward = |event: &AgentEvent| on_event(event);
+        let result = self
+            .session
+            .run_turn(input, cancel.clone(), &mut forward)
+            .await;
         let (reason, error) = match &result {
             Ok(reason) => (Some(reason.clone()), None),
             Err(error) => (Some(AgentEndReason::Error), Some(error.clone())),
@@ -378,9 +367,6 @@ impl EmbeddedSession {
     }
 
     async fn drive_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
-        // Delegate to RuntimeSession::notify_settled so zero-extension sessions
-        // avoid allocating a lazy ExtensionRuntime and the central is_session_idle()
-        // gate governs dispatch.
         self.session.notify_settled(reason, error).await;
     }
 }

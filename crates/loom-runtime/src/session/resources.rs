@@ -213,8 +213,8 @@ impl RuntimeSession {
         let dirty_guard = DirtyRestoreGuard::arm(Arc::clone(&self.resources_dirty));
 
         let request = ResourceLoadRequest::new(self.services.layout(), self.config.trust_project)
-            .with_filters(&self.hook_config.resource_filters)
-            .with_load_skills(self.hook_config.skills_config.enabled)
+            .with_filters(&self.hook_config.prompt.resource_filters)
+            .with_load_skills(self.hook_config.prompt.skills_config.enabled)
             .with_strict_manifests(true);
         let base = self.services.load_base_resources_request(&request)?;
 
@@ -275,6 +275,7 @@ impl RuntimeSession {
         let candidate_resources = Arc::new(merged);
         let budget = self
             .hook_config
+            .prompt
             .skills_metadata_max_bytes
             .unwrap_or(candidate_resources.metadata_budget_bytes);
         let mut candidate = ResourceSnapshot::from_resources(
@@ -283,7 +284,7 @@ impl RuntimeSession {
             Arc::clone(&candidate_resources),
             self.skill_index_renderer.as_ref(),
             budget,
-            self.hook_config.skills_config.enabled,
+            self.hook_config.prompt.skills_config.enabled,
         );
 
         let invalid = invalid_skill_labels(&candidate.diagnostics);
@@ -342,7 +343,7 @@ impl RuntimeSession {
     /// warning diagnostic is surfaced via [`Self::resource_diagnostics`], and
     /// the turn proceeds normally.
     pub(crate) fn maybe_reload_resources_before_turn(&mut self) {
-        let should_reload = self.hook_config.skills_config.reload_policy
+        let should_reload = self.hook_config.prompt.skills_config.reload_policy
             == ResourceReloadPolicy::BeforeTurn
             || self.resources_dirty.load(Ordering::Acquire);
         if !should_reload {
@@ -438,7 +439,7 @@ mod tests {
         .unwrap();
 
         assert!(session.is_session_idle());
-        *session.active_cancel.lock().unwrap() = Some(CancellationToken::new());
+        session.active_cancel.set(Some(CancellationToken::new()));
         assert!(
             !session.is_session_idle(),
             "session with active turn token must report busy even without an extension host"
@@ -449,7 +450,7 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::InvalidRequest);
         assert!(err.message.contains("busy"), "unexpected error: {err}");
 
-        *session.active_cancel.lock().unwrap() = None;
+        session.active_cancel.clear();
         assert!(session.is_session_idle());
         session
             .reload_resources()

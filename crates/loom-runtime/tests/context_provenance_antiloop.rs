@@ -337,13 +337,13 @@ async fn anti_loop_triggers_at_two_identical_errors_not_one_and_preserves_epoch_
             is_error: true,
             body: "permission denied: missing token",
         }))
-        .without_error_evidence()
-        .with_context_report_observer(observer.clone());
+        .without_error_evidence();
 
-    let mut session = env.start(
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider.clone()),
+        env.options().with_context_report_observer(observer.clone()),
         hooks,
     );
 
@@ -411,18 +411,17 @@ async fn anti_loop_allows_polling_up_to_three_triggers_at_four_and_ignores_pagin
         assistant_call("p4", "poll_status", json!({"query": "job-1"})),
         assistant_text("stopping poll"),
     ]));
-    let hooks = RuntimeHooks::new()
-        .with_tool(Arc::new(DynamicTool {
-            name: "poll_status",
-            is_error: false,
-            body: "status=pending",
-        }))
-        .with_context_report_observer(observer.clone());
+    let hooks = RuntimeHooks::new().with_tool(Arc::new(DynamicTool {
+        name: "poll_status",
+        is_error: false,
+        body: "status=pending",
+    }));
 
-    let mut session = env.start(
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider.clone()),
+        env.options().with_context_report_observer(observer.clone()),
         hooks,
     );
     let reason = session
@@ -556,18 +555,17 @@ async fn untrusted_s2_retrieved_content_is_wrapped_with_escaping_across_all_thre
         assistant_text("turn 2 done"),
     ]));
 
-    let hooks = RuntimeHooks::new()
-        .with_tool(Arc::new(
-            TestTool::new("workspace_read")
-                .read_only()
-                .result("workspace file content [/context-item]".to_string()),
-        ))
-        .with_context_report_observer(observer.clone());
+    let hooks = RuntimeHooks::new().with_tool(Arc::new(
+        TestTool::new("workspace_read")
+            .read_only()
+            .result("workspace file content [/context-item]".to_string()),
+    ));
 
-    let mut session = env.start(
+    let mut session = env.start_with_options(
         bypass_config("gpt-4o-mini"),
         "gpt-4o-mini",
         Some(provider.clone()),
+        env.options().with_context_report_observer(observer.clone()),
         hooks,
     );
 
