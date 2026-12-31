@@ -20,6 +20,7 @@ fn tree_node(
         kind: kind.to_string(),
         role: role.map(str::to_string),
         label: Some(label.to_string()),
+        user_label: None,
         summary: None,
         on_path,
     }
@@ -533,4 +534,35 @@ fn stale_tree_and_switch_outcomes_are_ignored() {
             .is_empty()
     );
     assert!(matches!(state.modals.top(), Some(Modal::TreePicker { .. })));
+}
+
+#[test]
+fn tree_command_uses_configured_default_filter() {
+    use loom_tui::{TreeFilterMode, UiPreferences};
+
+    let mut state = new_state();
+    state.apply_preferences(&UiPreferences {
+        tree_default_filter: Some("no-tools".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(run_slash(&mut state, "/tree"), vec![Effect::LoadTree]);
+    match state.modals.top() {
+        Some(Modal::TreePicker { filter_mode, .. }) => {
+            assert_eq!(*filter_mode, TreeFilterMode::NoTools);
+        }
+        other => panic!("expected tree picker, got {other:?}"),
+    }
+
+    let mut state = new_state();
+    state.apply_preferences(&UiPreferences {
+        tree_default_filter: Some("user-only".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(run_slash(&mut state, "/tree"), vec![Effect::LoadTree]);
+    match state.modals.top() {
+        Some(Modal::TreePicker { filter_mode, .. }) => {
+            assert_eq!(*filter_mode, TreeFilterMode::UserOnly);
+        }
+        other => panic!("expected tree picker, got {other:?}"),
+    }
 }

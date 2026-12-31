@@ -12,10 +12,10 @@ use loom_protocol::results::{
     SessionTreeNode, SessionTreeResult,
 };
 use loom_session::{
-    EntryKind, SESSION_METADATA_NAMESPACE, Session, SessionStore,
-    session_tree as build_session_tree,
+    DurabilityLevel, EntryKind, SESSION_METADATA_NAMESPACE, Session, SessionStore,
+    metadata::ENTRY_LABEL_KEY_PREFIX, session_tree as build_session_tree,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{
     BranchOpCancelGuard, emit_control_updates, ensure_idle, map_backend_error, resolve_store_for,
@@ -30,7 +30,6 @@ use crate::runtime::{
 };
 use crate::server::ConnectionState;
 
-const BOOKMARK_KEY_PREFIX: &str = "bookmark:";
 const MAX_LABEL_CHARS: usize = 128;
 const MAX_METADATA_KEY_CHARS: usize = 128;
 
@@ -77,53 +76,18 @@ pub(in crate::handlers) async fn session_tree(
         .load(&runtime.shared.session_id)
         .map_err(map_store_error)?;
     let tree = build_session_tree(&session).map_err(map_store_error)?;
-    // Overlay persisted bookmark labels across all branches because
-    // `loom_session::session_tree` currently populates `label` only with the
-    // entry preview text.
-    let mut entry_labels: std::collections::HashMap<String, Option<String>> =
-        std::collections::HashMap::new();
-    for entry in &session.entries {
-        let EntryKind::SessionMetadata {
-            namespace,
-            key,
-            value,
-        } = &entry.kind
-        else {
-            continue;
-        };
-        if namespace != SESSION_METADATA_NAMESPACE {
-            continue;
-        }
-        let Some(target_id) = key.strip_prefix(BOOKMARK_KEY_PREFIX) else {
-            continue;
-        };
-        if value.is_null() {
-            entry_labels.remove(target_id);
-        } else {
-            let label = value
-                .get("label")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            entry_labels.insert(target_id.to_string(), label);
-        }
-    }
     let nodes = tree
         .nodes
         .into_iter()
-        .map(|node| {
-            let label = entry_labels
-                .get(&node.id)
-                .and_then(|value| value.clone())
-                .or(node.label);
-            SessionTreeNode {
-                id: node.id,
-                parent_id: node.parent_id,
-                kind: node.kind,
-                role: node.role,
-                label,
-                summary: node.summary,
-                on_path: node.on_path,
-            }
+        .map(|node| SessionTreeNode {
+            id: node.id,
+            parent_id: node.parent_id,
+            kind: node.kind,
+            role: node.role,
+            label: node.label,
+            user_label: node.user_label,
+            summary: node.summary,
+            on_path: node.on_path,
         })
         .collect();
     to_value(SessionTreeResult {
@@ -160,6 +124,7 @@ fn append_entry_label(
     session_id: &str,
     entry_id: &str,
     label: Option<&str>,
+    expected_revision: Option<CommitSeq>,
 ) -> Result<u64, RpcError> {
     let session = store.load(session_id).map_err(map_store_error)?;
     if !session.entries.iter().any(|entry| entry.id == entry_id) {
@@ -167,29 +132,32 @@ fn append_entry_label(
             "unknown entry id: {entry_id}"
         )));
     }
-    let key = format!("{BOOKMARK_KEY_PREFIX}{entry_id}");
+    let key = format!("{ENTRY_LABEL_KEY_PREFIX}{entry_id}");
     if key.chars().count() > MAX_METADATA_KEY_CHARS || key.chars().any(char::is_control) {
         return Err(RpcError::invalid_params("invalid entry_id"));
     }
-    // `loom_session` does not define a separate `EntryKind::Label` variant;
-    // reuse its reserved `session` / `bookmark:<entry_id>` metadata contract
-    // without restricting targets to the active branch path.
+    // Store tree entry labels under the dedicated `entry_label:` prefix so
+    // setting or clearing a label never overwrites or removes bookmarks.
     let value = match label {
-        Some(text) => json!({ "entry_id": entry_id, "label": text }),
+        Some(text) => Value::String(text.to_string()),
         None => Value::Null,
     };
-    store
-        .append(
+    let receipt = store
+        .commit_batch(
             session_id,
-            EntryKind::SessionMetadata {
+            None,
+            "",
+            vec![EntryKind::SessionMetadata {
                 namespace: SESSION_METADATA_NAMESPACE.to_string(),
                 key,
                 value,
-            },
+            }],
+            None,
+            expected_revision,
+            DurabilityLevel::Process,
         )
-        .map_err(map_store_error)?;
-    let updated = store.load(session_id).map_err(map_store_error)?;
-    Ok(updated.commit_seq.as_u64())
+        .map_err(|error| map_loom_error(error, error_codes::STORAGE_ERROR))?;
+    Ok(receipt.commit_seq.as_u64())
 }
 
 pub(in crate::handlers) async fn session_set_label(
@@ -205,6 +173,9 @@ pub(in crate::handlers) async fn session_set_label(
     let expected_revision = params.expected_revision.map(CommitSeq::new);
     let revision = if let Some(runtime) = get_registered(state, &params.session_id).await {
         ensure_not_killed(&runtime)?;
+        if runtime.shared.is_deleting() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
         crate::ownership::check_expected_revision(
             runtime.shared.store.as_ref(),
             &params.session_id,
@@ -213,16 +184,28 @@ pub(in crate::handlers) async fn session_set_label(
         ensure_idle(&runtime, "cannot label entry while a turn is running").await?;
         let backend = runtime.backend.lock().await;
         ensure_not_killed_locked(&runtime, backend.as_ref())?;
+        if runtime.shared.is_deleting() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
         ensure_idle(&runtime, "cannot label entry while a turn is running").await?;
+        crate::ownership::check_expected_revision(
+            runtime.shared.store.as_ref(),
+            &params.session_id,
+            expected_revision,
+        )?;
         let revision = append_entry_label(
             runtime.shared.store.as_ref(),
             &params.session_id,
             entry_id,
             label.as_deref(),
+            expected_revision,
         )?;
         drop(backend);
         revision
     } else {
+        if state.ownership.is_deleting(&params.session_id).await {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
         let store = resolve_store_for(state, &params.session_id).await?;
         crate::ownership::check_expected_revision(
             store.as_ref(),
@@ -234,6 +217,7 @@ pub(in crate::handlers) async fn session_set_label(
             &params.session_id,
             entry_id,
             label.as_deref(),
+            expected_revision,
         )?
     };
     to_value(SessionSetLabelResult {
@@ -467,7 +451,12 @@ mod tests {
     use loom_artifacts::FileBlobStore;
     use loom_core::Message;
     use loom_protocol::methods;
-    use loom_session::FileSessionStore;
+    use loom_session::{
+        CommitReceipt, EntryId, FileSessionStore, SessionBookmark, SessionEntry, SessionSummary,
+        WriterLease, session_bookmarks, set_session_bookmark,
+    };
+    use serde_json::json;
+    use std::sync::Barrier;
 
     fn test_state(dir: &std::path::Path, store: Arc<dyn SessionStore>) -> Arc<ConnectionState> {
         let (outbound, _rx) = tokio::sync::mpsc::channel(8);
@@ -601,5 +590,228 @@ mod tests {
         .unwrap();
         let parsed: SessionSetLabelResult = serde_json::from_value(result).unwrap();
         assert_eq!(parsed.label.as_deref(), Some("off-branch"));
+    }
+
+    #[tokio::test]
+    async fn session_set_label_and_clear_preserve_bookmarks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let session_id = store.create().unwrap().id;
+        let first = store
+            .append(
+                &session_id,
+                EntryKind::Message {
+                    message: Message::user("initial message"),
+                },
+            )
+            .unwrap();
+        set_session_bookmark(store.as_ref(), &session_id, &first.id, Some("keep-me")).unwrap();
+        let state = test_state(dir.path(), store.clone());
+
+        let set_val = session_set_label(
+            &state,
+            &Request::new(1, methods::SESSION_SET_LABEL).with_params(json!({
+                "session_id": session_id,
+                "entry_id": first.id,
+                "label": "tree-pin"
+            })),
+        )
+        .await
+        .unwrap();
+        let set_res: SessionSetLabelResult = serde_json::from_value(set_val).unwrap();
+        assert_eq!(set_res.label.as_deref(), Some("tree-pin"));
+
+        let session = store.load(&session_id).unwrap();
+        assert_eq!(
+            session_bookmarks(&session),
+            vec![SessionBookmark {
+                entry_id: first.id.clone(),
+                label: Some("keep-me".to_string()),
+            }]
+        );
+        let tree = build_session_tree(&session).unwrap();
+        let node = tree.nodes.iter().find(|n| n.id == first.id).unwrap();
+        assert_eq!(node.label.as_deref(), Some("initial message"));
+        assert_eq!(node.user_label.as_deref(), Some("tree-pin"));
+
+        session_set_label(
+            &state,
+            &Request::new(2, methods::SESSION_SET_LABEL).with_params(json!({
+                "session_id": session_id,
+                "entry_id": first.id,
+                "label": Value::Null
+            })),
+        )
+        .await
+        .unwrap();
+        let updated = store.load(&session_id).unwrap();
+        assert_eq!(
+            session_bookmarks(&updated),
+            vec![SessionBookmark {
+                entry_id: first.id.clone(),
+                label: Some("keep-me".to_string()),
+            }]
+        );
+        let tree_after = build_session_tree(&updated).unwrap();
+        let node_after = tree_after.nodes.iter().find(|n| n.id == first.id).unwrap();
+        assert_eq!(node_after.user_label, None);
+    }
+
+    #[tokio::test]
+    async fn session_set_label_cold_rejected_while_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let session_id = store.create().unwrap().id;
+        let first = store
+            .append(
+                &session_id,
+                EntryKind::Message {
+                    message: Message::user("initial"),
+                },
+            )
+            .unwrap();
+        let state = test_state(dir.path(), store.clone());
+        state.ownership.mark_deleting(session_id.clone()).await;
+
+        let err = session_set_label(
+            &state,
+            &Request::new(1, methods::SESSION_SET_LABEL).with_params(json!({
+                "session_id": session_id,
+                "entry_id": first.id,
+                "label": "should-fail"
+            })),
+        )
+        .await
+        .expect_err("deleting session must reject cold label write");
+        assert_eq!(err.code, error_codes::SESSION_NOT_FOUND);
+
+        state.ownership.clear_deleting(&session_id).await;
+    }
+
+    struct BarrierStore {
+        inner: Arc<dyn SessionStore>,
+        load_barrier: Arc<Barrier>,
+    }
+
+    impl SessionStore for BarrierStore {
+        fn create(&self) -> Result<Session, LoomError> {
+            self.inner.create()
+        }
+        fn load(&self, id: &str) -> Result<Session, LoomError> {
+            let session = self.inner.load(id)?;
+            self.load_barrier.wait();
+            Ok(session)
+        }
+        fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+            self.inner.append(id, kind)
+        }
+        fn append_from(
+            &self,
+            id: &str,
+            parent_id: &EntryId,
+            kind: EntryKind,
+        ) -> Result<SessionEntry, LoomError> {
+            self.inner.append_from(id, parent_id, kind)
+        }
+        fn set_leaf(&self, id: &str, entry_id: &EntryId) -> Result<(), LoomError> {
+            self.inner.set_leaf(id, entry_id)
+        }
+        fn fork(&self, id: &str, from_entry_id: &EntryId) -> Result<Session, LoomError> {
+            self.inner.fork(id, from_entry_id)
+        }
+        fn list(&self) -> Result<Vec<SessionSummary>, LoomError> {
+            self.inner.list()
+        }
+        fn delete(&self, id: &str) -> Result<(), LoomError> {
+            self.inner.delete(id)
+        }
+        fn commit_batch(
+            &self,
+            id: &str,
+            lease: Option<&WriterLease>,
+            branch_id: &str,
+            entries: Vec<EntryKind>,
+            parent_id: Option<&EntryId>,
+            expected_revision: Option<CommitSeq>,
+            durability: DurabilityLevel,
+        ) -> Result<CommitReceipt, LoomError> {
+            self.inner.commit_batch(
+                id,
+                lease,
+                branch_id,
+                entries,
+                parent_id,
+                expected_revision,
+                durability,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn session_set_label_fences_concurrent_cold_writes_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let session_id = file_store.create().unwrap().id;
+        let first = file_store
+            .append(
+                &session_id,
+                EntryKind::Message {
+                    message: Message::user("initial"),
+                },
+            )
+            .unwrap();
+        let initial_rev = file_store.load(&session_id).unwrap().commit_seq.as_u64();
+        // Both concurrent calls call `load` twice before `commit_batch` (once in
+        // `check_expected_revision`, once in `append_entry_label`). A 2-party
+        // barrier on two dedicated blocking threads forces both to pass
+        // pre-check on the same initial revision without starving async workers.
+        let store: Arc<dyn SessionStore> = Arc::new(BarrierStore {
+            inner: file_store,
+            load_barrier: Arc::new(Barrier::new(2)),
+        });
+        let state = test_state(dir.path(), store);
+        let handle = tokio::runtime::Handle::current();
+
+        let s1 = state.clone();
+        let s2 = state.clone();
+        let sid1 = session_id.clone();
+        let sid2 = session_id.clone();
+        let eid1 = first.id.clone();
+        let eid2 = first.id.clone();
+        let h1 = handle.clone();
+        let h2 = handle.clone();
+        let t1 = tokio::task::spawn_blocking(move || {
+            h1.block_on(session_set_label(
+                &s1,
+                &Request::new(1, methods::SESSION_SET_LABEL).with_params(json!({
+                    "session_id": sid1,
+                    "entry_id": eid1,
+                    "label": "first",
+                    "expected_revision": initial_rev
+                })),
+            ))
+        });
+        let t2 = tokio::task::spawn_blocking(move || {
+            h2.block_on(session_set_label(
+                &s2,
+                &Request::new(2, methods::SESSION_SET_LABEL).with_params(json!({
+                    "session_id": sid2,
+                    "entry_id": eid2,
+                    "label": "second",
+                    "expected_revision": initial_rev
+                })),
+            ))
+        });
+        let outcomes = [t1.await.unwrap(), t2.await.unwrap()];
+        let ok_count = outcomes.iter().filter(|r| r.is_ok()).count();
+        let conflict_count = outcomes
+            .iter()
+            .filter(|r| matches!(r, Err(err) if err.code == error_codes::CONFLICT))
+            .count();
+        assert_eq!(ok_count, 1, "expected exactly one winner: {outcomes:?}");
+        assert_eq!(
+            conflict_count, 1,
+            "expected exactly one conflict: {outcomes:?}"
+        );
     }
 }

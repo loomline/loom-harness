@@ -32,6 +32,8 @@ pub struct SessionTreeNode {
     pub role: Option<String>,
     /// Short preview of the entry content.
     pub label: Option<String>,
+    /// Explicit user-assigned label for this entry, if any.
+    pub user_label: Option<String>,
     /// Full summary text for compaction and branch summary entries.
     pub summary: Option<String>,
     /// Whether this entry lies on the active root-to-leaf path.
@@ -46,6 +48,7 @@ pub fn session_tree(session: &Session) -> Result<SessionTree, LoomError> {
     let path = session.current_path()?;
     let active_path: Vec<EntryId> = path.iter().map(|entry| entry.id.clone()).collect();
     let on_path: HashSet<&str> = active_path.iter().map(String::as_str).collect();
+    let user_labels = crate::metadata::session_entry_labels(session);
     let nodes = session
         .entries
         .iter()
@@ -58,6 +61,7 @@ pub fn session_tree(session: &Session) -> Result<SessionTree, LoomError> {
                 _ => None,
             },
             label: entry_label(entry),
+            user_label: user_labels.get(&entry.id).cloned(),
             summary: match &entry.kind {
                 EntryKind::Compaction { summary, .. }
                 | EntryKind::BranchSummary { summary, .. } => Some(summary.clone()),

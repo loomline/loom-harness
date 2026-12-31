@@ -94,6 +94,14 @@ fn tree_row_text_panned(
     };
     let gutter = format!("{}{}", row.prefix, toggle);
     let mut body = format!("[{}] {}", node_tag(node), node_label(node));
+    if let Some(user_label) = node
+        .user_label
+        .as_deref()
+        .map(sanitize_inline)
+        .filter(|label| !label.trim().is_empty())
+    {
+        body.push_str(&format!(" [{user_label}]"));
+    }
     if node.on_path {
         body.push_str(" *");
     }
@@ -332,6 +340,7 @@ mod tests {
                 kind: "message".to_string(),
                 role: Some("user".to_string()),
                 label: Some("abcdefghijklmnopqrstuvwxyz".to_string()),
+                user_label: None,
                 summary: None,
                 on_path: false,
             }],
@@ -348,6 +357,38 @@ mod tests {
         assert!(
             rendered.starts_with("├─▾ ‹"),
             "expected fixed gutter and pan indicator, got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn tree_row_renders_user_label_badge_alongside_preview() {
+        let tree = SessionTreeResult {
+            session_id: "s1".to_string(),
+            leaf: Some("n1".to_string()),
+            active_path: vec!["n1".to_string()],
+            nodes: vec![SessionTreeNode {
+                id: "n1".to_string(),
+                parent_id: None,
+                kind: "message".to_string(),
+                role: Some("user".to_string()),
+                label: Some("initial prompt".to_string()),
+                user_label: Some("checkpoint".to_string()),
+                summary: None,
+                on_path: true,
+            }],
+        };
+        let row = TreeRow {
+            node_index: 0,
+            depth: 0,
+            prefix: String::new(),
+            has_children: false,
+            expanded: false,
+            parent_row_index: None,
+        };
+        let rendered = tree_row_text_panned(&row, &tree, Some("n1"), 0, 80);
+        assert!(
+            rendered.contains("[user] initial prompt [checkpoint] * (leaf)"),
+            "{rendered}"
         );
     }
 }

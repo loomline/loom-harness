@@ -24,6 +24,9 @@ pub const MAX_FILE_SEARCH_LIMIT: u32 = 200;
 /// Maximum accepted `files/search` query length in bytes.
 pub const MAX_FILE_SEARCH_QUERY_BYTES: usize = 512;
 
+/// Maximum accepted `session/list` query length in bytes.
+pub const MAX_SESSION_LIST_QUERY_BYTES: usize = 512;
+
 fn default_protocol_version() -> u32 {
     PROTOCOL_VERSION
 }

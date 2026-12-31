@@ -6,7 +6,8 @@ use std::sync::Arc;
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::params::{
-    ModelListParams, SessionDeleteParams, SessionListParams, SessionSetNameParams,
+    MAX_SESSION_LIST_QUERY_BYTES, ModelListParams, SessionDeleteParams, SessionListParams,
+    SessionSetNameParams,
 };
 use loom_protocol::results::{
     ModelListResult, ModelSummary, SessionDeleteResult, SessionListEntry, SessionListResult,
@@ -35,6 +36,8 @@ pub(in crate::handlers) use model_and_mode::{
 
 /// Namespace for session metadata entries such as the display name.
 const NAME_NAMESPACE: &str = "session";
+/// Hard cap on total message text bytes scanned across one `session/list` call.
+const MAX_SESSION_LIST_SCAN_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) fn map_backend_error(error: loom_core::LoomError) -> RpcError {
     map_loom_error(error, error_codes::INTERNAL_ERROR)
@@ -222,21 +225,40 @@ pub(in crate::handlers) async fn model_list(
     to_value(ModelListResult { models })
 }
 
-fn session_entries_match_query(session: &loom_session::Session, needle: &str) -> bool {
-    session.entries.iter().any(|entry| match &entry.kind {
-        EntryKind::Message { message } => message.content.iter().any(|block| match block {
-            loom_core::ContentBlock::Text { text } => text.to_lowercase().contains(needle),
-            loom_core::ContentBlock::Thinking { thinking, .. } => {
-                thinking.to_lowercase().contains(needle)
+fn session_entries_match_query(
+    session: &loom_session::Session,
+    needle: &str,
+    remaining_budget: &mut usize,
+) -> bool {
+    if *remaining_budget == 0 {
+        return false;
+    }
+    let Ok(path) = session.current_path() else {
+        return false;
+    };
+    for entry in path {
+        let EntryKind::Message { message } = &entry.kind else {
+            continue;
+        };
+        for block in &message.content {
+            let loom_core::ContentBlock::Text { text } = block else {
+                continue;
+            };
+            if *remaining_budget == 0 {
+                return false;
             }
-            _ => false,
-        }),
-        EntryKind::Custom { data, .. } => data.to_string().to_lowercase().contains(needle),
-        EntryKind::SessionMetadata { value, .. } => {
-            value.to_string().to_lowercase().contains(needle)
+            let mut end = (*remaining_budget).min(text.len());
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let slice = &text[..end];
+            *remaining_budget = remaining_budget.saturating_sub(slice.len());
+            if slice.to_lowercase().contains(needle) {
+                return true;
+            }
         }
-        _ => false,
-    })
+    }
+    false
 }
 
 fn entry_matches_query(entry: &SessionListEntry, needle: &str) -> bool {
@@ -260,53 +282,46 @@ pub(in crate::handlers) async fn session_list(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionListParams = parse_params_or_default(request)?;
+    if params
+        .scope
+        .as_deref()
+        .is_some_and(|scope| !scope.trim().is_empty())
+    {
+        return Err(RpcError::invalid_params(
+            "session/list scope filtering is not supported by this server",
+        ));
+    }
+    let sort_by_name = match params.sort.as_deref() {
+        None => false,
+        Some(sort) => {
+            let normalized = sort.trim();
+            if normalized.eq_ignore_ascii_case("recent") {
+                false
+            } else if normalized.eq_ignore_ascii_case("name") {
+                true
+            } else {
+                return Err(RpcError::invalid_params(format!(
+                    "invalid session/list sort `{sort}`: expected `recent` or `name`"
+                )));
+            }
+        }
+    };
+    if let Some(query) = params.query.as_deref()
+        && query.len() > MAX_SESSION_LIST_QUERY_BYTES
+    {
+        return Err(RpcError::invalid_params(format!(
+            "session/list query exceeds {MAX_SESSION_LIST_QUERY_BYTES} bytes"
+        )));
+    }
     let query_needle = params
         .query
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty())
         .map(str::to_lowercase);
-    let query_needle_bg = query_needle.clone();
     let store = resolve_store(state).await?;
     let decorator = state.config.session_list_decorator.clone();
-    let raw_entries =
-        tokio::task::spawn_blocking(move || -> Result<Vec<(SessionListEntry, bool)>, RpcError> {
-            let summaries = store.list().map_err(map_store_error)?;
-            let mut entries = Vec::with_capacity(summaries.len());
-            for summary in summaries {
-                // Skip entries that are corrupt, truncated, or deleted between
-                // listing and loading so one bad file never aborts the whole list.
-                let Ok(session) = store.load(&summary.id) else {
-                    continue;
-                };
-                let mut entry = SessionListEntry {
-                    session_id: summary.id,
-                    name: latest_session_name(&session),
-                    leaf: summary.leaf,
-                    entry_count: summary.entry_count,
-                    message_count: summary.message_count,
-                    updated_at: summary.updated_at,
-                    model: latest_session_model(&session),
-                    last_user_message: latest_user_message_preview(&session, 120),
-                    status: Some("idle".to_string()),
-                    resumable: has_abandoned_invocation(&session),
-                    relationship: None,
-                    subsession: None,
-                };
-                if let Some(decorator) = &decorator {
-                    decorator(&session, &mut entry);
-                }
-                let content_match = query_needle_bg
-                    .as_deref()
-                    .is_some_and(|needle| session_entries_match_query(&session, needle));
-                entries.push((entry, content_match));
-            }
-            Ok(entries)
-        })
-        .await
-        .map_err(|error| {
-            RpcError::internal_error(format!("session list task failed: {error}"))
-        })??;
+    let live_decorator = state.config.live_session_decorator.clone();
     let live_subsessions = collect_live_subsessions(state).await;
     // Clone live runtime handles and release the owners lock before locking
     // individual runtime states to preserve lock order.
@@ -333,74 +348,109 @@ pub(in crate::handlers) async fn session_list(
         };
         live_statuses.insert(session_id, status);
     }
-    let mut sessions = Vec::with_capacity(raw_entries.len());
-    for (mut entry, content_match) in raw_entries {
-        let abandoned = entry.resumable;
-        if let Some(desc) = live_subsessions.get(&entry.session_id) {
-            entry.subsession = Some(desc.clone());
-            if entry.relationship.is_none() && !desc.parent_session_id.is_empty() {
-                entry.relationship = Some(loom_protocol::results::SessionRelationship {
-                    parent_session_id: Some(desc.parent_session_id.clone()),
-                    kind: Some("subsession".to_string()),
-                });
-            }
-            if desc.model.is_some() {
-                entry.model = desc.model.clone();
-            }
-        }
-        if let Some(&status) = live_statuses.get(&entry.session_id) {
-            entry.status = serde_json::to_value(status)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string));
-            entry.resumable = is_resumable_state(status, entry.subsession.as_ref(), abandoned);
-        } else if let Some(desc) = entry.subsession.as_ref() {
-            entry.status = serde_json::to_value(desc.state)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string));
-            entry.resumable =
-                is_resumable_state(loom_protocol::SessionStatus::Idle, Some(desc), abandoned);
-        }
-        if let Some(live_decorator) = &state.config.live_session_decorator {
-            live_decorator(&mut entry);
-        }
-        let parent_id = entry
-            .relationship
-            .as_ref()
-            .and_then(|rel| rel.parent_session_id.as_deref())
-            .or_else(|| {
-                entry
-                    .subsession
+    let parent_session_id = params.parent_session_id;
+    let include_children = params.include_children;
+    let named_only = params.named_only;
+    let mut sessions =
+        tokio::task::spawn_blocking(move || -> Result<Vec<SessionListEntry>, RpcError> {
+            let summaries = store.list().map_err(map_store_error)?;
+            let mut entries = Vec::with_capacity(summaries.len());
+            let mut remaining_scan_budget = MAX_SESSION_LIST_SCAN_BYTES;
+            for summary in summaries {
+                // Skip entries that are corrupt, truncated, or deleted between
+                // listing and loading so one bad file never aborts the whole list.
+                let Ok(session) = store.load(&summary.id) else {
+                    continue;
+                };
+                let abandoned = has_abandoned_invocation(&session);
+                let mut entry = SessionListEntry {
+                    session_id: summary.id,
+                    name: latest_session_name(&session),
+                    leaf: summary.leaf,
+                    entry_count: summary.entry_count,
+                    message_count: summary.message_count,
+                    updated_at: summary.updated_at,
+                    model: latest_session_model(&session),
+                    last_user_message: latest_user_message_preview(&session, 120),
+                    status: Some("idle".to_string()),
+                    resumable: abandoned,
+                    relationship: None,
+                    subsession: None,
+                };
+                if let Some(decorator) = &decorator {
+                    decorator(&session, &mut entry);
+                }
+                if let Some(desc) = live_subsessions.get(&entry.session_id) {
+                    entry.subsession = Some(desc.clone());
+                    if entry.relationship.is_none() && !desc.parent_session_id.is_empty() {
+                        entry.relationship = Some(loom_protocol::results::SessionRelationship {
+                            parent_session_id: Some(desc.parent_session_id.clone()),
+                            kind: Some("subsession".to_string()),
+                        });
+                    }
+                    if desc.model.is_some() {
+                        entry.model = desc.model.clone();
+                    }
+                }
+                if let Some(&status) = live_statuses.get(&entry.session_id) {
+                    entry.status = serde_json::to_value(status)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string));
+                    entry.resumable =
+                        is_resumable_state(status, entry.subsession.as_ref(), abandoned);
+                } else if let Some(desc) = entry.subsession.as_ref() {
+                    entry.status = serde_json::to_value(desc.state)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string));
+                    entry.resumable = is_resumable_state(
+                        loom_protocol::SessionStatus::Idle,
+                        Some(desc),
+                        abandoned,
+                    );
+                }
+                if let Some(live_decorator) = &live_decorator {
+                    live_decorator(&mut entry);
+                }
+                let parent_id = entry
+                    .relationship
                     .as_ref()
-                    .map(|sub| sub.parent_session_id.as_str())
-            });
-        if let Some(target_parent) = params.parent_session_id.as_deref() {
-            if parent_id != Some(target_parent) {
-                continue;
+                    .and_then(|rel| rel.parent_session_id.as_deref())
+                    .or_else(|| {
+                        entry
+                            .subsession
+                            .as_ref()
+                            .map(|sub| sub.parent_session_id.as_str())
+                    });
+                if let Some(target_parent) = parent_session_id.as_deref() {
+                    if parent_id != Some(target_parent) {
+                        continue;
+                    }
+                } else if include_children == Some(false) && parent_id.is_some() {
+                    continue;
+                }
+                if named_only
+                    && entry
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                {
+                    continue;
+                }
+                if let Some(needle) = query_needle.as_deref()
+                    && !entry_matches_query(&entry, needle)
+                    && !session_entries_match_query(&session, needle, &mut remaining_scan_budget)
+                {
+                    continue;
+                }
+                entries.push(entry);
             }
-        } else if params.include_children == Some(false) && parent_id.is_some() {
-            continue;
-        }
-        if params.named_only
-            && entry
-                .name
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty)
-        {
-            continue;
-        }
-        if let Some(needle) = query_needle.as_deref()
-            && !content_match
-            && !entry_matches_query(&entry, needle)
-        {
-            continue;
-        }
-        sessions.push(entry);
-    }
-    let sort_by_name = params
-        .sort
-        .as_deref()
-        .is_some_and(|sort| sort.trim().eq_ignore_ascii_case("name"));
+            Ok(entries)
+        })
+        .await
+        .map_err(|error| {
+            RpcError::internal_error(format!("session list task failed: {error}"))
+        })??;
     let compare_recent =
         |a: &SessionListEntry, b: &SessionListEntry| match (a.updated_at, b.updated_at) {
             (Some(left), Some(right)) => right
@@ -712,5 +762,144 @@ mod tests {
         let queried: SessionListResult = serde_json::from_value(queried_val).unwrap();
         assert_eq!(queried.sessions.len(), 1);
         assert_eq!(queried.sessions[0].session_id, s_zeta);
+    }
+
+    #[tokio::test]
+    async fn session_list_rejects_unsupported_scope_invalid_sort_and_oversized_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+        let config = crate::server::ServerConfig::new(Arc::new(FileBlobStore::for_dir(
+            dir.path().join("blobs"),
+        )))
+        .with_store(store);
+        let factory: crate::backend::BackendFactory =
+            Arc::new(|_| Err(LoomError::new(ErrorKind::Internal, "unused")));
+        let state = Arc::new(ConnectionState::new(config, factory, outbound));
+
+        let scope_err = session_list(
+            &state,
+            &Request::new(1, methods::SESSION_LIST).with_params(json!({ "scope": "workspace" })),
+        )
+        .await
+        .expect_err("unsupported scope must fail closed");
+        assert_eq!(scope_err.code, error_codes::INVALID_PARAMS);
+
+        let sort_err = session_list(
+            &state,
+            &Request::new(2, methods::SESSION_LIST).with_params(json!({ "sort": "size" })),
+        )
+        .await
+        .expect_err("invalid sort must fail closed");
+        assert_eq!(sort_err.code, error_codes::INVALID_PARAMS);
+
+        let oversized = "x".repeat(MAX_SESSION_LIST_QUERY_BYTES + 1);
+        let query_err = session_list(
+            &state,
+            &Request::new(3, methods::SESSION_LIST).with_params(json!({ "query": oversized })),
+        )
+        .await
+        .expect_err("oversized query must fail closed");
+        assert_eq!(query_err.code, error_codes::INVALID_PARAMS);
+
+        // Explicit `recent` sort succeeds.
+        session_list(
+            &state,
+            &Request::new(4, methods::SESSION_LIST).with_params(json!({ "sort": " Recent " })),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_list_query_excludes_thinking_custom_metadata_and_off_branch_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let sid = store.create().unwrap().id;
+        let root = store
+            .append(
+                &sid,
+                EntryKind::Message {
+                    message: Message::user("visible anchor"),
+                },
+            )
+            .unwrap();
+        let _off_branch = store
+            .append(
+                &sid,
+                EntryKind::Message {
+                    message: Message::user("secret_off_branch_token"),
+                },
+            )
+            .unwrap();
+        store.set_leaf(&sid, &root.id).unwrap();
+        store
+            .append(
+                &sid,
+                EntryKind::Message {
+                    message: Message::assistant(vec![loom_core::ContentBlock::thinking(
+                        "secret_thinking_token",
+                    )]),
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                &sid,
+                EntryKind::Custom {
+                    data: json!({ "payload": "secret_custom_token" }),
+                    namespace: Some("plugin".to_string()),
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                &sid,
+                EntryKind::SessionMetadata {
+                    namespace: "ext".to_string(),
+                    key: "k".to_string(),
+                    value: json!({ "note": "secret_metadata_token" }),
+                },
+            )
+            .unwrap();
+
+        let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+        let config = crate::server::ServerConfig::new(Arc::new(FileBlobStore::for_dir(
+            dir.path().join("blobs"),
+        )))
+        .with_store(store);
+        let factory: crate::backend::BackendFactory =
+            Arc::new(|_| Err(LoomError::new(ErrorKind::Internal, "unused")));
+        let state = Arc::new(ConnectionState::new(config, factory, outbound));
+
+        for forbidden in [
+            "secret_off_branch_token",
+            "secret_thinking_token",
+            "secret_custom_token",
+            "secret_metadata_token",
+        ] {
+            let val = session_list(
+                &state,
+                &Request::new(1, methods::SESSION_LIST).with_params(json!({ "query": forbidden })),
+            )
+            .await
+            .unwrap();
+            let parsed: SessionListResult = serde_json::from_value(val).unwrap();
+            assert!(
+                parsed.sessions.is_empty(),
+                "session/list query must not match {forbidden}"
+            );
+        }
+
+        let visible_val = session_list(
+            &state,
+            &Request::new(2, methods::SESSION_LIST)
+                .with_params(json!({ "query": "visible anchor" })),
+        )
+        .await
+        .unwrap();
+        let visible: SessionListResult = serde_json::from_value(visible_val).unwrap();
+        assert_eq!(visible.sessions.len(), 1);
+        assert_eq!(visible.sessions[0].session_id, sid);
     }
 }

@@ -87,6 +87,7 @@ fn is_internal_plumbing_kind(kind: &str) -> bool {
             | "operation_intent"
             | "operation_outcome"
             | "extension_state"
+            | "session_metadata"
             | "state_delta"
     )
 }
@@ -118,7 +119,7 @@ fn node_matches_mode(node: &SessionTreeNode, mode: TreeFilterMode) -> bool {
         TreeFilterMode::LabeledOnly => {
             node.kind == "label"
                 || node
-                    .label
+                    .user_label
                     .as_deref()
                     .is_some_and(|label| !label.trim().is_empty())
         }
@@ -137,6 +138,10 @@ fn node_matches_query(node: &SessionTreeNode, needle: &str) -> bool {
             .is_some_and(|role| role.to_lowercase().contains(needle))
         || node
             .label
+            .as_deref()
+            .is_some_and(|label| label.to_lowercase().contains(needle))
+        || node
+            .user_label
             .as_deref()
             .is_some_and(|label| label.to_lowercase().contains(needle))
         || node
@@ -470,7 +475,7 @@ pub(crate) fn tree_picker_key_ext(
             if is_ctrl_l || plain_char(key) == Some('l') {
                 if label_supported {
                     let mut composer = Composer::new();
-                    composer.set_text(node.label.as_deref().unwrap_or(""));
+                    composer.set_text(node.user_label.as_deref().unwrap_or(""));
                     *editing_label = Some((node.id.clone(), composer));
                 }
                 return TreeAction::None;
@@ -768,6 +773,7 @@ mod tests {
             kind: kind.to_string(),
             role: role.map(str::to_string),
             label: label.map(str::to_string),
+            user_label: None,
             summary: summary.map(str::to_string),
             on_path: true,
         }
@@ -798,30 +804,62 @@ mod tests {
 
     #[test]
     fn tree_no_tools_and_labeled_only_filter_correctly() {
+        let mut tagged = sample_node(
+            "a1",
+            Some("u1"),
+            "message",
+            Some("assistant"),
+            Some("reply"),
+            None,
+        );
+        tagged.user_label = Some("checkpoint".to_string());
         let tree = SessionTreeResult {
             session_id: "s1".to_string(),
             leaf: Some("t1".to_string()),
             active_path: Vec::new(),
             nodes: vec![
                 sample_node("u1", None, "message", Some("user"), Some("hello"), None),
-                sample_node("t1", Some("u1"), "message", Some("tool"), Some("out"), None),
+                tagged,
+                sample_node(
+                    "sm1",
+                    Some("a1"),
+                    "session_metadata",
+                    None,
+                    Some("meta"),
+                    None,
+                ),
+                sample_node(
+                    "t1",
+                    Some("sm1"),
+                    "message",
+                    Some("tool"),
+                    Some("out"),
+                    None,
+                ),
                 sample_node("l1", Some("t1"), "label", None, Some("pin"), None),
                 sample_node("m1", Some("l1"), "model_change", None, None, None),
             ],
         };
         let empty = BTreeSet::new();
+        let default_ids: Vec<&str> =
+            flatten_tree_filtered(&tree, &empty, TreeFilterMode::Default, "")
+                .into_iter()
+                .map(|row| tree.nodes[row.node_index].id.as_str())
+                .collect();
+        assert_eq!(default_ids, vec!["u1", "a1", "t1", "l1", "m1"]);
+
         let no_tools: Vec<&str> = flatten_tree_filtered(&tree, &empty, TreeFilterMode::NoTools, "")
             .into_iter()
             .map(|row| tree.nodes[row.node_index].id.as_str())
             .collect();
-        assert_eq!(no_tools, vec!["u1", "l1", "m1"]);
+        assert_eq!(no_tools, vec!["u1", "a1", "l1", "m1"]);
 
         let labeled: Vec<&str> =
             flatten_tree_filtered(&tree, &empty, TreeFilterMode::LabeledOnly, "")
                 .into_iter()
                 .map(|row| tree.nodes[row.node_index].id.as_str())
                 .collect();
-        assert_eq!(labeled, vec!["u1", "t1", "l1"]);
+        assert_eq!(labeled, vec!["a1", "l1"]);
     }
 
     #[test]
@@ -911,6 +949,7 @@ mod tests {
         );
         assert!(editing_label.is_some());
         if let Some((_, ref mut composer)) = editing_label {
+            assert_eq!(composer.expanded_text(), "");
             composer.set_text("milestone");
         }
         let saved = tree_picker_key_ext(
@@ -937,6 +976,30 @@ mod tests {
                 if entry_id == "u1" && label.as_deref() == Some("milestone")
         ));
         assert!(editing_label.is_none());
+
+        // When user_label is set, 'l' prefills from user_label rather than preview label.
+        let mut labeled_tree = tree.clone();
+        labeled_tree.nodes[0].user_label = Some("existing-pin".to_string());
+        let _ = tree_picker_key_ext(
+            TreePickerState {
+                tree: Some(&labeled_tree),
+                selected: &mut selected,
+                collapsed: &mut collapsed,
+                filter_mode: &mut filter_mode,
+                filter: &mut filter,
+                searching: &mut searching,
+            },
+            TreeUiExtras {
+                h_offset: &mut h_offset,
+                editing_label: &mut editing_label,
+                label_supported: true,
+            },
+            KeyStroke::new(KeyCode::Char('l'), KeyModifiers::NONE),
+            None,
+            40,
+        );
+        let (_, prefilled) = editing_label.take().expect("expected label composer");
+        assert_eq!(prefilled.expanded_text(), "existing-pin");
 
         // When label_supported is false, 'l' does not enter label edit mode.
         let _ = tree_picker_key_ext(

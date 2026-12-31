@@ -4,7 +4,7 @@
 //! and reads on other branches inherit metadata from their own active path.
 //! `Value::Null` is a removal tombstone for the addressed `(namespace, key)`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use loom_core::{ErrorKind, LoomError};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,9 @@ const MAX_BOOKMARK_LABEL_CHARS: usize = 128;
 const SESSION_NAME_KEY: &str = "name";
 const LABEL_KEY_PREFIX: &str = "label:";
 const BOOKMARK_KEY_PREFIX: &str = "bookmark:";
+/// Metadata key prefix for user-assigned entry labels (`entry_label:<entry_id>`).
+/// Distinct from [`BOOKMARK_KEY_PREFIX`] so entry labels never modify bookmarks.
+pub const ENTRY_LABEL_KEY_PREFIX: &str = "entry_label:";
 
 /// One bookmark on the active branch path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +364,53 @@ pub fn session_bookmarks(session: &Session) -> Vec<SessionBookmark> {
         .collect()
 }
 
+/// User-assigned entry labels across all branches whose target entries exist
+/// in `session`.
+///
+/// Uses [`ENTRY_LABEL_KEY_PREFIX`], keeping tree entry labels separate from
+/// bookmarks. Non-empty strings set the label; `Value::Null` or blank strings
+/// clear it.
+pub fn session_entry_labels(session: &Session) -> HashMap<String, String> {
+    let existing_ids: HashSet<&str> = session
+        .entries
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    let mut labels = HashMap::new();
+    for entry in &session.entries {
+        let EntryKind::SessionMetadata {
+            namespace,
+            key,
+            value,
+        } = &entry.kind
+        else {
+            continue;
+        };
+        if namespace != SESSION_METADATA_NAMESPACE {
+            continue;
+        }
+        let Some(entry_id) = key.strip_prefix(ENTRY_LABEL_KEY_PREFIX) else {
+            continue;
+        };
+        if !existing_ids.contains(entry_id) {
+            continue;
+        }
+        if value.is_null() {
+            labels.remove(entry_id);
+            continue;
+        }
+        if let Some(raw) = value.as_str() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                labels.remove(entry_id);
+            } else {
+                labels.insert(entry_id.to_string(), trimmed.to_string());
+            }
+        }
+    }
+    labels
+}
+
 /// Write generic extension metadata under `namespace`/`key`. The reserved
 /// `session` namespace is rejected.
 pub fn set_session_metadata(
@@ -421,4 +471,103 @@ pub fn list_session_metadata_namespaces(session: &Session) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::SessionEntry;
+    use loom_core::Message;
+
+    fn meta_entry(id: &str, parent_id: Option<&str>, key: &str, value: Value) -> SessionEntry {
+        SessionEntry::new(
+            id,
+            parent_id.map(str::to_string),
+            EntryKind::SessionMetadata {
+                namespace: SESSION_METADATA_NAMESPACE.to_string(),
+                key: key.to_string(),
+                value,
+            },
+        )
+    }
+
+    #[test]
+    fn entry_labels_fold_separately_from_bookmarks_and_ignore_missing_targets() {
+        let mut session = Session::empty("s-labels");
+        session.entries.push(SessionEntry::new(
+            "e1",
+            None,
+            EntryKind::Message {
+                message: Message::user("first"),
+            },
+        ));
+        session.entries.push(SessionEntry::new(
+            "e2",
+            Some("e1".to_string()),
+            EntryKind::Message {
+                message: Message::user("off-branch"),
+            },
+        ));
+        session.entries.push(SessionEntry::new(
+            "e3",
+            Some("e1".to_string()),
+            EntryKind::Message {
+                message: Message::user("active"),
+            },
+        ));
+        session.leaf = Some("e3".to_string());
+
+        session.entries.push(meta_entry(
+            "m1",
+            Some("e3"),
+            &format!("{BOOKMARK_KEY_PREFIX}e1"),
+            json!({ "entry_id": "e1", "label": "saved-bookmark" }),
+        ));
+        session.entries.push(meta_entry(
+            "m2",
+            Some("m1"),
+            &format!("{ENTRY_LABEL_KEY_PREFIX}e1"),
+            json!("  checkpoint  "),
+        ));
+        session.entries.push(meta_entry(
+            "m3",
+            Some("m2"),
+            &format!("{ENTRY_LABEL_KEY_PREFIX}e2"),
+            json!("alt-branch"),
+        ));
+        session.entries.push(meta_entry(
+            "m4",
+            Some("m3"),
+            &format!("{ENTRY_LABEL_KEY_PREFIX}e3"),
+            json!("temp"),
+        ));
+        session.entries.push(meta_entry(
+            "m5",
+            Some("m4"),
+            &format!("{ENTRY_LABEL_KEY_PREFIX}e3"),
+            Value::Null,
+        ));
+        session.entries.push(meta_entry(
+            "m6",
+            Some("m5"),
+            &format!("{ENTRY_LABEL_KEY_PREFIX}missing"),
+            json!("ghost"),
+        ));
+        session.leaf = Some("m6".to_string());
+
+        let labels = session_entry_labels(&session);
+        assert_eq!(labels.get("e1").map(String::as_str), Some("checkpoint"));
+        assert_eq!(labels.get("e2").map(String::as_str), Some("alt-branch"));
+        assert!(!labels.contains_key("e3"));
+        assert!(!labels.contains_key("missing"));
+
+        let bookmarks = session_bookmarks(&session);
+        assert_eq!(
+            bookmarks,
+            vec![SessionBookmark {
+                entry_id: "e1".to_string(),
+                label: Some("saved-bookmark".to_string()),
+            }]
+        );
+    }
 }

@@ -25,6 +25,7 @@ fn session_tree_params_and_results_roundtrip() {
                 kind: "message".into(),
                 role: Some("user".into()),
                 label: Some("hello".into()),
+                user_label: Some("checkpoint".into()),
                 summary: None,
                 on_path: true,
             },
@@ -34,6 +35,7 @@ fn session_tree_params_and_results_roundtrip() {
                 kind: "branch_summary".into(),
                 role: None,
                 label: Some("summary".into()),
+                user_label: None,
                 summary: Some("summary".into()),
                 on_path: false,
             },
@@ -43,9 +45,11 @@ fn session_tree_params_and_results_roundtrip() {
     assert_eq!(value["leaf"], "a1");
     assert_eq!(value["active_path"], json!(["u1", "a1"]));
     assert_eq!(value["nodes"][0]["on_path"], true);
+    assert_eq!(value["nodes"][0]["user_label"], "checkpoint");
     assert!(value["nodes"][0].get("parent_id").is_none());
     assert!(value["nodes"][0].get("summary").is_none());
     assert_eq!(value["nodes"][1]["parent_id"], "u1");
+    assert!(value["nodes"][1].get("user_label").is_none());
     assert_eq!(value["nodes"][1]["summary"], "summary");
     assert_eq!(
         serde_json::from_value::<SessionTreeResult>(value).unwrap(),

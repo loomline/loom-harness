@@ -171,6 +171,7 @@ fn tree_node(
         kind: kind.to_string(),
         role: role.map(str::to_string),
         label: Some(label.to_string()),
+        user_label: None,
         summary: summary.map(str::to_string),
         on_path: true,
     }
@@ -258,7 +259,15 @@ fn tree_filter_modes_skip_internal_plumbing_and_reparent_children() {
             ),
             tree_node("oo", Some("oi"), "operation_outcome", None, "op out", None),
             tree_node("es", Some("oo"), "extension_state", None, "ext state", None),
-            tree_node("sd", Some("es"), "state_delta", None, "delta", None),
+            tree_node(
+                "sm",
+                Some("es"),
+                "session_metadata",
+                None,
+                "sess meta",
+                None,
+            ),
+            tree_node("sd", Some("sm"), "state_delta", None, "delta", None),
             tree_node("ie", Some("sd"), "invocation_ended", None, "inv end", None),
             tree_node("us", Some("ie"), "usage", None, "usage row", None),
             tree_node(
@@ -285,6 +294,7 @@ fn tree_filter_modes_skip_internal_plumbing_and_reparent_children() {
         "op intent",
         "op out",
         "ext state",
+        "sess meta",
         "delta",
         "inv end",
         "usage row",

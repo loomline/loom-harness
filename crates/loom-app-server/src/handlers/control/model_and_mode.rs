@@ -35,9 +35,11 @@ pub(in crate::handlers) async fn session_set_model(
         }
         None => None,
     };
-    // `params.save_as_default` is accepted for forward compatibility until a
-    // host provides an optional default-persistence callback on the backend.
-    let _save_as_default = params.save_as_default;
+    if params.save_as_default {
+        return Err(RpcError::invalid_params(
+            "save_as_default is not supported by this server",
+        ));
+    }
     let runtime = load_or_get(state, &params.session_id).await?;
     ensure_not_killed(&runtime)?;
     let (is_running, is_paused) = {
@@ -236,9 +238,11 @@ pub(in crate::handlers) async fn session_set_thinking(
 ) -> Result<Value, RpcError> {
     let params: SessionSetThinkingParams = parse_params(request)?;
     let level = params.level.trim().to_string();
-    // `params.save_as_default` is accepted for forward compatibility until a
-    // host provides an optional default-persistence callback on the backend.
-    let _save_as_default = params.save_as_default;
+    if params.save_as_default {
+        return Err(RpcError::invalid_params(
+            "save_as_default is not supported by this server",
+        ));
+    }
     if level.is_empty() {
         return Err(RpcError::invalid_params("thinking level must not be empty"));
     }
@@ -287,4 +291,56 @@ pub(in crate::handlers) async fn session_set_thinking(
         session_id: runtime.shared.session_id.clone(),
         thinking_level: effective,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_artifacts::FileBlobStore;
+    use loom_core::{ErrorKind, LoomError};
+    use loom_protocol::{error_codes, methods};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn save_as_default_true_fails_closed_before_loading_or_mutating_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+        let config = crate::server::ServerConfig::new(Arc::new(FileBlobStore::for_dir(
+            dir.path().join("blobs"),
+        )));
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = factory_calls.clone();
+        let factory: crate::backend::BackendFactory = Arc::new(move |_| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Err(LoomError::new(ErrorKind::Internal, "should not be called"))
+        });
+        let state = Arc::new(ConnectionState::new(config, factory, outbound));
+
+        let model_err = session_set_model(
+            &state,
+            &Request::new(1, methods::SESSION_SET_MODEL).with_params(json!({
+                "session_id": "s1",
+                "model": "gpt-test",
+                "save_as_default": true
+            })),
+        )
+        .await
+        .expect_err("save_as_default must fail closed for session/set_model");
+        assert_eq!(model_err.code, error_codes::INVALID_PARAMS);
+
+        let thinking_err = session_set_thinking(
+            &state,
+            &Request::new(2, methods::SESSION_SET_THINKING).with_params(json!({
+                "session_id": "s1",
+                "level": "high",
+                "save_as_default": true
+            })),
+        )
+        .await
+        .expect_err("save_as_default must fail closed for session/set_thinking");
+        assert_eq!(thinking_err.code, error_codes::INVALID_PARAMS);
+
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
+    }
 }

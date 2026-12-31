@@ -3373,6 +3373,39 @@
       ],
       "type": "object"
     },
+    "SessionTreeNode": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "on_path": {
+          "type": "boolean"
+        },
+        "parent_id": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "user_label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
     "SessionUsageSummary": {
       "properties": {
         "cache_creation_input_tokens": {

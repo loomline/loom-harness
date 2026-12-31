@@ -93,6 +93,22 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
         ),
     );
     add(
+        "SessionTreeNode",
+        object(
+            &["id", "kind"],
+            vec![
+                ("id", string()),
+                ("parent_id", string()),
+                ("kind", string()),
+                ("role", string()),
+                ("label", string()),
+                ("user_label", string()),
+                ("summary", string()),
+                ("on_path", boolean()),
+            ],
+        ),
+    );
+    add(
         "SessionRelationship",
         object(
             &[],

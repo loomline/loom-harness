@@ -491,6 +491,7 @@ fn session_tree_result() -> SessionTreeResult {
             kind: kind.to_string(),
             role: role.map(str::to_string),
             label: Some(label.to_string()),
+            user_label: None,
             summary: None,
             on_path,
         }

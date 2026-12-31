@@ -70,6 +70,7 @@ async fn session_tree_request_and_result_roundtrip() {
                     "kind": "message",
                     "role": "user",
                     "label": "hello",
+                    "user_label": "pin",
                     "on_path": true
                 },
                 {
@@ -110,6 +111,7 @@ async fn session_tree_request_and_result_roundtrip() {
                 kind: "message".into(),
                 role: Some("user".into()),
                 label: Some("hello".into()),
+                user_label: Some("pin".into()),
                 summary: None,
                 on_path: true,
             },
@@ -119,6 +121,7 @@ async fn session_tree_request_and_result_roundtrip() {
                 kind: "message".into(),
                 role: Some("assistant".into()),
                 label: Some("hi".into()),
+                user_label: None,
                 summary: None,
                 on_path: true,
             },
@@ -128,6 +131,7 @@ async fn session_tree_request_and_result_roundtrip() {
                 kind: "branch_summary".into(),
                 role: None,
                 label: Some("abandoned".into()),
+                user_label: None,
                 summary: Some("abandoned branch".into()),
                 on_path: false,
             },
