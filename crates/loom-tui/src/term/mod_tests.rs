@@ -39,9 +39,35 @@ fn mouse_capture_only_enabled_for_fullscreen_capable_profile() {
     {
         let enable = mouse_capture_bytes(true);
         let disable = mouse_capture_bytes(false);
-        assert!(!enable.is_empty());
-        assert!(!disable.is_empty());
-        assert_ne!(enable, disable);
+        assert_eq!(enable, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        assert_eq!(disable, b"\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[?1000l");
+        assert!(
+            !enable.windows(6).any(|w| w == b"?1003h"),
+            "hover motion (?1003h) must never be enabled"
+        );
+
+        for mux in [None, Some(Multiplexer::Tmux)] {
+            for ssh in [false, true] {
+                let p = CapabilityProfile {
+                    is_tty: true,
+                    mouse_reporting: true,
+                    ssh,
+                    multiplexer: mux,
+                    ..CapabilityProfile::default()
+                };
+                let seq = build_main_to_alt_bytes(
+                    Vec::new(),
+                    None,
+                    false,
+                    should_enable_mouse(TerminalMode::Fullscreen, &p),
+                    false,
+                );
+                assert!(
+                    !seq.windows(6).any(|w| w == b"?1003h"),
+                    "ssh={ssh} mux={mux:?} must never receive ?1003h"
+                );
+            }
+        }
     }
     #[cfg(windows)]
     {
@@ -240,4 +266,91 @@ fn dec2031_requires_tty_and_profile_flag() {
     profile.dec2031_color_scheme = true;
     profile.is_tty = false;
     assert!(!should_enable_dec2031(&profile));
+}
+
+#[test]
+fn restore_and_reenter_preserve_transcript_pager_active() {
+    let capture = CaptureWriter::default();
+    let terminal = new_terminal(&capture).expect("terminal");
+    let mut session = TerminalSession {
+        terminal,
+        capture,
+        output: TerminalOutput::new(std::io::stdout(), CapabilityProfile::default()),
+        state: ActiveFlag { active: true },
+        mode: TerminalMode::Inline,
+        transcript_pager_active: true,
+        program_app_id: None,
+        last_program_status: None,
+        last_progress: false,
+        inline: InlineRenderer::default(),
+        last_welcome_image: None,
+        kitty_image_cache: image::KittyImageCache::with_defaults(),
+        width: 80,
+        height: 24,
+    };
+
+    let mut left_alt = None;
+    session
+        .restore_with_io(|alt| {
+            left_alt = Some(alt);
+            Ok(())
+        })
+        .expect("restore");
+    assert_eq!(left_alt, Some(true));
+    assert!(session.transcript_pager_active);
+    assert!(!session.state.is_active());
+
+    let mut entered_alt = None;
+    let mut enabled_mode = None;
+    session
+        .reenter_with_io(
+            |alt| {
+                entered_alt = Some(alt);
+                Ok(())
+            },
+            |mode, _| {
+                enabled_mode = Some(mode);
+                Ok(())
+            },
+            |_| Ok(()),
+            false,
+        )
+        .expect("reenter");
+    assert_eq!(entered_alt, Some(true));
+    assert_eq!(enabled_mode, Some(TerminalMode::Fullscreen));
+    assert!(session.transcript_pager_active);
+    assert_eq!(session.mode, TerminalMode::Inline);
+    assert!(session.state.is_active());
+
+    // Without transcript pager active, inline restore/reenter stays on main screen.
+    session.transcript_pager_active = false;
+    let mut left_alt_inline = None;
+    session
+        .restore_with_io(|alt| {
+            left_alt_inline = Some(alt);
+            Ok(())
+        })
+        .expect("restore inline");
+    assert_eq!(left_alt_inline, Some(false));
+    let mut entered_alt_inline = None;
+    let mut enabled_mode_inline = None;
+    session
+        .reenter_with_io(
+            |alt| {
+                entered_alt_inline = Some(alt);
+                Ok(())
+            },
+            |mode, _| {
+                enabled_mode_inline = Some(mode);
+                Ok(())
+            },
+            |_| Ok(()),
+            false,
+        )
+        .expect("reenter inline");
+    assert_eq!(entered_alt_inline, Some(false));
+    assert_eq!(enabled_mode_inline, Some(TerminalMode::Inline));
+
+    // Deactivate before drop so Drop does not touch the test harness TTY.
+    session.state.deactivate();
 }

@@ -303,3 +303,136 @@ fn ctrl_and_ascii_whitespace_keys() {
         ]
     );
 }
+
+#[test]
+fn bracketed_paste_caps_at_max_bytes_and_discards_remainder_until_end() {
+    let mut parser = StdinParser::new(Duration::from_millis(10));
+    let now = Instant::now();
+
+    assert!(parser.push(b"\x1b[200~", now).is_empty());
+    let chunk = vec![b'x'; 1024 * 1024];
+    for _ in 0..5 {
+        assert!(parser.push(&chunk, now).is_empty());
+    }
+    let events = parser.push(b"tail\x1b[201~z", now);
+    assert_eq!(events.len(), 2);
+    match &events[0] {
+        RawTermEvent::Input(TermInput::Paste(text)) => {
+            assert_eq!(text.len(), MAX_PASTE_BYTES);
+            assert!(text.bytes().all(|b| b == b'x'));
+        }
+        other => panic!("expected capped Paste event, got {other:?}"),
+    }
+    assert_eq!(events[1], key(KeyCode::Char('z'), KeyModifiers::NONE));
+    assert!(!parser.has_pending());
+}
+
+#[test]
+fn bracketed_paste_eof_enforces_max_bytes() {
+    let mut parser = StdinParser::new(Duration::from_millis(10));
+    let now = Instant::now();
+
+    assert!(parser.push(b"\x1b[200~", now).is_empty());
+    let chunk = vec![b'a'; MAX_PASTE_BYTES + 256];
+    assert!(parser.push(&chunk, now).is_empty());
+    let flushed = parser.flush_all();
+    assert_eq!(flushed.len(), 1);
+    match &flushed[0] {
+        RawTermEvent::Input(TermInput::Paste(text)) => assert_eq!(text.len(), MAX_PASTE_BYTES),
+        other => panic!("expected capped Paste event, got {other:?}"),
+    }
+}
+
+#[test]
+fn oversized_osc_payload_never_emits_synthetic_keystrokes() {
+    let mut parser = StdinParser::new(Duration::from_millis(10));
+    let now = Instant::now();
+
+    let mut oversized = b"\x1b]9999;".to_vec();
+    oversized.extend(std::iter::repeat_n(b'p', MAX_OSC_LEN + 64));
+    assert!(parser.push(&oversized, now).is_empty());
+    assert!(parser.has_pending());
+
+    // Continuation containing printable text and CR/LF is discarded until BEL/ST.
+    assert!(parser.push(b"a\r\n", now).is_empty());
+    let events = parser.push(b"b\r\n\x07z", now);
+    assert_eq!(events, vec![key(KeyCode::Char('z'), KeyModifiers::NONE)]);
+    assert!(!parser.has_pending());
+
+    // Split ST (`ESC` | `\`) also terminates discard cleanly.
+    assert!(parser.push(&oversized, now).is_empty());
+    assert!(parser.push(b"a\r\n\x1b", now).is_empty());
+    let events = parser.push(b"\\q", now);
+    assert_eq!(events, vec![key(KeyCode::Char('q'), KeyModifiers::NONE)]);
+    assert!(!parser.has_pending());
+
+    // Single-chunk oversized OSC ending in ESC stays bounded and discards payload.
+    let mut trailing_esc = b"\x1b]9999;".to_vec();
+    trailing_esc.extend(std::iter::repeat_n(b'p', MAX_OSC_LEN + 64));
+    trailing_esc.extend_from_slice(b"a\r\n\x1b");
+    assert!(parser.push(&trailing_esc, now).is_empty());
+    assert_eq!(
+        parser.push(b"\\k", now),
+        vec![key(KeyCode::Char('k'), KeyModifiers::NONE)]
+    );
+}
+
+#[test]
+fn oversized_dcs_and_apc_payloads_never_emit_synthetic_keystrokes() {
+    for introducer in [b"\x1bP" as &[u8], b"\x1b_"] {
+        let mut parser = StdinParser::new(Duration::from_millis(10));
+        let now = Instant::now();
+
+        let mut payload = introducer.to_vec();
+        payload.extend(std::iter::repeat_n(b'p', MAX_OSC_LEN + 64));
+        assert!(parser.push(&payload, now).is_empty());
+        // BEL does not terminate DCS/APC; payload stays discarded until ST.
+        assert!(parser.push(b"a\r\n\x07a\r\n", now).is_empty());
+        let events = parser.push(b"\x1b\\z", now);
+        assert_eq!(events, vec![key(KeyCode::Char('z'), KeyModifiers::NONE)]);
+        assert!(!parser.has_pending());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_stdin_stream_stop_reader_does_not_deadlock_when_channel_is_full() {
+    use std::sync::mpsc;
+    use stdin_buffer_unix::OwnedFd;
+
+    let mut pipe_fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    let read_fd = OwnedFd(pipe_fds[0]);
+    let write_fd = OwnedFd(pipe_fds[1]);
+
+    let mut stream =
+        UnixStdinStream::from_fds(read_fd, None, Duration::from_millis(10), &[]).expect("stream");
+
+    let writer = std::thread::spawn(move || {
+        // Write well over 64 chunks of 4 KiB to saturate the bounded channel
+        // so the reader thread blocks inside `tx.blocking_send`.
+        let chunk = [b'x'; 4096];
+        for _ in 0..80 {
+            let n = unsafe { libc::write(write_fd.0, chunk.as_ptr().cast(), chunk.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    });
+
+    // Give the reader thread time to fill all 64 slots and block on send.
+    std::thread::sleep(Duration::from_millis(100));
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let stopper = std::thread::spawn(move || {
+        stream.stop_reader();
+        drop(stream);
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("stop_reader/Drop deadlocked with full channel");
+    stopper.join().expect("stopper thread panicked");
+    let _ = writer.join();
+}

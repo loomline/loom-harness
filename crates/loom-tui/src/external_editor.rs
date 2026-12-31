@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum edited text size accepted back from the external editor (4 MiB).
+pub const MAX_EDITOR_BYTES: usize = 4 * 1024 * 1024;
+
 /// Failure while resolving the editor, staging the temp file, or running the
 /// editor.
 #[derive(Debug)]
@@ -168,7 +171,7 @@ impl PrivateEditorTemp {
                     {
                         use std::os::unix::fs::OpenOptionsExt;
                         opts.mode(0o600);
-                        opts.custom_flags(libc::O_NOFOLLOW);
+                        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
                     }
                     match opts.open(&path) {
                         Ok(file) => return Ok((Self { dir, path }, file)),
@@ -199,12 +202,25 @@ impl PrivateEditorTemp {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
         }
-        let mut file = opts.open(&self.path)?;
-        let mut content = String::new();
-        file.read_to_string(&mut content)?;
-        Ok(content)
+        let file = opts.open(&self.path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "temp editor file is not a regular file",
+            ));
+        }
+        let mut buf = Vec::new();
+        file.take((MAX_EDITOR_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_EDITOR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("edited text exceeds maximum size of {MAX_EDITOR_BYTES} bytes"),
+            ));
+        }
+        String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }
 
@@ -307,5 +323,43 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(error, ExternalEditorError::Read(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_text_refuses_fifo_replacement_on_read() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let env = |key: &str| (key == "EDITOR").then(|| "fake".to_string());
+        let error = edit_text("hello", &env, &mut |path, _| {
+            fs::remove_file(path).unwrap();
+            let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+            Command::new("true").status()
+        })
+        .unwrap_err();
+        match error {
+            ExternalEditorError::Read(err) => assert_eq!(err.kind(), io::ErrorKind::InvalidData),
+            other => panic!("expected Read(InvalidData), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn edit_text_rejects_oversized_file() {
+        let env = |key: &str| (key == "EDITOR").then(|| "fake".to_string());
+        let error = edit_text("hello", &env, &mut |path, _| {
+            fs::write(path, vec![b'x'; MAX_EDITOR_BYTES + 1]).unwrap();
+            Command::new("true").status()
+        })
+        .unwrap_err();
+        match error {
+            ExternalEditorError::Read(err) => {
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains("exceeds maximum size"));
+            }
+            other => panic!("expected Read(InvalidData), got {other:?}"),
+        }
     }
 }

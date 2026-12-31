@@ -4,6 +4,7 @@ mod capability;
 pub mod hyperlinks;
 mod image;
 mod inline;
+mod modes;
 mod osc;
 mod output;
 pub mod probe;
@@ -31,8 +32,8 @@ pub use osc::{
     DEC_2031_DISABLE, DEC_2031_ENABLE, MODIFY_OTHER_KEYS_DISABLE, MODIFY_OTHER_KEYS_ENABLE,
     Osc11ProbeOutcome, Osc133Marker, OscColorReply, PointerShape, ProgramStatus,
     classify_background, contains_da1_response, encode_osc9_4_progress, encode_osc22_pointer,
-    encode_osc7501, format_osc8_hyperlink, osc133_marker, parse_osc_color_reply,
-    parse_osc_rgb_spec, parse_osc11_probe_buffer, program_status_for_state,
+    encode_osc7501, encode_osc7501_with_app, format_osc8_hyperlink, osc133_marker,
+    parse_osc_color_reply, parse_osc_rgb_spec, parse_osc11_probe_buffer, program_status_for_state,
 };
 pub use output::{
     Capability, ControlOutcome, CursorVisibility, EmittedControl, MAX_CLIPBOARD_BYTES,
@@ -44,17 +45,14 @@ pub use sixel::{
     encode_sixel, format_sixel_placement,
 };
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crossterm::cursor;
 use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::style::ResetColor;
@@ -69,15 +67,12 @@ use crate::theme::Theme;
 use crate::view::render_frame;
 
 use inline::InlineRenderer;
+use modes::*;
 
 /// Begin synchronized output sequence (DEC mode 2026).
 pub const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 /// End synchronized output sequence (DEC mode 2026).
 pub const SYNC_END: &[u8] = b"\x1b[?2026l";
-
-const ACTIVE_INACTIVE: u8 = 0;
-const ACTIVE_FULLSCREEN: u8 = 1;
-const ACTIVE_INLINE: u8 = 2;
 
 static PANIC_HOOK: Once = Once::new();
 static TERMINAL_ACTIVE: AtomicU8 = AtomicU8::new(ACTIVE_INACTIVE);
@@ -98,180 +93,6 @@ fn kitty_flag_for_screen(alt_screen: bool) -> &'static AtomicBool {
     }
 }
 
-fn should_enable_mouse(mode: TerminalMode, profile: &CapabilityProfile) -> bool {
-    mode == TerminalMode::Fullscreen && profile.mouse_reporting
-}
-
-fn should_enable_kitty_keyboard(profile: &CapabilityProfile) -> bool {
-    profile.is_tty && !profile.ssh && profile.multiplexer.is_none() && profile.kitty_keyboard
-}
-
-fn should_enable_modify_other_keys(profile: &CapabilityProfile) -> bool {
-    profile.is_tty && !profile.kitty_keyboard && profile.modify_other_keys
-}
-
-fn should_enable_dec2031(profile: &CapabilityProfile) -> bool {
-    profile.is_tty && profile.dec2031_color_scheme
-}
-
-fn should_emit_osc133(profile: &CapabilityProfile) -> bool {
-    // OSC 133;A terminates active OSC 7501 program status in supporting terminals.
-    profile.osc133_prompt_zones && !profile.osc7501_status
-}
-
-fn fullscreen_image_protocol(
-    mode: TerminalMode,
-    protocol: InlineImageProtocol,
-) -> InlineImageProtocol {
-    // iTerm2 inline images cannot be deleted once drawn, leaving ghost pixels
-    // over subsequent fullscreen frames.
-    if mode == TerminalMode::Fullscreen && protocol != InlineImageProtocol::Iterm2 {
-        protocol
-    } else {
-        InlineImageProtocol::None
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WelcomeImageKey {
-    protocol: InlineImageProtocol,
-    placement: (u16, u16, u16, u16),
-    content_hash: u64,
-    content_len: usize,
-}
-
-fn welcome_image_key(
-    placement: (u16, u16, u16, u16),
-    png: &[u8],
-    protocol: InlineImageProtocol,
-) -> WelcomeImageKey {
-    let mut hasher = DefaultHasher::new();
-    png.hash(&mut hasher);
-    WelcomeImageKey {
-        protocol,
-        placement,
-        content_hash: hasher.finish(),
-        content_len: png.len(),
-    }
-}
-
-fn append_welcome_image_transition(
-    bytes: &mut Vec<u8>,
-    previous: Option<WelcomeImageKey>,
-    next: Option<(WelcomeImageKey, &[u8])>,
-) -> bool {
-    let next_key = next.map(|(key, _)| key);
-    if next_key == previous {
-        return false;
-    }
-    if let Some(prev) = previous
-        && let Some(delete_seq) = image::encode_delete_image(prev.protocol)
-    {
-        bytes.extend_from_slice(delete_seq.as_bytes());
-    }
-    if let Some((key, png)) = next
-        && let Some(seq) = image::format_image_placement(
-            key.protocol,
-            png,
-            key.placement.0,
-            key.placement.1,
-            key.placement.2,
-            key.placement.3,
-        )
-    {
-        bytes.extend_from_slice(&seq);
-    }
-    true
-}
-
-fn mouse_capture_bytes(enable: bool) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    if enable {
-        let _ = crossterm::queue!(&mut bytes, EnableMouseCapture);
-    } else {
-        let _ = crossterm::queue!(&mut bytes, DisableMouseCapture);
-    }
-    bytes
-}
-
-fn keyboard_enhancement_bytes(enable: bool) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    if enable {
-        let _ = crossterm::queue!(
-            &mut bytes,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
-    } else {
-        let _ = crossterm::queue!(&mut bytes, PopKeyboardEnhancementFlags);
-    }
-    bytes
-}
-
-fn build_main_to_alt_bytes(
-    mut bytes: Vec<u8>,
-    delete_image: Option<&'static str>,
-    kitty_main: bool,
-    mouse_enabled: bool,
-    kitty_wanted: bool,
-) -> Vec<u8> {
-    if let Some(seq) = delete_image {
-        bytes.extend_from_slice(seq.as_bytes());
-    }
-    if kitty_main {
-        bytes.extend_from_slice(&keyboard_enhancement_bytes(false));
-    }
-    bytes.extend_from_slice(b"\x1b[?1049h\x1b[2J\x1b[H");
-    if mouse_enabled {
-        bytes.extend_from_slice(&mouse_capture_bytes(true));
-    }
-    if kitty_wanted {
-        bytes.extend_from_slice(&keyboard_enhancement_bytes(true));
-    }
-    bytes
-}
-
-fn build_main_to_alt_cleanup_bytes(
-    mouse_enabled: bool,
-    kitty_wanted: bool,
-    kitty_main: bool,
-) -> Vec<u8> {
-    let mut cleanup = Vec::new();
-    if mouse_enabled {
-        cleanup.extend_from_slice(&mouse_capture_bytes(false));
-    }
-    if kitty_wanted {
-        cleanup.extend_from_slice(&keyboard_enhancement_bytes(false));
-    }
-    cleanup.extend_from_slice(b"\x1b[?1049l\x1b[?25h");
-    if kitty_main {
-        cleanup.extend_from_slice(&keyboard_enhancement_bytes(true));
-    }
-    cleanup
-}
-
-fn build_alt_to_main_bytes(
-    delete_image: Option<&'static str>,
-    mouse_enabled: bool,
-    kitty_alt: bool,
-    kitty_wanted: bool,
-) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    if let Some(seq) = delete_image {
-        bytes.extend_from_slice(seq.as_bytes());
-    }
-    if mouse_enabled {
-        bytes.extend_from_slice(&mouse_capture_bytes(false));
-    }
-    if kitty_alt {
-        bytes.extend_from_slice(&keyboard_enhancement_bytes(false));
-    }
-    bytes.extend_from_slice(b"\x1b[?1049l\x1b[?25h\x1b[0m");
-    if kitty_wanted {
-        bytes.extend_from_slice(&keyboard_enhancement_bytes(true));
-    }
-    bytes
-}
-
 fn enable_input_modes(
     stdout: &mut std::io::Stdout,
     mode: TerminalMode,
@@ -282,7 +103,10 @@ fn enable_input_modes(
         FOCUS_REPORTING_ENABLED.store(true, Ordering::SeqCst);
     }
     if should_enable_mouse(mode, profile) {
-        execute!(stdout, EnableMouseCapture)?;
+        #[cfg(not(windows))]
+        stdout.write_all(MOUSE_CAPTURE_ENABLE)?;
+        #[cfg(windows)]
+        execute!(stdout, crossterm::event::EnableMouseCapture)?;
         MOUSE_REPORTING_ENABLED.store(true, Ordering::SeqCst);
     }
     if should_enable_kitty_keyboard(profile) {
@@ -302,13 +126,6 @@ fn enable_input_modes(
     }
     stdout.flush()?;
     Ok(())
-}
-
-fn active_code(mode: TerminalMode) -> u8 {
-    match mode {
-        TerminalMode::Fullscreen => ACTIVE_FULLSCREEN,
-        TerminalMode::Inline => ACTIVE_INLINE,
-    }
 }
 
 /// Run `draw` between synchronized-output markers on `writer`.
@@ -394,7 +211,10 @@ fn restore_terminal_io(leave_alternate_screen: bool) -> std::io::Result<()> {
         record(execute!(stdout, DisableFocusChange));
     }
     if MOUSE_REPORTING_ENABLED.swap(false, Ordering::SeqCst) {
-        record(execute!(stdout, DisableMouseCapture));
+        #[cfg(not(windows))]
+        record(stdout.write_all(MOUSE_CAPTURE_DISABLE));
+        #[cfg(windows)]
+        record(execute!(stdout, crossterm::event::DisableMouseCapture));
     }
     record(execute!(stdout, DisableBracketedPaste));
     if leave_alternate_screen {
@@ -474,6 +294,7 @@ pub struct TerminalSession {
     state: ActiveFlag,
     mode: TerminalMode,
     transcript_pager_active: bool,
+    program_app_id: Option<String>,
     last_program_status: Option<ProgramStatus>,
     last_progress: bool,
     inline: InlineRenderer,
@@ -546,6 +367,7 @@ impl TerminalSession {
             state: ActiveFlag { active: true },
             mode,
             transcript_pager_active: false,
+            program_app_id: None,
             last_program_status: None,
             last_progress: false,
             inline: InlineRenderer::default(),
@@ -696,6 +518,15 @@ impl TerminalSession {
         Ok(())
     }
 
+    /// Configure an optional host-supplied application identifier emitted
+    /// with OSC 7501 status sequences (`state=<state>:app=<id>`).
+    ///
+    /// Defaults to `None` so status updates remain app-agnostic
+    /// (`state=<state>`) unless configured by the host.
+    pub fn set_program_app_id(&mut self, app_id: Option<String>) {
+        self.program_app_id = app_id;
+    }
+
     /// Emit an OSC 7501 program status notification when supported by the
     /// capability profile and the derived status changed since the last call.
     pub fn emit_program_status(&mut self, state: &AppState) -> Result<(), TuiError> {
@@ -706,7 +537,7 @@ impl TerminalSession {
         if self.last_program_status == Some(next) {
             return Ok(());
         }
-        let seq = encode_osc7501(next);
+        let seq = encode_osc7501_with_app(next, self.program_app_id.as_deref());
         let _ = self.output.write_control(&seq)?;
         self.last_program_status = Some(next);
         Ok(())
@@ -895,10 +726,18 @@ impl TerminalSession {
 
     /// Leave the active screen mode and raw mode.
     ///
-    /// Only fullscreen mode leaves the alternate screen; inline restore leaves
-    /// native scrollback intact. Idempotent: restoring an already-restored
-    /// session is a no-op.
+    /// Fullscreen mode and active inline transcript pagers leave the alternate
+    /// screen; plain inline restore leaves native scrollback intact.
+    /// `transcript_pager_active` is preserved across restore/reenter.
+    /// Idempotent: restoring an already-restored session is a no-op.
     pub fn restore(&mut self) -> Result<(), TuiError> {
+        self.restore_with_io(restore_terminal_io)
+    }
+
+    pub(super) fn restore_with_io(
+        &mut self,
+        restore_io: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<(), TuiError> {
         if !self.state.is_active() {
             return Ok(());
         }
@@ -922,7 +761,7 @@ impl TerminalSession {
             let seq = encode_osc7501(ProgramStatus::Clear);
             let _ = self.output.write_control(&seq);
         }
-        let leave_alt = self.mode == TerminalMode::Fullscreen || self.transcript_pager_active;
+        let leave_alt = uses_alt_screen(self.mode, self.transcript_pager_active);
         if !leave_alt {
             // Clear only the live region; committed transcript rows stay in
             // native scrollback.
@@ -931,9 +770,8 @@ impl TerminalSession {
                 let _ = self.emit_bytes(&bytes);
             }
         }
-        restore_terminal_io(leave_alt)?;
+        restore_io(leave_alt)?;
         self.last_progress = false;
-        self.transcript_pager_active = false;
         self.state.deactivate();
         TERMINAL_ACTIVE.store(ACTIVE_INACTIVE, Ordering::SeqCst);
         Ok(())
@@ -941,54 +779,74 @@ impl TerminalSession {
 
     /// Re-enter raw mode and the active screen mode after a restore.
     ///
-    /// Idempotent: re-entering an active session is a no-op. Fullscreen resets
+    /// Idempotent: re-entering an active session is a no-op. Fullscreen and
+    /// active inline transcript pagers re-enter the alternate screen and reset
     /// the ratatui buffer so stale cells from before the handoff are redrawn;
-    /// inline starts a new segment without clearing scrollback.
+    /// plain inline starts a new segment without clearing scrollback.
     pub fn reenter(&mut self) -> Result<(), TuiError> {
+        self.reenter_with_io(
+            |alt_screen| {
+                enable_raw_mode()?;
+                let mut stdout = std::io::stdout();
+                let entered = if alt_screen {
+                    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
+                } else {
+                    execute!(stdout, EnableBracketedPaste)
+                };
+                if let Err(error) = entered {
+                    let _ = restore_terminal_io(alt_screen);
+                    return Err(error);
+                }
+                Ok(())
+            },
+            |effective_mode, profile| {
+                let mut stdout = std::io::stdout();
+                enable_input_modes(&mut stdout, effective_mode, profile)
+            },
+            restore_terminal_io,
+            true,
+        )
+    }
+
+    pub(super) fn reenter_with_io(
+        &mut self,
+        enter_screen: impl FnOnce(bool) -> std::io::Result<()>,
+        enable_modes: impl FnOnce(TerminalMode, &CapabilityProfile) -> std::io::Result<()>,
+        restore_io: impl FnOnce(bool) -> std::io::Result<()>,
+        clear_alt_screen: bool,
+    ) -> Result<(), TuiError> {
         if self.state.is_active() {
             return Ok(());
         }
         let _span = tracing::debug_span!("tui.reenter").entered();
-        enable_raw_mode()?;
-        let mut stdout = std::io::stdout();
-        let entered = match self.mode {
-            TerminalMode::Fullscreen => {
-                execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
-            }
-            TerminalMode::Inline => execute!(stdout, EnableBracketedPaste),
-        };
-        if let Err(error) = entered {
-            let _ = restore_terminal_io(self.mode == TerminalMode::Fullscreen);
+        let alt_screen = uses_alt_screen(self.mode, self.transcript_pager_active);
+        let effective_mode = effective_screen_mode(self.mode, self.transcript_pager_active);
+        enter_screen(alt_screen)?;
+        if let Err(error) = enable_modes(effective_mode, self.output.profile()) {
+            let _ = restore_io(alt_screen);
             return Err(error.into());
         }
-        if let Err(error) = enable_input_modes(&mut stdout, self.mode, self.output.profile()) {
-            let _ = restore_terminal_io(self.mode == TerminalMode::Fullscreen);
-            return Err(error.into());
-        }
-        match self.mode {
-            TerminalMode::Fullscreen => {
-                let fresh = match new_terminal(&self.capture) {
-                    Ok(terminal) => terminal,
-                    Err(error) => {
-                        let _ = restore_terminal_io(true);
-                        return Err(error);
-                    }
-                };
-                if let Err(error) = self.emit_bytes(b"\x1b[2J\x1b[H") {
-                    let _ = restore_terminal_io(true);
+        if alt_screen {
+            let fresh = match new_terminal(&self.capture) {
+                Ok(terminal) => terminal,
+                Err(error) => {
+                    let _ = restore_io(true);
                     return Err(error);
                 }
-                self.terminal = fresh;
+            };
+            if clear_alt_screen && let Err(error) = self.emit_bytes(b"\x1b[2J\x1b[H") {
+                let _ = restore_io(true);
+                return Err(error);
             }
-            TerminalMode::Inline => {
-                self.inline.reset_anchor();
-            }
+            self.terminal = fresh;
+        } else {
+            self.inline.reset_anchor();
         }
         self.last_welcome_image = None;
         self.last_program_status = None;
         self.last_progress = false;
         self.state.activate();
-        TERMINAL_ACTIVE.store(active_code(self.mode), Ordering::SeqCst);
+        TERMINAL_ACTIVE.store(active_code(effective_mode), Ordering::SeqCst);
         Ok(())
     }
 
@@ -1019,7 +877,10 @@ impl TerminalSession {
             FOCUS_REPORTING_ENABLED.store(true, Ordering::SeqCst);
         }
         if should_enable_mouse(effective_mode, &profile) {
-            execute!(stdout, EnableMouseCapture)?;
+            #[cfg(not(windows))]
+            stdout.write_all(MOUSE_CAPTURE_ENABLE)?;
+            #[cfg(windows)]
+            execute!(stdout, crossterm::event::EnableMouseCapture)?;
             MOUSE_REPORTING_ENABLED.store(true, Ordering::SeqCst);
         }
         if should_enable_kitty_keyboard(&profile) {

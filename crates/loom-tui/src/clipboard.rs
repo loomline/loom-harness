@@ -4,7 +4,7 @@
 //! stays replaceable or disableable through [`crate::RunOptions`].
 
 use std::io::Read;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(test, unix)))]
 use std::path::Path;
 
 use loom_app_client::MAX_ATTACHMENT_BYTES;
@@ -104,9 +104,22 @@ fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>
     Ok(buf)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(test, unix)))]
 fn read_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "clipboard temporary file is not a regular file",
+        ));
+    }
     read_bounded(file, max_bytes)
 }
 
@@ -176,6 +189,7 @@ impl PrivateTempFile {
                     {
                         use std::os::unix::fs::OpenOptionsExt;
                         opts.mode(0o600);
+                        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
                     }
                     match opts.open(&path) {
                         Ok(_file) => return Ok(Self { dir, path }),
@@ -412,5 +426,25 @@ mod tests {
     fn windows_clipboard_script_loads_system_drawing_and_guards_null_image() {
         assert!(WINDOWS_CLIPBOARD_SCRIPT.contains("Add-Type -AssemblyName System.Drawing"));
         assert!(WINDOWS_CLIPBOARD_SCRIPT.contains("if ($null -eq $img) { exit 1 }"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_bounded_rejects_symlink_and_fifo() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target.bin");
+        std::fs::write(&target, b"secret").expect("write target");
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(read_file_bounded(&link, 1024).is_err());
+
+        let fifo = dir.path().join("pipe.bin");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let err = read_file_bounded(&fifo, 1024).expect_err("fifo must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

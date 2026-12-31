@@ -355,7 +355,7 @@ pub fn sanitize_notification_text(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn is_bidi_control(ch: char) -> bool {
+pub(super) fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch as u32,
         0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
@@ -376,11 +376,16 @@ fn encode_notification(method: NotificationMethod, title: &str, body: &str) -> V
             out
         }
         NotificationMethod::Osc9 => {
-            let text = match (title.is_empty(), body.is_empty()) {
+            let mut text = match (title.is_empty(), body.is_empty()) {
                 (true, _) => body.to_string(),
                 (false, true) => title.to_string(),
                 (false, false) => format!("{title}: {body}"),
             };
+            // Neutralize OSC 9;4 (progress) and OSC 9;9 (CWD) subcommand prefixes
+            // so untrusted notification text cannot smuggle control actions.
+            if text.starts_with("4;") || text.starts_with("9;") {
+                text.insert(0, ' ');
+            }
             let mut out = Vec::new();
             out.extend_from_slice(b"\x1b]9;");
             out.extend_from_slice(text.as_bytes());
@@ -603,13 +608,29 @@ mod tests {
             ..CapabilityProfile::default()
         };
         let buffer = SharedBuffer::default();
-        let mut osc9 = TerminalOutput::new(buffer.clone(), osc9_profile);
+        let mut osc9 = TerminalOutput::new(buffer.clone(), osc9_profile.clone());
         let outcome = osc9.notify("Title", "Body").expect("osc9 notify");
         assert_eq!(
             outcome,
             ControlOutcome::Emitted(EmittedControl::Notification(NotificationMethod::Osc9))
         );
         assert_eq!(buffer.bytes(), b"\x1b]9;Title: Body\x07");
+
+        // Subcommand prefixes `4;` (progress) and `9;` (CWD) are neutralized.
+        let buffer = SharedBuffer::default();
+        let mut osc9_sub = TerminalOutput::new(buffer.clone(), osc9_profile);
+        assert_eq!(
+            osc9_sub.notify("", "4;2;50").expect("osc9 4;"),
+            ControlOutcome::Emitted(EmittedControl::Notification(NotificationMethod::Osc9))
+        );
+        assert_eq!(
+            osc9_sub.notify("9;file:///tmp", "body").expect("osc9 9;"),
+            ControlOutcome::Emitted(EmittedControl::Notification(NotificationMethod::Osc9))
+        );
+        assert_eq!(
+            buffer.bytes(),
+            b"\x1b]9; 4;2;50\x07\x1b]9; 9;file:///tmp: body\x07"
+        );
 
         let bel_profile = CapabilityProfile {
             is_tty: true,

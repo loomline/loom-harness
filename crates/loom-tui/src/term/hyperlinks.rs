@@ -11,6 +11,7 @@ use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 
 use super::inline::write_sgr_style;
+use super::output::is_bidi_control;
 use crate::width::display_width;
 
 /// Maximum accepted length of a hyperlink URL in bytes.
@@ -97,17 +98,22 @@ fn strip_scheme_ascii<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
         .then(|| &url[scheme.len()..])
 }
 
-/// Validate and normalize an external hyperlink URL for OSC 8 emission and launching.
+/// Validate and normalize an external hyperlink URL for OSC 8 emission.
 ///
-/// Only `http://`, `https://`, and `file://` URLs with a non-empty host (or
-/// path for `file://`) are accepted. Control characters (C0 `0x00..=0x1F`,
-/// DEL `0x7F`, and C1 `0x80..=0x9F`) and URLs longer than
-/// [`MAX_HYPERLINK_URL_BYTES`] are rejected.
+/// Only `http://`, `https://`, and local `file://` URLs (empty or `localhost`
+/// authority with a non-root path) are accepted. Control characters (C0, DEL,
+/// C1), bidi controls, whitespace, ASCII quotes (`"`, `'`, `` ` ``), and URLs
+/// longer than [`MAX_HYPERLINK_URL_BYTES`] are rejected across the entire URL.
 pub fn sanitize_hyperlink_url(url: &str) -> Option<String> {
     if url.is_empty() || url.len() > MAX_HYPERLINK_URL_BYTES {
         return None;
     }
-    if url.chars().any(char::is_control) {
+    if url.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '"' | '\'' | '`')
+            || is_bidi_control(ch)
+    }) {
         return None;
     }
     if let Some(rest) =
@@ -115,18 +121,34 @@ pub fn sanitize_hyperlink_url(url: &str) -> Option<String> {
     {
         let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..authority_end];
-        if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+        if authority.is_empty() {
             return None;
         }
         return Some(url.to_string());
     }
     if let Some(rest) = strip_scheme_ascii(url, "file://") {
-        if rest.trim().is_empty() {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let path = &rest[authority_end..];
+        let local_authority = authority.is_empty() || authority.eq_ignore_ascii_case("localhost");
+        if !local_authority || !path.starts_with('/') || path.len() <= 1 {
             return None;
         }
         return Some(url.to_string());
     }
     None
+}
+
+/// Validate a URL for launching via the operating system's default handler.
+///
+/// Strictly permits only `http://` and `https://` URLs that pass
+/// [`sanitize_hyperlink_url`]; all `file://` URLs are rejected so clicking an
+/// untrusted link can never execute local files or initiate SMB/UNC auth.
+pub fn sanitize_external_launch_url(url: &str) -> Option<String> {
+    let safe_url = sanitize_hyperlink_url(url)?;
+    let is_http = strip_scheme_ascii(&safe_url, "http://").is_some()
+        || strip_scheme_ascii(&safe_url, "https://").is_some();
+    is_http.then_some(safe_url)
 }
 
 /// Emit a single buffer row into `out`, coalescing adjacent cells that share
@@ -235,13 +257,14 @@ pub fn render_buffer_with_hyperlinks(
     out
 }
 
-/// Open a validated external URL with the platform default handler.
+/// Open a validated external `http://` or `https://` URL with the platform
+/// default handler.
 ///
-/// Rejects invalid schemes, control characters, and oversized URLs before
-/// spawning a detached child with null stdio so the launcher cannot corrupt
-/// raw-mode terminal state.
+/// Rejects `file://`, invalid schemes, whitespace, quotes, bidi controls,
+/// control characters, and oversized URLs before spawning a detached child with
+/// null stdio so the launcher cannot corrupt raw-mode terminal state.
 pub fn open_external_url(url: &str) -> io::Result<()> {
-    let safe_url = sanitize_hyperlink_url(url).ok_or_else(|| {
+    let safe_url = sanitize_external_launch_url(url).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid or unsupported hyperlink URL",
@@ -327,6 +350,10 @@ mod tests {
             sanitize_hyperlink_url("file:///tmp/example.rs").as_deref(),
             Some("file:///tmp/example.rs")
         );
+        assert_eq!(
+            sanitize_hyperlink_url("file://localhost/tmp/example.rs").as_deref(),
+            Some("file://localhost/tmp/example.rs")
+        );
 
         assert_eq!(sanitize_hyperlink_url(""), None);
         assert_eq!(sanitize_hyperlink_url("javascript:alert(1)"), None);
@@ -335,16 +362,31 @@ mod tests {
         assert_eq!(sanitize_hyperlink_url("https://"), None);
         assert_eq!(sanitize_hyperlink_url("http:///only-path"), None);
         assert_eq!(sanitize_hyperlink_url("https://bad host/path"), None);
+        assert_eq!(sanitize_hyperlink_url("https://example.com/a b"), None);
+        assert_eq!(sanitize_hyperlink_url("https://example.com/\"x\""), None);
+        assert_eq!(sanitize_hyperlink_url("https://example.com/'x'"), None);
+        assert_eq!(sanitize_hyperlink_url("https://example.com/`x`"), None);
         assert_eq!(sanitize_hyperlink_url("file://"), None);
+        assert_eq!(sanitize_hyperlink_url("file:///"), None);
         assert_eq!(sanitize_hyperlink_url("file://   "), None);
+        assert_eq!(sanitize_hyperlink_url("file://localhost"), None);
+        assert_eq!(
+            sanitize_hyperlink_url("file://attacker.invalid/share/payload.exe"),
+            None
+        );
 
-        // Control chars: C0, DEL, and C1.
+        // Control chars: C0, DEL, C1, and bidi controls.
         assert_eq!(sanitize_hyperlink_url("https://example.com/\x07"), None);
         assert_eq!(sanitize_hyperlink_url("https://example.com/\x1b[31m"), None);
         assert_eq!(sanitize_hyperlink_url("https://example.com/\n"), None);
         assert_eq!(sanitize_hyperlink_url("https://example.com/\x7f"), None);
         assert_eq!(sanitize_hyperlink_url("https://example.com/\u{0085}"), None);
         assert_eq!(sanitize_hyperlink_url("https://example.com/\u{009b}"), None);
+        assert_eq!(sanitize_hyperlink_url("https://example.com/\u{202e}"), None);
+        assert_eq!(sanitize_hyperlink_url("https://example.com/\u{2066}"), None);
+        assert_eq!(sanitize_hyperlink_url("https://example.com/\u{200e}"), None);
+        assert_eq!(sanitize_hyperlink_url("https://example.com/\u{200f}"), None);
+        assert_eq!(sanitize_hyperlink_url("https://example.com/\u{061c}"), None);
 
         // Length cap.
         let at_limit = format!(
@@ -476,9 +518,19 @@ mod tests {
 
     #[test]
     fn open_external_url_rejects_unsafe_input_without_spawning() {
-        let err = open_external_url("javascript:alert(1)").expect_err("should reject");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        let err = open_external_url("https://example.com/\x07bad").expect_err("should reject");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        for bad in [
+            "javascript:alert(1)",
+            "https://example.com/\x07bad",
+            "file:///tmp/evil.command",
+            "file://localhost/tmp/evil.command",
+            "file://attacker.invalid/share/payload.exe",
+            "https://example.com/a b",
+            "https://example.com/\"x\"",
+            "https://example.com/'x'",
+            "https://example.com/`x`",
+        ] {
+            let err = open_external_url(bad).expect_err(&format!("should reject {bad:?}"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "url={bad:?}");
+        }
     }
 }

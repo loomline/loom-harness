@@ -85,18 +85,20 @@ When `enabled` is false, `osc133_marker` returns empty bytes (`b""`).
 \x1b]8;;<safe_url>\x07<safe_label>\x1b]8;;\x07
 ```
 
-All control characters (including `ESC` and `BEL`) are stripped from both `url` and `label` before emission so untrusted links cannot inject escape sequences or spoof link targets. When `enabled` is false or the sanitized URL is empty, `label` is returned plain.
+`url` is validated with `sanitize_hyperlink_url` (allowing only `http://`, `https://`, and local `file://` with empty or `localhost` authority, and rejecting control bytes, bidi controls, whitespace, ASCII quotes, and oversized URLs). Control characters are stripped from `label`. When `enabled` is false or `url` is rejected, `label` is returned plain.
+
+OS link launching via `open_external_url` is stricter and permits only `http://` and `https://` URLs; all `file://` URLs are rejected with `InvalidInput`.
 
 ## OSC 7501 Program Status
 
-When `profile.osc7501_status` is true, `TerminalSession::emit_program_status` sends ST-terminated `ESC ] 7501 ; state=<state>:app=loom ESC \\` (and `ESC ] 7501 ; state=clear ESC \\` on restore/suspend/drop) only when the derived `ProgramStatus` changes. In inline mode, OSC 133 prompt zone markers are suppressed while OSC 7501 is active so `133;A` does not terminate program status:
+When `profile.osc7501_status` is true, `TerminalSession::emit_program_status` sends ST-terminated `ESC ] 7501 ; state=<state> ESC \\` by default (or `state=<state>:app=<id>` when a host configures an identifier via `TerminalSession::set_program_app_id` / `encode_osc7501_with_app`, sanitized against `:`, `;`, whitespace, and control characters). On restore/suspend/drop it sends `ESC ] 7501 ; state=clear ESC \\`. Only state transitions are emitted. In inline mode, OSC 133 prompt zone markers are suppressed while OSC 7501 is active so `133;A` does not terminate program status:
 
 | `ProgramStatus` | Payload | Trigger Condition |
 |-----------------|---------|-------------------|
-| `Blocked` | `state=blocked:app=loom` | `is_waiting_for_input()`, pending interaction, or pending child approval |
-| `Working` | `state=working:app=loom` | `activity != Activity::Idle` or `running` |
-| `Error` | `state=error:app=loom` | Idle with `persistent_alert.is_some()` |
-| `Done` | `state=done:app=loom` | Idle without alert or pending input |
+| `Blocked` | `state=blocked` | `is_waiting_for_input()`, pending interaction, or pending child approval |
+| `Working` | `state=working` | `activity != Activity::Idle` or `running` |
+| `Error` | `state=error` | Idle with `persistent_alert.is_some()` |
+| `Done` | `state=done` | Idle without alert or pending input |
 | `Clear` | `state=clear` | Session restore, suspend, or drop cleanup |
 
 ## Kitty & iTerm2 Inline Images

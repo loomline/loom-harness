@@ -224,18 +224,18 @@ pub fn osc133_marker(marker: Osc133Marker, enabled: bool) -> &'static [u8] {
 
 /// Wrap `label` in an OSC 8 hyperlink sequence pointing to `url` when enabled.
 ///
-/// Control characters (including ESC and BEL) are stripped from both `url` and
-/// `label` so an untrusted link cannot inject terminal escape sequences. When
-/// `enabled` is false or the sanitized URL is empty, `label` is returned
-/// unchanged.
+/// `url` is validated with [`super::hyperlinks::sanitize_hyperlink_url`] so
+/// unsafe schemes (such as `javascript:`), remote `file://` hosts, whitespace,
+/// quotes, bidi controls, control bytes, and oversized URLs are rejected.
+/// Control characters are stripped from `label`. When `enabled` is false or
+/// `url` is rejected, `label` is returned unchanged.
 pub fn format_osc8_hyperlink(url: &str, label: &str, enabled: bool) -> String {
     if !enabled {
         return label.to_string();
     }
-    let safe_url: String = url.chars().filter(|ch| !ch.is_control()).collect();
-    if safe_url.is_empty() {
+    let Some(safe_url) = super::hyperlinks::sanitize_hyperlink_url(url) else {
         return label.to_string();
-    }
+    };
     let safe_label: String = label.chars().filter(|ch| !ch.is_control()).collect();
     format!("\x1b]8;;{safe_url}\x07{safe_label}\x1b]8;;\x07")
 }
@@ -268,15 +268,33 @@ impl ProgramStatus {
     }
 }
 
-/// Encode an OSC 7501 program status notification using ST termination.
+fn sanitize_osc7501_app_id(app: &str) -> String {
+    app.chars()
+        .filter(|ch| !ch.is_control() && !ch.is_whitespace() && *ch != ':' && *ch != ';')
+        .collect()
+}
+
+/// Encode an OSC 7501 program status notification using ST termination and an
+/// optional host-supplied `app` identifier.
 ///
-/// Active states encode `state=<state>:app=loom`; [`ProgramStatus::Clear`]
-/// emits `\x1b]7501;state=clear\x1b\\` to clear terminal indicators.
-pub fn encode_osc7501(status: ProgramStatus) -> Vec<u8> {
-    match status {
-        ProgramStatus::Clear => b"\x1b]7501;state=clear\x1b\\".to_vec(),
-        other => format!("\x1b]7501;state={}:app=loom\x1b\\", other.as_str()).into_bytes(),
+/// Active states encode `state=<state>` (or `state=<state>:app=<id>` when `app`
+/// is non-empty after stripping `:`, `;`, whitespace, and control characters).
+/// [`ProgramStatus::Clear`] always emits `\x1b]7501;state=clear\x1b\\`.
+pub fn encode_osc7501_with_app(status: ProgramStatus, app: Option<&str>) -> Vec<u8> {
+    if status == ProgramStatus::Clear {
+        return b"\x1b]7501;state=clear\x1b\\".to_vec();
     }
+    let sanitized = app.map(sanitize_osc7501_app_id).filter(|s| !s.is_empty());
+    match sanitized {
+        Some(id) => format!("\x1b]7501;state={}:app={id}\x1b\\", status.as_str()).into_bytes(),
+        None => format!("\x1b]7501;state={}\x1b\\", status.as_str()).into_bytes(),
+    }
+}
+
+/// Encode an app-agnostic OSC 7501 program status notification using ST
+/// termination (`\x1b]7501;state=<state>\x1b\\`).
+pub fn encode_osc7501(status: ProgramStatus) -> Vec<u8> {
+    encode_osc7501_with_app(status, None)
 }
 
 /// Derive the current [`ProgramStatus`] from application state.
@@ -403,7 +421,23 @@ mod tests {
         );
         assert_eq!(
             format_osc8_hyperlink("https://example.com/\x1b[31m\x07ok", "docs", true),
-            "\x1b]8;;https://example.com/[31mok\x07docs\x1b]8;;\x07"
+            "docs"
+        );
+        assert_eq!(
+            format_osc8_hyperlink("javascript:alert(1)", "docs", true),
+            "docs"
+        );
+        assert_eq!(
+            format_osc8_hyperlink("https://example.com/a b", "docs", true),
+            "docs"
+        );
+        assert_eq!(
+            format_osc8_hyperlink("https://example.com/\"x\"", "docs", true),
+            "docs"
+        );
+        assert_eq!(
+            format_osc8_hyperlink("https://example.com/\u{202e}x", "docs", true),
+            "docs"
         );
         assert_eq!(
             format_osc8_hyperlink(
@@ -420,22 +454,38 @@ mod tests {
     fn osc7501_encoding_matches_expected_sequences() {
         assert_eq!(
             encode_osc7501(ProgramStatus::Working),
-            b"\x1b]7501;state=working:app=loom\x1b\\"
+            b"\x1b]7501;state=working\x1b\\"
         );
         assert_eq!(
             encode_osc7501(ProgramStatus::Blocked),
-            b"\x1b]7501;state=blocked:app=loom\x1b\\"
+            b"\x1b]7501;state=blocked\x1b\\"
         );
         assert_eq!(
             encode_osc7501(ProgramStatus::Done),
-            b"\x1b]7501;state=done:app=loom\x1b\\"
+            b"\x1b]7501;state=done\x1b\\"
         );
         assert_eq!(
             encode_osc7501(ProgramStatus::Error),
-            b"\x1b]7501;state=error:app=loom\x1b\\"
+            b"\x1b]7501;state=error\x1b\\"
         );
         assert_eq!(
             encode_osc7501(ProgramStatus::Clear),
+            b"\x1b]7501;state=clear\x1b\\"
+        );
+        assert_eq!(
+            encode_osc7501_with_app(ProgramStatus::Working, Some("my-host")),
+            b"\x1b]7501;state=working:app=my-host\x1b\\"
+        );
+        assert_eq!(
+            encode_osc7501_with_app(ProgramStatus::Working, Some("my:host;1 \x1b\x07")),
+            b"\x1b]7501;state=working:app=myhost1\x1b\\"
+        );
+        assert_eq!(
+            encode_osc7501_with_app(ProgramStatus::Working, Some(":; \x1b")),
+            b"\x1b]7501;state=working\x1b\\"
+        );
+        assert_eq!(
+            encode_osc7501_with_app(ProgramStatus::Clear, Some("my-host")),
             b"\x1b]7501;state=clear\x1b\\"
         );
     }
