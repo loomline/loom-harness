@@ -75,7 +75,11 @@ pub(crate) fn effective_duration_ms(
 
 /// Compact token/cost summary (for example `1.2k tok · $0.0042`).
 pub(crate) fn format_usage_compact(usage: &loom_app_client::SessionUsageSummary) -> String {
-    let total = usage.input_tokens.saturating_add(usage.output_tokens);
+    let total = usage
+        .input_tokens
+        .saturating_add(usage.output_tokens)
+        .saturating_add(usage.cache_read_input_tokens)
+        .saturating_add(usage.cache_creation_input_tokens);
     let tok = if total >= 1_000_000 {
         format!("{:.1}M tok", total as f64 / 1_000_000.0)
     } else if total >= 1_000 {
@@ -195,4 +199,23 @@ pub(crate) fn status_capsule_line(
         ));
     }
     (!spans.is_empty()).then(|| Line::from(truncate_spans(&spans, width)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_usage_compact;
+    use loom_app_client::SessionUsageSummary;
+
+    #[test]
+    fn subsession_token_summary_includes_cached_and_cache_write_tokens() {
+        let summary = SessionUsageSummary {
+            input_tokens: 5_000,
+            output_tokens: 5_000,
+            cache_read_input_tokens: 880_000,
+            cache_creation_input_tokens: 20_000,
+            reasoning_tokens: None,
+            cost_usd: None,
+        };
+        assert_eq!(format_usage_compact(&summary), "910.0k tok");
+    }
 }

@@ -46,15 +46,10 @@ impl FooterSegment {
     }
 }
 
-/// Flatten segments whose tier is `<= max_tier`, inserting ` · ` separators.
-fn join_segments(
-    segments: &[FooterSegment],
-    max_tier: FooterTier,
-    theme: &Theme,
-) -> Vec<Span<'static>> {
+fn join_selected(segments: &[FooterSegment], keep: &[bool], theme: &Theme) -> Vec<Span<'static>> {
     let mut out = Vec::new();
-    for seg in segments {
-        if seg.tier > max_tier || seg.spans.is_empty() {
+    for (seg, &kept) in segments.iter().zip(keep.iter()) {
+        if !kept || seg.spans.is_empty() {
             continue;
         }
         if !out.is_empty() {
@@ -65,11 +60,21 @@ fn join_segments(
     out
 }
 
+fn fits_width(l: &[Span<'static>], r: &[Span<'static>], width: usize) -> bool {
+    if l.is_empty() && r.is_empty() {
+        return true;
+    }
+    let min_gap = usize::from(!l.is_empty() && !r.is_empty());
+    spans_width(l) + spans_width(r) + min_gap <= width
+}
+
 /// Compose left and right prioritized segments into one row of `width` cells.
 ///
-/// Tries keeping all tiers (`Low`), then progressively drops `Low`, `Normal`,
-/// and `High` until both sides fit with at least one space between them. If
-/// even `Critical` alone exceeds `width`, falls back to truncation.
+/// Sheds segments one at a time (`Low`, then `Normal`, then `High`; left before
+/// right within a tier), recomputing fit after each drop so a single bloated
+/// segment never cascades into evicting unrelated segments on the other side.
+/// If only `Critical` segments remain and still overflow, truncates the left
+/// side first via [`super::footer::compose_footer`].
 pub(crate) fn compose_prioritized_footer(
     left: &[FooterSegment],
     right: &[FooterSegment],
@@ -79,41 +84,86 @@ pub(crate) fn compose_prioritized_footer(
     if width == 0 {
         return Vec::new();
     }
-    const TIERS: [FooterTier; 4] = [
-        FooterTier::Low,
-        FooterTier::Normal,
-        FooterTier::High,
-        FooterTier::Critical,
-    ];
-    for max_tier in TIERS {
-        let l = join_segments(left, max_tier, theme);
-        let r = join_segments(right, max_tier, theme);
-        if l.is_empty() && r.is_empty() {
-            continue;
-        }
-        let lw = spans_width(&l);
-        let rw = spans_width(&r);
-        let min_gap = usize::from(!l.is_empty() && !r.is_empty());
-        if lw + rw + min_gap <= width {
-            return super::footer::compose_footer(l, r, width);
+    let mut left_keep = vec![true; left.len()];
+    let mut right_keep = vec![true; right.len()];
+    let compose = |lk: &[bool], rk: &[bool]| {
+        super::footer::compose_footer(
+            join_selected(left, lk, theme),
+            join_selected(right, rk, theme),
+            width,
+        )
+    };
+    if left.iter().all(|s| s.spans.is_empty()) && right.iter().all(|s| s.spans.is_empty()) {
+        return Vec::new();
+    }
+
+    let l = join_selected(left, &left_keep, theme);
+    let r = join_selected(right, &right_keep, theme);
+    if fits_width(&l, &r, width) {
+        return compose(&left_keep, &right_keep);
+    }
+
+    let non_empty_count = |lk: &[bool], rk: &[bool]| -> usize {
+        left.iter()
+            .zip(lk)
+            .filter(|(seg, kept)| **kept && !seg.spans.is_empty())
+            .count()
+            + right
+                .iter()
+                .zip(rk)
+                .filter(|(seg, kept)| **kept && !seg.spans.is_empty())
+                .count()
+    };
+
+    for tier in [FooterTier::Low, FooterTier::Normal, FooterTier::High] {
+        for is_left in [true, false] {
+            let mut candidates: Vec<usize> = if is_left {
+                left.iter()
+                    .enumerate()
+                    .filter(|(i, seg)| left_keep[*i] && seg.tier == tier)
+                    .map(|(i, _)| i)
+                    .collect()
+            } else {
+                right
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, seg)| right_keep[*i] && seg.tier == tier)
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            // Within the left group shed trailing lower-salience items (thinking,
+            // permission) before leading identity items (model).
+            if is_left {
+                candidates.reverse();
+            }
+            for idx in candidates {
+                if non_empty_count(&left_keep, &right_keep) <= 1 {
+                    break;
+                }
+                if is_left {
+                    left_keep[idx] = false;
+                    let l = join_selected(left, &left_keep, theme);
+                    let r = join_selected(right, &right_keep, theme);
+                    if fits_width(&l, &r, width) {
+                        return compose(&left_keep, &right_keep);
+                    }
+                } else {
+                    right_keep[idx] = false;
+                    let l = join_selected(left, &left_keep, theme);
+                    let r = join_selected(right, &right_keep, theme);
+                    if fits_width(&l, &r, width) {
+                        return compose(&left_keep, &right_keep);
+                    }
+                    if tier == FooterTier::High {
+                        // Never strip High right metrics (ctx) just to leave a
+                        // Critical left overflow; left truncation handles that.
+                        right_keep[idx] = true;
+                    }
+                }
+            }
         }
     }
-    // Even Critical exceeded width, or Critical/High are empty while Normal/Low
-    // overflowed. Truncate the highest non-empty tier present instead of
-    // rendering a blank footer.
-    for max_tier in [
-        FooterTier::Critical,
-        FooterTier::High,
-        FooterTier::Normal,
-        FooterTier::Low,
-    ] {
-        let l = join_segments(left, max_tier, theme);
-        let r = join_segments(right, max_tier, theme);
-        if !l.is_empty() || !r.is_empty() {
-            return super::footer::compose_footer(l, r, width);
-        }
-    }
-    Vec::new()
+    compose(&left_keep, &right_keep)
 }
 
 #[cfg(test)]
@@ -163,5 +213,56 @@ mod tests {
         let tiny = text_of(&compose_prioritized_footer(&left, &right, 10, &theme));
         assert!(tiny.contains("ALERT"), "{tiny:?}");
         assert!(!tiny.contains("model-x"), "{tiny:?}");
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    fn spans_text(spans: &[Span<'static>]) -> String {
+        spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn long_left_alert_does_not_evict_right_context_segment() {
+        let theme = Theme::dark();
+        let left = vec![
+            FooterSegment::text(
+                FooterTier::Critical,
+                "model error: upstream provider timed out while generating a response and retry budget exhausted",
+                theme.error,
+            ),
+            FooterSegment::text(FooterTier::High, "model-x", theme.footer),
+        ];
+        let right = vec![FooterSegment::text(
+            FooterTier::High,
+            "ctx 42%",
+            theme.footer,
+        )];
+        let text = spans_text(&compose_prioritized_footer(&left, &right, 80, &theme));
+        assert!(text.contains("ctx 42%"), "{text}");
+        assert!(spans_width_str(&text) <= 80, "{text}");
+    }
+
+    #[test]
+    fn dropping_left_normal_segment_preserves_right_normal_cache() {
+        let theme = Theme::dark();
+        let left = vec![
+            FooterSegment::text(FooterTier::High, "model-x", theme.footer),
+            FooterSegment::text(FooterTier::Normal, "verbose-extension-status", theme.footer),
+        ];
+        let right = vec![
+            FooterSegment::text(FooterTier::High, "ctx 40%", theme.footer),
+            FooterSegment::text(FooterTier::Normal, "cache 88.0%", theme.footer),
+        ];
+        let text = spans_text(&compose_prioritized_footer(&left, &right, 44, &theme));
+        assert!(text.contains("cache 88.0%"), "{text}");
+        assert!(text.contains("ctx 40%"), "{text}");
+        assert!(!text.contains("verbose-extension-status"), "{text}");
+    }
+
+    fn spans_width_str(text: &str) -> usize {
+        crate::width::display_width(text)
     }
 }

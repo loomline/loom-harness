@@ -884,7 +884,7 @@ fn footer_hides_session_id_when_disabled_and_separates_status_hint() {
     let text = spans_text(&line.spans);
     assert!(text.contains("paused: approval · prompt queued"));
     assert!(text.contains("~/w/loom-harness · main*"));
-    assert!(text.contains("ctx 10k/200k 5% · cache 80%"));
+    assert!(text.contains("ctx 10k/200k 5% · cache 80.0%"));
     assert!(!text.contains("demo"));
 }
 

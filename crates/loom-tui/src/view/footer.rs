@@ -9,7 +9,7 @@ use crate::width::truncate_with_ellipsis;
 
 use super::footer_priority::{FooterSegment, FooterTier, compose_prioritized_footer};
 use super::format::{
-    activity_label, context_usage_percent, format_cache_hit, format_context_usage,
+    activity_label, compact_tokens, context_usage_percent, format_cache_hit, format_context_usage,
     format_tok_per_sec, is_cache_dilution_only, is_true_cache_miss, sanitize_inline, spinner_frame,
     truncate_spans,
 };
@@ -257,10 +257,28 @@ pub(crate) fn footer_left_segments_with_composer(
     for (label, style) in super::ui_descriptors::footer_descriptor_segments(state, theme) {
         segs.push(FooterSegment::text(FooterTier::High, label, style));
     }
+    let has_footer_descriptor = |id: &str| {
+        state
+            .ui_descriptors
+            .values()
+            .any(|desc| desc.slot == loom_app_client::UiSlot::Footer && desc.id == id)
+    };
+    if !has_footer_descriptor("model")
+        && let Some(model) = trimmed_field(state.info.model.as_deref())
+    {
+        segs.push(FooterSegment::text(FooterTier::High, model, theme.footer));
+    }
+    if !has_footer_descriptor("thinking")
+        && let Some(level) = trimmed_field(state.info.thinking_level.as_deref())
+    {
+        segs.push(FooterSegment::text(
+            FooterTier::High,
+            format!("thinking: {level}"),
+            theme.footer,
+        ));
+    }
     if let Some(mode_id) = state.info.permission_mode.as_deref()
-        && !state.ui_descriptors.values().any(|desc| {
-            desc.slot == loom_app_client::UiSlot::Footer && desc.id.contains("permission")
-        })
+        && !has_footer_descriptor("permission")
     {
         let risk = state
             .capabilities
@@ -273,8 +291,9 @@ pub(crate) fn footer_left_segments_with_composer(
         // duplicating them in the single-row footer where they crowd out
         // extension status and context usage on 80–100 col terminals.
         if !(composer_visible && risk == Some(loom_app_client::PermissionModeRisk::High)) {
-            let label =
+            let mode_label =
                 crate::app::permission_modes::mode_display_label(&state.capabilities, mode_id);
+            let label = format!("perm: {mode_label}");
             let style = match risk {
                 Some(loom_app_client::PermissionModeRisk::High) => theme.error,
                 Some(loom_app_client::PermissionModeRisk::Medium) => theme.warning,
@@ -288,7 +307,7 @@ pub(crate) fn footer_left_segments_with_composer(
 
 /// Right-aligned footer segments tagged with degradation priority tiers.
 /// USD `$cost` is intentionally omitted from the single-row footer (kept in
-/// `/cost` and `/status`); live/recent `tok/s` appears alongside `cache XX%`.
+/// `/cost` and `/status`); live/recent `tok/s` appears alongside `cache XX.X%`.
 pub(crate) fn footer_right_segments(
     state: &AppState,
     composer_visible: bool,
@@ -305,18 +324,27 @@ pub(crate) fn footer_right_segments(
         } else {
             theme.footer
         };
-        segs.push(FooterSegment::text(
-            FooterTier::High,
-            format_context_usage(context),
-            ctx_style,
-        ));
-        if let Some(cache) = format_cache_hit(context) {
-            let cache_style = if !is_cache_dilution_only(context) && is_true_cache_miss(context) {
-                theme.warning
-            } else {
-                theme.footer
-            };
-            segs.push(FooterSegment::text(FooterTier::Normal, cache, cache_style));
+        if state.context_window_pending_usage.is_some() {
+            segs.push(FooterSegment::text(
+                FooterTier::High,
+                format!("ctx ?/{}", compact_tokens(context.context_window)),
+                theme.footer,
+            ));
+        } else {
+            segs.push(FooterSegment::text(
+                FooterTier::High,
+                format_context_usage(context),
+                ctx_style,
+            ));
+            if let Some(cache) = format_cache_hit(context) {
+                let cache_style = if is_true_cache_miss(context) && !is_cache_dilution_only(context)
+                {
+                    theme.warning
+                } else {
+                    theme.footer
+                };
+                segs.push(FooterSegment::text(FooterTier::Normal, cache, cache_style));
+            }
         }
     }
     if let Some(tok_s) = state.output_tokens_per_sec.and_then(format_tok_per_sec) {

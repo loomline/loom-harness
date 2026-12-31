@@ -1,5 +1,6 @@
 ---
 source: crates/loom-tui/tests/integration/view_render.rs
+assertion_line: 181
 expression: text
 ---
 › first message
@@ -19,4 +20,4 @@ expression: text
 │ third line that wraps a bit                                        │
 └────────────────────────────────────────────────────────────────────┘
 attached: notes.txt, diagram.png  (Ctrl+C clears)
-press Ctrl+C again to quit                                ↓ new output
+press Ctrl+C again to quit               ctx 100/1k 10% · ↓ new output

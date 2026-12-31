@@ -455,3 +455,224 @@ async fn turn_end_info_merge_clears_stale_provider_when_model_changes_without_pr
         after_compact["snapshot"]["info"]
     );
 }
+
+struct LockFreeWindowBackend {
+    session_id: String,
+    store: Arc<dyn SessionStore>,
+    model: Arc<Mutex<String>>,
+    window: Arc<Mutex<u64>>,
+    pause_reason: Arc<Mutex<Option<String>>>,
+    hold_turn: Option<Arc<tokio::sync::Notify>>,
+    turn_started: Option<Arc<tokio::sync::Notify>>,
+    apply_immediately: bool,
+}
+
+struct LockFreeWindowHandle {
+    model: Arc<Mutex<String>>,
+    window: Arc<Mutex<u64>>,
+    apply_immediately: bool,
+}
+
+impl ModelSwitchHandle for LockFreeWindowHandle {
+    fn request_model_switch(&self, model: &str) -> Result<ModelSwitchOutcome, LoomError> {
+        self.request_model_switch_with_provider(model, None)
+    }
+
+    fn request_model_switch_with_provider(
+        &self,
+        model: &str,
+        _provider: Option<&str>,
+    ) -> Result<ModelSwitchOutcome, LoomError> {
+        if self.apply_immediately {
+            *self.model.lock().unwrap() = model.to_string();
+            *self.window.lock().unwrap() = 1_000_000;
+            Ok(ModelSwitchOutcome::Applied {
+                model: model.to_string(),
+                provider: None,
+                woke_paused: false,
+            })
+        } else {
+            Ok(ModelSwitchOutcome::Queued {
+                model: model.to_string(),
+                provider: None,
+            })
+        }
+    }
+}
+
+#[async_trait]
+impl SessionBackend for LockFreeWindowBackend {
+    fn session_id(&self) -> String {
+        self.session_id.clone()
+    }
+
+    fn model(&self) -> Option<String> {
+        Some(self.model.lock().unwrap().clone())
+    }
+
+    fn store(&self) -> Arc<dyn SessionStore> {
+        self.store.clone()
+    }
+
+    fn pause_reason(&self) -> Option<String> {
+        self.pause_reason.lock().unwrap().clone()
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        Some(*self.window.lock().unwrap())
+    }
+
+    fn context_usage(&self) -> Option<loom_protocol::ContextUsage> {
+        let window = *self.window.lock().unwrap();
+        Some(loom_protocol::ContextUsage {
+            prompt_tokens: 10_000,
+            context_window: window,
+            ..Default::default()
+        })
+    }
+
+    fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+
+    fn steering_handle(&self) -> Box<dyn SteerSink> {
+        Box::new(NullSteer)
+    }
+
+    fn model_switch_handle(&self) -> Option<Arc<dyn ModelSwitchHandle>> {
+        Some(Arc::new(LockFreeWindowHandle {
+            model: self.model.clone(),
+            window: self.window.clone(),
+            apply_immediately: self.apply_immediately,
+        }))
+    }
+
+    async fn run_turn(
+        &mut self,
+        _input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        on_event(&AgentEvent::AgentStart);
+        if let Some(started) = &self.turn_started {
+            started.notify_one();
+        }
+        if let Some(hold) = &self.hold_turn {
+            tokio::select! {
+                _ = hold.notified() => {}
+                _ = cancel.cancelled() => {}
+            }
+        }
+        on_event(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        Ok(AgentEndReason::Completed)
+    }
+
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+        Ok(false)
+    }
+}
+
+#[tokio::test]
+async fn queued_lock_free_model_switch_does_not_replace_active_model_before_boundary() {
+    let tmp = TempDir::new().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(tmp.path().to_path_buf()));
+    let turn_started = Arc::new(tokio::sync::Notify::new());
+    let hold_turn = Arc::new(tokio::sync::Notify::new());
+    let started_for_factory = turn_started.clone();
+    let hold_for_factory = hold_turn.clone();
+    let factory: BackendFactory = Arc::new(move |req: BackendRequest| {
+        let session_id = match req.session_id {
+            Some(id) => id,
+            None => store.create()?.id,
+        };
+        Ok(Box::new(LockFreeWindowBackend {
+            session_id,
+            store: store.clone(),
+            model: Arc::new(Mutex::new("m1".to_string())),
+            window: Arc::new(Mutex::new(200_000)),
+            pause_reason: Arc::new(Mutex::new(None)),
+            hold_turn: Some(hold_for_factory.clone()),
+            turn_started: Some(started_for_factory.clone()),
+            apply_immediately: false,
+        }))
+    });
+    let (mut client, _handle) = spawn(factory);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    let _ = client
+        .call(
+            methods::SESSION_PROMPT,
+            json!({
+                "session_id": session_id,
+                "content": [{"type": "text", "text": "hold"}],
+                "streaming_behavior": "follow_up"
+            }),
+        )
+        .await;
+    turn_started.notified().await;
+
+    let switched = client
+        .call(
+            methods::SESSION_SET_MODEL,
+            json!({"session_id": session_id, "model": "m2"}),
+        )
+        .await;
+    assert_eq!(switched["model"], "m2");
+
+    let loaded = client
+        .call(methods::SESSION_LOAD, json!({"session_id": session_id}))
+        .await;
+    assert_eq!(
+        loaded["snapshot"]["info"]["model"], "m1",
+        "queued switch must not report the pending model as the active model: {loaded}"
+    );
+    assert_eq!(
+        loaded["snapshot"]["info"]["context"]["context_window"], 200_000,
+        "context window must stay aligned with active model while turn runs: {loaded}"
+    );
+
+    hold_turn.notify_one();
+    let _ = client.until_agent_end().await;
+}
+
+#[tokio::test]
+async fn applied_lock_free_model_switch_refreshes_context_window_and_info() {
+    let tmp = TempDir::new().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(tmp.path().to_path_buf()));
+    let factory: BackendFactory = Arc::new(move |req: BackendRequest| {
+        let session_id = match req.session_id {
+            Some(id) => id,
+            None => store.create()?.id,
+        };
+        Ok(Box::new(LockFreeWindowBackend {
+            session_id,
+            store: store.clone(),
+            model: Arc::new(Mutex::new("m1".to_string())),
+            window: Arc::new(Mutex::new(200_000)),
+            pause_reason: Arc::new(Mutex::new(Some("quota_exceeded".to_string()))),
+            hold_turn: None,
+            turn_started: None,
+            apply_immediately: true,
+        }))
+    });
+    let (mut client, _handle) = spawn(factory);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let switched = client
+        .call(
+            methods::SESSION_SET_MODEL,
+            json!({"session_id": session_id, "model": "m2"}),
+        )
+        .await;
+    assert_eq!(switched["model"], "m2");
+
+    let loaded = client
+        .call(methods::SESSION_LOAD, json!({"session_id": session_id}))
+        .await;
+    assert_eq!(loaded["snapshot"]["info"]["model"], "m2", "{loaded}");
+    assert_eq!(
+        loaded["snapshot"]["info"]["context"]["context_window"], 1_000_000,
+        "applied lock-free switch must refresh info.context.context_window: {loaded}"
+    );
+}

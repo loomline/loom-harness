@@ -65,20 +65,50 @@ pub(in crate::handlers) async fn session_set_model(
                     }
                     (model, provider)
                 }
-                crate::backend::ModelSwitchOutcome::Queued { model, provider } => (model, provider),
+                crate::backend::ModelSwitchOutcome::Queued { model, provider } => {
+                    // Queued switches apply at the next turn/model-call boundary;
+                    // keep reporting the active model and window until then.
+                    return to_value(SessionSetModelResult {
+                        session_id: runtime.shared.session_id.clone(),
+                        model,
+                        provider,
+                    });
+                }
             };
-            {
-                let mut runtime_state = runtime.shared.state.lock().await;
-                runtime_state.model = Some(effective_model.clone());
-                runtime_state.provider = effective_provider.clone();
-                let mut info = runtime_state.info.clone();
+            // Use try_lock so a concurrent turn holding the backend never blocks
+            // or deadlocks this control RPC; context metadata refreshes when free.
+            let mut backend_guard = runtime.backend.try_lock().ok();
+            let drained = backend_guard.as_mut().map(|backend| {
+                let context_window = backend.context_window();
+                let context_usage = backend.context_usage();
+                let mut info = backend.session_info();
+                apply_context_info(&mut info, context_window, context_usage);
+                let updates = drain_extension_and_ui_updates(backend.as_mut());
+                (context_window, info, updates)
+            });
+            drop(backend_guard);
+
+            let mut drained_context = None;
+            if let Some((context_window, mut info, (ext, content, ui))) = drained {
+                emit_control_updates(&runtime, ext, content, ui).await;
                 info.model = Some(effective_model.clone());
                 info.provider = effective_provider.clone();
-                runtime
-                    .shared
-                    .update_info_locked(&mut runtime_state, info)
-                    .await;
+                drained_context = Some((context_window, info));
             }
+            let mut runtime_state = runtime.shared.state.lock().await;
+            runtime_state.model = Some(effective_model.clone());
+            runtime_state.provider = effective_provider.clone();
+            let mut info = runtime_state.info.clone();
+            info.model = Some(effective_model.clone());
+            info.provider = effective_provider.clone();
+            if let Some((context_window, drained_info)) = drained_context {
+                runtime_state.context_window = context_window;
+                info.context = drained_info.context;
+            }
+            runtime
+                .shared
+                .update_info_locked(&mut runtime_state, info)
+                .await;
             return to_value(SessionSetModelResult {
                 session_id: runtime.shared.session_id.clone(),
                 model: effective_model,

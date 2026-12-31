@@ -47,7 +47,7 @@ fn footer_shows_cache_hit_and_tok_per_sec_without_usd_cost() {
     state.output_tokens_per_sec = Some(48.2);
     let text = render_text(&mut state, 100, 8);
     let footer = text.lines().last().expect("footer row");
-    assert!(footer.contains("cache 75%"), "{footer:?}");
+    assert!(footer.contains("cache 75.0%"), "{footer:?}");
     assert!(footer.contains("48 tok/s"), "{footer:?}");
     assert!(
         !footer.contains('$'),

@@ -93,6 +93,9 @@ pub struct AppState {
     pub usage: Option<SessionUsageSummary>,
     /// Latest context-window usage.
     pub context: Option<ContextUsage>,
+    /// Context window awaiting its first post-compaction usage report, if any.
+    /// Footer renders `ctx ?/<window>` while this is `Some`.
+    pub(crate) context_window_pending_usage: Option<u64>,
     /// Latest replayable extension state entries, sorted by `(extension, key)`.
     pub extension_states: Vec<ExtensionStateSnapshot>,
     /// Declarative UI descriptors keyed by `(extension, id)`.
@@ -214,7 +217,6 @@ pub struct AppState {
     pub output_tokens_per_sec: Option<f64>,
     pub(crate) turn_gen_started_at: Option<std::time::Instant>,
     pub(crate) turn_streaming_chars: usize,
-    pub(crate) turn_output_tokens_baseline: u64,
     /// Whether the session status is running.
     pub running: bool,
     /// Active turn reported by the snapshot or `turn_start`.
@@ -387,6 +389,7 @@ impl AppState {
             info: snapshot.info.clone(),
             usage: snapshot.usage.clone(),
             context: snapshot.info.context.clone(),
+            context_window_pending_usage: None,
             extension_states: normalize_extension_states(&snapshot.extension_states),
             ui_descriptors,
             ui_render_descriptors,
@@ -460,7 +463,6 @@ impl AppState {
             output_tokens_per_sec: None,
             turn_gen_started_at: None,
             turn_streaming_chars: 0,
-            turn_output_tokens_baseline: 0,
             running,
             active_turn: snapshot.active_turn.clone(),
             active_work: snapshot.active_work,

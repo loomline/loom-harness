@@ -756,3 +756,33 @@ async fn set_plan_mode_survives_resume_without_plan_extension_and_resets_on_new_
         "active plan mode must survive resume even when plan extension is disabled"
     );
 }
+
+#[tokio::test]
+async fn active_plan_state_does_not_duplicate_footer_descriptor_status_badge() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let cfg = test_config();
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut host = CodingHostSession::new_with_provider_and_resolved(
+        &workspace,
+        cfg.clone(),
+        resolved(&cfg),
+        provider,
+    )
+    .unwrap();
+    host.run_command("plan", "on").await.unwrap();
+    assert!(host.state().plan().is_active());
+
+    let session = host.session().load_session().unwrap();
+    let states = loom_session::extension_states(&session).unwrap();
+    let plan_state = states
+        .iter()
+        .find(|s| s.extension == "plan" && s.key == "state")
+        .expect("plan extension state entry persisted");
+    assert_eq!(
+        plan_state.status, None,
+        "plan footer descriptor already renders plan status; ExtensionState status duplicates it"
+    );
+}

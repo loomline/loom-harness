@@ -1,5 +1,6 @@
 use super::*;
 use crate::vim::{VimMode, VimSettings};
+use loom_app_client::{SessionEvent, SessionEventParams};
 
 fn state() -> AppState {
     let snapshot = Snapshot {
@@ -152,7 +153,6 @@ fn cross_session_resync_clears_diagnostics_and_metrics_and_preserves_reveal_mode
         .transcript
         .set_reveal_mode(StreamingRevealMode::Instant);
     state.output_tokens_per_sec = Some(75.0);
-    state.turn_output_tokens_baseline = 123;
     state.activity_started_at = Some(std::time::Instant::now());
     state
         .seen_diagnostics
@@ -214,7 +214,122 @@ fn cross_session_resync_clears_diagnostics_and_metrics_and_preserves_reveal_mode
     assert!(state.diagnostics.is_empty());
     assert!(state.seen_diagnostics.is_empty());
     assert_eq!(state.output_tokens_per_sec, None);
-    assert_eq!(state.turn_output_tokens_baseline, 0);
     assert_eq!(state.activity_started_at, None);
     assert_eq!(state.transcript.reveal_mode(), StreamingRevealMode::Instant);
+}
+
+fn event(seq: u64, event: SessionEvent) -> SessionEventParams {
+    SessionEventParams {
+        session_id: "session-1".to_string(),
+        log_epoch: 1,
+        seq,
+        event_id: format!("ev-{seq}"),
+        timestamp: 0,
+        execution: None,
+        frame: None,
+        event,
+    }
+}
+
+fn context(prompt: u64) -> ContextUsage {
+    ContextUsage {
+        prompt_tokens: prompt,
+        context_window: 200_000,
+        cache_read_input_tokens: Some(prompt / 2),
+        cache_creation_input_tokens: None,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn in_loop_compaction_zero_context_becomes_pending_placeholder_until_real_usage() {
+    let mut s = state();
+    s.context = Some(context(180_000));
+    s.context_window_pending_usage = None;
+    let _ = s.handle_session_event(&event(
+        2,
+        SessionEvent::CompactionEnd {
+            trigger: loom_app_client::CompactionTrigger::Threshold {
+                estimated_tokens: 180_000,
+            },
+            outcome: loom_app_client::CompactionOutcome::Compacted,
+            error: None,
+            context: Some(context(0)),
+            tokens_before: Some(180_000),
+            summary: None,
+        },
+    ));
+    assert!(s.context_window_pending_usage.is_some());
+    assert_eq!(s.context.as_ref().map(|c| c.context_window), Some(200_000));
+
+    let _ = s.handle_session_event(&event(
+        3,
+        SessionEvent::TurnEnd {
+            turn_id: "t1".to_string(),
+            index: 1,
+            usage: None,
+            stop_reason: None,
+            reason: None,
+            context: None,
+        },
+    ));
+    assert!(s.context_window_pending_usage.is_some());
+
+    let _ = s.handle_session_event(&event(
+        4,
+        SessionEvent::MessageEnd {
+            message_id: "m1".to_string(),
+            message: Message::user("ok"),
+            context: Some(context(10_000)),
+        },
+    ));
+    assert!(s.context_window_pending_usage.is_none());
+    assert_eq!(s.context.as_ref().map(|c| c.prompt_tokens), Some(10_000));
+}
+
+#[test]
+fn expired_turn_hints_clear_when_underlying_operation_finishes() {
+    let mut s = state();
+    s.status_hint = Some("cancelling turn...".to_string());
+    s.running = true;
+    let _ = s.handle_session_event(&event(
+        2,
+        SessionEvent::AgentEnd {
+            reason: loom_app_client::AgentEndReason::Cancelled,
+        },
+    ));
+    assert!(
+        s.status_hint.is_none(),
+        "cancelling hint must clear on AgentEnd"
+    );
+
+    s.status_hint = Some("prompt queued behind active turn".to_string());
+    let _ = s.handle_session_event(&event(
+        3,
+        SessionEvent::TurnStart {
+            turn_id: "t2".to_string(),
+            index: 2,
+        },
+    ));
+    assert!(
+        s.status_hint.is_none(),
+        "queued hint must clear on TurnStart"
+    );
+
+    s.status_hint = Some("cancelling...".to_string());
+    let _ = s.handle_session_event(&event(
+        4,
+        SessionEvent::CompactionEnd {
+            trigger: loom_app_client::CompactionTrigger::Manual,
+            outcome: loom_app_client::CompactionOutcome::Compacted,
+            error: None,
+            context: None,
+            tokens_before: None,
+            summary: None,
+        },
+    ));
+    assert!(
+        s.status_hint.is_none(),
+        "cancelling hint must clear on CompactionEnd"
+    );
 }

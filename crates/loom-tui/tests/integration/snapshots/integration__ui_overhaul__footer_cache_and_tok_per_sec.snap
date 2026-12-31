@@ -1,5 +1,6 @@
 ---
 source: crates/loom-tui/tests/integration/ui_overhaul.rs
+assertion_line: 56
 expression: text
 ---
 
@@ -9,4 +10,4 @@ expression: text
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-demo · claude-sonnet · default · thinking: off                 ctx 1k/10k 10% · cache 75% · 48 tok/s
+demo · claude-sonnet · default · thinking: off               ctx 1k/10k 10% · cache 75.0% · 48 tok/s

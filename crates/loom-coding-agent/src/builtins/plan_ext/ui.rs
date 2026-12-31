@@ -9,10 +9,7 @@ use loom_ext::abi::{
     AbiCommand, AbiExecutionScope, CommandContext, CommandOutcome, HostServiceRouter,
     RichCommandSpec, SERVICE_SESSION_LOG, SERVICE_UI, ServiceCall, ServiceError, ServiceHandler,
 };
-use loom_ui_contract::{
-    ExtensionStateLevel, ExtensionStateStatus, UiDescriptor, UiDescriptorLevel, UiDocument, UiNode,
-    UiSlot,
-};
+use loom_ui_contract::{UiDescriptor, UiDescriptorLevel, UiDocument, UiNode, UiSlot};
 use serde_json::{Value, json};
 
 use super::PlanExtShared;
@@ -29,21 +26,15 @@ pub(super) async fn persist_plan_state(
     active: bool,
     plan_path: &std::path::Path,
 ) {
-    let status = if active {
-        Some(ExtensionStateStatus {
-            text: "plan".to_string(),
-            level: ExtensionStateLevel::Info,
-        })
-    } else {
-        None
-    };
+    // Plan status already renders in the footer descriptor (`sync_footer_descriptor`);
+    // duplicating `status` on ExtensionState adds a redundant `"state: plan"` badge.
     let params = json!({
         "key": PLAN_STATE_KEY,
         "value": {
             "active": active,
             "plan_file": plan_path.to_string_lossy(),
         },
-        "status": status,
+        "status": Value::Null,
     });
     let call = ServiceCall::new(
         PLAN_EXTENSION_ID,

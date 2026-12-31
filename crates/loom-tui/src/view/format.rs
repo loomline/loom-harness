@@ -85,23 +85,20 @@ pub(crate) fn is_true_cache_miss(context: &ContextUsage) -> bool {
         .is_some_and(|missed| missed > CACHE_MISS_NOISE_FLOOR_TOKENS)
 }
 
-/// Render cumulative session prompt cache hit percentage when reported.
-pub(crate) fn format_session_cache_hit_percent(context: &ContextUsage) -> Option<u64> {
+/// Render cumulative session prompt cache hit ratio to one decimal place
+/// when both prompt and cache-read totals were reported.
+pub(crate) fn format_session_cache_hit(context: &ContextUsage) -> Option<String> {
     let prompt = context.session_prompt_tokens?;
     if prompt == 0 {
         return None;
     }
-    let read = context.session_cache_read_tokens.unwrap_or(0);
-    Some(
-        read.saturating_mul(100)
-            .checked_div(prompt)
-            .unwrap_or(0)
-            .min(100),
-    )
+    let read = context.session_cache_read_tokens?;
+    let percent = ((read as f64) * 100.0 / (prompt as f64)).min(100.0);
+    Some(format!("{percent:.1}%"))
 }
 
-/// Render prompt cache hit ratio as `cache <percent>%` when the provider
-/// reported cache token counters and `prompt_tokens > 0`.
+/// Render prompt cache hit ratio as `cache <percent>%` (one decimal place)
+/// when the provider reported cache token counters and `prompt_tokens > 0`.
 pub(crate) fn format_cache_hit(context: &ContextUsage) -> Option<String> {
     if context.prompt_tokens == 0 {
         return None;
@@ -110,12 +107,8 @@ pub(crate) fn format_cache_hit(context: &ContextUsage) -> Option<String> {
         return None;
     }
     let cache_read = context.cache_read_input_tokens.unwrap_or(0);
-    let percent = cache_read
-        .saturating_mul(100)
-        .checked_div(context.prompt_tokens)
-        .unwrap_or(0)
-        .min(100);
-    Some(format!("cache {percent}%"))
+    let percent = ((cache_read as f64) * 100.0 / (context.prompt_tokens as f64)).min(100.0);
+    Some(format!("cache {percent:.1}%"))
 }
 
 /// Render an estimated USD cost with four decimals.

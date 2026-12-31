@@ -39,6 +39,7 @@ impl AppState {
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
+        self.context_window_pending_usage = None;
         self.refresh_welcome();
         self.set_extension_states(&snapshot.extension_states);
         // Opening rebuilds every piece of session state from this snapshot,
@@ -71,7 +72,6 @@ impl AppState {
         self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
         self.queued_inputs = snapshot.queued_inputs.clone();
         self.output_tokens_per_sec = None;
-        self.turn_output_tokens_baseline = 0;
         self.finish_turn_generation();
         self.activity_started_at = None;
         self.set_activity(if self.running {
@@ -115,11 +115,9 @@ impl AppState {
             return;
         }
         self.info = snapshot.info.clone();
-        if let Some(out) = snapshot.usage.as_ref().map(|u| u.output_tokens) {
-            self.record_authoritative_output_tokens(out, std::time::Instant::now());
-        }
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
+        self.context_window_pending_usage = None;
         self.refresh_welcome();
         self.active_work = snapshot.active_work;
         self.tasks = snapshot.tasks.clone();
@@ -208,7 +206,6 @@ impl AppState {
             self.seen_diagnostics.clear();
             self.diagnostics.clear();
             self.output_tokens_per_sec = None;
-            self.turn_output_tokens_baseline = 0;
             self.finish_turn_generation();
             self.activity_started_at = None;
             effects.extend(self.file_search.reset());
@@ -221,8 +218,11 @@ impl AppState {
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
+        self.context_window_pending_usage = None;
         self.refresh_welcome();
         self.set_extension_states(&snapshot.extension_states);
+        self.output_tokens_per_sec = None;
+        self.finish_turn_generation();
         if force {
             self.cursor = Some(SessionCursor::from_snapshot(snapshot));
         } else {
@@ -295,8 +295,11 @@ impl AppState {
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
+        self.context_window_pending_usage = None;
         self.refresh_welcome();
         self.set_extension_states(&snapshot.extension_states);
+        self.output_tokens_per_sec = None;
+        self.finish_turn_generation();
         match self.cursor.as_mut() {
             Some(cursor) if cursor.session_id == snapshot.session_id => {
                 cursor.adopt_snapshot(snapshot);

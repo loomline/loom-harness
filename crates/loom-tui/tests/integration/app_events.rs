@@ -339,7 +339,7 @@ fn compaction_activity_lifecycle() {
 }
 
 #[test]
-fn compaction_end_without_context_preserves_existing_context() {
+fn compaction_end_without_context_shows_pending_window_not_stale_usage() {
     let mut state = new_state();
     state.handle_session_event(&event(
         11,
@@ -364,8 +364,11 @@ fn compaction_end_without_context_preserves_existing_context() {
             summary: None,
         },
     ));
-    assert_eq!(state.context, Some(context(750, 1000)));
-    assert_eq!(state.info.context, Some(context(750, 1000)));
+    // Pre-compaction 750 tokens are no longer in context; prompt_tokens resets
+    // to 0 (pending) while keeping context_window available until next usage.
+    assert_eq!(state.context.as_ref().map(|c| c.prompt_tokens), Some(0));
+    assert_eq!(state.context.as_ref().map(|c| c.context_window), Some(1000));
+    assert_eq!(state.info.context, state.context);
 }
 
 #[test]

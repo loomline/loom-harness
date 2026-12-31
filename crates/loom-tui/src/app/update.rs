@@ -88,6 +88,12 @@ impl AppState {
                     self.status = SessionStatus::Idle;
                 }
                 self.set_activity(Activity::Idle);
+                if matches!(
+                    self.status_hint.as_deref(),
+                    Some("cancelling turn..." | "cancelling...")
+                ) {
+                    self.status_hint = None;
+                }
                 self.finish_turn_generation();
                 self.active_turn = None;
                 let run = self.agent_run;
@@ -100,11 +106,19 @@ impl AppState {
                 return search_effects;
             }
             SessionEvent::StateChanged { info } => {
-                self.info = info.clone();
-                self.context = info.context.clone();
+                let mut next_info = info.clone();
+                if let Some(context) = info.context.clone() {
+                    self.apply_context_update(context);
+                } else if self.context_window_pending_usage.is_some() {
+                    next_info.context = self.context.clone();
+                }
+                self.info = next_info;
                 self.refresh_welcome();
             }
             SessionEvent::TurnStart { turn_id, index } => {
+                if self.status_hint.as_deref() == Some("prompt queued behind active turn") {
+                    self.status_hint = None;
+                }
                 self.active_turn = Some(ActiveTurn {
                     turn_id: turn_id.clone(),
                     index: *index,
@@ -114,9 +128,13 @@ impl AppState {
                     self.set_activity(Activity::Working);
                 }
             }
-            SessionEvent::TurnEnd { context, .. } => {
+            SessionEvent::TurnEnd { context, usage, .. } => {
+                self.finish_turn_generation_with_tokens(
+                    usage.as_ref().map(|u| u.output_tokens),
+                    std::time::Instant::now(),
+                );
                 if let Some(context) = context {
-                    self.set_context(Some(context.clone()));
+                    self.apply_context_update(context.clone());
                 }
                 self.active_turn = None;
                 if self.running && matches!(self.activity, Activity::Retrying { .. }) {
@@ -130,14 +148,56 @@ impl AppState {
                 context: Some(context),
                 ..
             } => {
-                self.set_context(Some(context.clone()));
+                self.apply_context_update(context.clone());
             }
             SessionEvent::CompactionStart { .. } => {
                 self.set_activity(Activity::Compacting);
             }
-            SessionEvent::CompactionEnd { context, .. } => {
-                if let Some(context) = context {
-                    self.set_context(Some(context.clone()));
+            SessionEvent::CompactionEnd {
+                outcome, context, ..
+            } => {
+                let reported_usage = context.as_ref().is_some_and(|c| c.prompt_tokens > 0);
+                if !reported_usage
+                    && matches!(outcome, loom_app_client::CompactionOutcome::Compacted)
+                {
+                    let window = context
+                        .as_ref()
+                        .map(|c| c.context_window)
+                        .filter(|w| *w > 0)
+                        .or_else(|| {
+                            self.context
+                                .as_ref()
+                                .map(|c| c.context_window)
+                                .filter(|w| *w > 0)
+                        });
+                    match window {
+                        Some(window) => {
+                            self.context_window_pending_usage = Some(window);
+                            self.set_context(Some(ContextUsage {
+                                prompt_tokens: 0,
+                                context_window: window,
+                                cache_read_input_tokens: None,
+                                cache_creation_input_tokens: None,
+                                session_cache_read_tokens: context
+                                    .as_ref()
+                                    .and_then(|c| c.session_cache_read_tokens),
+                                session_prompt_tokens: context
+                                    .as_ref()
+                                    .and_then(|c| c.session_prompt_tokens),
+                                prev_prompt_tokens: None,
+                                missed_cache_tokens: None,
+                                session_missed_cache_tokens: context
+                                    .as_ref()
+                                    .and_then(|c| c.session_missed_cache_tokens),
+                            }));
+                        }
+                        None => self.set_context(None),
+                    }
+                } else if let Some(context) = context {
+                    self.apply_context_update(context.clone());
+                }
+                if self.status_hint.as_deref() == Some("cancelling...") {
+                    self.status_hint = None;
                 }
                 self.set_activity(if self.running {
                     Activity::Working
@@ -679,6 +739,11 @@ impl AppState {
     fn set_context(&mut self, context: Option<ContextUsage>) {
         self.context = context.clone();
         self.info.context = context;
+    }
+
+    fn apply_context_update(&mut self, context: ContextUsage) {
+        self.context_window_pending_usage = None;
+        self.set_context(Some(context));
     }
 
     pub(crate) fn report_error(&mut self, context: &str, error: &ClientError) {
