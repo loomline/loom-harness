@@ -47,10 +47,10 @@ pub use params::{
     ServerCapabilities, ServerInfo, SessionCancelParams, SessionCompactParams,
     SessionContinueParams, SessionCreateParams, SessionDeleteParams, SessionDequeueInputParams,
     SessionForkParams, SessionHistoryParams, SessionListParams, SessionLoadParams,
-    SessionPromptParams, SessionReadParams, SessionResumeParams, SessionSetModelParams,
-    SessionSetNameParams, SessionSetPermissionModeParams, SessionSetThinkingParams,
-    SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams,
-    StreamingBehavior, StreamingCapabilities, WorkspaceInfo,
+    SessionPromptParams, SessionReadParams, SessionResumeParams, SessionSetLabelParams,
+    SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
+    SessionSetThinkingParams, SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams,
+    SessionUnsubscribeParams, StreamingBehavior, StreamingCapabilities, WorkspaceInfo,
 };
 pub use results::{
     ActiveBackgroundWork, ActiveTurn, ArtifactReadResult, AttachmentAbortResult,
@@ -64,8 +64,8 @@ pub use results::{
     SNAPSHOT_MESSAGE_LIMIT, SessionCancelResult, SessionCompactResult, SessionContinueResult,
     SessionDeleteResult, SessionDequeueInputResult, SessionForkResult, SessionHistoryResult,
     SessionIdResult, SessionListEntry, SessionListResult, SessionLoadResult, SessionPromptResult,
-    SessionReadResult, SessionRelationship, SessionSetModelResult, SessionSetNameResult,
-    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionStatus,
+    SessionReadResult, SessionRelationship, SessionSetLabelResult, SessionSetModelResult,
+    SessionSetNameResult, SessionSetPermissionModeResult, SessionSetThinkingResult, SessionStatus,
     SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult,
     SessionUnsubscribeResult, Snapshot, SnapshotMessage,
 };

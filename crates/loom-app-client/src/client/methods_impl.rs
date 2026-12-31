@@ -16,10 +16,10 @@ use loom_protocol::params::{
     InteractionResolveParams, ModelListParams, PromptContent, ResourceReloadParams,
     SessionCancelParams, SessionCompactParams, SessionContinueParams, SessionCreateParams,
     SessionDeleteParams, SessionDequeueInputParams, SessionForkParams, SessionHistoryParams,
-    SessionLoadParams, SessionPromptParams, SessionReadParams, SessionSetModelParams,
-    SessionSetNameParams, SessionSetPermissionModeParams, SessionSetThinkingParams,
-    SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams,
-    StreamingBehavior,
+    SessionLoadParams, SessionPromptParams, SessionReadParams, SessionSetLabelParams,
+    SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
+    SessionSetThinkingParams, SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams,
+    SessionUnsubscribeParams, StreamingBehavior,
 };
 use loom_protocol::results::{
     ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult, AttachmentBeginState,
@@ -29,9 +29,9 @@ use loom_protocol::results::{
     SessionCancelResult, SessionCompactResult, SessionContinueResult, SessionDeleteResult,
     SessionDequeueInputResult, SessionForkResult, SessionHistoryResult, SessionIdResult,
     SessionListResult, SessionLoadResult, SessionPromptResult, SessionReadResult,
-    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
-    SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
-    SessionUnsubscribeResult,
+    SessionSetLabelResult, SessionSetModelResult, SessionSetNameResult,
+    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionSubscribeResult,
+    SessionSwitchLeafResult, SessionTreeResult, SessionUnsubscribeResult,
 };
 use loom_protocol::tasks::{
     TaskListParams, TaskListResult, TaskReadOutputParams, TaskReadOutputResult,
@@ -362,12 +362,26 @@ impl AppClient {
         model: &str,
         provider: Option<&str>,
     ) -> Result<SessionSetModelResult, ClientError> {
+        self.session_set_model_with_default(session_id, model, provider, false)
+            .await
+    }
+
+    /// Switches the active model with optional provider pinning and default
+    /// persistence request.
+    pub async fn session_set_model_with_default(
+        &self,
+        session_id: &str,
+        model: &str,
+        provider: Option<&str>,
+        save_as_default: bool,
+    ) -> Result<SessionSetModelResult, ClientError> {
         self.request_typed(
             methods::SESSION_SET_MODEL,
             Some(&SessionSetModelParams {
                 session_id: session_id.to_string(),
                 model: model.to_string(),
                 provider: provider.map(str::to_string),
+                save_as_default,
             }),
         )
         .await
@@ -393,11 +407,24 @@ impl AppClient {
         session_id: &str,
         level: &str,
     ) -> Result<SessionSetThinkingResult, ClientError> {
+        self.session_set_thinking_with_default(session_id, level, false)
+            .await
+    }
+
+    /// Sets the active thinking level with an optional request to persist it
+    /// as the default.
+    pub async fn session_set_thinking_with_default(
+        &self,
+        session_id: &str,
+        level: &str,
+        save_as_default: bool,
+    ) -> Result<SessionSetThinkingResult, ClientError> {
         self.request_typed(
             methods::SESSION_SET_THINKING,
             Some(&SessionSetThinkingParams {
                 session_id: session_id.to_string(),
                 level: level.to_string(),
+                save_as_default,
             }),
         )
         .await
@@ -482,6 +509,38 @@ impl AppClient {
                 name: name.to_string(),
                 client_request_id: None,
                 expected_revision: None,
+            }),
+        )
+        .await
+    }
+
+    /// Sets or clears a label on a specific entry in `session_id`.
+    pub async fn session_set_label(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        label: Option<&str>,
+    ) -> Result<SessionSetLabelResult, ClientError> {
+        self.session_set_label_checked(session_id, entry_id, label, None)
+            .await
+    }
+
+    /// Sets or clears a label on a specific entry with an optional optimistic
+    /// concurrency check against `expected_revision`.
+    pub async fn session_set_label_checked(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        label: Option<&str>,
+        expected_revision: Option<u64>,
+    ) -> Result<SessionSetLabelResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_SET_LABEL,
+            Some(&SessionSetLabelParams {
+                session_id: session_id.to_string(),
+                entry_id: entry_id.to_string(),
+                label: label.map(str::to_string),
+                expected_revision,
             }),
         )
         .await

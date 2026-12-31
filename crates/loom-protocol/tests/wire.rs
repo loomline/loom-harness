@@ -244,6 +244,7 @@ fn session_params_roundtrip() {
             session_id: "s1".into(),
             model: "claude-sonnet".into(),
             provider: None,
+            save_as_default: false,
         })
         .unwrap(),
         serde_json::to_value(SessionSetPermissionModeParams {
@@ -254,6 +255,7 @@ fn session_params_roundtrip() {
         serde_json::to_value(SessionSetThinkingParams {
             session_id: "s1".into(),
             level: "high".into(),
+            save_as_default: false,
         })
         .unwrap(),
         serde_json::to_value(SessionForkParams {

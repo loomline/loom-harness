@@ -260,6 +260,7 @@ pub(crate) async fn execute_effect_with_workspace(
                 .session_list_with_params(loom_app_client::SessionListParams {
                     parent_session_id: Some(parent_session_id.clone()),
                     include_children: Some(true),
+                    ..Default::default()
                 })
                 .await,
             parent_session_id,

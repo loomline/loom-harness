@@ -38,6 +38,57 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
             vec![
                 ("parent_session_id", string()),
                 ("include_children", boolean()),
+                ("query", string()),
+                ("named_only", boolean()),
+                ("scope", string()),
+                ("sort", string()),
+            ],
+        ),
+    );
+    add(
+        "SessionSetModelParams",
+        object(
+            &["session_id", "model"],
+            vec![
+                ("session_id", string()),
+                ("model", string()),
+                ("provider", string()),
+                ("save_as_default", boolean()),
+            ],
+        ),
+    );
+    add(
+        "SessionSetThinkingParams",
+        object(
+            &["session_id", "level"],
+            vec![
+                ("session_id", string()),
+                ("level", string()),
+                ("save_as_default", boolean()),
+            ],
+        ),
+    );
+    add(
+        "SessionSetLabelParams",
+        object(
+            &["session_id", "entry_id"],
+            vec![
+                ("session_id", string()),
+                ("entry_id", string()),
+                ("label", string()),
+                ("expected_revision", non_negative_integer()),
+            ],
+        ),
+    );
+    add(
+        "SessionSetLabelResult",
+        object(
+            &["session_id", "entry_id", "revision"],
+            vec![
+                ("session_id", string()),
+                ("entry_id", string()),
+                ("label", string()),
+                ("revision", non_negative_integer()),
             ],
         ),
     );

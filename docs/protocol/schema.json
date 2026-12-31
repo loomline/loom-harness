@@ -2074,6 +2074,7 @@
         "session/history",
         "session/switch_leaf",
         "session/set_name",
+        "session/set_label",
         "session/delete",
         "interaction/resolve",
         "attachment/begin",
@@ -3211,7 +3212,19 @@
         "include_children": {
           "type": "boolean"
         },
+        "named_only": {
+          "type": "boolean"
+        },
         "parent_session_id": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sort": {
           "type": "string"
         }
       },
@@ -3259,6 +3272,90 @@
           "type": "string"
         }
       },
+      "type": "object"
+    },
+    "SessionSetLabelParams": {
+      "properties": {
+        "entry_id": {
+          "type": "string"
+        },
+        "expected_revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "entry_id"
+      ],
+      "type": "object"
+    },
+    "SessionSetLabelResult": {
+      "properties": {
+        "entry_id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "entry_id",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "SessionSetModelParams": {
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "save_as_default": {
+          "type": "boolean"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "model"
+      ],
+      "type": "object"
+    },
+    "SessionSetThinkingParams": {
+      "properties": {
+        "level": {
+          "type": "string"
+        },
+        "save_as_default": {
+          "type": "boolean"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "level"
+      ],
       "type": "object"
     },
     "SessionSubscribeResult": {
@@ -4396,6 +4493,7 @@
     "session/history",
     "session/switch_leaf",
     "session/set_name",
+    "session/set_label",
     "session/delete",
     "interaction/resolve",
     "attachment/begin",

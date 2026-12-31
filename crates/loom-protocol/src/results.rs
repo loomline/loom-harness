@@ -495,6 +495,16 @@ pub struct SessionSetNameResult {
     pub name: String,
 }
 
+/// Result of `session/set_label`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetLabelResult {
+    pub session_id: String,
+    pub entry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDeleteResult {
     pub session_id: String,

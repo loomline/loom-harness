@@ -388,6 +388,19 @@ pub struct SessionListParams {
     /// When `false` (and `parent_session_id` is unset), exclude child sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_children: Option<bool>,
+    /// Optional case-insensitive substring query matching session id, name,
+    /// last user message preview, model, or entry text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// When true, return only sessions with a non-empty display name.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub named_only: bool,
+    /// Optional host-defined scope filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Optional sort order (`"recent"` or `"name"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +409,9 @@ pub struct SessionSetModelParams {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// When true, ask the host to persist this model as the user default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub save_as_default: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,6 +424,9 @@ pub struct SessionSetPermissionModeParams {
 pub struct SessionSetThinkingParams {
     pub session_id: String,
     pub level: String,
+    /// When true, ask the host to persist this thinking level as the user default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub save_as_default: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +480,20 @@ pub struct SessionSetNameParams {
     pub client_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<CommitSeq>,
+}
+
+/// Parameters for `session/set_label`: attaches or clears a label on a
+/// specific session entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetLabelParams {
+    pub session_id: String,
+    pub entry_id: String,
+    /// Trimmed non-empty label text; `None` or blank clears the entry label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Optional optimistic-concurrency check against the session commit seq.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,4 +566,77 @@ pub struct ArtifactReadParams {
     pub artifact_ref: ArtifactRef,
     pub offset: usize,
     pub limit: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn session_list_params_defaults_and_roundtrips_extensions() {
+        let empty: SessionListParams = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty.query, None);
+        assert!(!empty.named_only);
+        assert_eq!(empty.scope, None);
+        assert_eq!(empty.sort, None);
+        assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
+
+        let full = SessionListParams {
+            parent_session_id: None,
+            include_children: Some(false),
+            query: Some("auth".to_string()),
+            named_only: true,
+            scope: Some("workspace".to_string()),
+            sort: Some("name".to_string()),
+        };
+        let encoded = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SessionListParams>(encoded).unwrap(),
+            full
+        );
+    }
+
+    #[test]
+    fn session_set_model_and_thinking_default_save_as_default_false() {
+        let model: SessionSetModelParams =
+            serde_json::from_value(json!({"session_id": "s1", "model": "m1"})).unwrap();
+        assert!(!model.save_as_default);
+        assert!(
+            serde_json::to_value(&model)
+                .unwrap()
+                .get("save_as_default")
+                .is_none()
+        );
+
+        let thinking: SessionSetThinkingParams =
+            serde_json::from_value(json!({"session_id": "s1", "level": "high"})).unwrap();
+        assert!(!thinking.save_as_default);
+        assert!(
+            serde_json::to_value(&thinking)
+                .unwrap()
+                .get("save_as_default")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn session_set_label_params_roundtrips_optional_fields() {
+        let clear: SessionSetLabelParams =
+            serde_json::from_value(json!({"session_id": "s1", "entry_id": "e1"})).unwrap();
+        assert_eq!(clear.label, None);
+        assert_eq!(clear.expected_revision, None);
+
+        let set = SessionSetLabelParams {
+            session_id: "s1".to_string(),
+            entry_id: "e1".to_string(),
+            label: Some("checkpoint".to_string()),
+            expected_revision: Some(4),
+        };
+        let value = serde_json::to_value(&set).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SessionSetLabelParams>(value).unwrap(),
+            set
+        );
+    }
 }

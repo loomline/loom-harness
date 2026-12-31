@@ -35,6 +35,9 @@ pub(in crate::handlers) async fn session_set_model(
         }
         None => None,
     };
+    // `params.save_as_default` is accepted for forward compatibility until a
+    // host provides an optional default-persistence callback on the backend.
+    let _save_as_default = params.save_as_default;
     let runtime = load_or_get(state, &params.session_id).await?;
     ensure_not_killed(&runtime)?;
     let (is_running, is_paused) = {
@@ -233,6 +236,9 @@ pub(in crate::handlers) async fn session_set_thinking(
 ) -> Result<Value, RpcError> {
     let params: SessionSetThinkingParams = parse_params(request)?;
     let level = params.level.trim().to_string();
+    // `params.save_as_default` is accepted for forward compatibility until a
+    // host provides an optional default-persistence callback on the backend.
+    let _save_as_default = params.save_as_default;
     if level.is_empty() {
         return Err(RpcError::invalid_params("thinking level must not be empty"));
     }

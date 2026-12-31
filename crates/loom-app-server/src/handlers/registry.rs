@@ -341,6 +341,15 @@ fn builtin_registry() -> HashMap<String, Arc<MethodHandler>> {
     );
     register(
         &mut registry,
+        methods::SESSION_SET_LABEL,
+        |state, request| async move {
+            super::control::session_set_label(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
         methods::SESSION_DELETE,
         |state, request| async move {
             super::control::session_delete(&state, &request)

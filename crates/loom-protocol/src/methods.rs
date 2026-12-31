@@ -24,6 +24,7 @@ pub const SESSION_TREE: &str = "session/tree";
 pub const SESSION_HISTORY: &str = "session/history";
 pub const SESSION_SWITCH_LEAF: &str = "session/switch_leaf";
 pub const SESSION_SET_NAME: &str = "session/set_name";
+pub const SESSION_SET_LABEL: &str = "session/set_label";
 pub const SESSION_DELETE: &str = "session/delete";
 
 pub const INTERACTION_RESOLVE: &str = "interaction/resolve";
@@ -95,6 +96,7 @@ pub const ALL: &[&str] = &[
     SESSION_HISTORY,
     SESSION_SWITCH_LEAF,
     SESSION_SET_NAME,
+    SESSION_SET_LABEL,
     SESSION_DELETE,
     INTERACTION_RESOLVE,
     ATTACHMENT_BEGIN,

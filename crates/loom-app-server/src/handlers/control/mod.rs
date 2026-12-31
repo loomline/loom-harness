@@ -27,7 +27,7 @@ use crate::runtime::{
 use crate::server::ConnectionState;
 
 pub(in crate::handlers) use branch_and_tree::{
-    session_fork, session_history, session_switch_leaf, session_tree,
+    session_fork, session_history, session_set_label, session_switch_leaf, session_tree,
 };
 pub(in crate::handlers) use model_and_mode::{
     session_set_model, session_set_permission_mode, session_set_thinking,
@@ -222,15 +222,55 @@ pub(in crate::handlers) async fn model_list(
     to_value(ModelListResult { models })
 }
 
+fn session_entries_match_query(session: &loom_session::Session, needle: &str) -> bool {
+    session.entries.iter().any(|entry| match &entry.kind {
+        EntryKind::Message { message } => message.content.iter().any(|block| match block {
+            loom_core::ContentBlock::Text { text } => text.to_lowercase().contains(needle),
+            loom_core::ContentBlock::Thinking { thinking, .. } => {
+                thinking.to_lowercase().contains(needle)
+            }
+            _ => false,
+        }),
+        EntryKind::Custom { data, .. } => data.to_string().to_lowercase().contains(needle),
+        EntryKind::SessionMetadata { value, .. } => {
+            value.to_string().to_lowercase().contains(needle)
+        }
+        _ => false,
+    })
+}
+
+fn entry_matches_query(entry: &SessionListEntry, needle: &str) -> bool {
+    entry.session_id.to_lowercase().contains(needle)
+        || entry
+            .name
+            .as_deref()
+            .is_some_and(|name| name.to_lowercase().contains(needle))
+        || entry
+            .last_user_message
+            .as_deref()
+            .is_some_and(|msg| msg.to_lowercase().contains(needle))
+        || entry
+            .model
+            .as_deref()
+            .is_some_and(|model| model.to_lowercase().contains(needle))
+}
+
 pub(in crate::handlers) async fn session_list(
     state: &Arc<ConnectionState>,
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionListParams = parse_params_or_default(request)?;
+    let query_needle = params
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_lowercase);
+    let query_needle_bg = query_needle.clone();
     let store = resolve_store(state).await?;
     let decorator = state.config.session_list_decorator.clone();
     let raw_entries =
-        tokio::task::spawn_blocking(move || -> Result<Vec<SessionListEntry>, RpcError> {
+        tokio::task::spawn_blocking(move || -> Result<Vec<(SessionListEntry, bool)>, RpcError> {
             let summaries = store.list().map_err(map_store_error)?;
             let mut entries = Vec::with_capacity(summaries.len());
             for summary in summaries {
@@ -256,7 +296,10 @@ pub(in crate::handlers) async fn session_list(
                 if let Some(decorator) = &decorator {
                     decorator(&session, &mut entry);
                 }
-                entries.push(entry);
+                let content_match = query_needle_bg
+                    .as_deref()
+                    .is_some_and(|needle| session_entries_match_query(&session, needle));
+                entries.push((entry, content_match));
             }
             Ok(entries)
         })
@@ -291,7 +334,7 @@ pub(in crate::handlers) async fn session_list(
         live_statuses.insert(session_id, status);
     }
     let mut sessions = Vec::with_capacity(raw_entries.len());
-    for mut entry in raw_entries {
+    for (mut entry, content_match) in raw_entries {
         let abandoned = entry.resumable;
         if let Some(desc) = live_subsessions.get(&entry.session_id) {
             entry.subsession = Some(desc.clone());
@@ -337,16 +380,60 @@ pub(in crate::handlers) async fn session_list(
         } else if params.include_children == Some(false) && parent_id.is_some() {
             continue;
         }
+        if params.named_only
+            && entry
+                .name
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            continue;
+        }
+        if let Some(needle) = query_needle.as_deref()
+            && !content_match
+            && !entry_matches_query(&entry, needle)
+        {
+            continue;
+        }
         sessions.push(entry);
     }
-    sessions.sort_by(|a, b| match (a.updated_at, b.updated_at) {
-        (Some(left), Some(right)) => right
-            .cmp(&left)
-            .then_with(|| a.session_id.cmp(&b.session_id)),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.session_id.cmp(&b.session_id),
-    });
+    let sort_by_name = params
+        .sort
+        .as_deref()
+        .is_some_and(|sort| sort.trim().eq_ignore_ascii_case("name"));
+    let compare_recent =
+        |a: &SessionListEntry, b: &SessionListEntry| match (a.updated_at, b.updated_at) {
+            (Some(left), Some(right)) => right
+                .cmp(&left)
+                .then_with(|| a.session_id.cmp(&b.session_id)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.session_id.cmp(&b.session_id),
+        };
+    if sort_by_name {
+        sessions.sort_by(|a, b| {
+            let a_name = a
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_lowercase);
+            let b_name = b
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_lowercase);
+            match (a_name, b_name) {
+                (Some(left), Some(right)) => left.cmp(&right).then_with(|| compare_recent(a, b)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => compare_recent(a, b),
+            }
+        });
+    } else {
+        sessions.sort_by(compare_recent);
+    }
     to_value(SessionListResult { sessions })
 }
 
@@ -531,4 +618,99 @@ pub(in crate::handlers) async fn session_delete(
         session_id: params.session_id,
         deleted: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_artifacts::FileBlobStore;
+    use loom_core::{ErrorKind, LoomError, Message};
+    use loom_protocol::methods;
+    use loom_session::FileSessionStore;
+
+    #[tokio::test]
+    async fn session_list_applies_named_only_query_and_sort() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+
+        let s_zeta = store.create().unwrap().id;
+        store
+            .append(
+                &s_zeta,
+                EntryKind::Custom {
+                    data: json!({"name": "Zeta"}),
+                    namespace: Some(NAME_NAMESPACE.to_string()),
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                &s_zeta,
+                EntryKind::Message {
+                    message: Message::user("deep unique token xyzzy"),
+                },
+            )
+            .unwrap();
+
+        let s_alpha = store.create().unwrap().id;
+        store
+            .append(
+                &s_alpha,
+                EntryKind::Custom {
+                    data: json!({"name": "Alpha"}),
+                    namespace: Some(NAME_NAMESPACE.to_string()),
+                },
+            )
+            .unwrap();
+
+        let s_unnamed = store.create().unwrap().id;
+        store
+            .append(
+                &s_unnamed,
+                EntryKind::Message {
+                    message: Message::user("just chatting"),
+                },
+            )
+            .unwrap();
+
+        let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+        let config = crate::server::ServerConfig::new(Arc::new(FileBlobStore::for_dir(
+            dir.path().join("blobs"),
+        )))
+        .with_store(store);
+        let factory: crate::backend::BackendFactory =
+            Arc::new(|_| Err(LoomError::new(ErrorKind::Internal, "unused")));
+        let state = Arc::new(ConnectionState::new(config, factory, outbound));
+
+        // named_only + sort by name
+        let named_val = session_list(
+            &state,
+            &Request::new(1, methods::SESSION_LIST).with_params(json!({
+                "named_only": true,
+                "sort": "name"
+            })),
+        )
+        .await
+        .unwrap();
+        let named: SessionListResult = serde_json::from_value(named_val).unwrap();
+        let ids: Vec<&str> = named
+            .sessions
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
+        assert_eq!(ids, vec![s_alpha.as_str(), s_zeta.as_str()]);
+
+        // query matches entry message text case-insensitively
+        let queried_val = session_list(
+            &state,
+            &Request::new(2, methods::SESSION_LIST).with_params(json!({
+                "query": "XYZZY"
+            })),
+        )
+        .await
+        .unwrap();
+        let queried: SessionListResult = serde_json::from_value(queried_val).unwrap();
+        assert_eq!(queried.sessions.len(), 1);
+        assert_eq!(queried.sessions[0].session_id, s_zeta);
+    }
 }
