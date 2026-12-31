@@ -89,14 +89,15 @@ All control characters (including `ESC` and `BEL`) are stripped from both `url` 
 
 ## OSC 7501 Program Status
 
-When `profile.osc7501_status` is true, `TerminalSession::emit_program_status` sends `ESC ] 7501 ; <state> BEL` only when the derived `ProgramStatus` changes:
+When `profile.osc7501_status` is true, `TerminalSession::emit_program_status` sends ST-terminated `ESC ] 7501 ; state=<state>:app=loom ESC \\` (and `ESC ] 7501 ; state=clear ESC \\` on restore/suspend/drop) only when the derived `ProgramStatus` changes. In inline mode, OSC 133 prompt zone markers are suppressed while OSC 7501 is active so `133;A` does not terminate program status:
 
-| `ProgramStatus` | Token | Trigger Condition |
-|-----------------|-------|-------------------|
-| `Blocked` | `blocked` | `is_waiting_for_input()`, pending interaction, or pending child approval |
-| `Working` | `working` | `activity != Activity::Idle` or `running` |
-| `Error` | `error` | Idle with `persistent_alert.is_some()` |
-| `Done` | `done` | Idle without alert or pending input |
+| `ProgramStatus` | Payload | Trigger Condition |
+|-----------------|---------|-------------------|
+| `Blocked` | `state=blocked:app=loom` | `is_waiting_for_input()`, pending interaction, or pending child approval |
+| `Working` | `state=working:app=loom` | `activity != Activity::Idle` or `running` |
+| `Error` | `state=error:app=loom` | Idle with `persistent_alert.is_some()` |
+| `Done` | `state=done:app=loom` | Idle without alert or pending input |
+| `Clear` | `state=clear` | Session restore, suspend, or drop cleanup |
 
 ## Kitty & iTerm2 Inline Images
 

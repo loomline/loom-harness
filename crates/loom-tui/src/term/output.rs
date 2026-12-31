@@ -412,16 +412,25 @@ fn wrap_screen(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn contains_frame_marker(bytes: &[u8]) -> bool {
-    bytes
-        .windows(6)
-        .any(|window| window == b"?2026h" || window == b"?2026l")
+/// Detect DEC synchronized-output private mode CSIs (`CSI ? 2026 h/l`),
+/// including multi-parameter forms such as `CSI ? 25 ; 2026 h` and leading zeros.
+fn is_sync_mode_csi(params: &[u8], final_byte: u8) -> bool {
+    if final_byte != b'h' && final_byte != b'l' {
+        return false;
+    }
+    let Some(rest) = params.strip_prefix(b"?") else {
+        return false;
+    };
+    if !rest.iter().all(|b| b.is_ascii_digit() || *b == b';') {
+        return false;
+    }
+    rest.split(|&b| b == b';').any(|part| {
+        let trimmed = part.iter().position(|&b| b != b'0').map(|i| &part[i..]);
+        trimmed == Some(b"2026")
+    })
 }
 
 fn validate_raw_sequence(bytes: &[u8]) -> Result<(), RejectReason> {
-    if contains_frame_marker(bytes) {
-        return Err(RejectReason::FrameMarker);
-    }
     let mut index = 0usize;
     while index < bytes.len() {
         if bytes[index] != 0x1b {
@@ -433,11 +442,15 @@ fn validate_raw_sequence(bytes: &[u8]) -> Result<(), RejectReason> {
         match kind {
             b'[' => {
                 index += 2;
+                let params_start = index;
                 while index < bytes.len() && (0x20..=0x3f).contains(&bytes[index]) {
                     index += 1;
                 }
                 if index >= bytes.len() || !(0x40..=0x7e).contains(&bytes[index]) {
                     return Err(RejectReason::InvalidSequence);
+                }
+                if is_sync_mode_csi(&bytes[params_start..index], bytes[index]) {
+                    return Err(RejectReason::FrameMarker);
                 }
                 index += 1;
             }
@@ -816,6 +829,20 @@ mod tests {
             ControlOutcome::Rejected(RejectReason::FrameMarker)
         );
         assert_eq!(
+            out.write_control(b"\x1b[?2026l").expect("end marker"),
+            ControlOutcome::Rejected(RejectReason::FrameMarker)
+        );
+        assert_eq!(
+            out.write_control(b"\x1b[?25;2026h")
+                .expect("multi-param marker"),
+            ControlOutcome::Rejected(RejectReason::FrameMarker)
+        );
+        assert_eq!(
+            out.write_control(b"\x1b[?02026l")
+                .expect("leading-zero marker"),
+            ControlOutcome::Rejected(RejectReason::FrameMarker)
+        );
+        assert_eq!(
             out.write_control(b"hello").expect("plain"),
             ControlOutcome::Rejected(RejectReason::InvalidSequence)
         );
@@ -832,6 +859,12 @@ mod tests {
             out.write_control(b"\x1b[?25l\x1b[?25h").expect("mixed"),
             ControlOutcome::Emitted(EmittedControl::RawControl)
         );
+        let osc8_url = b"\x1b]8;;https://example.com/?2026h=1&b=?2026l\x07\x1b]8;;\x07";
+        assert_eq!(
+            out.write_control(osc8_url)
+                .expect("osc8 url containing ?2026h is not a frame marker"),
+            ControlOutcome::Emitted(EmittedControl::RawControl)
+        );
         let oversize = vec![0x1b; MAX_RAW_CONTROL_BYTES + 1];
         assert_eq!(
             out.write_control(&oversize).expect("oversize"),
@@ -841,9 +874,10 @@ mod tests {
             })
         );
         // The rejected requests above did not change the buffer; the valid
-        // mixed sequence did.
+        // mixed sequence and OSC 8 sequence did.
         let mut expected = before;
         expected.extend_from_slice(b"\x1b[?25l\x1b[?25h");
+        expected.extend_from_slice(osc8_url);
         assert_eq!(buffer.bytes(), expected);
     }
 }

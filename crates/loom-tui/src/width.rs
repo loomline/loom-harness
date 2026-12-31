@@ -86,9 +86,10 @@ pub fn truncate_with_ellipsis(text: &str, width: usize) -> String {
 
 /// Replace tabs with four spaces and strip control and bidi override characters.
 ///
-/// ANSI CSI/OSC escape sequences, NUL, carriage returns, C1 controls, and
-/// bidi embedding/override controls are removed so untrusted text cannot
-/// manipulate the terminal or reorder rendered text. Newlines are preserved.
+/// ANSI CSI/OSC/DCS/APC/PM/SOS escape sequences, NUL, carriage returns, C1
+/// controls, and bidi embedding/override controls are removed so untrusted text
+/// cannot manipulate the terminal or reorder rendered text. Newlines are
+/// preserved.
 pub fn sanitize_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -105,7 +106,9 @@ pub fn sanitize_text(text: &str) -> String {
                         }
                     }
                 }
-                Some(']') => {
+                // OSC (`]`), DCS (`P`), APC (`_`), PM (`^`), and SOS (`X`)
+                // payloads run until ST (`\x1b\\`), BEL (`\x07`), or EOF.
+                Some(']' | 'P' | '_' | '^' | 'X') => {
                     chars.next();
                     while let Some(next) = chars.next() {
                         if next == '\u{07}' {
@@ -373,6 +376,12 @@ mod tests {
         assert_eq!(sanitize_text("a\x1b[31mred\x1b[0m"), "ared");
         assert_eq!(sanitize_text("a\x1b]0;title\x07b"), "ab");
         assert_eq!(sanitize_text("a\x1b]0;title\x1b\\b"), "ab");
+        assert_eq!(sanitize_text("a\x1bP1$rpayload\x1b\\b"), "ab");
+        assert_eq!(sanitize_text("a\x1bPdcs\x07b"), "ab");
+        assert_eq!(sanitize_text("a\x1b_Ga=T,f=100;AAAA\x1b\\b"), "ab");
+        assert_eq!(sanitize_text("a\x1b^pm payload\x1b\\b"), "ab");
+        assert_eq!(sanitize_text("a\x1bXsos payload\x07b"), "ab");
+        assert_eq!(sanitize_text("a\x1b_unterminated payload"), "a");
         assert_eq!(sanitize_text("a\r\nb"), "a\nb");
         assert_eq!(sanitize_text("\u{202e}abc"), "abc");
         assert_eq!(sanitize_text("plain"), "plain");

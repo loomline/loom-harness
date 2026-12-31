@@ -55,9 +55,9 @@
 | 协议 | 序列格式 | 用途与安全/门禁规则 |
 |---|---|---|
 | **OSC 52** | `\x1b]52;c;<base64>\x07` | 只写剪贴板（不读回），上限 `MAX_CLIPBOARD_BYTES = 256 KiB`；未确认透传的 tmux 下仍尝试直接发送标准 OSC 52 以便 `set-clipboard` 转发 |
-| **OSC 133** | `\x1b]133;A\x07` / `B` / `C` | Inline 模式语义提示区标记（`PromptStart` / `CommandStart` / `CommandExec`），受 `osc133_prompt_zones` 门禁 |
+| **OSC 133** | `\x1b]133;A\x07` / `B` / `C` | Inline 模式语义提示区标记（`PromptStart` / `CommandStart` / `CommandExec`），受 `osc133_prompt_zones` 门禁（启用 OSC 7501 时自动抑制以免终止程序状态） |
 | **OSC 8** | `\x1b]8;;<url>\x07<label>\x1b]8;;\x07` | 终端超链接，受 `osc8_hyperlinks` 门禁；强制剔除 `url` 与 `label` 中全部控制字符（含 ESC/BEL），防止逃逸注入；清洗后 URL 为空则返回纯文本 `label` |
-| **OSC 7501** | `\x1b]7501;<state>\x07` | 上报语义程序状态（`working` / `blocked` / `done` / `error`），受 `osc7501_status` 门禁，仅在状态变化时发送 |
+| **OSC 7501** | `\x1b]7501;state=<state>:app=loom\x1b\\` / `state=clear` | 上报语义程序状态（`working` / `blocked` / `done` / `error` / `clear`），受 `osc7501_status` 门禁，仅在状态变化时发送，并在退出/挂起时发送 `state=clear` |
 | **桌面通知** | OSC 777 > OSC 9 > BEL | 按优先级选择；标题/正文清洗控制字符与 bidi 控制符，分别截断至 128 与 1024 字符 |
 
 ## 内联图片（Kitty 与 iTerm2）

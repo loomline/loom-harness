@@ -3,7 +3,7 @@
 //! Covers:
 //! - OSC 133 (`A`/`B`/`C`) semantic prompt zone markers for inline scrollback.
 //! - OSC 8 terminal hyperlinks.
-//! - OSC 7501 program status reporting (`working`, `blocked`, `done`, `error`).
+//! - OSC 7501 program status reporting (`working`, `blocked`, `done`, `error`, `clear`).
 //! - DA1 (`\x1b[?...c`) sentinel detection paired with OSC 11 background probes.
 
 use crate::app::{Activity, AppState};
@@ -60,6 +60,8 @@ pub enum ProgramStatus {
     Done,
     /// Session has a persistent error alert while idle.
     Error,
+    /// Clear any previously reported program status on exit or suspend.
+    Clear,
 }
 
 impl ProgramStatus {
@@ -70,13 +72,20 @@ impl ProgramStatus {
             Self::Blocked => "blocked",
             Self::Done => "done",
             Self::Error => "error",
+            Self::Clear => "clear",
         }
     }
 }
 
-/// Encode an OSC 7501 program status notification (`ESC ] 7501 ; <state> BEL`).
+/// Encode an OSC 7501 program status notification using ST termination.
+///
+/// Active states encode `state=<state>:app=loom`; [`ProgramStatus::Clear`]
+/// emits `\x1b]7501;state=clear\x1b\\` to clear terminal indicators.
 pub fn encode_osc7501(status: ProgramStatus) -> Vec<u8> {
-    format!("\x1b]7501;{}\x07", status.as_str()).into_bytes()
+    match status {
+        ProgramStatus::Clear => b"\x1b]7501;state=clear\x1b\\".to_vec(),
+        other => format!("\x1b]7501;state={}:app=loom\x1b\\", other.as_str()).into_bytes(),
+    }
 }
 
 /// Derive the current [`ProgramStatus`] from application state.
@@ -197,14 +206,24 @@ mod tests {
     fn osc7501_encoding_matches_expected_sequences() {
         assert_eq!(
             encode_osc7501(ProgramStatus::Working),
-            b"\x1b]7501;working\x07"
+            b"\x1b]7501;state=working:app=loom\x1b\\"
         );
         assert_eq!(
             encode_osc7501(ProgramStatus::Blocked),
-            b"\x1b]7501;blocked\x07"
+            b"\x1b]7501;state=blocked:app=loom\x1b\\"
         );
-        assert_eq!(encode_osc7501(ProgramStatus::Done), b"\x1b]7501;done\x07");
-        assert_eq!(encode_osc7501(ProgramStatus::Error), b"\x1b]7501;error\x07");
+        assert_eq!(
+            encode_osc7501(ProgramStatus::Done),
+            b"\x1b]7501;state=done:app=loom\x1b\\"
+        );
+        assert_eq!(
+            encode_osc7501(ProgramStatus::Error),
+            b"\x1b]7501;state=error:app=loom\x1b\\"
+        );
+        assert_eq!(
+            encode_osc7501(ProgramStatus::Clear),
+            b"\x1b]7501;state=clear\x1b\\"
+        );
     }
 
     #[test]

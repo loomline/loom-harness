@@ -164,7 +164,7 @@ impl InlineRenderer {
         let mut out = Vec::with_capacity(1024);
         let previous_size = self.size;
         let size_changed = previous_size != Some((width, height));
-        let width_shrunk = previous_size.is_some_and(|(old_width, _)| width < old_width);
+        let width_changed = previous_size.is_some_and(|(old_width, _)| width != old_width);
         let rows_shrunk = previous_size.is_some_and(|(_, old_height)| height < old_height);
         let safe_relative = if rows_shrunk {
             // Home row is at most old_height - live_height, so a parked cursor
@@ -188,12 +188,17 @@ impl InlineRenderer {
             self.live_height = 0;
             self.cursor_row = 0;
             self.cursor_col = 0;
-        } else if size_changed && (width_shrunk || (rows_shrunk && !safe_relative)) {
-            // A clipped or soft-wrapped cursor after a shrink cannot be
-            // reliably inverted across terminals with differing reflow rules.
-            // Move to a fresh line first so committed scrollback is preserved
-            // rather than erased.
+        } else if size_changed && (width_changed || (rows_shrunk && !safe_relative)) {
+            // Any width change (shrink or widen) or unsafe row shrink can
+            // invalidate the pre-resize cursor_row via reflow or clipping;
+            // moving up by the stale cursor_row would climb into and erase
+            // committed scrollback. Start the repainted live region on a fresh
+            // line and reset anchor geometry cleanly.
             out.extend_from_slice(b"\r\n\x1b[0m\r\x1b[J");
+            self.anchor_known = true;
+            self.live_height = 0;
+            self.cursor_row = 0;
+            self.cursor_col = 0;
         } else {
             out.extend_from_slice(b"\r\x1b[0m");
             if self.cursor_row > 0 {
@@ -588,14 +593,16 @@ mod tests {
 
     #[test]
     fn commit_boundary_stops_at_unfinalized_cell_and_resumes() {
-        let mut transcript = Transcript::from_snapshot(&snapshot(vec![
+        let mut sn = snapshot(vec![
             Message::user("COMMITTED_USER"),
             Message::assistant(vec![ContentBlock::tool_call(
                 "call-1",
                 "demo_tool",
                 json!({"action": "run"}),
             )]),
-        ]));
+        ]);
+        sn.status = SessionStatus::Running;
+        let mut transcript = Transcript::from_snapshot(&sn);
         let theme = Theme::dark();
         let options = RenderOptions::default();
         let (rows, next, content) =
@@ -793,7 +800,7 @@ mod tests {
         assert!(joined.contains("session child-inline"), "{joined}");
 
         state.transcript.apply_event(&SessionEvent::MessageStart {
-            message_id: "live".to_string(),
+            message_id: "a1".to_string(),
             role: Role::Assistant,
             turn_id: "turn-1".to_string(),
         });
@@ -931,6 +938,46 @@ mod tests {
         assert!(
             contents.contains("COMMITTED_MARKER_ONE") && contents.contains("COMMITTED_MARKER_TWO"),
             "width shrink erased committed scrollback:\n{contents}"
+        );
+    }
+
+    #[test]
+    fn width_widen_never_climbs_with_stale_cursor_row() {
+        let mut state = state_from(vec![
+            Message::user("COMMITTED_SCROLLBACK_KEEP_A"),
+            Message::user("COMMITTED_SCROLLBACK_KEEP_B"),
+        ]);
+        // Multi-line composer text puts the parked cursor on a row > 0 inside
+        // the live region at the narrow width.
+        state.composer.set_text("line1\nline2\nline3\nline4");
+        let mut renderer = InlineRenderer::default();
+        let mut parser = vt100::Parser::new(24, 40, 100);
+
+        let initial = frame(&mut renderer, &mut state, 40, 24);
+        parser.process(initial.as_bytes());
+        let old_cursor_row = renderer.cursor_row;
+        assert!(
+            old_cursor_row > 0,
+            "expected cursor below live home row, got {old_cursor_row}"
+        );
+
+        let widened = frame(&mut renderer, &mut state, 100, 24);
+        let stale_cuu = format!("\x1b[{old_cursor_row}A");
+        assert!(
+            widened.starts_with("\r\n\x1b[0m\r\x1b[J"),
+            "width widen must move to a fresh line before clearing: {widened:?}"
+        );
+        assert!(
+            !widened.starts_with(&format!("\r\x1b[0m{stale_cuu}")),
+            "width widen must not emit stale CUU into scrollback: {widened:?}"
+        );
+        parser.set_size(24, 100);
+        parser.process(widened.as_bytes());
+        let contents = parser.screen().contents();
+        assert!(
+            contents.contains("COMMITTED_SCROLLBACK_KEEP_A")
+                && contents.contains("COMMITTED_SCROLLBACK_KEEP_B"),
+            "width widen erased committed scrollback:\n{contents}"
         );
     }
 }

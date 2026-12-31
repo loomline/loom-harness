@@ -199,7 +199,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         };
     }
 
-    let composer_render = state.composer.render(state.composer_width(), theme);
+    let composer_render = super::composer::render_composer(state, state.composer_width(), theme);
     let mut body = area;
     let header =
         super::ui_descriptors::slot_line(state, UiSlot::Header, body.width as usize, theme)
@@ -450,6 +450,95 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         );
         empty_transcript_scene(transcript_area, state)
     };
+    let mut overlays = Vec::new();
+    let mut palette_shown = false;
+    if !modal_open && let Some(palette) = compose_palette(area, layout.transcript, state, theme) {
+        palette_shown = true;
+        overlays.push(SceneOverlay {
+            kind: OverlayKind::Palette,
+            area: palette.area,
+            clear: true,
+            lines: palette.lines,
+        });
+    }
+    if !modal_open
+        && !palette_shown
+        && let Some(cmd_palette) =
+            compose_command_complete_palette(area, layout.transcript, state, theme)
+    {
+        palette_shown = true;
+        overlays.push(SceneOverlay {
+            kind: OverlayKind::Palette,
+            area: cmd_palette.area,
+            clear: true,
+            lines: cmd_palette.lines,
+        });
+    }
+    if !modal_open
+        && !palette_shown
+        && let Some(file_palette) = compose_file_palette(area, layout.transcript, state, theme)
+    {
+        overlays.push(SceneOverlay {
+            kind: OverlayKind::FileSearch,
+            area: file_palette.area,
+            clear: true,
+            lines: file_palette.lines,
+        });
+    }
+    if floating_modal && modal_scene_opt.is_none() {
+        let tab_bottom = layout.tab_bar.map(|r| r.y + r.height).unwrap_or(body.y);
+        let footer_top = layout
+            .footer
+            .map(|r| r.y)
+            .unwrap_or(body.y.saturating_add(body.height));
+        let float_bounds = if layout.transcript.height >= 10 {
+            layout.transcript
+        } else {
+            Rect::new(
+                body.x,
+                tab_bottom,
+                body.width,
+                footer_top.saturating_sub(tab_bottom),
+            )
+        };
+        if let Some(modal) = state.modals.top() {
+            modal_scene_opt = compose_floating_modal(
+                float_bounds,
+                modal,
+                ModalRenderContext {
+                    queue_position: modal
+                        .interaction()
+                        .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
+                    approval_recorder: state.capabilities.approval_recorder,
+                    quick_switch_label: None,
+                    tool_renderers: state.transcript.tool_renderers(),
+                    theme,
+                },
+            );
+        }
+    }
+    let mut modal_cursor = None;
+    if let Some(mut modal_scene) = modal_scene_opt {
+        if let Some(dock_y) = modal_dock_y {
+            let old_y = modal_scene.area.y;
+            modal_scene.area.y = dock_y;
+            if let Some(ref mut cur) = modal_scene.cursor {
+                cur.y = cur.y.saturating_sub(old_y).saturating_add(dock_y);
+            }
+        }
+        modal_cursor = modal_scene.cursor;
+        modal_scene.sync.apply_to(state.modals.top_mut());
+        overlays.push(SceneOverlay {
+            kind: OverlayKind::Modal,
+            area: modal_scene.area,
+            clear: true,
+            lines: modal_scene.lines,
+        });
+    }
+
+    // Suppress raster welcome images whenever any modal, palette, popup, or
+    // overlay is open so graphics protocols never occlude overlay UI.
+    let allow_welcome_image = state.use_welcome_image && !modal_open && overlays.is_empty();
     state.welcome_image_placement = None;
     let welcome = if transcript_area.height > 0 && super::welcome::should_show_welcome(state) {
         let diag_count = state.warning_or_error_diagnostic_count();
@@ -483,9 +572,11 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                 welcome_area,
                 theme,
                 super::welcome::env_allows_color(),
-                state.use_welcome_image,
+                allow_welcome_image,
             );
-            state.welcome_image_placement = placement;
+            if allow_welcome_image {
+                state.welcome_image_placement = placement;
+            }
             // Keep at most one compact warning summary line beneath the welcome block.
             if let Some(summary) = diag_line
                 && lines.len() + 1 < transcript_area.height as usize
@@ -596,91 +687,6 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         }
     });
 
-    let mut overlays = Vec::new();
-    let mut palette_shown = false;
-    if !modal_open && let Some(palette) = compose_palette(area, layout.transcript, state, theme) {
-        palette_shown = true;
-        overlays.push(SceneOverlay {
-            kind: OverlayKind::Palette,
-            area: palette.area,
-            clear: true,
-            lines: palette.lines,
-        });
-    }
-    if !modal_open
-        && !palette_shown
-        && let Some(cmd_palette) =
-            compose_command_complete_palette(area, layout.transcript, state, theme)
-    {
-        palette_shown = true;
-        overlays.push(SceneOverlay {
-            kind: OverlayKind::Palette,
-            area: cmd_palette.area,
-            clear: true,
-            lines: cmd_palette.lines,
-        });
-    }
-    if !modal_open
-        && !palette_shown
-        && let Some(file_palette) = compose_file_palette(area, layout.transcript, state, theme)
-    {
-        overlays.push(SceneOverlay {
-            kind: OverlayKind::FileSearch,
-            area: file_palette.area,
-            clear: true,
-            lines: file_palette.lines,
-        });
-    }
-    if floating_modal && modal_scene_opt.is_none() {
-        let tab_bottom = layout.tab_bar.map(|r| r.y + r.height).unwrap_or(body.y);
-        let footer_top = layout
-            .footer
-            .map(|r| r.y)
-            .unwrap_or(body.y.saturating_add(body.height));
-        let float_bounds = if layout.transcript.height >= 10 {
-            layout.transcript
-        } else {
-            Rect::new(
-                body.x,
-                tab_bottom,
-                body.width,
-                footer_top.saturating_sub(tab_bottom),
-            )
-        };
-        if let Some(modal) = state.modals.top() {
-            modal_scene_opt = compose_floating_modal(
-                float_bounds,
-                modal,
-                ModalRenderContext {
-                    queue_position: modal
-                        .interaction()
-                        .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
-                    approval_recorder: state.capabilities.approval_recorder,
-                    quick_switch_label: None,
-                    tool_renderers: state.transcript.tool_renderers(),
-                    theme,
-                },
-            );
-        }
-    }
-    let mut modal_cursor = None;
-    if let Some(mut modal_scene) = modal_scene_opt {
-        if let Some(dock_y) = modal_dock_y {
-            let old_y = modal_scene.area.y;
-            modal_scene.area.y = dock_y;
-            if let Some(ref mut cur) = modal_scene.cursor {
-                cur.y = cur.y.saturating_sub(old_y).saturating_add(dock_y);
-            }
-        }
-        modal_cursor = modal_scene.cursor;
-        modal_scene.sync.apply_to(state.modals.top_mut());
-        overlays.push(SceneOverlay {
-            kind: OverlayKind::Modal,
-            area: modal_scene.area,
-            clear: true,
-            lines: modal_scene.lines,
-        });
-    }
     let agent_strip = layout.agent_strip.and_then(|rect| {
         let lines = agent_strip_lines(state, rect.width as usize, theme);
         (!lines.is_empty()).then_some(SceneRegion { area: rect, lines })
@@ -733,5 +739,123 @@ fn empty_transcript_scene(area: Rect, state: &AppState) -> TranscriptScene {
         total_rows: state.transcript.viewport_total(),
         following: state.transcript.is_following(),
         has_unseen_output: state.transcript.has_unseen_output(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_app_client::{SessionInfo, SessionStatus, Snapshot};
+
+    use crate::app::Modal;
+    use crate::welcome::{WelcomeImage, WelcomeSpec};
+
+    fn test_state_with_welcome_image() -> AppState {
+        let snap = Snapshot {
+            session_id: "s1".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let mut state = AppState::from_snapshot(&snap);
+        state.welcome = Some(WelcomeSpec {
+            logo_image: Some(WelcomeImage::new(vec![1, 2, 3, 4], 12, 6)),
+            title: "Test".to_string(),
+            ..WelcomeSpec::default()
+        });
+        state.use_welcome_image = true;
+        state
+    }
+
+    #[test]
+    fn welcome_image_placement_cleared_when_overlay_or_modal_is_open() {
+        let theme = Theme::dark();
+        let area = Rect::new(0, 0, 100, 30);
+
+        let mut state = test_state_with_welcome_image();
+        let scene = compose(&mut state, area, &theme);
+        assert!(scene.overlays.is_empty());
+        assert!(
+            state.welcome_image_placement.is_some(),
+            "welcome image should place when no overlays are open"
+        );
+
+        state.modals.push(Modal::Info {
+            title: "Notice".to_string(),
+            body: "Modal body".to_string(),
+            scroll: 0,
+        });
+        let scene = compose(&mut state, area, &theme);
+        assert!(!scene.overlays.is_empty());
+        assert!(
+            state.welcome_image_placement.is_none(),
+            "welcome image must be hidden while modal is open"
+        );
+
+        state.modals.clear();
+        state.composer.set_text("/dis");
+        state.sync_palette();
+        let scene = compose(&mut state, area, &theme);
+        assert!(scene.overlay(OverlayKind::Palette).is_some());
+        assert!(
+            state.welcome_image_placement.is_none(),
+            "welcome image must be hidden while slash palette is open"
+        );
+
+        state.composer.set_text("");
+        state.sync_palette();
+        let _ = state.file_search.sync(
+            Some(crate::file_search::FileToken {
+                start: 0,
+                end: 4,
+                query: "foo".to_string(),
+            }),
+            0,
+        );
+        let _ = state.file_search.apply_result(
+            "file-search-1",
+            "foo",
+            Ok(loom_app_client::FileSearchResult {
+                search_id: "file-search-1".to_string(),
+                query: "foo".to_string(),
+                matches: vec![loom_app_client::FileSearchMatch {
+                    path: "foo.rs".to_string(),
+                    score: 100,
+                    indices: Vec::new(),
+                }],
+                truncated: false,
+            }),
+        );
+        let scene = compose(&mut state, area, &theme);
+        assert!(scene.overlay(OverlayKind::FileSearch).is_some());
+        assert!(
+            state.welcome_image_placement.is_none(),
+            "welcome image must be hidden while file search popup is open"
+        );
     }
 }

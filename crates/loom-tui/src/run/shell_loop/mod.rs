@@ -180,10 +180,17 @@ async fn wait_for_frame(target: Option<tokio::time::Instant>) {
     }
 }
 
+enum LoopSignal {
+    Shutdown(&'static str),
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Continue,
+}
+
 #[cfg(unix)]
 struct ShutdownSignals {
     sigterm: Option<tokio::signal::unix::Signal>,
     sighup: Option<tokio::signal::unix::Signal>,
+    sigcont: Option<tokio::signal::unix::Signal>,
 }
 
 #[cfg(unix)]
@@ -193,39 +200,32 @@ impl ShutdownSignals {
         Self {
             sigterm: signal(SignalKind::terminate()).ok(),
             sighup: signal(SignalKind::hangup()).ok(),
+            sigcont: signal(SignalKind::from_raw(libc::SIGCONT)).ok(),
         }
     }
 
-    async fn wait(&mut self) -> &'static str {
+    async fn wait(&mut self) -> LoopSignal {
         loop {
-            match (&mut self.sigterm, &mut self.sighup) {
-                (Some(term), Some(hup)) => tokio::select! {
-                    sig = term.recv() => {
-                        if sig.is_some() {
-                            return "SIGTERM";
-                        }
-                        self.sigterm = None;
-                    }
-                    sig = hup.recv() => {
-                        if sig.is_some() {
-                            return "SIGHUP";
-                        }
-                        self.sighup = None;
-                    }
-                },
-                (Some(term), None) => {
-                    if term.recv().await.is_some() {
-                        return "SIGTERM";
+            tokio::select! {
+                sig = async { self.sigterm.as_mut().expect("guarded").recv().await }, if self.sigterm.is_some() => {
+                    if sig.is_some() {
+                        return LoopSignal::Shutdown("SIGTERM");
                     }
                     self.sigterm = None;
                 }
-                (None, Some(hup)) => {
-                    if hup.recv().await.is_some() {
-                        return "SIGHUP";
+                sig = async { self.sighup.as_mut().expect("guarded").recv().await }, if self.sighup.is_some() => {
+                    if sig.is_some() {
+                        return LoopSignal::Shutdown("SIGHUP");
                     }
                     self.sighup = None;
                 }
-                (None, None) => std::future::pending().await,
+                sig = async { self.sigcont.as_mut().expect("guarded").recv().await }, if self.sigcont.is_some() => {
+                    if sig.is_some() {
+                        return LoopSignal::Continue;
+                    }
+                    self.sigcont = None;
+                }
+                else => return std::future::pending().await,
             }
         }
     }
@@ -240,7 +240,7 @@ impl ShutdownSignals {
         Self
     }
 
-    async fn wait(&mut self) -> &'static str {
+    async fn wait(&mut self) -> LoopSignal {
         std::future::pending().await
     }
 }
@@ -486,10 +486,24 @@ impl Runner<'_> {
             });
 
             tokio::select! {
-                sig = shutdown_signals.wait() => {
-                    tracing::info!(signal = sig, "received termination signal; restoring terminal");
-                    break Ok(());
-                }
+                sig = shutdown_signals.wait() => match sig {
+                    LoopSignal::Shutdown(name) => {
+                        tracing::info!(signal = name, "received termination signal; restoring terminal");
+                        break Ok(());
+                    }
+                    LoopSignal::Continue => {
+                        tracing::info!("received SIGCONT; reapplying terminal modes and redrawing");
+                        #[cfg(unix)]
+                        {
+                            self.session.resume_after_sigcont()?;
+                            if let Ok((width, height)) = self.session.size() {
+                                self.inline_reflow.last_width = Some(width);
+                                self.apply_term_all(TermInput::Resize { width, height })?;
+                            }
+                            self.coalescer.request_immediate(self.start.elapsed());
+                        }
+                    }
+                },
                 term = self.term_events.next() => {
                     match term {
                         Some(Ok(event)) => {
@@ -548,9 +562,7 @@ impl Runner<'_> {
                         self.coalescer.request_immediate(elapsed);
                     }
                 }
-                _ = wait_for_frame(reflow_target) => {
-                    self.coalescer.request_immediate(self.start.elapsed());
-                }
+                _ = wait_for_frame(reflow_target) => {}
                 _ = wait_for_frame(paste_target) => {
                     self.flush_due_paste_burst()?;
                     self.coalescer.request_immediate(self.start.elapsed());
@@ -562,6 +574,12 @@ impl Runner<'_> {
             if self.inline_resize.take_due(elapsed) {
                 self.coalescer.request_immediate(elapsed);
             }
+            self.flush_preferences_if_dirty();
+            if let Some(tab) = self.shell.active_tab() {
+                self.session.emit_program_status(&tab.state)?;
+            }
+            self.shell.refresh_tab_bar();
+            let mut reflow_drew = false;
             if self.session.mode() == TerminalMode::Inline {
                 let streaming = self.shell.active_tab().is_some_and(|tab| {
                     tab.state.running || tab.state.transcript.has_unfinalized_cells()
@@ -570,17 +588,31 @@ impl Runner<'_> {
                     let session = &mut *self.session;
                     let base_theme = *self.theme;
                     if let Some(tab) = self.shell.active_tab_mut() {
+                        let advanced = tab
+                            .state
+                            .transcript
+                            .advance_reveal(std::time::Instant::now());
                         let effective = tab.state.resolved_theme(base_theme);
                         session.reflow_inline(&mut tab.state, &effective)?;
+                        reflow_drew = true;
+                        // Satisfy any pending immediate/resize redraw in the
+                        // same tick so reflow never emits a redundant frame.
+                        let _ = self.coalescer.take_due(elapsed);
+                        if tab.state.transcript.has_pending_reveal() {
+                            let now = std::time::Instant::now();
+                            let reveal_elapsed = now.saturating_duration_since(self.start);
+                            if advanced {
+                                self.coalescer.request(reveal_elapsed);
+                            } else if let Some(wakeup) = tab.state.transcript.next_reveal_wakeup() {
+                                let remaining = wakeup.saturating_duration_since(now);
+                                self.coalescer
+                                    .request_at(reveal_elapsed.saturating_add(remaining));
+                            }
+                        }
                     }
                 }
             }
-            self.flush_preferences_if_dirty();
-            if let Some(tab) = self.shell.active_tab() {
-                self.session.emit_program_status(&tab.state)?;
-            }
-            self.shell.refresh_tab_bar();
-            if self.coalescer.take_due(elapsed) {
+            if !reflow_drew && self.coalescer.take_due(elapsed) {
                 let session = &mut *self.session;
                 let base_theme = *self.theme;
                 if let Some(tab) = self.shell.active_tab_mut() {
