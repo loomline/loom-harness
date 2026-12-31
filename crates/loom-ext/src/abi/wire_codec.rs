@@ -225,7 +225,7 @@ pub fn decode_compact_summary_reply(value: Value) -> Result<Option<String>, Stri
         Value::String(text) => Ok(Some(text)),
         Value::Object(map) => match map.get("summary") {
             Some(Value::String(text)) => Ok(Some(text.clone())),
-            Some(Value::Null) | None if map.is_empty() => Ok(None),
+            None if map.is_empty() => Ok(None),
             Some(_) => Err("invalid compact_summary `summary`: expected string".to_string()),
             None => Err(
                 "invalid compact_summary reply: expected null, string, or `{ summary: string }`"

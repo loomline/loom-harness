@@ -135,7 +135,7 @@ pub struct PreparedReload {
     armed: bool,
 }
 
-pub(crate) fn filter_accepted_contributions(
+fn filter_accepted_contributions(
     set: &mut ExtensionContributionSet,
     effective_grants: &BTreeMap<String, GrantedCapabilities>,
     rejected_ids: &BTreeSet<String>,
@@ -154,6 +154,20 @@ pub(crate) fn filter_accepted_contributions(
             .id()
             .is_some_and(|id| !rejected_ids.contains(id) && effective_grants.contains_key(id))
     });
+}
+
+/// Retains only accepted extension contributions and wraps every hook and
+/// middleware with its runtime point filter so undeclared points cannot run.
+pub(crate) fn finalize_accepted_contributions(
+    set: &mut ExtensionContributionSet,
+    effective_grants: &BTreeMap<String, GrantedCapabilities>,
+    rejected_ids: &BTreeSet<String>,
+) {
+    filter_accepted_contributions(set, effective_grants, rejected_ids);
+    for entry in &mut set.entries {
+        wrap_contribution_hooks(entry);
+        wrap_contribution_middlewares(entry);
+    }
 }
 
 impl PreparedReload {
@@ -212,14 +226,11 @@ impl PreparedReload {
                 ScopedContributionsRequest::new(scope.clone()).with_leases(leases.clone()),
             ));
         }
-        filter_accepted_contributions(
+        finalize_accepted_contributions(
             &mut combined,
             &self.effective_grants,
             &self.rejected_extension_ids,
         );
-        for entry in &mut combined.entries {
-            wrap_contribution_hooks(entry);
-        }
         combined
     }
 }
@@ -539,14 +550,11 @@ impl CompositeExtensionHost {
                     ),
                 );
             }
-            filter_accepted_contributions(
+            finalize_accepted_contributions(
                 &mut leased_contributions,
                 &effective_grants,
                 &rejected_extension_ids,
             );
-            for entry in &mut leased_contributions.entries {
-                wrap_contribution_hooks(entry);
-            }
             new_contributions = leased_contributions;
         }
 

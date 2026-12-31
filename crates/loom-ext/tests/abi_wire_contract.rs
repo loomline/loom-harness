@@ -545,6 +545,7 @@ fn canonical_wire_codec_maps_hooks_and_decodes_decisions_consistently() {
         decode_compact_summary_reply(json!({ "summary": "brief" })).unwrap(),
         Some("brief".to_string())
     );
+    assert_eq!(decode_compact_summary_reply(json!({})).unwrap(), None);
     assert!(decode_compact_summary_reply(json!({ "summary": null })).is_err());
 
     let mut sel = ModelSelectionContext {

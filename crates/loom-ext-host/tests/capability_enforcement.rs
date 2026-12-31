@@ -399,3 +399,166 @@ async fn composite_host_rejects_native_middleware_missing_data_plane_cap() {
         report.load_errors
     );
 }
+
+struct NativeModelOnlyMiddlewareExt {
+    mw: Arc<CountingMiddleware>,
+}
+
+#[async_trait]
+impl NativeExtension for NativeModelOnlyMiddlewareExt {
+    fn id(&self) -> &str {
+        "native-model-only-mw"
+    }
+
+    fn origin(&self) -> ExtensionOrigin {
+        ExtensionOrigin::extension(self.id())
+    }
+
+    fn manifest(&self) -> AbiManifest {
+        let mut manifest = AbiManifest::minimal(self.id(), "1.0.0");
+        manifest.runtime = Some("native".to_string());
+        manifest.requires = vec![MIDDLEWARE_REGISTER.to_string(), MODEL_REQUEST.to_string()];
+        manifest
+    }
+
+    fn build_contributions(
+        &self,
+        _router: Arc<dyn HostServiceRouter>,
+    ) -> Result<ExtensionContribution, LoomError> {
+        let mut contrib = ExtensionContribution::new(self.id(), self.origin());
+        contrib.middlewares.push(NamedMiddleware::for_points(
+            "model-only-mw",
+            [MiddlewarePoint::ModelCall],
+            Arc::clone(&self.mw) as Arc<dyn Middleware>,
+        ));
+        Ok(contrib)
+    }
+}
+
+async fn exercise_all_middleware_points(mw: &dyn Middleware) {
+    let exec = ExecutionRef::new("t", "a", "i");
+    let ctrl = ExecutionControl::default();
+    let model_ctx = MiddlewareContext::new(&exec, &ctrl, None, MiddlewarePoint::ModelCall, 1);
+    let tool_ctx = MiddlewareContext::new(&exec, &ctrl, None, MiddlewarePoint::ToolCall, 1);
+    let sys_ctx = MiddlewareContext::new(&exec, &ctrl, None, MiddlewarePoint::SystemPrompt, 1);
+    let cmp_ctx = MiddlewareContext::new(&exec, &ctrl, None, MiddlewarePoint::Compaction, 1);
+
+    let req = ModelRequest {
+        model: "m".to_string(),
+        messages: vec![Message::user("hi")],
+        ..Default::default()
+    };
+    let _ = mw
+        .model_call(
+            &model_ctx,
+            req,
+            Next::new(MiddlewarePoint::ModelCall, "t", 1, |_| {
+                Box::pin(async {
+                    Box::pin(futures::stream::iter(Vec::<ModelEvent>::new())) as ModelStream
+                })
+            }),
+        )
+        .await;
+
+    let tool_res = mw
+        .tool_call(
+            &tool_ctx,
+            ToolCallContext::new(
+                "c1",
+                "t1",
+                serde_json::json!({}),
+                loom_core::CancellationToken::new(),
+            ),
+            Next::new(MiddlewarePoint::ToolCall, "t", 1, |_| {
+                Box::pin(async { ToolResult::text("passthrough-tool") })
+            }),
+        )
+        .await;
+    assert!(!tool_res.is_error);
+    assert_eq!(
+        tool_res.content,
+        vec![loom_core::ContentBlock::text("passthrough-tool")]
+    );
+
+    let prompt = mw
+        .system_prompt(
+            &sys_ctx,
+            SystemPrompt::default(),
+            Next::new(MiddlewarePoint::SystemPrompt, "t", 1, |p| {
+                Box::pin(async move { Ok(p) })
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(prompt.sections.is_empty());
+
+    let summary = mw
+        .compaction(
+            &cmp_ctx,
+            vec![],
+            Next::new(MiddlewarePoint::Compaction, "t", 1, |_| {
+                Box::pin(async { Ok("passthrough-summary".to_string()) })
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary, "passthrough-summary");
+}
+
+#[tokio::test]
+async fn composite_host_filters_undeclared_middleware_points_across_prepared_and_scoped_paths() {
+    let mw = Arc::new(CountingMiddleware::new());
+    let adapter = Arc::new(StaticRustAdapter::new());
+    adapter.register(Arc::new(NativeModelOnlyMiddlewareExt {
+        mw: Arc::clone(&mw),
+    }));
+    let host = CompositeExtensionHost::builder()
+        .with_adapter(adapter.clone())
+        .with_capabilities([MIDDLEWARE_REGISTER, MODEL_REQUEST])
+        .build();
+    let source = InMemoryExtensionSource::new(adapter.extension_specs());
+    let scope = loom_ext::abi::AbiExecutionScope::root("mw-filter-check");
+
+    let prepared = host
+        .prepare_reload(&source, &scope, None)
+        .await
+        .expect("prepare_reload should accept model-only middleware");
+
+    let staged_mw = prepared
+        .contributions()
+        .middlewares()
+        .next()
+        .expect("staged middleware present");
+    exercise_all_middleware_points(staged_mw.middleware.as_ref()).await;
+    assert_eq!(mw.model_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mw.tool_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mw.compaction_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mw.system_prompt_calls.load(Ordering::SeqCst), 0);
+
+    let prepared_scoped = prepared.scoped_contributions(scope.clone());
+    let prepared_scoped_mw = prepared_scoped
+        .middlewares()
+        .next()
+        .expect("prepared scoped middleware present");
+    exercise_all_middleware_points(prepared_scoped_mw.middleware.as_ref()).await;
+    assert_eq!(mw.model_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(mw.tool_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mw.compaction_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mw.system_prompt_calls.load(Ordering::SeqCst), 0);
+
+    host.commit_reload(prepared)
+        .await
+        .expect("commit_reload should succeed");
+
+    let active_scoped = host.scoped_contributions_guarded(scope);
+    let active_scoped_mw = active_scoped
+        .contributions()
+        .middlewares()
+        .next()
+        .expect("active scoped middleware present");
+    exercise_all_middleware_points(active_scoped_mw.middleware.as_ref()).await;
+    assert_eq!(mw.model_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(mw.tool_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mw.compaction_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mw.system_prompt_calls.load(Ordering::SeqCst), 0);
+}

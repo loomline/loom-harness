@@ -119,9 +119,10 @@ impl HostServiceRouter for NativeExtensionLeaseRouter {
     }
 }
 
-/// Immutable per-call router used when `dispatch_lifecycle` or `dispatch_bus`
-/// supplies an explicit lease map. Never consults task-local scoped leases so
-/// nested dispatch inside an outer scoped call cannot leak or clobber leases.
+/// Immutable per-call router used by `dispatch_lifecycle` and `dispatch_bus`
+/// (with either explicit leases or the extension's `active_lease` snapshot).
+/// Never consults task-local scoped leases so nested dispatch inside an outer
+/// scoped call cannot leak or clobber leases.
 struct FixedLeaseNativeRouter {
     inner: Arc<dyn HostServiceRouter>,
     extension_id: String,
@@ -176,30 +177,26 @@ impl StaticAdapterGeneration {
         }
     }
 
-    fn scoped_router(&self, entry: &LoadedNativeExtension) -> Arc<dyn HostServiceRouter> {
-        Arc::new(NativeExtensionLeaseRouter {
-            inner: Arc::clone(&self.router),
-            extension_id: entry.extension.id().to_string(),
-            generation: self.generation,
-            active_lease: Arc::clone(&entry.active_lease),
-        })
-    }
-
     fn resolve_router(
         &self,
         entry: &LoadedNativeExtension,
         leases: &BTreeMap<String, CallLease>,
     ) -> Arc<dyn HostServiceRouter> {
-        if leases.is_empty() {
-            self.scoped_router(entry)
+        let lease = if leases.is_empty() {
+            entry
+                .active_lease
+                .read()
+                .expect("native lease router lock poisoned")
+                .clone()
         } else {
-            Arc::new(FixedLeaseNativeRouter {
-                inner: Arc::clone(&self.router),
-                extension_id: entry.extension.id().to_string(),
-                generation: self.generation,
-                lease: leases.get(entry.extension.id()).cloned(),
-            })
-        }
+            leases.get(entry.extension.id()).cloned()
+        };
+        Arc::new(FixedLeaseNativeRouter {
+            inner: Arc::clone(&self.router),
+            extension_id: entry.extension.id().to_string(),
+            generation: self.generation,
+            lease,
+        })
     }
 }
 
@@ -644,6 +641,27 @@ mod tests {
             Ok(contribution)
         }
 
+        async fn on_lifecycle(
+            &self,
+            _event: LifecycleEvent,
+            scope: AbiExecutionScope,
+            generation: u64,
+            router: Arc<dyn HostServiceRouter>,
+        ) -> Result<(), LoomError> {
+            let _ = router
+                .invoke(ServiceCall::new(
+                    &self.id,
+                    generation,
+                    scope,
+                    CancellationToken::new(),
+                    "probe",
+                    "lifecycle",
+                    json!({}),
+                ))
+                .await;
+            Ok(())
+        }
+
         async fn on_bus(
             &self,
             envelope: BusEnvelope,
@@ -662,6 +680,130 @@ mod tests {
                 .await;
             Ok(())
         }
+    }
+
+    struct NestedEmptyLeaseDispatchTool {
+        generation: Arc<Mutex<Option<Arc<dyn AdapterGeneration>>>>,
+        scope: AbiExecutionScope,
+    }
+
+    #[async_trait]
+    impl Tool for NestedEmptyLeaseDispatchTool {
+        fn name(&self) -> &str {
+            "trigger_empty_lease_dispatch"
+        }
+
+        fn description(&self) -> &str {
+            "triggers empty-lease lifecycle and bus dispatch from inside a scoped tool call"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+            let active_gen = self
+                .generation
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("generation installed");
+            active_gen
+                .dispatch_lifecycle(LifecycleDispatchRequest::new(
+                    LifecycleEvent::SessionStart {
+                        reason: loom_ext::abi::SessionStartReason::Reload,
+                        session_id: Some(self.scope.session_id.clone()),
+                    },
+                    self.scope.clone(),
+                ))
+                .await
+                .unwrap();
+            active_gen
+                .dispatch_bus(BusDispatchRequest::new(BusEnvelope {
+                    topic: "empty-lease".to_string(),
+                    payload: json!({}),
+                    sender: "ext-a".to_string(),
+                    generation: 5,
+                    scope: self.scope.clone(),
+                }))
+                .await
+                .unwrap();
+            ToolResult::text("done")
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_dispatch_leases_use_generation_leases_not_outer_task_local_scope() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let router: Arc<dyn HostServiceRouter> = Arc::new(RecordingRouter {
+            seen: Arc::clone(&seen),
+        });
+        let scope = AbiExecutionScope::root("sess-empty");
+        let gen_a = CallLease::new("gen-a");
+        let gen_b = CallLease::new("gen-b");
+        let outer_a = CallLease::new("outer-a");
+        let gen_slot: Arc<Mutex<Option<Arc<dyn AdapterGeneration>>>> = Arc::new(Mutex::new(None));
+
+        let tool: Arc<dyn Tool> = Arc::new(NestedEmptyLeaseDispatchTool {
+            generation: Arc::clone(&gen_slot),
+            scope: scope.clone(),
+        });
+
+        let adapter = StaticRustAdapter::new()
+            .with_extension(Arc::new(BusProbeExt {
+                id: "ext-a".to_string(),
+                tool: Some(tool),
+            }))
+            .with_extension(Arc::new(BusProbeExt {
+                id: "ext-b".to_string(),
+                tool: None,
+            }));
+
+        let loaded: Arc<dyn AdapterGeneration> = Arc::from(
+            adapter
+                .load_generation(LoadGenerationRequest::new(
+                    5,
+                    adapter.extension_specs(),
+                    BTreeSet::from(["tool:register".to_string()]),
+                    router,
+                ))
+                .await
+                .unwrap(),
+        );
+        loaded.set_generation_leases(&BTreeMap::from([
+            ("ext-a".to_string(), gen_a),
+            ("ext-b".to_string(), gen_b),
+        ]));
+        *gen_slot.lock().unwrap() = Some(Arc::clone(&loaded));
+
+        let scoped = loaded.scoped_contributions(
+            ScopedContributionsRequest::new(scope.clone()).with_lease("ext-a", outer_a),
+        );
+        let scoped_tool = scoped.tools().next().expect("scoped tool");
+        let result = scoped_tool
+            .tool
+            .execute(
+                json!({}),
+                ToolContext::new(
+                    "call-1",
+                    "trigger_empty_lease_dispatch",
+                    CancellationToken::new(),
+                ),
+            )
+            .await;
+        assert!(!result.is_error);
+
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("ext-a".to_string(), Some("gen-a".to_string())),
+                ("ext-b".to_string(), Some("gen-b".to_string())),
+                ("ext-a".to_string(), Some("gen-a".to_string())),
+                ("ext-b".to_string(), Some("gen-b".to_string())),
+            ],
+            "empty-lease lifecycle and bus dispatches must use each extension's generation lease"
+        );
     }
 
     #[tokio::test]

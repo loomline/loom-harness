@@ -35,14 +35,11 @@ pub(crate) fn build_scoped_contributions(
             ScopedContributionsRequest::new(scope.clone()).with_leases(leases.clone()),
         ));
     }
-    crate::reload::filter_accepted_contributions(
+    crate::reload::finalize_accepted_contributions(
         &mut combined,
         &current.effective_grants,
         &current.rejected_extension_ids,
     );
-    for entry in &mut combined.entries {
-        crate::hook_guard::wrap_contribution_hooks(entry);
-    }
     combined
 }
 

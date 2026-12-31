@@ -216,9 +216,184 @@ impl RuntimeAdapter for PartitionedRuntimeAdapter {
             leases: request.leases,
         };
         let p_gen = self.primary.load_generation(primary_req).await?;
-        let s_gen = self.secondary.load_generation(secondary_req).await?;
+        let s_gen = match self.secondary.load_generation(secondary_req).await {
+            Ok(s_gen) => s_gen,
+            Err(err) => {
+                if let Err(shutdown_err) = p_gen
+                    .shutdown(crate::composite::DEFAULT_SHUTDOWN_GRACE)
+                    .await
+                {
+                    tracing::warn!(
+                        generation,
+                        error = %shutdown_err.message,
+                        "primary adapter generation shutdown failed after secondary load error"
+                    );
+                }
+                return Err(err);
+            }
+        };
         Ok(Box::new(PartitionedGeneration::new(
             generation, p_gen, s_gen,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_ext::abi::{
+        AbiExecutionScope, AbiManifest, DenyAllPreviewRouter, ExtensionOrigin, HostServiceRouter,
+    };
+    use std::sync::Mutex;
+
+    struct RecordingGeneration {
+        generation: u64,
+        contributions: ExtensionContributionSet,
+        shutdown_graces: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    #[async_trait]
+    impl AdapterGeneration for RecordingGeneration {
+        fn generation(&self) -> u64 {
+            self.generation
+        }
+
+        fn contributions(&self) -> &ExtensionContributionSet {
+            &self.contributions
+        }
+
+        fn load_errors(&self) -> &[ExtensionLoadError] {
+            &[]
+        }
+
+        fn scoped_contributions(
+            &self,
+            _request: ScopedContributionsRequest,
+        ) -> ExtensionContributionSet {
+            self.contributions.clone()
+        }
+
+        async fn dispatch_lifecycle(
+            &self,
+            _request: LifecycleDispatchRequest,
+        ) -> Result<(), LoomError> {
+            Ok(())
+        }
+
+        async fn dispatch_bus(&self, _request: BusDispatchRequest) -> Result<(), LoomError> {
+            Ok(())
+        }
+
+        async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
+            self.shutdown_graces.lock().unwrap().push(grace);
+            Ok(())
+        }
+    }
+
+    struct RecordingPrimaryAdapter {
+        shutdown_graces: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    #[async_trait]
+    impl RuntimeAdapter for RecordingPrimaryAdapter {
+        fn runtime_kind(&self) -> &str {
+            "native"
+        }
+
+        fn support_matrix(&self) -> RuntimeSupportMatrix {
+            RuntimeSupportMatrix::full()
+        }
+
+        async fn preview(
+            &self,
+            _specs: &[ExtensionLoadSpec],
+            _host_capabilities: &BTreeSet<String>,
+        ) -> Result<AdapterPreview, LoomError> {
+            Ok(AdapterPreview::default())
+        }
+
+        async fn load_generation(
+            &self,
+            request: LoadGenerationRequest,
+        ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+            Ok(Box::new(RecordingGeneration {
+                generation: request.generation,
+                contributions: ExtensionContributionSet::new(),
+                shutdown_graces: Arc::clone(&self.shutdown_graces),
+            }))
+        }
+    }
+
+    struct FailingSecondaryAdapter;
+
+    #[async_trait]
+    impl RuntimeAdapter for FailingSecondaryAdapter {
+        fn runtime_kind(&self) -> &str {
+            "native"
+        }
+
+        fn support_matrix(&self) -> RuntimeSupportMatrix {
+            RuntimeSupportMatrix::full()
+        }
+
+        async fn preview(
+            &self,
+            _specs: &[ExtensionLoadSpec],
+            _host_capabilities: &BTreeSet<String>,
+        ) -> Result<AdapterPreview, LoomError> {
+            Ok(AdapterPreview::default())
+        }
+
+        async fn load_generation(
+            &self,
+            _request: LoadGenerationRequest,
+        ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+            Err(LoomError::config("secondary load failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn load_generation_shuts_down_primary_when_secondary_fails() {
+        let shutdown_graces = Arc::new(Mutex::new(Vec::new()));
+        let adapter = PartitionedRuntimeAdapter::new(
+            BTreeSet::from(["primary-ext".to_string()]),
+            Arc::new(RecordingPrimaryAdapter {
+                shutdown_graces: Arc::clone(&shutdown_graces),
+            }),
+            Arc::new(FailingSecondaryAdapter),
+        );
+        let router: Arc<dyn HostServiceRouter> = Arc::new(DenyAllPreviewRouter);
+        let specs = vec![
+            ExtensionLoadSpec {
+                id: "primary-ext".to_string(),
+                origin: ExtensionOrigin::Builtin,
+                manifest: AbiManifest::minimal("primary-ext", "0.1.0"),
+                root_dir: None,
+                config: serde_json::json!({}),
+                consented_capabilities: None,
+            },
+            ExtensionLoadSpec {
+                id: "secondary-ext".to_string(),
+                origin: ExtensionOrigin::extension("secondary-ext"),
+                manifest: AbiManifest::minimal("secondary-ext", "0.1.0"),
+                root_dir: None,
+                config: serde_json::json!({}),
+                consented_capabilities: None,
+            },
+        ];
+
+        let err = adapter
+            .load_generation(
+                LoadGenerationRequest::new(7, specs, BTreeSet::new(), router)
+                    .with_scope(AbiExecutionScope::root("sess-rollback")),
+            )
+            .await
+            .err()
+            .expect("secondary load failure must propagate");
+        assert!(err.message.contains("secondary load failed"));
+        assert_eq!(
+            *shutdown_graces.lock().unwrap(),
+            vec![crate::composite::DEFAULT_SHUTDOWN_GRACE]
+        );
     }
 }

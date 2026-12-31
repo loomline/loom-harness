@@ -339,7 +339,7 @@ impl CompositeExtensionHost {
                 ),
             );
         }
-        crate::reload::filter_accepted_contributions(
+        crate::reload::finalize_accepted_contributions(
             &mut scoped_set,
             &current.effective_grants,
             &current.rejected_extension_ids,
