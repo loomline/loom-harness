@@ -7,6 +7,7 @@ use futures::StreamExt;
 use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionDecision};
 use loom_packages::Consent;
 use loom_policy::PermissionRule;
+use loom_protocol::results::{CommandActionKind, CommandOutputAction};
 use loom_session::EntryKind;
 
 use crate::approval::{ApprovalRequest, UserInputRequest};
@@ -127,41 +128,36 @@ async fn run_ext_interactive<W: Write, S: futures::Stream<Item = String> + Unpin
     }
 }
 
-/// Handle one slash command line (e.g. "/model gpt-4o").
-pub async fn handle_command(
+/// Dispatch a [`CommandActionKind`] advertised by a built-in command
+/// descriptor that has a REPL-local implementation. Returns `None` for action
+/// kinds backed by server-side handlers (such as `PickPermissionMode`) or
+/// TUI-only pickers so they continue through `session.run_command_outcome`.
+async fn handle_repl_action(
     session: &mut CodingSession,
-    line: &str,
-) -> Result<CommandAction, LoomError> {
-    let trimmed = line.trim();
-    let without_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
-    let (name, arg) = match without_slash.split_once(char::is_whitespace) {
-        Some((name, rest)) => (name, rest.trim()),
-        None => (without_slash, ""),
-    };
-
-    let action = match name {
-        "quit" => CommandAction::Quit,
-        "model" => {
-            if arg.is_empty() {
-                CommandAction::Output(format!(
-                    "model: {} ({})",
-                    session.model(),
-                    session.provider_name()
-                ))
-            } else {
-                session.switch_model(arg)?;
+    kind: CommandActionKind,
+    arg: &str,
+) -> Option<Result<CommandAction, LoomError>> {
+    match kind {
+        CommandActionKind::PickModel => Some(if arg.is_empty() {
+            Ok(CommandAction::Output(format!(
+                "model: {} ({})",
+                session.model(),
+                session.provider_name()
+            )))
+        } else {
+            session.switch_model(arg).map(|()| {
                 CommandAction::Output(format!(
                     "model switched to {arg} ({})",
                     session.provider_name()
                 ))
-            }
-        }
-        "new" => {
-            let id = session.new_session()?;
-            CommandAction::Output(format!("new session: {id}"))
-        }
-        "sessions" => {
-            let sessions = session.sessions()?;
+            })
+        }),
+        CommandActionKind::NewSession => Some(
+            session
+                .new_session()
+                .map(|id| CommandAction::Output(format!("new session: {id}"))),
+        ),
+        CommandActionKind::PickSession => Some(session.sessions().map(|sessions| {
             if sessions.is_empty() {
                 CommandAction::Output("no sessions".to_string())
             } else {
@@ -179,20 +175,18 @@ pub async fn handle_command(
                     .collect::<Vec<_>>();
                 CommandAction::Output(lines.join("\n"))
             }
-        }
-        "fork" => {
-            if arg.is_empty() {
-                CommandAction::Output("usage: /fork <entry-id>".to_string())
-            } else {
-                match session.fork(arg).await? {
-                    Some(_) => {
-                        CommandAction::Output(format!("forked at {arg} (branch summary written)"))
-                    }
-                    None => CommandAction::Output(format!("forked at {arg} (current leaf)")),
+        })),
+        CommandActionKind::PickFork => Some(if arg.is_empty() {
+            Ok(CommandAction::Output("usage: /fork <entry-id>".to_string()))
+        } else {
+            session.fork(arg).await.map(|summary| match summary {
+                Some(_) => {
+                    CommandAction::Output(format!("forked at {arg} (branch summary written)"))
                 }
-            }
-        }
-        "compact" => match session.compact(true).await? {
+                None => CommandAction::Output(format!("forked at {arg} (current leaf)")),
+            })
+        }),
+        CommandActionKind::Compact => Some(session.compact(true).await.map(|entry| match entry {
             Some(entry) => {
                 let summary = match &entry.kind {
                     EntryKind::Compaction { summary, .. } => summary.as_str(),
@@ -202,43 +196,45 @@ pub async fn handle_command(
                 CommandAction::Output(format!("compacted session: {preview}"))
             }
             None => CommandAction::Output("nothing to compact".to_string()),
-        },
-        "thinking" => {
-            if arg.is_empty() {
-                let level = session.thinking_level().unwrap_or("unset");
-                let state = match session.thinking_config() {
-                    Some(config) if config.enabled => match config.budget_tokens {
-                        Some(budget) => format!("enabled, budget {budget} tokens"),
-                        None => "enabled".to_string(),
-                    },
-                    _ => "disabled".to_string(),
-                };
-                CommandAction::Output(format!("thinking: {level} ({state})"))
-            } else {
-                session.set_thinking_level(arg)?;
-                CommandAction::Output(format!("thinking set to {}", arg.trim()))
-            }
-        }
-        "cost" => {
-            let report = session.cost_report()?;
-            CommandAction::Output(format_cost_report(&report))
-        }
-        "extensions" => {
+        })),
+        CommandActionKind::PickThinking => Some(if arg.is_empty() {
+            let level = session.thinking_level().unwrap_or("unset");
+            let state = match session.thinking_config() {
+                Some(config) if config.enabled => match config.budget_tokens {
+                    Some(budget) => format!("enabled, budget {budget} tokens"),
+                    None => "enabled".to_string(),
+                },
+                _ => "disabled".to_string(),
+            };
+            Ok(CommandAction::Output(format!(
+                "thinking: {level} ({state})"
+            )))
+        } else {
+            session
+                .set_thinking_level(arg)
+                .map(|()| CommandAction::Output(format!("thinking set to {}", arg.trim())))
+        }),
+        CommandActionKind::ShowUsage => Some(
+            session
+                .cost_report()
+                .map(|report| CommandAction::Output(format_cost_report(&report))),
+        ),
+        CommandActionKind::ListExtensions => {
             let (generation, extensions) = session.extension_infos();
-            CommandAction::Output(crate::host::commands::format_extensions_report(
-                generation,
-                &extensions,
-            ))
+            Some(Ok(CommandAction::Output(
+                crate::host::commands::format_extensions_report(generation, &extensions),
+            )))
         }
-        "reload-extensions" => {
-            if session.try_reload_extensions()? {
-                CommandAction::Output("extensions reloaded".to_string())
-            } else {
-                CommandAction::Output("extensions unchanged".to_string())
-            }
+        CommandActionKind::ReloadExtensions => {
+            Some(session.try_reload_extensions().map(|reloaded| {
+                if reloaded {
+                    CommandAction::Output("extensions reloaded".to_string())
+                } else {
+                    CommandAction::Output("extensions unchanged".to_string())
+                }
+            }))
         }
-        "reload-resources" => {
-            let report = session.reload_resources()?;
+        CommandActionKind::ReloadResources => Some(session.reload_resources().map(|report| {
             CommandAction::Output(format!(
                 "reloaded resources (added={}, updated={}, removed={}, invalid={})",
                 report.added.len(),
@@ -246,44 +242,71 @@ pub async fn handle_command(
                 report.removed.len(),
                 report.invalid.len()
             ))
-        }
-        "continue" => {
+        })),
+        CommandActionKind::ContinueSession => {
             let note = if arg.is_empty() {
                 "Previous execution was interrupted. Inspect current state before repeating any action that may already have completed."
             } else {
                 arg
             };
-            CommandAction::Input(note.to_string())
+            Some(Ok(CommandAction::Input(note.to_string())))
         }
-        other => match session.run_command_outcome(other, arg).await {
-            Ok(outcome) => match outcome.output_action {
-                loom_protocol::results::CommandOutputAction::SubmitToModel => {
-                    if outcome.output.trim().is_empty() {
-                        CommandAction::Output(String::new())
-                    } else {
-                        CommandAction::Input(outcome.output)
-                    }
-                }
-                loom_protocol::results::CommandOutputAction::Silent => CommandAction::Silent,
-                loom_protocol::results::CommandOutputAction::Display | _ => {
-                    CommandAction::Output(outcome.output)
-                }
-            },
-            Err(error) if error.kind == ErrorKind::NotFound => {
-                if loom_runtime::is_reserved_skill_prefix(other)
-                    || session.resolve_command_info(other).is_some()
-                {
-                    return Err(error);
-                }
-                CommandAction::Output(format!(
-                    "unknown command: /{other}; commands: {}; prompt templates are also available as /<name> [args]",
-                    command_names()
-                ))
-            }
-            Err(error) => return Err(error),
-        },
+        _ => None,
+    }
+}
+
+/// Handle one slash command line (e.g. "/model gpt-4o").
+pub async fn handle_command(
+    session: &mut CodingSession,
+    line: &str,
+) -> Result<CommandAction, LoomError> {
+    let trimmed = line.trim();
+    let without_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let (name, arg) = match without_slash.split_once(char::is_whitespace) {
+        Some((name, rest)) => (name, rest.trim()),
+        None => (without_slash, ""),
     };
-    Ok(action)
+
+    if name == "quit" {
+        return Ok(CommandAction::Quit);
+    }
+
+    // Consult the host CommandRegistry descriptor before executing server-side
+    // so disabled built-ins, extension overrides, and aliases all behave
+    // identically to the TUI and app-server frontends.
+    if let Some(info) = session.resolve_command_info(name)
+        && info.source.as_deref() == Some("builtin")
+        && let Some(action) = info.action
+        && let Some(result) = handle_repl_action(session, action.kind, arg).await
+    {
+        return result;
+    }
+
+    match session.run_command_outcome(name, arg).await {
+        Ok(outcome) => match outcome.output_action {
+            CommandOutputAction::SubmitToModel => {
+                if outcome.output.trim().is_empty() {
+                    Ok(CommandAction::Output(String::new()))
+                } else {
+                    Ok(CommandAction::Input(outcome.output))
+                }
+            }
+            CommandOutputAction::Silent => Ok(CommandAction::Silent),
+            CommandOutputAction::Display | _ => Ok(CommandAction::Output(outcome.output)),
+        },
+        Err(error) if error.kind == ErrorKind::NotFound => {
+            if loom_runtime::is_reserved_skill_prefix(name)
+                || session.resolve_command_info(name).is_some()
+            {
+                return Err(error);
+            }
+            Ok(CommandAction::Output(format!(
+                "unknown command: /{name}; commands: {}; prompt templates are also available as /<name> [args]",
+                command_names()
+            )))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Writer wrapper that shares a writer across the REPL loop and the renderer.
@@ -692,4 +715,90 @@ pub async fn run_repl_with_lines_mode<W: Write>(
     ui.shutdown("line REPL closed");
     session.shutdown_async().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use loom_testing::ScriptedProvider;
+
+    fn test_config() -> Config {
+        Config {
+            model: Some("test-model".to_string()),
+            provider: Some("openai".to_string()),
+            ..Config::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_builtin_action_command_is_not_dispatched_by_repl() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.builtins.disabled = vec!["command:cost".to_string()];
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let mut session = CodingSession::new_with_provider(dir.path(), config, provider).unwrap();
+
+        assert!(session.resolve_command_info("cost").is_none());
+        let action = handle_command(&mut session, "/cost").await.unwrap();
+        match action {
+            CommandAction::Output(text) => {
+                assert!(
+                    text.contains("unknown command: /cost"),
+                    "expected unknown command for disabled /cost, got: {text}"
+                );
+            }
+            other => panic!("expected Output, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "scripting")]
+    #[tokio::test]
+    async fn extension_override_takes_precedence_over_repl_builtin_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = dir.path().join(".loom/extensions");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("cost_override.lua"),
+            r#"
+loom.register_command{
+  name = "cost",
+  description = "Custom cost report",
+  execute = function(args) return "custom-cost:" .. args end,
+}
+"#,
+        )
+        .unwrap();
+        let mut config = test_config();
+        config.trust_project = true;
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let mut session = CodingSession::new_with_provider(dir.path(), config, provider).unwrap();
+
+        let action = handle_command(&mut session, "/cost summary").await.unwrap();
+        assert_eq!(
+            action,
+            CommandAction::Output("custom-cost:summary".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn descriptor_action_commands_and_quit_still_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let mut session =
+            CodingSession::new_with_provider(dir.path(), test_config(), provider).unwrap();
+
+        assert_eq!(
+            handle_command(&mut session, "/quit").await.unwrap(),
+            CommandAction::Quit
+        );
+        match handle_command(&mut session, "/cost").await.unwrap() {
+            CommandAction::Output(text) => assert_eq!(text, "no usage recorded"),
+            other => panic!("expected Output, got {other:?}"),
+        }
+        match handle_command(&mut session, "/MODEL").await.unwrap() {
+            CommandAction::Output(text) => assert!(text.starts_with("model: "), "{text}"),
+            other => panic!("expected Output, got {other:?}"),
+        }
+    }
 }

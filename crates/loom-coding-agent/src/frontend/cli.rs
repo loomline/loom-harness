@@ -44,6 +44,72 @@ impl ModelProvider for CommandOnlyProvider {
 const MISSING_CREDENTIALS_HINT: &str =
     "Run `loom setup` or set ANTHROPIC_API_KEY / OPENAI_API_KEY.";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliSubcommandError {
+    Usage(String),
+    Failed(String),
+}
+
+impl From<ext_cli::ExtCliError> for CliSubcommandError {
+    fn from(error: ext_cli::ExtCliError) -> Self {
+        match error {
+            ext_cli::ExtCliError::Usage(message) => Self::Usage(message),
+            ext_cli::ExtCliError::Failed(message) => Self::Failed(message),
+        }
+    }
+}
+
+impl From<agents_cli::AgentsCliError> for CliSubcommandError {
+    fn from(error: agents_cli::AgentsCliError) -> Self {
+        match error {
+            agents_cli::AgentsCliError::Usage(message) => Self::Usage(message),
+            agents_cli::AgentsCliError::Failed(message) => Self::Failed(message),
+        }
+    }
+}
+
+impl From<setup_cli::SetupCliError> for CliSubcommandError {
+    fn from(error: setup_cli::SetupCliError) -> Self {
+        match error {
+            setup_cli::SetupCliError::Usage(message) => Self::Usage(message),
+            setup_cli::SetupCliError::Failed(message) => Self::Failed(message),
+        }
+    }
+}
+
+impl From<trust_cli::TrustCliError> for CliSubcommandError {
+    fn from(error: trust_cli::TrustCliError) -> Self {
+        match error {
+            trust_cli::TrustCliError::Usage(message) => Self::Usage(message),
+            trust_cli::TrustCliError::Failed(message) => Self::Failed(message),
+        }
+    }
+}
+
+fn format_subcommand_error(error: &CliSubcommandError, usage: &str) -> (String, i32) {
+    match error {
+        CliSubcommandError::Usage(message) => (format!("error: {message}\n\n{usage}"), 2),
+        CliSubcommandError::Failed(message) => (format!("error: {message}"), 1),
+    }
+}
+
+fn report_subcommand_error(error: impl Into<CliSubcommandError>, usage: &str) -> i32 {
+    let error = error.into();
+    let (formatted, code) = format_subcommand_error(&error, usage);
+    eprintln!("{formatted}");
+    code
+}
+
+fn finish_subcommand<E: Into<CliSubcommandError>>(
+    result: Result<(), E>,
+    usage: impl FnOnce() -> String,
+) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(error) => report_subcommand_error(error, &usage()),
+    }
+}
+
 fn fail(error: impl std::fmt::Display) -> i32 {
     eprintln!("error: {error}");
     1
@@ -67,71 +133,32 @@ pub async fn run(args: Vec<String>) -> i32 {
 /// and execution contributors) propagated across TUI, REPL, headless `-p`, and
 /// `--app-server`.
 pub async fn run_with(args: Vec<String>, options: SessionOptions) -> i32 {
-    if args.first().map(String::as_str) == Some("ext") {
-        if let Err(error) = ext_cli::run_ext(&args[1..]).await {
-            match error {
-                ext_cli::ExtCliError::Usage(message) => {
-                    eprintln!("error: {message}\n\n{}", ext_cli::usage());
-                    return 2;
-                }
-                ext_cli::ExtCliError::Failed(message) => {
-                    eprintln!("error: {message}");
-                    return 1;
-                }
+    if let Some(subcommand) = args.first().map(String::as_str) {
+        let rest = &args[1..];
+        match subcommand {
+            "ext" => {
+                return finish_subcommand(ext_cli::run_ext(rest).await, ext_cli::usage);
             }
-        }
-        return 0;
-    }
-    if args.first().map(String::as_str) == Some("agents") {
-        if let Err(error) = agents_cli::run_agents(&args[1..]).await {
-            match error {
-                agents_cli::AgentsCliError::Usage(message) => {
-                    eprintln!("error: {message}\n\n{}", agents_cli::usage());
-                    return 2;
-                }
-                agents_cli::AgentsCliError::Failed(message) => {
-                    eprintln!("error: {message}");
-                    return 1;
-                }
+            "agents" => {
+                return finish_subcommand(agents_cli::run_agents(rest).await, agents_cli::usage);
             }
-        }
-        return 0;
-    }
-    if args.first().map(String::as_str) == Some("setup") {
-        if let Err(error) = setup_cli::run_setup(&args[1..]).await {
-            match error {
-                setup_cli::SetupCliError::Usage(message) => {
-                    eprintln!("error: {message}\n\n{}", setup_cli::usage());
-                    return 2;
-                }
-                setup_cli::SetupCliError::Failed(message) => {
-                    eprintln!("error: {message}");
-                    return 1;
-                }
+            "setup" => {
+                return finish_subcommand(setup_cli::run_setup(rest).await, || {
+                    setup_cli::usage().to_string()
+                });
             }
-        }
-        return 0;
-    }
-    if args.first().map(String::as_str) == Some("trust") {
-        if let Err(error) = trust_cli::run_trust(&args[1..]) {
-            match error {
-                trust_cli::TrustCliError::Usage(message) => {
-                    eprintln!("error: {message}\n\n{}", trust_cli::usage());
-                    return 2;
-                }
-                trust_cli::TrustCliError::Failed(message) => {
-                    eprintln!("error: {message}");
-                    return 1;
-                }
+            "trust" => {
+                return finish_subcommand(trust_cli::run_trust(rest), || {
+                    trust_cli::usage().to_string()
+                });
             }
+            _ => {}
         }
-        return 0;
     }
     let parsed: CliArgs = match repl::parse_cli_args(&args) {
         Ok(parsed) => parsed,
         Err(message) => {
-            eprintln!("error: {message}\n\n{}", repl::usage());
-            return 2;
+            return report_subcommand_error(CliSubcommandError::Usage(message), &repl::usage());
         }
     };
 
@@ -503,5 +530,80 @@ async fn build_print_real_session(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subcommand_errors_map_usage_to_exit_2_and_failed_to_exit_1() {
+        let cases: Vec<(CliSubcommandError, &str, i32, &str)> = vec![
+            (
+                ext_cli::ExtCliError::Usage("bad ext".into()).into(),
+                "ext usage",
+                2,
+                "error: bad ext\n\next usage",
+            ),
+            (
+                ext_cli::ExtCliError::Failed("ext boom".into()).into(),
+                "ext usage",
+                1,
+                "error: ext boom",
+            ),
+            (
+                agents_cli::AgentsCliError::Usage("bad agents".into()).into(),
+                "agents usage",
+                2,
+                "error: bad agents\n\nagents usage",
+            ),
+            (
+                agents_cli::AgentsCliError::Failed("agents boom".into()).into(),
+                "agents usage",
+                1,
+                "error: agents boom",
+            ),
+            (
+                setup_cli::SetupCliError::Usage("bad setup".into()).into(),
+                "setup usage",
+                2,
+                "error: bad setup\n\nsetup usage",
+            ),
+            (
+                setup_cli::SetupCliError::Failed("setup boom".into()).into(),
+                "setup usage",
+                1,
+                "error: setup boom",
+            ),
+            (
+                trust_cli::TrustCliError::Usage("bad trust".into()).into(),
+                "trust usage",
+                2,
+                "error: bad trust\n\ntrust usage",
+            ),
+            (
+                trust_cli::TrustCliError::Failed("trust boom".into()).into(),
+                "trust usage",
+                1,
+                "error: trust boom",
+            ),
+        ];
+
+        for (error, usage, expected_code, expected_text) in cases {
+            let (text, code) = format_subcommand_error(&error, usage);
+            assert_eq!(code, expected_code, "{text}");
+            assert_eq!(text, expected_text);
+        }
+
+        let mut called = false;
+        assert_eq!(
+            finish_subcommand::<ext_cli::ExtCliError>(Ok(()), || {
+                called = true;
+                "unused".to_string()
+            }),
+            0
+        );
+        assert!(!called);
     }
 }
