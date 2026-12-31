@@ -79,7 +79,12 @@ pub fn session_with_config(
     provider: Arc<dyn ModelProvider>,
 ) -> CodingSession {
     let options = SessionOptions::new().with_config_dir(config_dir_for(workspace));
-    CodingSession::new_with_options(workspace, config, provider, options).unwrap()
+    CodingSession::builder(workspace)
+        .config(config)
+        .provider(provider)
+        .options(options)
+        .build()
+        .unwrap()
 }
 
 pub fn resume_with_config(
@@ -89,10 +94,13 @@ pub fn resume_with_config(
     provider: Arc<dyn ModelProvider>,
 ) -> CodingSession {
     let options = SessionOptions::new().with_config_dir(config_dir_for(workspace));
-    CodingSession::resume_with_provider_and_options(
-        workspace, config, session_id, provider, options,
-    )
-    .unwrap()
+    CodingSession::builder(workspace)
+        .config(config)
+        .provider(provider)
+        .options(options)
+        .resume(session_id)
+        .build()
+        .unwrap()
 }
 
 pub fn sessions_dir_for(workspace: &Path) -> PathBuf {

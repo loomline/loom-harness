@@ -86,7 +86,7 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-script/         Lua extension adapter on loom-ext: per-extension isolated OS thread + mlua VM (isolated/: LuaRuntimeAdapter), built-in loom.json, hooks/middleware/tools/ecosystem APIs, behind `scripting`
   loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension adapter (adapter/: RpcRuntimeAdapter; language/fault isolation, not a sandbox; process-group teardown, bounded stderr, prioritized $/cancel, service/invoke callbacks)
   loom-acp/            Separate ACP adapter boundary over the app-server client (typed cwd, cursor recovery, error/extension-UI mapping, approval-gated allow_always)
-  loom-embed/          Harness-only Rust embedding facade over loom-runtime and app-server (EmbeddedSession::run_turn(TurnRequest), in_memory mode, feature-gated extensions/packages/mcp/collab/app-server/scripting); explicit state dir required on workspace builds, settled/control draining; no loom-coding-agent dependency; alternate-app example
+  loom-embed/          Harness-only Rust embedding facade over loom-runtime and app-server (EmbeddedSession::run_turn(TurnRequest), in_memory mode, feature-gated extensions/packages/mcp/collab/app-server/scripting/tools/tasks); explicit state dir required on workspace builds, settled/control draining; no loom-coding-agent dependency; alternate-app example
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 built-in methods plus custom method registry/capability filtering, command descriptors, generic session relationship, durable seq/log_epoch events, errors, optional SessionInfo plan/metadata; depends on loom-core and loom-ui-contract)
   loom-app-server/     App-server host library (method registry, decomposed SessionBackend + Extension/Command/Ui/Control facets with unsupported_facet_error, host capability gates/permission modes/approval recorder, dispatch, snapshots, durable journal, translations, handlers, tracked tasks/attachment cleanup)
   loom-app-client/     App-server protocol client (typed methods, event stream, durable cursor with gap/epoch snapshot adoption, interactions, attachments)
@@ -180,8 +180,6 @@ running full `--workspace --all-features` tests on every small slice:
 - **Per phase boundary**: run `cargo clippy --workspace --all-targets --all-features -- -D warnings`
   and full tests (with `--all-features` and `loom-secondary-host`) for crates
   touched in that phase.
-- **Final pre-merge gate**: run `python tools/check_changes.py --all` (full
-  `cargo test --workspace --all-features`, agent notes, and tool self-tests).
 
 ## CI gates
 

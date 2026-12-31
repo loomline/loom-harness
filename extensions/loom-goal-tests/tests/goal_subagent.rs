@@ -23,7 +23,12 @@ fn session_with_worker(ws: &std::path::Path, provider: Arc<RoutingProvider>) -> 
         subagent_support::worker_definition("child-model"),
     );
     let options = SessionOptions::new().with_config_dir(goal_support::config_dir_for(ws));
-    CodingSession::new_with_options(ws, config, provider, options).unwrap()
+    CodingSession::builder(ws)
+        .config(config)
+        .provider(provider)
+        .options(options)
+        .build()
+        .unwrap()
 }
 
 fn parse_tool_json(result: &ToolResult) -> Value {

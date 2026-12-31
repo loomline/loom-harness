@@ -32,7 +32,8 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
       agent/           pi-style loop (mod.rs, loop_runner.rs), steering queue, AgentConfig/AgentBuilder, tool/permission gating, canonical info spans
       execution/       ExecutionRef, ExecutionFrame, ExecutionControl, ReadonlyContext/Context/ModelAttemptContext, StateDelta/ExecutionEffects, OperationCommitPort/EffectCommitPort, SuspensionRequest, canonical_arguments_digest
       observability.rs Canonical span name constants (SPAN_*), ObservabilityRecord, ObservabilitySink, secret/lease redaction helpers
-      tool.rs          Object-safe Tool trait, ToolSpec, ToolContext (+ updates/ToolUpdateSender), ToolDefinition, ToolExposure/ToolAnnotations/ToolOrigin, schema_for, `delegate_tool_methods!` macro
+      tool.rs          Object-safe Tool trait, ToolSpec, ToolContext (+ updates/ToolUpdateSender), ToolDefinition, ToolExposure/ToolAnnotations/ToolOrigin, schema_for
+      tool_delegate.rs `delegate_tool_methods!` declarative delegation macro for Tool wrappers
       loadout.rs       ToolDescriptor, ToolLoadout ceiling/narrowing/search/activation
       nested_tool.rs   NestedToolTracker, bounded records/depth, unique call ids, origin attribution
       tool_validate.rs Tool argument coercion and jsonschema validation (returns structured InvalidRequest errors)

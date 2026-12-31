@@ -49,7 +49,6 @@ impl CodingSessionBuilder {
     /// entry still takes precedence unless [`Self::explicit_model`] is set.
     pub fn resolved(mut self, resolved: ResolvedModel) -> Self {
         self.resolved = Some(resolved);
-        self.honor_persisted_model = true;
         self
     }
 

@@ -86,7 +86,7 @@ async fn resume_explicit_model_overrides_persisted_model_change() {
     resume_config.model = Some("test-model".to_string());
     let provider2 = Arc::new(ScriptedProvider::new(vec![]));
     let resumed = CodingSession::builder(&workspace)
-        .config(resume_config)
+        .config(resume_config.clone())
         .explicit_model()
         .provider(provider2)
         .resume(&id)
@@ -94,6 +94,20 @@ async fn resume_explicit_model_overrides_persisted_model_change() {
         .unwrap();
     assert_eq!(resumed.model(), "test-model");
     assert_eq!(resumed.config().model.as_deref(), Some("test-model"));
+    drop(resumed);
+
+    let catalog = loom_coding_agent::config::build_catalog(&resume_config);
+    let resolved = loom_coding_agent::config::resolve_model(&resume_config, &catalog).unwrap();
+    let provider3 = Arc::new(ScriptedProvider::new(vec![]));
+    let resumed_ordered = CodingSession::builder(&workspace)
+        .config(resume_config)
+        .explicit_model()
+        .resolved(resolved)
+        .provider(provider3)
+        .resume(&id)
+        .build()
+        .unwrap();
+    assert_eq!(resumed_ordered.model(), "test-model");
 }
 
 #[tokio::test]
