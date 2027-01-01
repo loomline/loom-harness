@@ -188,9 +188,24 @@ pub struct SessionRuntime {
     pub(crate) backend: AsyncMutex<Box<dyn SessionBackend>>,
     pub(crate) extension_ui: Option<Arc<ExtensionUiShared>>,
     pub(crate) extensions_enabled: bool,
+    /// Set when `session/unsubscribe` removes this wrapper runtime (including
+    /// when `shared` is a parent-hosted child `RuntimeShared` that stays live).
+    pub(crate) detached: AtomicBool,
     /// Connection-scoped listener tasks owned by this runtime. Shutdown aborts
     /// them explicitly so no background task outlives the connection.
     pub(crate) background_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl SessionRuntime {
+    /// Marks this wrapper runtime as detached by `session/unsubscribe`.
+    pub fn mark_detached(&self) {
+        self.detached.store(true, Ordering::SeqCst);
+    }
+
+    /// True once this wrapper runtime has been detached and is shutting down.
+    pub fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for SessionRuntime {

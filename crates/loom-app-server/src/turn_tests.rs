@@ -111,6 +111,7 @@ async fn wake_steer_emits_single_user_message_end_through_run_turn_task() {
         })),
         extension_ui: None,
         extensions_enabled: false,
+        detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
     {

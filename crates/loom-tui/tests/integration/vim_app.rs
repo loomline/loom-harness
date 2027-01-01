@@ -276,9 +276,14 @@ fn history_and_palette_precedence_work_when_vim_enabled() {
 #[test]
 fn reconcile_clears_pending_operator_and_visual_anchor_after_undo() {
     let mut state = vim_state();
+    // Establish two distinct undo checkpoints: "xy", then "xyz".
     press(&mut state, ch('i'));
-    type_text(&mut state, "abc");
+    type_text(&mut state, "xy");
     press(&mut state, esc());
+    press(&mut state, ch('a'));
+    type_text(&mut state, "z");
+    press(&mut state, esc());
+    assert_eq!(state.composer.expanded_text(), "xyz");
 
     // Enter pending delete operator, then undo externally (Ctrl+Z path calls reconcile).
     press(&mut state, ch('d'));
@@ -286,17 +291,15 @@ fn reconcile_clears_pending_operator_and_visual_anchor_after_undo() {
         &mut state,
         KeyStroke::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
     );
+    assert_eq!(state.composer.expanded_text(), "xy");
     press(&mut state, ch('h'));
     assert_eq!(
         state.composer.expanded_text(),
-        "",
-        "h after Ctrl+Z with pending d must not trigger stale delete on subsequent text"
+        "xy",
+        "h after Ctrl+Z with pending d must not execute stale dh delete"
     );
 
     // Visual mode is exited cleanly on Ctrl+Z undo.
-    press(&mut state, ch('i'));
-    type_text(&mut state, "abc");
-    press(&mut state, esc());
     press(&mut state, ch('v'));
     assert_eq!(state.vim.mode(), VimMode::Visual);
     press(
@@ -309,6 +312,27 @@ fn reconcile_clears_pending_operator_and_visual_anchor_after_undo() {
             .vim
             .visual_selection_range(state.composer.editor())
             .is_none()
+    );
+}
+
+#[test]
+fn non_editing_action_in_vim_insert_preserves_dot_repeat() {
+    let mut state = vim_state();
+    press(&mut state, ch('i'));
+    type_text(&mut state, "hi");
+    // Toggle thinking (Ctrl+T) is a non-editing action that runs vim.reconcile() while in Insert.
+    let _ = press(&mut state, ctrl('t'));
+    assert_eq!(state.vim.mode(), VimMode::Insert);
+    type_text(&mut state, "!");
+    press(&mut state, esc());
+    assert_eq!(state.vim.mode(), VimMode::Normal);
+    assert_eq!(state.composer.expanded_text(), "hi!");
+
+    press(&mut state, ch('.'));
+    assert_eq!(
+        state.composer.expanded_text(),
+        "hihi!!",
+        "non-editing action in Insert mode must not reset insert capture for `.` repeat"
     );
 }
 

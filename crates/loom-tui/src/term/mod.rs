@@ -588,6 +588,11 @@ impl TerminalSession {
         self.mode
     }
 
+    /// True when the temporary inline transcript pager alternate screen is active.
+    pub fn transcript_pager_active(&self) -> bool {
+        self.transcript_pager_active
+    }
+
     /// Switch between fullscreen and inline modes while keeping the session
     /// active and preserving the application state owned by the caller.
     ///

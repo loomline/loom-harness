@@ -143,6 +143,7 @@ async fn session_list_maps_live_subsession_state_for_resumable() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
     state.ownership.insert(parent_id, runtime).await;

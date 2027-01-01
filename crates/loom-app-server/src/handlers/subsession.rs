@@ -358,6 +358,7 @@ mod tests {
                     })),
                     extension_ui: None,
                     extensions_enabled: true,
+                    detached: std::sync::atomic::AtomicBool::new(false),
                     background_tasks: StdMutex::new(Vec::new()),
                 }),
             )

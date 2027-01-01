@@ -83,6 +83,7 @@ async fn active_steerable_turn_receives_wake_input_as_steer() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
     let steers = Arc::new(Mutex::new(Vec::new()));
@@ -148,6 +149,7 @@ async fn entry_backed_wake_steer_skips_synthetic_user_message() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
     let steers = Arc::new(Mutex::new(Vec::new()));
@@ -204,6 +206,7 @@ async fn unreserved_wake_input_is_not_promoted() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
     let steers = Arc::new(Mutex::new(Vec::new()));

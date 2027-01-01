@@ -533,3 +533,93 @@ fn empty_paste_flushing_pending_escape_exits_history_browsing() {
     assert_eq!(state.composer.expanded_text(), "latest promptj");
     assert_eq!(state.composer.history_index(), None);
 }
+
+#[test]
+fn read_only_blocks_agent_strip_cancel_and_model_or_thinking_picker_confirm() {
+    use loom_app_client::{ModelSummary, SubsessionDescriptor, SubsessionPhase, SubsessionState};
+
+    let mut state = test_state(Vec::new());
+    state.read_only = true;
+    state.subsessions.push(SubsessionDescriptor {
+        child_session_id: "child-1".to_string(),
+        parent_session_id: "s1".to_string(),
+        root_session_id: Some("s1".to_string()),
+        label: "worker".to_string(),
+        description: String::new(),
+        state: SubsessionState::Running,
+        pause_reason: None,
+        phase: SubsessionPhase::Running,
+        started_at_ms: Some(1),
+        ended_at_ms: None,
+        duration_ms: None,
+        model: None,
+        color: None,
+        tool_use_id: None,
+        pending_approvals: 0,
+        interactive: true,
+        depth: Some(1),
+        usage: None,
+        last_activity_at_ms: None,
+        current_activity: None,
+        error: None,
+    });
+    state.focus_agent_strip();
+    let entries = state.agent_strip_entries();
+    let child_idx = entries
+        .iter()
+        .position(|e| e.session_id == "child-1")
+        .expect("child entry present");
+    state.agent_strip.selected = child_idx;
+    let effects = state.handle_key(KeyStroke::char('x'));
+    assert!(
+        effects.is_empty(),
+        "read_only tab must refuse 'x' cancel in agent strip, got {effects:?}"
+    );
+    assert!(
+        state
+            .status_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("read-only")),
+        "expected read-only rejection hint, got {:?}",
+        state.status_hint
+    );
+
+    // ModelPicker confirmation is blocked on read_only tab.
+    state.modals.push(super::super::modals::Modal::ModelPicker {
+        models: vec![ModelSummary {
+            id: "m-new".to_string(),
+            provider: "p".to_string(),
+            api: None,
+            context_window: 8192,
+            max_output_tokens: 1024,
+            capabilities: None,
+            pricing: None,
+            base_url_override: None,
+            context_window_overridden: Some(false),
+        }],
+        selected: 0,
+        filter: crate::editor::Composer::new(),
+        current: Some("m-old".to_string()),
+        current_provider: Some("p".to_string()),
+    });
+    let model_effects = state.handle_key(KeyStroke::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        model_effects.is_empty(),
+        "read_only tab must refuse ModelPicker confirm, got {model_effects:?}"
+    );
+
+    // ThinkingPicker confirmation is blocked on read_only tab.
+    state.modals.clear();
+    state
+        .modals
+        .push(super::super::modals::Modal::ThinkingPicker {
+            current: Some("low".to_string()),
+            selected: 1,
+            options: vec!["low".to_string(), "high".to_string()],
+        });
+    let think_effects = state.handle_key(KeyStroke::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        think_effects.is_empty(),
+        "read_only tab must refuse ThinkingPicker confirm, got {think_effects:?}"
+    );
+}

@@ -352,7 +352,8 @@ impl Runner<'_> {
                                 .tab_index_by_id(tab_id)
                                 .and_then(|index| self.shell.tabs.get_mut(index))
                         {
-                            tab.state.transcript_pager_active = false;
+                            tab.state.transcript_pager_active =
+                                self.session.transcript_pager_active();
                             tab.state.status_hint =
                                 Some(format!("failed to toggle transcript viewer: {error}"));
                         }
@@ -498,26 +499,11 @@ impl Runner<'_> {
                         behavior,
                         record_history,
                     } => {
-                        if record_history && let Some(store) = &self.options.history_store {
-                            let mut text = String::new();
-                            for block in &content {
-                                if let loom_protocol::PromptContent::Text { text: part } = block {
-                                    text.push_str(part);
-                                }
-                            }
-                            if !text.trim().is_empty() {
-                                let entry = self
-                                    .shell
-                                    .tabs
-                                    .get(index)
-                                    .and_then(|tab| tab.state.composer.history().last())
-                                    .filter(|last| last.plain_text() == text)
-                                    .cloned()
-                                    .unwrap_or_else(|| {
-                                        crate::editor::HistoryEntry::from_plain_text(&text)
-                                    });
-                                store.append(&entry);
-                            }
+                        if record_history
+                            && let Some(store) = &self.options.history_store
+                            && let Some(tab) = self.shell.tabs.get(index)
+                        {
+                            persist_prompt_history(tab, store.as_ref(), prompt_id, &content);
                         }
                         let connection_id = self.shell.tabs[index].connection_id.clone();
                         let session_id = self.shell.tabs[index].state.session_id.clone();
@@ -530,6 +516,31 @@ impl Runner<'_> {
                                 content,
                                 behavior,
                                 record_history,
+                            },
+                        )?;
+                    }
+                    RpcEffect::PromptTarget {
+                        prompt_id,
+                        session_id,
+                        content,
+                        behavior,
+                    } => {
+                        if let Some(store) = &self.options.history_store
+                            && let Some(tab) = self.shell.tabs.get(index)
+                        {
+                            persist_prompt_history(tab, store.as_ref(), prompt_id, &content);
+                        }
+                        let connection_id = self.shell.tabs[index].connection_id.clone();
+                        let tab_session_id = self.shell.tabs[index].state.session_id.clone();
+                        self.send_effect(
+                            tab_id,
+                            connection_id,
+                            tab_session_id,
+                            RpcEffect::PromptTarget {
+                                prompt_id,
+                                session_id,
+                                content,
+                                behavior,
                             },
                         )?;
                     }
@@ -745,6 +756,43 @@ impl Runner<'_> {
     }
 }
 
+pub(super) fn persist_prompt_history(
+    tab: &Tab,
+    store: &dyn crate::PromptHistoryStore,
+    prompt_id: u64,
+    content: &[loom_protocol::PromptContent],
+) {
+    if let Some(draft) = tab
+        .state
+        .pending_prompts
+        .get(&prompt_id)
+        .and_then(|pending| pending.draft.as_ref())
+    {
+        let entry = crate::editor::HistoryEntry::from_atoms(draft.atoms.clone());
+        if !entry.is_blank() {
+            store.append(&entry);
+            return;
+        }
+    }
+    let mut text = String::new();
+    for block in content {
+        if let loom_protocol::PromptContent::Text { text: part } = block {
+            text.push_str(part);
+        }
+    }
+    if !text.trim().is_empty() {
+        let entry = tab
+            .state
+            .composer
+            .history()
+            .last()
+            .filter(|last| last.plain_text() == text)
+            .cloned()
+            .unwrap_or_else(|| crate::editor::HistoryEntry::from_plain_text(&text));
+        store.append(&entry);
+    }
+}
+
 pub(super) fn apply_terminal_mode_change_with<F>(
     shell: &mut crate::run::shell::Shell,
     tab_id: u64,
@@ -807,158 +855,5 @@ pub(super) fn apply_terminal_mode_change_with<F>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::{AppState, SettingId, SettingsModalState};
-    use crate::run::shell::{Shell, Tab};
-    use loom_app_client::{SessionInfo, SessionStatus, Snapshot};
-    use std::cell::Cell;
-    use std::collections::VecDeque;
-
-    fn test_shell() -> (Shell, u64) {
-        let mut state = AppState::from_snapshot(&Snapshot {
-            session_id: "s-mode".to_string(),
-            log_epoch: 1,
-            seq: 0,
-            commit_seq: Default::default(),
-            writer_epoch: 0,
-            branch_id: None,
-            head: None,
-            status: SessionStatus::Idle,
-            pause_reason: None,
-            resumable: false,
-            subsession: None,
-            subsessions: Vec::new(),
-            active_turn: None,
-            active_work: None,
-            tasks: Vec::new(),
-            info: SessionInfo::default(),
-            messages: Vec::new(),
-            history_cursor: None,
-            pending_interactions: Vec::new(),
-            pending_ui_prompt_count: 0,
-            pending_extension_ui: Vec::new(),
-            usage: None,
-            extension_states: Vec::new(),
-            ui_descriptors: Vec::new(),
-            ui_render_descriptors: Vec::new(),
-            ui_resources: Vec::new(),
-            themes: Vec::new(),
-            queued_inputs: Vec::new(),
-            diagnostics: Vec::new(),
-        });
-        state.terminal_mode = TerminalMode::Fullscreen;
-        let tab = Tab {
-            id: 1,
-            connection_id: "c1".to_string(),
-            state,
-            unread: false,
-            errored: false,
-            disconnected: false,
-            resubscribing: false,
-            pending_switches: 0,
-            buffered_events: Default::default(),
-            copy_requests: VecDeque::new(),
-        };
-        let shell = Shell::new(Vec::new(), vec![tab]);
-        let id = shell.tabs[0].id;
-        (shell, id)
-    }
-
-    fn settings_display_value(state: &AppState) -> String {
-        state
-            .modals
-            .iter()
-            .find_map(|m| match m {
-                Modal::Settings(s) => s
-                    .items
-                    .iter()
-                    .find(|i| i.id == SettingId::DisplayMode)
-                    .map(|i| i.value.clone()),
-                _ => None,
-            })
-            .expect("settings modal present")
-    }
-
-    #[test]
-    fn settings_display_mode_switch_never_diverges_from_session_mode() {
-        let (mut shell, tab_id) = test_shell();
-        let session_mode = Cell::new(TerminalMode::Fullscreen);
-
-        // Open /settings and toggle DisplayMode to inline.
-        let settings_modal = SettingsModalState::from_app_state(&shell.tabs[0].state);
-        shell.tabs[0]
-            .state
-            .modals
-            .push(Modal::Settings(settings_modal));
-        shell.tabs[0].state.scrollbar_timer_armed = true;
-        shell.tabs[0].state.scrollbar_rect = Some(ratatui::layout::Rect::new(79, 0, 1, 10));
-        shell.tabs[0].state.scrollbar_hover = true;
-        shell.tabs[0].state.scrollbar_dragging = true;
-        if let Some(Modal::Settings(modal)) = shell.tabs[0].state.modals.top_mut() {
-            modal.cycle_selected(true);
-        }
-        let effects = shell.tabs[0].state.apply_pending_settings_changes();
-        assert_eq!(effects, vec![Effect::SetTerminalMode(TerminalMode::Inline)]);
-        // Before runner applies effect, AppState still matches session mode.
-        assert_eq!(shell.tabs[0].state.terminal_mode, session_mode.get());
-        assert!(!shell.tabs[0].state.take_preferences_dirty());
-
-        // Allowed path: only Modal::Settings is open -> switch succeeds & clears scrollbar state.
-        apply_terminal_mode_change_with(&mut shell, tab_id, TerminalMode::Inline, |target| {
-            session_mode.set(target);
-            Ok(session_mode.get())
-        });
-        assert_eq!(shell.tabs[0].state.terminal_mode, TerminalMode::Inline);
-        assert_eq!(session_mode.get(), TerminalMode::Inline);
-        assert_eq!(settings_display_value(&shell.tabs[0].state), "inline");
-        assert!(shell.tabs[0].state.take_preferences_dirty());
-        assert!(!shell.tabs[0].state.scrollbar_timer_armed);
-        assert_eq!(shell.tabs[0].state.scrollbar_rect, None);
-        assert!(!shell.tabs[0].state.scrollbar_hover);
-        assert!(!shell.tabs[0].state.scrollbar_dragging);
-
-        // Failure path: session.set_mode errors -> state & modal stay synced with session mode.
-        if let Some(Modal::Settings(modal)) = shell.tabs[0].state.modals.top_mut() {
-            modal.cycle_selected(true);
-        }
-        let _ = shell.tabs[0].state.apply_pending_settings_changes();
-        apply_terminal_mode_change_with(&mut shell, tab_id, TerminalMode::Fullscreen, |_| {
-            Err("tty busy".to_string())
-        });
-        assert_eq!(shell.tabs[0].state.terminal_mode, TerminalMode::Inline);
-        assert_eq!(session_mode.get(), TerminalMode::Inline);
-        assert_eq!(settings_display_value(&shell.tabs[0].state), "inline");
-        assert!(!shell.tabs[0].state.take_preferences_dirty());
-
-        // Blocked path: active turn blocks switch and reverts modal display value.
-        shell.tabs[0].state.running = true;
-        if let Some(Modal::Settings(modal)) = shell.tabs[0].state.modals.top_mut() {
-            modal.cycle_selected(true);
-        }
-        let _ = shell.tabs[0].state.apply_pending_settings_changes();
-        apply_terminal_mode_change_with(&mut shell, tab_id, TerminalMode::Fullscreen, |target| {
-            session_mode.set(target);
-            Ok(target)
-        });
-        assert_eq!(shell.tabs[0].state.terminal_mode, TerminalMode::Inline);
-        assert_eq!(session_mode.get(), TerminalMode::Inline);
-        assert_eq!(settings_display_value(&shell.tabs[0].state), "inline");
-        assert!(!shell.tabs[0].state.take_preferences_dirty());
-
-        // Blocked path: another modal stacked above Settings also blocks switch.
-        shell.tabs[0].state.running = false;
-        shell.tabs[0].state.modals.push(Modal::Info {
-            title: "Notice".to_string(),
-            body: "blocking modal".to_string(),
-            scroll: 0,
-        });
-        apply_terminal_mode_change_with(&mut shell, tab_id, TerminalMode::Fullscreen, |target| {
-            session_mode.set(target);
-            Ok(target)
-        });
-        assert_eq!(shell.tabs[0].state.terminal_mode, TerminalMode::Inline);
-        assert_eq!(session_mode.get(), TerminalMode::Inline);
-        assert_eq!(settings_display_value(&shell.tabs[0].state), "inline");
-    }
-}
+#[path = "dispatch_tests.rs"]
+mod tests;

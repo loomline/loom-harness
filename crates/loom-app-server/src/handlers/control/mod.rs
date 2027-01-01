@@ -91,7 +91,11 @@ pub(in crate::handlers) async fn ensure_idle(
     message: &str,
 ) -> Result<(), RpcError> {
     let state = runtime.shared.state.lock().await;
-    if state.active.is_some() || state.compacting || state.branch_op_cancel.is_some() {
+    if state.active.is_some()
+        || state.compacting
+        || state.command_cancel.is_some()
+        || state.branch_op_cancel.is_some()
+    {
         return Err(RpcError::invalid_state(message));
     }
     Ok(())

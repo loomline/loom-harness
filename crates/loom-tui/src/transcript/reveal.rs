@@ -66,13 +66,28 @@ struct PendingItem {
     enqueued_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LineStartState {
+    /// Still scanning the start of a line (leading whitespace + up to 3 chars).
+    Prefix(String),
+    /// Past the line-start fence/table region; ignore everything until `\n`.
+    NonHeld,
+}
+
+impl Default for LineStartState {
+    fn default() -> Self {
+        Self::Prefix(String::new())
+    }
+}
+
 /// FIFO reveal queue with block holdback and catch-up flush.
 #[derive(Debug, Default)]
 pub(crate) struct RevealBuffer {
     items: VecDeque<PendingItem>,
     total_chars: usize,
+    active_item: Option<(String, usize)>,
     in_fence: bool,
-    line_prefix: String,
+    line_start: LineStartState,
 }
 
 impl RevealBuffer {
@@ -90,8 +105,9 @@ impl RevealBuffer {
     pub(super) fn clear(&mut self) {
         self.items.clear();
         self.total_chars = 0;
+        self.active_item = None;
         self.in_fence = false;
-        self.line_prefix.clear();
+        self.line_start = LineStartState::default();
     }
 
     pub(super) fn push(&mut self, message_id: &str, index: usize, kind: PartKind, text: &str) {
@@ -129,8 +145,9 @@ impl RevealBuffer {
             });
         }
         self.total_chars = 0;
+        self.active_item = None;
         self.in_fence = false;
-        self.line_prefix.clear();
+        self.line_start = LineStartState::default();
         out
     }
 
@@ -143,9 +160,15 @@ impl RevealBuffer {
         if self.total_chars >= CATCH_UP_CHARS || aged_out {
             return self.drain_all();
         }
+        let front_key = (front.message_id.clone(), front.index);
+        if self.active_item.as_ref() != Some(&front_key) {
+            self.active_item = Some(front_key);
+            self.in_fence = false;
+            self.line_start = LineStartState::default();
+        }
         let item = self.items.front_mut().expect("front checked");
         let take_bytes = if item.kind == PartKind::Text
-            && should_hold_line(&self.line_prefix, &item.text, self.in_fence)
+            && should_hold_line(&self.line_start, &item.text, self.in_fence)
         {
             match item.text.find('\n') {
                 Some(pos) => pos + 1,
@@ -166,7 +189,7 @@ impl RevealBuffer {
         let chunk_text = item.text[..take_bytes].to_string();
         item.text.drain(..take_bytes);
         if item.kind == PartKind::Text {
-            update_fence_state(&mut self.in_fence, &mut self.line_prefix, &chunk_text);
+            update_fence_state(&mut self.in_fence, &mut self.line_start, &chunk_text);
         }
         let chunk_chars = chunk_text.chars().count();
         self.total_chars = self.total_chars.saturating_sub(chunk_chars);
@@ -190,16 +213,19 @@ fn is_held_line_start(line: &str) -> bool {
     trimmed.starts_with('|') || trimmed.starts_with("```")
 }
 
-fn should_hold_line(line_prefix: &str, text: &str, in_fence: bool) -> bool {
+fn should_hold_line(line_start: &LineStartState, text: &str, in_fence: bool) -> bool {
     if in_fence {
         return true;
     }
+    let LineStartState::Prefix(prefix) = line_start else {
+        return false;
+    };
     let first_line = text.lines().next().unwrap_or(text);
-    if line_prefix.is_empty() {
+    if prefix.is_empty() {
         is_held_line_start(first_line)
     } else {
-        let mut combined = String::with_capacity(line_prefix.len() + first_line.len());
-        combined.push_str(line_prefix);
+        let mut combined = String::with_capacity(prefix.len() + first_line.len());
+        combined.push_str(prefix);
         combined.push_str(first_line);
         is_held_line_start(&combined)
     }
@@ -226,36 +252,51 @@ fn first_held_line_start(text: &str, take_bytes: usize) -> Option<usize> {
     None
 }
 
-fn update_fence_state(in_fence: &mut bool, line_prefix: &mut String, emitted: &str) {
+fn update_fence_state(in_fence: &mut bool, line_start: &mut LineStartState, emitted: &str) {
     let mut start = 0usize;
     while let Some(rel_nl) = emitted[start..].find('\n') {
         let line = &emitted[start..start + rel_nl];
-        if line_prefix.is_empty() {
-            if line.trim_start().starts_with("```") {
-                *in_fence = !*in_fence;
+        match line_start {
+            LineStartState::Prefix(prefix) => {
+                if prefix.is_empty() {
+                    if line.trim_start().starts_with("```") {
+                        *in_fence = !*in_fence;
+                    }
+                } else {
+                    let mut combined = String::with_capacity(prefix.len() + line.len());
+                    combined.push_str(prefix);
+                    combined.push_str(line);
+                    if combined.trim_start().starts_with("```") {
+                        *in_fence = !*in_fence;
+                    }
+                    prefix.clear();
+                }
             }
-        } else {
-            let mut combined = String::with_capacity(line_prefix.len() + line.len());
-            combined.push_str(line_prefix);
-            combined.push_str(line);
-            if combined.trim_start().starts_with("```") {
-                *in_fence = !*in_fence;
+            LineStartState::NonHeld => {
+                *line_start = LineStartState::default();
             }
-            line_prefix.clear();
         }
         start += rel_nl + 1;
     }
     let tail = &emitted[start..];
-    if !tail.is_empty() {
-        line_prefix.push_str(tail);
-        if line_prefix.len() > 16 {
-            // Only the leading whitespace + opening backticks matter for fence detection.
-            let trimmed_len = line_prefix.trim_start().len();
-            if trimmed_len > 3 {
-                line_prefix.truncate(line_prefix.floor_char_boundary(16));
-            }
-        }
+    if tail.is_empty() {
+        return;
     }
+    let LineStartState::Prefix(prefix) = line_start else {
+        return;
+    };
+    let trimmed = tail.trim_start();
+    if prefix.is_empty() && trimmed.is_empty() {
+        // Pure leading indentation: keep waiting at line start without storing
+        // unbounded whitespace.
+        return;
+    }
+    prefix.push_str(trimmed);
+    if prefix.starts_with("```") || "```".starts_with(prefix.as_str()) {
+        // Still a valid opening fence prefix or complete fence line.
+        return;
+    }
+    *line_start = LineStartState::NonHeld;
 }
 
 /// Pick a UTF-8 byte boundary around `target_chars`, snapping to a trailing
@@ -351,14 +392,53 @@ mod tests {
     #[test]
     fn split_opening_fence_toggles_in_fence_accurately() {
         let mut in_fence = false;
-        let mut prefix = String::new();
-        update_fence_state(&mut in_fence, &mut prefix, "``");
+        let mut line_start = LineStartState::default();
+        update_fence_state(&mut in_fence, &mut line_start, "``");
         assert!(!in_fence);
-        update_fence_state(&mut in_fence, &mut prefix, "`rust\n");
+        update_fence_state(&mut in_fence, &mut line_start, "`rust\n");
         assert!(in_fence, "split fence opening must set in_fence");
-        update_fence_state(&mut in_fence, &mut prefix, "fn main() {}\n");
+        update_fence_state(&mut in_fence, &mut line_start, "fn main() {}\n");
         assert!(in_fence);
-        update_fence_state(&mut in_fence, &mut prefix, "```\n");
+        update_fence_state(&mut in_fence, &mut line_start, "```\n");
         assert!(!in_fence, "closing fence must clear in_fence");
+    }
+
+    #[test]
+    fn indented_prose_with_midline_backticks_does_not_toggle_in_fence() {
+        let mut in_fence = false;
+        let mut line_start = LineStartState::default();
+        let spaces = " ".repeat(24);
+        update_fence_state(&mut in_fence, &mut line_start, &format!("{spaces}abc "));
+        assert_eq!(line_start, LineStartState::NonHeld);
+        assert!(!in_fence);
+        update_fence_state(&mut in_fence, &mut line_start, "```\n");
+        assert!(
+            !in_fence,
+            "mid-line backticks after long indented prose must not toggle in_fence"
+        );
+        assert_eq!(line_start, LineStartState::default());
+
+        // Deeply indented real opening fence still toggles cleanly.
+        update_fence_state(&mut in_fence, &mut line_start, &spaces);
+        assert!(!in_fence);
+        update_fence_state(&mut in_fence, &mut line_start, "```rust\n");
+        assert!(in_fence);
+    }
+
+    #[test]
+    fn unclosed_fence_does_not_leak_to_next_message_item() {
+        let mut buf = RevealBuffer::default();
+        buf.push("m1", 0, PartKind::Text, "```rust\n");
+        buf.push("m2", 0, PartKind::Text, "plain prose without newline");
+        let now = Instant::now();
+        let first = buf.drain_tick(now);
+        assert_eq!(first[0].message_id, "m1");
+        assert!(buf.in_fence);
+
+        // Next item is m2: fence state must reset so m2 streams instead of holding back.
+        let second = buf.drain_tick(now);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].message_id, "m2");
+        assert!(!buf.in_fence);
     }
 }

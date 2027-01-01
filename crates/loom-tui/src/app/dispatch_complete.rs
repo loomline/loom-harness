@@ -142,8 +142,16 @@ pub(super) fn read_only_effect_label(effect: &Effect) -> Option<&'static str> {
         Effect::ContinueSession { .. } => Some("continue session"),
         Effect::ContinueTarget { .. } => Some("continue session"),
         Effect::CancelSession { .. } => Some("cancel session"),
+        Effect::Cancel => Some("cancel"),
+        Effect::Compact { .. } => Some("compact"),
         Effect::SetPermissionMode { .. } => Some("set permission mode"),
+        Effect::SetModel { .. } => Some("set model"),
+        Effect::SetThinking(_) => Some("set thinking"),
         Effect::Prompt { .. } => Some("prompt"),
+        Effect::PromptTarget { .. } => Some("prompt"),
+        Effect::DequeueInput { .. } => Some("dequeue input"),
+        Effect::ReloadExtensions => Some("reload extensions"),
+        Effect::ReloadResources => Some("reload resources"),
         Effect::RunCommand { .. } => Some("run command"),
         _ => None,
     }
@@ -156,6 +164,8 @@ mod tests {
     #[test]
     fn read_only_effect_label_blocks_cancel_and_continue_target() {
         assert!(read_only_effect_label(&Effect::CancelSession("c1".to_string())).is_some());
+        assert!(read_only_effect_label(&Effect::Cancel).is_some());
+        assert!(read_only_effect_label(&Effect::Compact { instructions: None }).is_some());
         assert!(
             read_only_effect_label(&Effect::ContinueTarget {
                 session_id: "c1".to_string(),
@@ -163,5 +173,31 @@ mod tests {
             })
             .is_some()
         );
+        assert!(
+            read_only_effect_label(&Effect::SetModel {
+                model: "m".to_string(),
+                provider: None,
+            })
+            .is_some()
+        );
+        assert!(read_only_effect_label(&Effect::SetThinking("high".to_string())).is_some());
+        assert!(
+            read_only_effect_label(&Effect::PromptTarget {
+                prompt_id: 1,
+                session_id: "c1".to_string(),
+                content: Vec::new(),
+                behavior: loom_app_client::StreamingBehavior::FollowUp,
+            })
+            .is_some()
+        );
+        assert!(
+            read_only_effect_label(&Effect::DequeueInput {
+                session_id: "s1".to_string(),
+                input_id: "i1".to_string(),
+            })
+            .is_some()
+        );
+        assert!(read_only_effect_label(&Effect::ReloadExtensions).is_some());
+        assert!(read_only_effect_label(&Effect::ReloadResources).is_some());
     }
 }

@@ -137,7 +137,33 @@ async fn create_runtime_with_shared(
         (None, Vec::new())
     };
     let was_narrowed = shared.is_narrowed_child();
+    let prev_killed = shared.is_killed();
+    let prev_pause_reason = shared.pause_reason();
+    let prev_parent_session_id = shared.parent_session_id();
+    let prev_source_label = shared.source_label();
+    let prev_subsession = shared.subsession_descriptor();
+    let prev_child_subsessions = shared.child_subsession_descriptors();
     shared.sync_from_backend(backend.as_ref());
+    if !load_stale {
+        if prev_killed {
+            shared.set_killed(true);
+        }
+        if shared.pause_reason().is_none() && prev_pause_reason.is_some() {
+            shared.set_pause_reason(prev_pause_reason);
+        }
+        if shared.parent_session_id().is_none() && prev_parent_session_id.is_some() {
+            shared.set_parent_session_id(prev_parent_session_id);
+        }
+        if shared.source_label().is_none() && prev_source_label.is_some() {
+            shared.set_source_label(prev_source_label);
+        }
+        if shared.subsession_descriptor().is_none() && prev_subsession.is_some() {
+            shared.set_subsession_descriptor(prev_subsession);
+        }
+        if shared.child_subsession_descriptors().is_empty() && !prev_child_subsessions.is_empty() {
+            shared.set_child_subsession_descriptors(prev_child_subsessions);
+        }
+    }
     if was_narrowed {
         shared.set_narrowed_child(true);
     }
@@ -164,25 +190,30 @@ async fn create_runtime_with_shared(
         backend.shutdown().await;
         return Err(error);
     }
-    if let Ok(loaded) = shared.store.load(&session_id)
-        && let Ok(pending) = loom_session::pending_interactions(&loaded)
-    {
-        shared.seed_pending_ui_prompts(
-            pending
-                .into_iter()
-                .map(|interaction| format!("interaction:{}", interaction.id)),
-        );
-    }
     let sink_shared = shared.clone();
     {
+        // Hold `interaction_lock` before `shared.state` while reading the
+        // store so a concurrent `resolve_interaction_authoritative` cannot
+        // commit a resolution between `store.load()` and prompt seeding.
+        let _interaction_guard = shared.interaction_lock.lock().await;
         let mut runtime_state = shared.state.lock().await;
+        if let Ok(loaded) = shared.store.load(&session_id)
+            && let Ok(pending) = loom_session::pending_interactions(&loaded)
+        {
+            shared.seed_pending_ui_prompts(
+                pending
+                    .into_iter()
+                    .map(|interaction| format!("interaction:{}", interaction.id)),
+            );
+        }
         runtime_state.commands = commands.ok();
         runtime_state.extensions = extensions.ok();
         runtime_state.models = Some(models);
         runtime_state.provider = info.provider.clone();
         runtime_state.info = info;
         runtime_state.context_window = context_window;
-        if approval_recorder.is_some() {
+        if approval_recorder.is_some() && (load_stale || runtime_state.approval_recorder.is_none())
+        {
             runtime_state.approval_recorder = approval_recorder;
         }
         runtime_state.active_work = active_work;
@@ -237,6 +268,7 @@ async fn create_runtime_with_shared(
         backend: AsyncMutex::new(backend),
         extension_ui,
         extensions_enabled,
+        detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
     // Wake listener is always active so background tasks and subagents wake
@@ -349,7 +381,7 @@ pub(in crate::handlers) async fn load_or_get_with_cwd(
 ) -> Result<Arc<SessionRuntime>, RpcError> {
     let mut sessions = state.ownership.lock_owners().await;
     if let Some(runtime) = sessions.get(session_id) {
-        if runtime.shared.is_deleting() {
+        if runtime.shared.is_deleting() || runtime.is_detached() {
             return Err(RpcError::session_not_found(session_id));
         }
         if let Some(ttl) = state.config.idle_runtime_ttl {

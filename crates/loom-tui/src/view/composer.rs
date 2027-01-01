@@ -123,21 +123,34 @@ fn resolve_border_badge(state: &AppState, theme: &Theme) -> (Style, Vec<Span<'st
     }
 }
 
-/// True when the composer top border can display the high-risk warning badge
-/// within `box_width` columns (used by the footer to decide whether `perm:`
-/// can be safely suppressed).
+/// True when the composer top border can display the full high-risk warning
+/// badge within `box_width` columns (accounting for the optional `↑ N more`
+/// right title when `hidden_above > 0`). Used by the footer to decide whether
+/// `perm:` can be safely suppressed.
 pub(crate) fn composer_shows_high_risk_badge(
     state: &AppState,
     theme: &Theme,
     box_width: usize,
+    hidden_above: usize,
 ) -> bool {
     let inner_width = box_width.saturating_sub(2);
+    let right_width = if hidden_above > 0 {
+        let right_title = Line::from(Span::styled(format!(" ↑ {hidden_above} more "), theme.dim));
+        spans_width(&right_title.spans)
+    } else {
+        0
+    };
+    let left_budget = if right_width > 0 {
+        inner_width.saturating_sub(right_width + 1)
+    } else {
+        inner_width
+    };
     let (_, badge_spans) = resolve_border_badge(state, theme);
     let Some(high_span) = badge_spans.first() else {
         return false;
     };
     high_span.content.contains("high risk")
-        && spans_width(std::slice::from_ref(high_span)) <= inner_width
+        && spans_width(std::slice::from_ref(high_span)) <= left_budget
 }
 
 fn build_activity_border_spans(
@@ -701,27 +714,44 @@ mod tests {
             .collect();
         assert!(text.contains("high risk"), "expected high risk in {text}");
         assert!(text.contains("shell"), "expected prefix label in {text}");
-        assert!(composer_shows_high_risk_badge(&state, &theme, 80));
-        assert!(!composer_shows_high_risk_badge(&state, &theme, 10));
+        assert!(composer_shows_high_risk_badge(&state, &theme, 80, 0));
+        assert!(!composer_shows_high_risk_badge(&state, &theme, 10, 0));
+        // With `hidden_above = 1`, the right title `" ↑ 1 more "` consumes 10
+        // cells plus a 1-cell gap, shrinking `left_budget` below the full badge.
+        assert!(composer_shows_high_risk_badge(&state, &theme, 24, 0));
+        assert!(!composer_shows_high_risk_badge(&state, &theme, 24, 1));
 
         let narrow_footer =
-            crate::view::footer::footer_line_with_composer(&state, 10, true, &theme);
+            crate::view::footer::footer_line_with_composer_layout(&state, 16, true, 0, &theme);
         let narrow_text: String = narrow_footer
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
         assert!(
-            narrow_text.contains("perm:") || !narrow_text.is_empty(),
-            "narrow footer must not silently suppress perm mode"
+            narrow_text.contains("perm:"),
+            "narrow footer must keep perm: when border badge cannot fit, got {narrow_text:?}"
         );
-        let wide_segs =
-            crate::view::footer::footer_left_segments_with_composer(&state, true, &theme);
+        let hidden_above_footer =
+            crate::view::footer::footer_line_with_composer_layout(&state, 24, true, 1, &theme);
+        let hidden_above_text: String = hidden_above_footer
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
         assert!(
-            !wide_segs
-                .iter()
-                .flat_map(|s| s.spans.iter())
-                .any(|sp| sp.content.starts_with("perm:"))
+            hidden_above_text.contains("perm:"),
+            "footer must keep perm: when ↑ N more shrinks border badge budget, got {hidden_above_text:?}"
+        );
+        let wide_footer = crate::view::footer::footer_line_with_composer(&state, 80, true, &theme);
+        let wide_text: String = wide_footer
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            !wide_text.contains("perm:"),
+            "wide footer must suppress duplicate perm: when border badge fits, got {wide_text:?}"
         );
     }
 

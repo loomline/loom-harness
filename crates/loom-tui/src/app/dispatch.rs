@@ -972,6 +972,11 @@ impl AppState {
                             Some(loom_app_client::SubsessionState::Running)
                         ) =>
                     {
+                        if self.read_only {
+                            return DispatchOutcome::Handled(
+                                self.reject_read_only("cancel session"),
+                            );
+                        }
                         DispatchOutcome::Handled(vec![Effect::CancelSession(
                             entry.session_id.clone(),
                         )])

@@ -351,3 +351,64 @@ impl AppState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_app_client::{SessionInfo, SessionStatus};
+
+    fn empty_snapshot(pending_interactions: Vec<PendingInteraction>) -> Snapshot {
+        Snapshot {
+            session_id: "s1".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions,
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reconcile_interaction_queue_preserves_ask_user_draft_when_dropped() {
+        let interaction = PendingInteraction::user_input("ask-1", "What next?");
+        let mut state = AppState::from_snapshot(&empty_snapshot(vec![interaction]));
+        if let Some(Modal::AskUser { composer, .. }) = state.modals.interaction_modal_mut("ask-1") {
+            composer.set_text("keep my draft");
+        } else {
+            panic!("expected active AskUser modal");
+        }
+
+        // Authoritative snapshot drops `ask-1`.
+        state.reconcile_interaction_queue(&empty_snapshot(Vec::new()));
+        assert!(state.modals.is_empty());
+        assert_eq!(
+            state.ask_user_drafts.get("ask-1").map(String::as_str),
+            Some("keep my draft"),
+            "dropping active AskUser modal during reconcile must preserve its draft"
+        );
+        assert_eq!(state.composer.expanded_text(), "keep my draft");
+    }
+}

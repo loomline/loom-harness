@@ -104,6 +104,7 @@ async fn resolve_interaction_routes_authoritatively_by_session_id() {
                     })),
                     extension_ui: None,
                     extensions_enabled: true,
+                    detached: std::sync::atomic::AtomicBool::new(false),
                     background_tasks: StdMutex::new(Vec::new()),
                 }),
             )
@@ -240,6 +241,7 @@ async fn compact_rejected_as_killed_clears_follow_ups_without_starting_wake_turn
         })),
         extension_ui: None,
         extensions_enabled: false,
+        detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
     state
@@ -379,6 +381,7 @@ async fn error_turn_clears_queued_follow_up_without_starting_second_turn() {
         })),
         extension_ui: None,
         extensions_enabled: false,
+        detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
 
@@ -505,6 +508,7 @@ async fn compact_forwards_instructions_and_emits_tokens_and_summary() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
     state.ownership.insert(session.id.clone(), runtime).await;
@@ -567,6 +571,7 @@ async fn session_continue_rejects_compacting_branch_op_and_closed_sessions() {
         })),
         extension_ui: None,
         extensions_enabled: false,
+        detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
     state.ownership.insert(session.id.clone(), runtime).await;
@@ -615,6 +620,7 @@ async fn session_continue_rejects_compacting_branch_op_and_closed_sessions() {
                 })),
                 extension_ui: None,
                 extensions_enabled: false,
+                detached: std::sync::atomic::AtomicBool::new(false),
                 background_tasks: StdMutex::new(Vec::new()),
             }),
         )
@@ -647,6 +653,7 @@ async fn session_continue_rejects_compacting_branch_op_and_closed_sessions() {
                 })),
                 extension_ui: None,
                 extensions_enabled: false,
+                detached: std::sync::atomic::AtomicBool::new(false),
                 background_tasks: StdMutex::new(Vec::new()),
             }),
         )

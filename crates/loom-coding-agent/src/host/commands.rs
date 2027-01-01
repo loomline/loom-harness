@@ -164,6 +164,30 @@ async fn prompt_ext_consent(
         .unwrap_or(false))
 }
 
+fn ext_consent_guidance_error(added: &[String]) -> LoomError {
+    LoomError::new(
+        ErrorKind::Permission,
+        format!(
+            "new capabilities require consent: {}; run /ext interactively to approve",
+            added.join(", ")
+        ),
+    )
+}
+
+fn map_ext_consent_error(err: LoomError, added: &[String]) -> LoomError {
+    let is_unsupported = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(serde_json::Value::as_str)
+        == Some("extension_ui_unsupported");
+    if is_unsupported {
+        ext_consent_guidance_error(added)
+    } else {
+        err
+    }
+}
+
 struct ExtCommandHandler {
     state: CodingHostState,
 }
@@ -214,33 +238,12 @@ impl RuntimeCommandHandler for ExtCommandHandler {
                     text
                 }
                 ext_commands::OpOutcome::ConsentRequired { added, request } => {
-                    let guidance = || {
-                        LoomError::new(
-                            ErrorKind::Permission,
-                            format!(
-                                "new capabilities require consent: {}; run /ext interactively to approve",
-                                added.join(", ")
-                            ),
-                        )
-                    };
                     let Some(broker) = super::setup_command::attached_ui_broker(ctx) else {
-                        return Err(guidance());
+                        return Err(ext_consent_guidance_error(&added));
                     };
-                    let approved = match prompt_ext_consent(ctx.session_id(), broker, &added).await
-                    {
-                        Ok(approved) => approved,
-                        Err(err)
-                            if err
-                                .details
-                                .as_ref()
-                                .and_then(|d| d.get("reason"))
-                                .and_then(serde_json::Value::as_str)
-                                == Some("extension_ui_unsupported") =>
-                        {
-                            return Err(guidance());
-                        }
-                        Err(err) => return Err(err),
-                    };
+                    let approved = prompt_ext_consent(ctx.session_id(), broker, &added)
+                        .await
+                        .map_err(|err| map_ext_consent_error(err, &added))?;
                     if !approved {
                         return Err(LoomError::new(
                             ErrorKind::Permission,
@@ -648,17 +651,17 @@ fn canonical_extension_id(name: &str) -> &str {
 }
 
 /// Merge host-reported extension entries onto the built-in metadata list
-/// without duplicating built-in adapters that `composite_host` already reports
-/// with `source: None` (or `source: Some("builtin")`).
-fn merge_extension_infos(builtins: &mut Vec<ExtensionInfo>, external: Vec<ExtensionInfo>) {
+/// without duplicating built-in adapters that explicitly carry
+/// `ExtensionOrigin::Builtin`. Non-builtin programmatic extensions with
+/// `source: None` are preserved as distinct entries even when their name
+/// matches a built-in id.
+fn merge_extension_infos(builtins: &mut Vec<ExtensionInfo>, external: Vec<(bool, ExtensionInfo)>) {
     let builtin_index: std::collections::HashMap<String, usize> = builtins
         .iter()
         .enumerate()
         .map(|(idx, info)| (canonical_extension_id(&info.name).to_string(), idx))
         .collect();
-    for info in external {
-        let is_builtin_origin =
-            info.source.is_none() || info.source.as_deref() == Some(BUILTIN_SOURCE);
+    for (is_builtin_origin, info) in external {
         if is_builtin_origin
             && let Some(&idx) = builtin_index.get(canonical_extension_id(&info.name))
         {
@@ -672,8 +675,34 @@ fn merge_extension_infos(builtins: &mut Vec<ExtensionInfo>, external: Vec<Extens
 /// Built-in extension metadata followed by non-duplicate extension metadata.
 pub(crate) fn host_extension_infos(session: &RuntimeSession) -> (u64, Vec<ExtensionInfo>) {
     let mut infos = builtin_extension_infos();
-    let generation = if session.composite_host().is_some() {
-        let (generation, external) = session.extension_infos();
+    let generation = if let Some(host) = session.composite_host() {
+        let generation = host.current_generation();
+        let external = host
+            .extension_infos()
+            .into_iter()
+            .map(|info| {
+                (
+                    info.origin.is_builtin(),
+                    ExtensionInfo {
+                        name: info.name,
+                        version: info.version,
+                        source: info.source,
+                        api_version: info.api_version,
+                        capabilities: info.capabilities,
+                        errors: info
+                            .errors
+                            .into_iter()
+                            .map(|error| {
+                                format!(
+                                    "{} ({}): {}",
+                                    error.extension_id, error.runtime_kind, error.message
+                                )
+                            })
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
         merge_extension_infos(&mut infos, external);
         generation
     } else {
@@ -749,43 +778,68 @@ mod tests {
         let mut infos = builtin_extension_infos();
         let builtin_count = infos.len();
         let external = vec![
-            ExtensionInfo {
-                name: "context".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                source: None,
-                api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
-                capabilities: vec![loom_ext::abi::HOOK_REGISTER.to_string()],
-                errors: vec!["boom".to_string()],
-            },
-            ExtensionInfo {
-                name: "builtin:mcp".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                source: Some(BUILTIN_SOURCE.to_string()),
-                api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
-                capabilities: vec![loom_ext::abi::TOOL_REGISTER.to_string()],
-                errors: Vec::new(),
-            },
-            ExtensionInfo {
-                name: "plan".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                source: None,
-                api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
-                capabilities: vec![loom_ext::abi::TOOL_REGISTER.to_string()],
-                errors: Vec::new(),
-            },
-            ExtensionInfo {
-                name: "context".to_string(),
-                version: "1.0.0".to_string(),
-                source: Some("/tmp/user/context.lua".to_string()),
-                api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
-                capabilities: vec![loom_ext::abi::HOOK_REGISTER.to_string()],
-                errors: Vec::new(),
-            },
+            (
+                true,
+                ExtensionInfo {
+                    name: "context".to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    source: None,
+                    api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
+                    capabilities: vec![loom_ext::abi::HOOK_REGISTER.to_string()],
+                    errors: vec!["boom".to_string()],
+                },
+            ),
+            (
+                true,
+                ExtensionInfo {
+                    name: "builtin:mcp".to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    source: Some(BUILTIN_SOURCE.to_string()),
+                    api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
+                    capabilities: vec![loom_ext::abi::TOOL_REGISTER.to_string()],
+                    errors: Vec::new(),
+                },
+            ),
+            (
+                true,
+                ExtensionInfo {
+                    name: "plan".to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    source: None,
+                    api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
+                    capabilities: vec![loom_ext::abi::TOOL_REGISTER.to_string()],
+                    errors: Vec::new(),
+                },
+            ),
+            (
+                false,
+                ExtensionInfo {
+                    name: "context".to_string(),
+                    version: "1.0.0".to_string(),
+                    source: Some("/tmp/user/context.lua".to_string()),
+                    api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
+                    capabilities: vec![loom_ext::abi::HOOK_REGISTER.to_string()],
+                    errors: Vec::new(),
+                },
+            ),
+            // Non-builtin programmatic extension with `source: None` and name
+            // colliding with a built-in must NOT collapse into `builtin:context`.
+            (
+                false,
+                ExtensionInfo {
+                    name: "context".to_string(),
+                    version: "2.0.0".to_string(),
+                    source: None,
+                    api_version: Some(loom_ext::abi::ABI_API_VERSION.to_string()),
+                    capabilities: vec![loom_ext::abi::HOOK_REGISTER.to_string()],
+                    errors: Vec::new(),
+                },
+            ),
         ];
 
         merge_extension_infos(&mut infos, external);
 
-        assert_eq!(infos.len(), builtin_count + 2);
+        assert_eq!(infos.len(), builtin_count + 3);
         let context_builtins: Vec<&ExtensionInfo> = infos
             .iter()
             .filter(|info| info.name == "builtin:context")
@@ -803,6 +857,12 @@ mod tests {
         assert!(infos.iter().any(|info| info.name == "plan"));
         assert!(infos.iter().any(|info| info.name == "context"
             && info.source.as_deref() == Some("/tmp/user/context.lua")));
+        assert!(
+            infos.iter().any(|info| info.name == "context"
+                && info.version == "2.0.0"
+                && info.source.is_none()),
+            "non-builtin extension with source: None must not collapse into builtin:context"
+        );
     }
 
     #[test]
@@ -837,13 +897,17 @@ mod tests {
             .iter()
             .map(|info| canonical_extension_id(&info.name))
             .collect();
-        let (_, raw_composite) = with_ext.runtime_backend().session().extension_infos();
+        let raw_composite = with_ext
+            .runtime_backend()
+            .session()
+            .composite_host()
+            .expect("composite host")
+            .extension_infos();
         let extra_composite_count = raw_composite
             .iter()
             .filter(|info| {
-                let is_builtin_origin =
-                    info.source.is_none() || info.source.as_deref() == Some(BUILTIN_SOURCE);
-                !(is_builtin_origin && expected_ids.contains(canonical_extension_id(&info.name)))
+                !(info.origin.is_builtin()
+                    && expected_ids.contains(canonical_extension_id(&info.name)))
             })
             .count();
         assert_eq!(
@@ -884,5 +948,29 @@ mod tests {
             host_extension_infos(without_ext.runtime_backend().session());
         assert_eq!(disabled_gen, BUILTIN_GENERATION);
         assert_eq!(disabled_infos.len(), expected.len());
+    }
+
+    #[test]
+    fn ext_consent_ui_unsupported_maps_to_actionable_permission_guidance() {
+        let added = vec!["net:http".to_string(), "exec".to_string()];
+        let unsupported = LoomError::new(ErrorKind::InvalidRequest, "no interactive ui")
+            .with_details(serde_json::json!({ "reason": "extension_ui_unsupported" }));
+        let mapped = map_ext_consent_error(unsupported, &added);
+        assert_eq!(mapped.kind, ErrorKind::Permission);
+        assert!(
+            mapped.message.contains("net:http, exec"),
+            "missing capabilities in guidance: {}",
+            mapped.message
+        );
+        assert!(
+            mapped.message.contains("run /ext interactively to approve"),
+            "missing interactive guidance: {}",
+            mapped.message
+        );
+
+        let unrelated = LoomError::new(ErrorKind::Internal, "boom");
+        let passthrough = map_ext_consent_error(unrelated, &added);
+        assert_eq!(passthrough.kind, ErrorKind::Internal);
+        assert_eq!(passthrough.message, "boom");
     }
 }

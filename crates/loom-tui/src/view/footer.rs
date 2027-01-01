@@ -28,13 +28,31 @@ pub(crate) fn footer_line_with_composer(
     composer_visible: bool,
     theme: &Theme,
 ) -> Line<'static> {
+    footer_line_with_composer_layout(state, width, composer_visible, 0, theme)
+}
+
+/// Build the footer line knowing composer visibility and how many lines are
+/// hidden above the composer window (affecting the `↑ N more` border title).
+pub(crate) fn footer_line_with_composer_layout(
+    state: &AppState,
+    width: usize,
+    composer_visible: bool,
+    composer_hidden_above: usize,
+    theme: &Theme,
+) -> Line<'static> {
     if state.history_search.is_active() {
         return history_search_footer_line(state, width, theme);
     }
     if state.search.is_active() {
         return super::search::search_footer_line(state, width, theme);
     }
-    let left = footer_left_segments_for_width(state, composer_visible, Some(width), theme);
+    let left = footer_left_segments_for_width(
+        state,
+        composer_visible,
+        Some(width),
+        composer_hidden_above,
+        theme,
+    );
     let right = footer_right_segments(state, composer_visible, theme);
     Line::from(compose_prioritized_footer(&left, &right, width, theme))
 }
@@ -87,19 +105,11 @@ pub(crate) fn history_search_footer_cursor(state: &AppState, width: usize) -> Op
 /// - `High`: `⚠ N` diagnostics badge, Vim mode, host footer descriptors (model/permission/plan/thinking).
 /// - `Normal`: footer metadata, extension states, `PgUp: older history`.
 /// - `Low`: brand label, session id, scroll percentage.
-#[cfg(test)]
-pub(crate) fn footer_left_segments_with_composer(
-    state: &AppState,
-    composer_visible: bool,
-    theme: &Theme,
-) -> Vec<FooterSegment> {
-    footer_left_segments_for_width(state, composer_visible, None, theme)
-}
-
 fn footer_left_segments_for_width(
     state: &AppState,
     composer_visible: bool,
     composer_width: Option<usize>,
+    composer_hidden_above: usize,
     theme: &Theme,
 ) -> Vec<FooterSegment> {
     let mut segs = Vec::new();
@@ -303,8 +313,14 @@ fn footer_left_segments_for_width(
         // border badge, keep `perm:` visible in the footer.
         let high_risk_on_border = risk == Some(loom_app_client::PermissionModeRisk::High)
             && composer_visible
-            && composer_width
-                .is_none_or(|w| super::composer::composer_shows_high_risk_badge(state, theme, w));
+            && composer_width.is_none_or(|w| {
+                super::composer::composer_shows_high_risk_badge(
+                    state,
+                    theme,
+                    w,
+                    composer_hidden_above,
+                )
+            });
         if !high_risk_on_border {
             let mode_label =
                 crate::app::permission_modes::mode_display_label(&state.capabilities, mode_id);

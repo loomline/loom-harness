@@ -30,6 +30,9 @@ pub use stdin_buffer_unix::UnixStdinStream;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiscardMode {
+    /// Discard an oversized CSI parameter/intermediate tail until a final byte
+    /// (`0x40..=0x7e`) or abort before a new ESC (`0x1b`).
+    Csi,
     /// Discard an oversized OSC payload until BEL (`0x07`) or ST (`ESC \`).
     Osc,
     /// Discard an oversized DCS/APC/PM payload until ST (`ESC \`).
@@ -349,9 +352,9 @@ impl StdinParser {
                 }
                 CsiScan::Incomplete => {
                     if self.buffer.len() > MAX_CSI_LEN {
-                        self.buffer.remove(0);
-                        events.push(esc_event(KeyModifiers::NONE));
-                        return true;
+                        self.buffer.clear();
+                        self.discard = Some(DiscardMode::Csi);
+                        return false;
                     }
                     return false;
                 }
@@ -398,6 +401,7 @@ impl StdinParser {
             CsiScan::Incomplete => {
                 if self.buffer.len() > MAX_CSI_LEN {
                     self.buffer.clear();
+                    self.discard = Some(DiscardMode::Csi);
                     return false;
                 }
                 return false;
@@ -514,6 +518,26 @@ impl StdinParser {
     }
 
     fn drain_discard(&mut self, mode: DiscardMode) -> bool {
+        if mode == DiscardMode::Csi {
+            let mut i = 0usize;
+            while i < self.buffer.len() {
+                let b = self.buffer[i];
+                if (0x20..=0x3f).contains(&b) {
+                    i += 1;
+                } else if b == 0x1b {
+                    // Abort discarded CSI before the new ESC sequence.
+                    self.buffer.drain(..i);
+                    self.discard = None;
+                    return true;
+                } else {
+                    self.buffer.drain(..i + 1);
+                    self.discard = None;
+                    return true;
+                }
+            }
+            self.buffer.clear();
+            return false;
+        }
         let mut i = 0usize;
         while i < self.buffer.len() {
             if mode == DiscardMode::Osc && self.buffer[i] == 0x07 {

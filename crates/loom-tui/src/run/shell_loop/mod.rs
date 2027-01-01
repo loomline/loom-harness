@@ -631,7 +631,8 @@ impl Runner<'_> {
                             .transcript
                             .advance_reveal(std::time::Instant::now());
                         let effective = tab.state.resolved_theme(base_theme);
-                        if session.reflow_inline(&mut tab.state, &effective)? {
+                        let drew = session.reflow_inline(&mut tab.state, &effective)?;
+                        if should_consume_coalescer_after_reflow(drew) {
                             reflow_drew = true;
                             // Satisfy any pending immediate/resize redraw in the
                             // same tick so reflow never emits a redundant frame.
@@ -751,16 +752,12 @@ impl Runner<'_> {
         if self.session.mode() != TerminalMode::Inline {
             return;
         }
-        let active = self
-            .shell
-            .active_tab()
-            .is_some_and(|tab| tab.state.transcript_pager_active);
-        if let Err(error) = self.session.set_transcript_pager(active)
-            && let Some(tab) = self.shell.active_tab_mut()
-        {
-            tab.state.transcript_pager_active = false;
-            tab.state.status_hint = Some(format!("failed to toggle transcript viewer: {error}"));
-        }
+        let session = &mut *self.session;
+        sync_transcript_pager_with(&mut self.shell, |active| {
+            session
+                .set_transcript_pager(active)
+                .map_err(|error| (error, session.transcript_pager_active()))
+        });
     }
 
     fn apply_term_all(&mut self, input: TermInput) -> Result<(), TuiError> {
@@ -1037,6 +1034,25 @@ impl Runner<'_> {
             )?;
         }
         Ok(())
+    }
+}
+
+pub(super) fn should_consume_coalescer_after_reflow(reflow_drew: bool) -> bool {
+    reflow_drew
+}
+
+pub(super) fn sync_transcript_pager_with(
+    shell: &mut Shell,
+    set_pager: impl FnOnce(bool) -> Result<(), (TuiError, bool)>,
+) {
+    let active = shell
+        .active_tab()
+        .is_some_and(|tab| tab.state.transcript_pager_active);
+    if let Err((error, actual)) = set_pager(active)
+        && let Some(tab) = shell.active_tab_mut()
+    {
+        tab.state.transcript_pager_active = actual;
+        tab.state.status_hint = Some(format!("failed to toggle transcript viewer: {error}"));
     }
 }
 

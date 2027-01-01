@@ -59,10 +59,21 @@ impl TermInputStream {
     /// Resume reading stdin after returning from an external editor or suspend.
     pub(super) fn resume(&mut self) -> io::Result<()> {
         #[cfg(unix)]
+        {
+            self.resume_with(|| UnixStdinStream::new(default_esc_timeout(), &[]))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn resume_with<F>(&mut self, reopen: F) -> io::Result<()>
+    where
+        F: FnOnce() -> io::Result<UnixStdinStream>,
+    {
         if let Self::Unix { stdin, .. } = self
             && stdin.is_none()
         {
-            *stdin = Some(UnixStdinStream::new(default_esc_timeout(), &[])?);
+            *stdin = Some(reopen()?);
         }
         Ok(())
     }
@@ -108,5 +119,23 @@ impl TermInputStream {
         {
             stdin.drain_input(EXIT_DRAIN_TIMEOUT);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_propagates_stdin_reopen_error() {
+        let mut stream = TermInputStream::Unix {
+            stdin: None,
+            sigwinch: None,
+        };
+        let err = stream
+            .resume_with(|| Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed")))
+            .expect_err("reopen failure must propagate Err");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(matches!(stream, TermInputStream::Unix { stdin: None, .. }));
     }
 }

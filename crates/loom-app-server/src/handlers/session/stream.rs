@@ -85,17 +85,19 @@ async fn try_load(
     let params: SessionLoadParams = parse_params(request)?;
     let runtime = load_or_get_with_cwd(state, &params.session_id, params.cwd).await?;
     let pause = runtime.pause_active_turn().await;
-    if runtime.shared.is_unsubscribed() {
+    if runtime.is_detached() || runtime.shared.is_unsubscribed() {
         return Err(RpcError::session_not_found(&params.session_id));
     }
     // Register the subscriber before collecting child pending interactions and
     // before building the snapshot so approvals persisted after subscribe
     // registration are either captured below or delivered live.
-    state.ensure_subscribed_for_runtime(&runtime).await;
+    if !state.ensure_subscribed_for_runtime(&runtime).await {
+        return Err(RpcError::session_not_found(&params.session_id));
+    }
     let child_pending = collect_pending_child_interactions(state, &params.session_id).await;
     let mut snapshot = {
         let mut runtime_state = runtime.shared.state.lock().await;
-        if runtime.shared.is_unsubscribed() {
+        if runtime.is_detached() || runtime.shared.is_unsubscribed() {
             drop(runtime_state);
             state.detach_subscriber(&params.session_id).await;
             return Err(RpcError::session_not_found(&params.session_id));
@@ -201,13 +203,15 @@ async fn try_subscribe(
     // child approval persisted after subscribe registration or parent
     // message_end can be missed or duplicated.
     let pause = runtime.pause_active_turn().await;
-    if shared.is_unsubscribed() {
+    if runtime.is_detached() || shared.is_unsubscribed() {
         return Err(RpcError::session_not_found(&session_id));
     }
-    state.ensure_subscribed_for_runtime(&runtime).await;
+    if !state.ensure_subscribed_for_runtime(&runtime).await {
+        return Err(RpcError::session_not_found(&session_id));
+    }
     let child_pending = collect_pending_child_interactions(state, &session_id).await;
     let mut runtime_state = shared.state.lock().await;
-    if shared.is_unsubscribed() {
+    if runtime.is_detached() || shared.is_unsubscribed() {
         drop(runtime_state);
         state.detach_subscriber(&session_id).await;
         return Err(RpcError::session_not_found(&session_id));
@@ -282,56 +286,69 @@ pub(in crate::handlers) async fn unsubscribe(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionUnsubscribeParams = parse_params(request)?;
-    let sub_id = state
-        .subscriptions
-        .lock()
-        .await
-        .get(&params.session_id)
-        .copied();
-    let Some(sub_id) = sub_id else {
-        // Strict connection-scoped semantics: never mutate or tear down a
-        // 0-subscriber runtime (cold-loaded or in GracePeriod/KeepAlive) for a
-        // connection that does not hold a subscription to it.
-        return to_value(SessionUnsubscribeResult {
-            session_id: params.session_id,
-            unsubscribed: false,
-        });
-    };
-    if !state.ownership.has_subscriber(&params.session_id, sub_id) {
-        state.detach_subscriber(&params.session_id).await;
-        return to_value(SessionUnsubscribeResult {
-            session_id: params.session_id,
-            unsubscribed: false,
-        });
-    }
-    if state
-        .ownership
-        .has_other_subscribers(&params.session_id, Some(sub_id))
-    {
-        state.detach_subscriber(&params.session_id).await;
-        return to_value(SessionUnsubscribeResult {
-            session_id: params.session_id,
-            unsubscribed: true,
-        });
-    }
+    // Acquire `owners` before checking subscriber counts and detaching so two
+    // concurrent unsubscribes from the last two subscribers cannot both take
+    // the fast path and orphan the runtime. Lock order: `owners` ->
+    // `subscriptions` -> `shared.state`.
     let (runtime, is_parent_hosted_child) = {
         let mut sessions = state.ownership.lock_owners().await;
-        // Re-check after acquiring `owners` in case another connection
-        // subscribed while we waited on the lock.
+        let sub_id = state
+            .subscriptions
+            .lock()
+            .await
+            .get(&params.session_id)
+            .copied();
+        let Some(sub_id) = sub_id else {
+            // Strict connection-scoped semantics: never mutate or tear down a
+            // 0-subscriber runtime (cold-loaded or in GracePeriod/KeepAlive) for a
+            // connection that does not hold a subscription to it.
+            return to_value(SessionUnsubscribeResult {
+                session_id: params.session_id,
+                unsubscribed: false,
+            });
+        };
+        if !state.ownership.has_subscriber(&params.session_id, sub_id) {
+            state.subscriptions.lock().await.remove(&params.session_id);
+            let remaining = state
+                .ownership
+                .remove_subscriber(&params.session_id, sub_id);
+            if remaining > 0
+                && let Some(rt) = sessions.get(&params.session_id)
+            {
+                state
+                    .ownership
+                    .sync_runtime_ui_capabilities_for(&params.session_id, rt);
+            }
+            return to_value(SessionUnsubscribeResult {
+                session_id: params.session_id,
+                unsubscribed: false,
+            });
+        }
         if state
             .ownership
             .has_other_subscribers(&params.session_id, Some(sub_id))
         {
-            drop(sessions);
-            state.detach_subscriber(&params.session_id).await;
+            state.subscriptions.lock().await.remove(&params.session_id);
+            let remaining = state
+                .ownership
+                .remove_subscriber(&params.session_id, sub_id);
+            if remaining > 0
+                && let Some(rt) = sessions.get(&params.session_id)
+            {
+                state
+                    .ownership
+                    .sync_runtime_ui_capabilities_for(&params.session_id, rt);
+            }
             return to_value(SessionUnsubscribeResult {
                 session_id: params.session_id,
                 unsubscribed: true,
             });
         }
         let Some(runtime) = sessions.get(&params.session_id).cloned() else {
-            drop(sessions);
-            state.detach_subscriber(&params.session_id).await;
+            state.subscriptions.lock().await.remove(&params.session_id);
+            state
+                .ownership
+                .remove_subscriber(&params.session_id, sub_id);
             return to_value(SessionUnsubscribeResult {
                 session_id: params.session_id,
                 unsubscribed: false,
@@ -362,6 +379,7 @@ pub(in crate::handlers) async fn unsubscribe(
             runtime_state.follow_ups.clear();
             runtime_state.clear_tracked_follow_ups();
             runtime.shared.sync_user_input_pending(&runtime_state);
+            runtime.mark_detached();
             // Keep parent-hosted `child_shared` live so closing a standalone
             // child tab does not break the parent broker's approvals/events.
             if !is_parent_hosted_child {
@@ -369,6 +387,10 @@ pub(in crate::handlers) async fn unsubscribe(
             }
             sessions.remove(&params.session_id);
         }
+        state.subscriptions.lock().await.remove(&params.session_id);
+        state
+            .ownership
+            .remove_subscriber(&params.session_id, sub_id);
         (runtime, is_parent_hosted_child)
     };
     // Close pending extension UI directly on the unsubscribing connection
@@ -387,7 +409,6 @@ pub(in crate::handlers) async fn unsubscribe(
         )
         .await;
     }
-    state.detach_subscriber(&params.session_id).await;
     {
         let mut uploads = state.uploads.lock().await;
         crate::attachments::remove_session_uploads(&mut uploads, &params.session_id);

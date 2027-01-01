@@ -531,7 +531,7 @@ impl BackendCapabilities {
             methods::EXTENSION_LIST | methods::EXTENSION_RELOAD => self.extensions,
             methods::EXTENSION_UI_RESOLVE => self.extension_ui_enabled(),
             methods::EXTENSION_UI_RESOURCE_MESSAGE => {
-                self.extension_ui_enabled() && self.ui_rich_documents && self.ui_resources
+                self.extension_ui_enabled() && self.ui_resources
             }
             methods::FILES_SEARCH | methods::FILES_SEARCH_CANCEL => self.files_search,
             methods::TRIGGER_LIST => self.triggers,
@@ -1013,4 +1013,27 @@ pub trait SessionBackend: Send {
     /// Gracefully shuts down host resources owned by this backend before the
     /// runtime releases it. Implementations should be idempotent.
     async fn shutdown(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_method_ui_resource_message_decoupled_from_rich_documents() {
+        let caps = BackendCapabilities {
+            extensions: true,
+            ui_descriptors: true,
+            ui_rich_documents: false,
+            ui_resources: true,
+            ..Default::default()
+        };
+        assert!(caps.supports_method(methods::EXTENSION_UI_RESOURCE_MESSAGE));
+
+        let no_resources = BackendCapabilities {
+            ui_resources: false,
+            ..caps
+        };
+        assert!(!no_resources.supports_method(methods::EXTENSION_UI_RESOURCE_MESSAGE));
+    }
 }

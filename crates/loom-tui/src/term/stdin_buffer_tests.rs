@@ -462,18 +462,53 @@ fn invalid_csi_discards_cleanly_without_injecting_enter_or_stalling() {
         );
     }
 
-    // Oversized incomplete CSI payload does not stall or emit spurious Enter.
+    // Oversized incomplete CSI payload enters DiscardMode::Csi so remaining
+    // parameter bytes and its final terminator are swallowed cleanly without
+    // emitting stray digits or Esc.
     let mut big = b"\x1b[".to_vec();
     big.resize(MAX_CSI_LEN + 32, b'0');
-    let _ = parser.push(&big, now);
-    assert!(!parser.has_pending());
+    assert!(parser.push(&big, now).is_empty());
+    assert!(parser.has_pending());
     assert_eq!(
-        parser.push(b"ok", now),
+        parser.push(b"0000;5mok", now),
         vec![
             key(KeyCode::Char('o'), KeyModifiers::NONE),
             key(KeyCode::Char('k'), KeyModifiers::NONE),
         ]
     );
+    assert!(!parser.has_pending());
+}
+
+#[test]
+fn oversized_chunked_single_and_double_esc_csi_discard_cleanly_without_stray_esc() {
+    for introducer in [b"\x1b[" as &[u8], b"\x1b\x1b["] {
+        let mut parser = StdinParser::new(Duration::from_millis(10));
+        let now = Instant::now();
+
+        let mut payload = introducer.to_vec();
+        payload.resize(MAX_CSI_LEN + 32, b'1');
+        assert!(parser.push(&payload, now).is_empty());
+        assert!(parser.has_pending());
+
+        // Tail parameter bytes across chunks are discarded; final byte 'u' ends discard.
+        assert!(parser.push(b"234;567", now).is_empty());
+        let events = parser.push(b"uok", now);
+        assert_eq!(
+            events,
+            vec![
+                key(KeyCode::Char('o'), KeyModifiers::NONE),
+                key(KeyCode::Char('k'), KeyModifiers::NONE),
+            ],
+            "oversized CSI {introducer:?} must not emit stray Esc or parameter digits"
+        );
+        assert!(!parser.has_pending());
+
+        // A new ESC aborts the discarded CSI cleanly before parsing the next sequence.
+        assert!(parser.push(&payload, now).is_empty());
+        let events = parser.push(b"99\x1b[A", now);
+        assert_eq!(events, vec![key(KeyCode::Up, KeyModifiers::NONE)]);
+        assert!(!parser.has_pending());
+    }
 }
 
 #[test]

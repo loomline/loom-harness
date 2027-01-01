@@ -23,7 +23,7 @@ use super::composer::{
     attachments_line, composer_border_for_width, composer_window, compute_layout_with_queue,
 };
 use super::file_palette::compose_file_palette;
-use super::footer::footer_line_with_composer;
+use super::footer::footer_line_with_composer_layout;
 use super::modal::{ModalRenderContext, compose_floating_modal, compose_modal_with_quick_switch};
 use super::palette::compose_palette;
 use super::queued_inputs::{queued_inputs_lines, queued_inputs_row_count};
@@ -684,6 +684,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     let mut composer_cursor = None;
     let mut composer_text_rect = None;
     let mut composer_scroll_offset = 0usize;
+    let mut composer_hidden_above = 0usize;
     let composer = layout.composer.map(|rect| {
         let inner = box_inner(rect);
         let mut inner_lines = Vec::new();
@@ -697,6 +698,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                 inner.height as usize,
             );
             hidden_above = offset;
+            composer_hidden_above = offset;
             composer_scroll_offset = offset;
             if rows > 0 && offset < composer_render.lines.len() {
                 let end = (offset + rows).min(composer_render.lines.len());
@@ -730,7 +732,13 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     let mut footer_cursor = None;
     let footer = layout.footer.map(|rect| {
         let width = rect.width as usize;
-        let line = footer_line_with_composer(state, width, composer_visible, theme);
+        let line = footer_line_with_composer_layout(
+            state,
+            width,
+            composer_visible,
+            composer_hidden_above,
+            theme,
+        );
         if state.history_search.is_active()
             && let Some(col) = super::footer::history_search_footer_cursor(state, width)
         {
@@ -944,5 +952,62 @@ mod tests {
             state.welcome_image_placement.is_none(),
             "welcome image must be hidden while file search popup is open"
         );
+    }
+
+    #[test]
+    fn queued_inputs_lines_never_exceed_region_height_in_short_viewport() {
+        let theme = Theme::dark();
+        let snap = Snapshot {
+            session_id: "s1".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Running,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: (0..8)
+                .map(|i| loom_app_client::QueuedInputItem {
+                    id: format!("q-{i}"),
+                    text: format!("queued item {i}"),
+                    behavior: loom_app_client::StreamingBehavior::FollowUp,
+                    attachment_count: 0,
+                    attachments: Vec::new(),
+                    created_at_ms: i as u64,
+                })
+                .collect(),
+            diagnostics: Vec::new(),
+        };
+        let mut state = AppState::from_snapshot(&snap);
+        for height in 1..=8u16 {
+            let scene = compose(&mut state, Rect::new(0, 0, 80, height), &theme);
+            if let Some(region) = scene.queued_inputs {
+                assert!(
+                    region.lines.len() <= region.area.height as usize,
+                    "height={height}: lines={} exceeded rect height={}",
+                    region.lines.len(),
+                    region.area.height
+                );
+            }
+        }
     }
 }

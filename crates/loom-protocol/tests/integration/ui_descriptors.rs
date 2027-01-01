@@ -357,6 +357,10 @@ fn ui_capability_schemas_include_all_slots_and_modals() {
         json!(expected_slots)
     );
     assert_eq!(
+        schema["definitions"]["InitializeCapabilities"]["properties"]["modals"]["type"],
+        json!("boolean")
+    );
+    assert_eq!(
         schema["definitions"]["ServerCapabilities"]["properties"]["ui_descriptors"]["items"]["enum"],
         json!(expected_slots)
     );

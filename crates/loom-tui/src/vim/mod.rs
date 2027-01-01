@@ -339,13 +339,14 @@ impl VimState {
         if !self.enabled() {
             return;
         }
+        if self.mode == VimMode::Insert {
+            return;
+        }
         self.reset_transients();
         if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
             self.mode = VimMode::Normal;
         }
-        if self.mode != VimMode::Insert {
-            motion::clamp_normal_cursor(editor);
-        }
+        motion::clamp_normal_cursor(editor);
     }
 
     /// Flush any buffered escape-prefix character before a bracketed paste.

@@ -214,3 +214,103 @@ fn initial_commands_dispatch_in_order_without_touching_composer() {
         other => panic!("expected RunCommand for beta, got {other:?}"),
     }
 }
+
+#[test]
+fn tab_switch_syncs_transcript_pager_and_preserves_actual_state_on_error() {
+    use crate::app::AppState;
+    use crate::run::shell::{Shell, Tab};
+    use loom_app_client::{SessionInfo, SessionStatus, Snapshot};
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+
+    let make_tab = |id: u64, pager: bool| {
+        let mut state = AppState::from_snapshot(&Snapshot {
+            session_id: format!("s-{id}"),
+            log_epoch: 1,
+            seq: 0,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        });
+        state.transcript_pager_active = pager;
+        Tab {
+            id,
+            connection_id: "c1".to_string(),
+            state,
+            unread: false,
+            errored: false,
+            disconnected: false,
+            resubscribing: false,
+            pending_switches: 0,
+            buffered_events: Default::default(),
+            copy_requests: VecDeque::new(),
+        }
+    };
+
+    let mut shell = Shell::new(Vec::new(), vec![make_tab(1, true), make_tab(2, false)]);
+    let session_pager = Cell::new(false);
+
+    // Syncing active tab 1 enables pager.
+    sync_transcript_pager_with(&mut shell, |active| {
+        session_pager.set(active);
+        Ok(())
+    });
+    assert!(session_pager.get());
+
+    // Switching to tab 2 syncs pager to false.
+    assert!(shell.next_tab());
+    sync_transcript_pager_with(&mut shell, |active| {
+        session_pager.set(active);
+        Ok(())
+    });
+    assert!(!session_pager.get());
+
+    // On I/O error disabling pager when switching back, tab state mirrors actual session state.
+    assert!(shell.previous_tab());
+    session_pager.set(true);
+    shell.tabs[0].state.transcript_pager_active = false;
+    sync_transcript_pager_with(&mut shell, |_| {
+        Err((TuiError::terminal("write failed"), session_pager.get()))
+    });
+    assert!(
+        shell.tabs[0].state.transcript_pager_active,
+        "I/O error must reflect actual session pager state instead of forcing false"
+    );
+}
+
+#[test]
+fn reflow_returning_false_does_not_consume_pending_frame_draw() {
+    let mut coalescer = FrameCoalescer::new(FRAME_INTERVAL);
+    coalescer.request_immediate(Duration::from_millis(0));
+    assert!(!should_consume_coalescer_after_reflow(false));
+    assert!(coalescer.take_due(Duration::from_millis(0)));
+
+    coalescer.request_immediate(Duration::from_millis(10));
+    if should_consume_coalescer_after_reflow(true) {
+        let _ = coalescer.take_due(Duration::from_millis(10));
+    }
+    assert!(!coalescer.take_due(Duration::from_millis(10)));
+}

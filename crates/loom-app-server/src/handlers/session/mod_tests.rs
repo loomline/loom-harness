@@ -343,3 +343,267 @@ async fn load_or_get_seeds_pending_ui_prompt_count_from_child_shared_store() {
     assert!(Arc::ptr_eq(&runtime.shared, &child_shared));
     assert_eq!(runtime.shared.pending_ui_prompt_count(), 1);
 }
+
+#[tokio::test]
+async fn detached_child_wrapper_rejects_ensure_subscribed_and_try_subscribe() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let ownership = Arc::new(crate::ownership::SessionOwnershipRegistry::new());
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let parent_id = store.create().unwrap().id;
+    let child_id = store.create().unwrap().id;
+
+    let (conn_a, _rx_a) = make_connection(
+        dir.path(),
+        store.clone(),
+        ownership.clone(),
+        shutdowns.clone(),
+    );
+    let (conn_b, _rx_b) = make_connection(dir.path(), store.clone(), ownership.clone(), shutdowns);
+
+    let child_shared = Arc::new(
+        RuntimeShared::with_ownership_and_journal(
+            child_id.clone(),
+            store,
+            ownership.clone(),
+            16,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    child_shared.set_parent_session_id(Some(parent_id));
+    ownership
+        .register_child_shared(child_id.clone(), child_shared.clone())
+        .await;
+
+    let wrapper = load_or_get(&conn_a, &child_id).await.expect("load child");
+    conn_a.ensure_subscribed(&child_id).await;
+    let unsub_req = Request::new(1, methods::SESSION_UNSUBSCRIBE)
+        .with_params(serde_json::json!({ "session_id": child_id }));
+    let res = unsubscribe(&conn_a, &unsub_req).await.expect("unsubscribe");
+    assert_eq!(res["unsubscribed"], true);
+
+    assert!(wrapper.is_detached());
+    assert!(!child_shared.is_unsubscribed());
+    assert!(
+        !conn_b.ensure_subscribed_for_runtime(&wrapper).await,
+        "ensure_subscribed_for_runtime must reject detached parent-hosted child wrapper"
+    );
+    assert_eq!(ownership.subscriber_count(&child_id), 0);
+}
+
+#[tokio::test]
+async fn concurrent_unsubscribe_from_last_two_subscribers_tears_down_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let ownership = Arc::new(crate::ownership::SessionOwnershipRegistry::new());
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let session_id = store.create().unwrap().id;
+
+    let (conn_a, _rx_a) = make_connection(
+        dir.path(),
+        store.clone(),
+        ownership.clone(),
+        shutdowns.clone(),
+    );
+    let (conn_b, _rx_b) = make_connection(
+        dir.path(),
+        store.clone(),
+        ownership.clone(),
+        shutdowns.clone(),
+    );
+
+    let runtime = load_or_get(&conn_a, &session_id).await.expect("load");
+    conn_a.ensure_subscribed(&session_id).await;
+    conn_b.ensure_subscribed(&session_id).await;
+    assert_eq!(ownership.subscriber_count(&session_id), 2);
+
+    let req_a = Request::new(1, methods::SESSION_UNSUBSCRIBE)
+        .with_params(serde_json::json!({ "session_id": session_id }));
+    let req_b = Request::new(2, methods::SESSION_UNSUBSCRIBE)
+        .with_params(serde_json::json!({ "session_id": session_id }));
+    let (res_a, res_b) = tokio::join!(unsubscribe(&conn_a, &req_a), unsubscribe(&conn_b, &req_b));
+    assert_eq!(res_a.expect("unsub a")["unsubscribed"], true);
+    assert_eq!(res_b.expect("unsub b")["unsubscribed"], true);
+
+    assert_eq!(ownership.subscriber_count(&session_id), 0);
+    assert!(
+        ownership.get(&session_id).await.is_none(),
+        "runtime must not be orphaned after last two subscribers race unsubscribe"
+    );
+    assert!(runtime.is_detached());
+    assert!(runtime.shared.is_unsubscribed());
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn load_or_get_child_shared_preserves_parent_metadata_and_skips_resolved_prompts() {
+    struct NoopApproval;
+    impl crate::backend::RememberedApproval for NoopApproval {
+        fn matches(&self, _request: &loom_core::PermissionRequest) -> bool {
+            false
+        }
+    }
+    struct NamedRecorder(&'static str);
+    impl crate::backend::ApprovalRecorder for NamedRecorder {
+        fn remember_tool_approval(
+            &self,
+            _interaction: &PendingInteraction,
+        ) -> Result<Arc<dyn crate::backend::RememberedApproval>, LoomError> {
+            Ok(Arc::new(NoopApproval))
+        }
+        fn always_allow_unavailable_reason(
+            &self,
+            _interaction: &PendingInteraction,
+        ) -> Option<String> {
+            Some(self.0.to_string())
+        }
+    }
+    struct RecorderBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        recorder: Arc<dyn crate::backend::ApprovalRecorder>,
+    }
+    #[async_trait]
+    impl SessionBackend for RecorderBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn approval_recorder(&self) -> Option<Arc<dyn crate::backend::ApprovalRecorder>> {
+            Some(self.recorder.clone())
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let ownership = Arc::new(crate::ownership::SessionOwnershipRegistry::new());
+    let parent_id = store.create().unwrap().id;
+    let child_id = store.create().unwrap().id;
+    let (tx, _rx) = mpsc::channel(16);
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))))
+        .with_store(store.clone())
+        .with_ownership(ownership.clone())
+        .with_idle_runtime_ttl(None);
+    let store_ref = store.clone();
+    let factory: BackendFactory = Arc::new(move |req| {
+        Ok(Box::new(RecorderBackend {
+            session_id: req.session_id.unwrap(),
+            store: store_ref.clone(),
+            recorder: Arc::new(NamedRecorder("standalone")),
+        }))
+    });
+    let conn = Arc::new(ConnectionState::new(config, factory, tx));
+
+    let child_shared = Arc::new(
+        RuntimeShared::with_ownership_and_journal(
+            child_id.clone(),
+            store.clone(),
+            ownership.clone(),
+            16,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    child_shared.set_killed(true);
+    child_shared.set_pause_reason(Some("parent_pause".to_string()));
+    child_shared.set_parent_session_id(Some(parent_id.clone()));
+    child_shared.set_subsession_descriptor(Some(loom_protocol::subsession::SubsessionDescriptor {
+        child_session_id: child_id.clone(),
+        parent_session_id: parent_id,
+        root_session_id: None,
+        label: "worker".to_string(),
+        description: String::new(),
+        state: loom_protocol::subsession::SubsessionState::Killed,
+        pause_reason: Some("parent_pause".to_string()),
+        phase: loom_protocol::subsession::SubsessionPhase::Finished,
+        started_at_ms: None,
+        ended_at_ms: None,
+        duration_ms: None,
+        model: None,
+        color: None,
+        tool_use_id: None,
+        pending_approvals: 0,
+        interactive: false,
+        depth: Some(1),
+        usage: None,
+        last_activity_at_ms: None,
+        current_activity: None,
+        error: None,
+    }));
+    child_shared.state.lock().await.approval_recorder = Some(Arc::new(NamedRecorder("parent")));
+    ownership
+        .register_child_shared(child_id.clone(), child_shared.clone())
+        .await;
+
+    // Seed an already-resolved interaction so store load must not re-seed it.
+    let interaction = PendingInteraction::tool_approval(
+        "int-done",
+        "call-9",
+        "bash",
+        serde_json::json!({}),
+        None,
+    )
+    .with_session_id(&child_id);
+    store
+        .append(&child_id, EntryKind::PendingInteraction { interaction })
+        .unwrap();
+    store
+        .append(
+            &child_id,
+            EntryKind::InteractionResolved {
+                interaction_id: "int-done".to_string(),
+                resolution: loom_core::InteractionResolution::Denied {
+                    reason: Some("done".to_string()),
+                },
+            },
+        )
+        .unwrap();
+
+    let runtime = load_or_get(&conn, &child_id).await.expect("load child");
+    assert!(Arc::ptr_eq(&runtime.shared, &child_shared));
+    assert!(
+        child_shared.is_killed(),
+        "killed must stay true monotonically"
+    );
+    assert_eq!(child_shared.pause_reason().as_deref(), Some("parent_pause"));
+    assert!(child_shared.subsession_descriptor().is_some());
+    assert_eq!(child_shared.pending_ui_prompt_count(), 0);
+    let rec = child_shared
+        .state
+        .lock()
+        .await
+        .approval_recorder
+        .clone()
+        .expect("approval_recorder preserved");
+    let probe = PendingInteraction::tool_approval("p", "c", "bash", serde_json::json!({}), None);
+    assert_eq!(
+        rec.always_allow_unavailable_reason(&probe).as_deref(),
+        Some("parent"),
+        "existing parent approval_recorder must not be overwritten"
+    );
+}

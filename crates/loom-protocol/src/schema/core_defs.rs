@@ -205,6 +205,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                         "render",
                     ])),
                 ),
+                ("modals", boolean()),
                 ("rich_ui", boolean()),
                 ("ui_resources", boolean()),
             ],

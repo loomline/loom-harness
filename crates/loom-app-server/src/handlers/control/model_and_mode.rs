@@ -123,6 +123,7 @@ pub(in crate::handlers) async fn session_set_model(
         }
     }
     ensure_idle(&runtime, "cannot change model while a turn is running").await?;
+    let _model_guard = runtime.shared.model_switch_lock.lock().await;
     let mut backend = runtime.backend.lock().await;
     ensure_mutable_locked(&runtime, backend.as_ref())?;
     ensure_idle(&runtime, "cannot change model while a turn is running").await?;
@@ -235,6 +236,11 @@ pub(in crate::handlers) async fn session_set_permission_mode(
         .await?;
         let mut backend = runtime.backend.lock().await;
         ensure_mutable_locked(&runtime, backend.as_ref())?;
+        ensure_idle(
+            &runtime,
+            "cannot change permission mode while a turn is running",
+        )
+        .await?;
         let control = backend.control_facet_mut().ok_or_else(|| {
             map_backend_error(unsupported_facet_error(
                 "control",
@@ -469,6 +475,7 @@ mod tests {
             })),
             extension_ui: None,
             extensions_enabled: true,
+            detached: std::sync::atomic::AtomicBool::new(false),
             background_tasks: std::sync::Mutex::new(Vec::new()),
         });
         state
@@ -495,5 +502,146 @@ mod tests {
         .expect("session/set_permission_mode must not block when backend lock is held");
         let err = res.expect_err("busy generic backend must return INVALID_STATE");
         assert_eq!(err.code, error_codes::INVALID_STATE);
+    }
+
+    struct ConcurrentModelBackend {
+        session_id: String,
+        store: Arc<dyn loom_session::SessionStore>,
+        model: String,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+        first_entered: Arc<tokio::sync::Notify>,
+        release_first: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::facets::ControlFacet for ConcurrentModelBackend {
+        async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
+            let n = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(model.to_string());
+                calls.len()
+            };
+            if n == 1 {
+                self.first_entered.notify_one();
+                self.release_first.notified().await;
+            }
+            self.model = model.to_string();
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::backend::SessionBackend for ConcurrentModelBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            Some(self.model.clone())
+        }
+        fn store(&self) -> Arc<dyn loom_session::SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn loom_core::PermissionBroker>>) {
+        }
+        fn steering_handle(&self) -> Box<dyn crate::backend::SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn control_facet(&self) -> Option<&dyn crate::facets::ControlFacet> {
+            Some(self)
+        }
+        fn control_facet_mut(&mut self) -> Option<&mut dyn crate::facets::ControlFacet> {
+            Some(self)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: loom_core::AgentInput,
+            _cancel: loom_core::CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a loom_core::AgentEvent) + Send),
+        ) -> Result<loom_core::AgentEndReason, LoomError> {
+            Ok(loom_core::AgentEndReason::Completed)
+        }
+        async fn compact(
+            &mut self,
+            _cancel: loom_core::CancellationToken,
+        ) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_idle_set_model_serializes_info_with_final_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn loom_session::SessionStore> =
+            Arc::new(loom_session::FileSessionStore::new(dir.path()));
+        let session_id = store.create().unwrap().id;
+        let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+        let config = crate::server::ServerConfig::new(Arc::new(FileBlobStore::for_dir(
+            dir.path().join("blobs"),
+        )))
+        .with_store(store.clone());
+        let factory: crate::backend::BackendFactory =
+            Arc::new(|_| Err(LoomError::new(ErrorKind::Internal, "unused")));
+        let state = Arc::new(ConnectionState::new(config, factory, outbound.clone()));
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_entered = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let runtime = Arc::new(crate::runtime::SessionRuntime {
+            shared: Arc::new(crate::runtime::RuntimeShared::new(
+                session_id.clone(),
+                store.clone(),
+                outbound,
+                8,
+            )),
+            backend: tokio::sync::Mutex::new(Box::new(ConcurrentModelBackend {
+                session_id: session_id.clone(),
+                store,
+                model: "initial".to_string(),
+                calls: calls.clone(),
+                first_entered: first_entered.clone(),
+                release_first: release_first.clone(),
+            })),
+            extension_ui: None,
+            extensions_enabled: true,
+            detached: std::sync::atomic::AtomicBool::new(false),
+            background_tasks: std::sync::Mutex::new(Vec::new()),
+        });
+        state
+            .ownership
+            .insert(session_id.clone(), runtime.clone())
+            .await;
+
+        let s1 = state.clone();
+        let id1 = session_id.clone();
+        let t1 = tokio::spawn(async move {
+            session_set_model(
+                &s1,
+                &Request::new(1, methods::SESSION_SET_MODEL).with_params(json!({
+                    "session_id": id1,
+                    "model": "model-a"
+                })),
+            )
+            .await
+        });
+        first_entered.notified().await;
+        let s2 = state.clone();
+        let id2 = session_id.clone();
+        let t2 = tokio::spawn(async move {
+            session_set_model(
+                &s2,
+                &Request::new(2, methods::SESSION_SET_MODEL).with_params(json!({
+                    "session_id": id2,
+                    "model": "model-b"
+                })),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        release_first.notify_one();
+
+        t1.await.unwrap().expect("set_model a");
+        t2.await.unwrap().expect("set_model b");
+        let last = calls.lock().unwrap().last().cloned().unwrap();
+        let info_model = runtime.shared.state.lock().await.info.model.clone();
+        assert_eq!(info_model.as_deref(), Some(last.as_str()));
     }
 }

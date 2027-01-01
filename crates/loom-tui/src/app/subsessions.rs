@@ -98,6 +98,16 @@ impl AppState {
         if descriptor.child_session_id == self.session_id {
             return false;
         }
+        let expected_root = self
+            .subsession
+            .as_ref()
+            .and_then(|s| s.root_session_id.as_deref())
+            .unwrap_or(self.session_id.as_str());
+        if let Some(root) = descriptor.root_session_id.as_deref()
+            && root != expected_root
+        {
+            return false;
+        }
         descriptor.root_session_id.as_deref() == Some(self.session_id.as_str())
             || descriptor.parent_session_id == self.session_id
             || self
@@ -733,5 +743,18 @@ mod tests {
         tab_c.apply_subsession_updated(child_c);
         assert!(tab_c.subsessions.is_empty());
         assert!(tab_c.activity_started_at.is_some());
+    }
+
+    #[test]
+    fn is_in_session_tree_rejects_contradictory_root_session_id() {
+        let mut parent = empty_state("tab-b");
+        let child = desc("child-c", "tab-b", "tab-b", 1);
+        parent.apply_subsession_updated(child);
+        assert_eq!(parent.subsessions.len(), 1);
+
+        let contradictory = desc("grand-x", "child-c", "other-root", 2);
+        assert!(!parent.is_in_session_tree(&contradictory));
+        parent.apply_subsession_updated(contradictory);
+        assert_eq!(parent.subsessions.len(), 1);
     }
 }

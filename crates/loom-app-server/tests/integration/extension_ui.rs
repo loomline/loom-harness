@@ -630,6 +630,47 @@ async fn extension_reload_closes_pending_ui() {
 }
 
 #[tokio::test]
+async fn extension_reload_noop_leaves_pending_ui_open() {
+    let env = TestEnv::new(vec![]);
+    env.set_extension_reload_result(false);
+    env.push_extension_ui(ExtensionUiCommand::ShowOnly {
+        document: document("Keep open"),
+    });
+    let (mut client, _handle) = spawn_server(&env);
+    initialize_with_capabilities(&mut client, Some(json!({"extension_ui": true}))).await;
+    let session_id = create_session(&mut client).await;
+
+    let result = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "ui"}),
+        )
+        .await;
+    assert!(result["output"].as_str().unwrap().starts_with("ui shown "));
+    let show = next_notification(&mut client, "extension/ui/show").await;
+    let request_id = show["params"]["request_id"].as_str().unwrap().to_string();
+    let reload = client
+        .call("extension/reload", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(reload["reloaded"], false);
+
+    let resolved = client
+        .call(
+            "extension/ui/resolve",
+            json!({
+                "session_id": session_id,
+                "request_id": request_id,
+                "action": "cancelled"
+            }),
+        )
+        .await;
+    assert_eq!(
+        resolved["resolved"], true,
+        "no-op extension/reload must leave pending extension UI open"
+    );
+}
+
+#[tokio::test]
 async fn connection_shutdown_closes_pending_ui() {
     let env = TestEnv::new(vec![]);
     env.push_extension_ui(ExtensionUiCommand::Submit {

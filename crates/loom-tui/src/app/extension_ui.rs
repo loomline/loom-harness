@@ -498,15 +498,17 @@ impl AppState {
             return Vec::new();
         }
         let prompt = extension_ui_prompt(&params.document);
-        let Some(modal) = self.modals.extension_ui_mut(&params.request_id) else {
-            return Vec::new();
-        };
-        if let Modal::ExtensionUi { session_id, .. } = &*modal
-            && *session_id != current
-        {
-            return Vec::new();
+        if let Some(modal) = self.modals.extension_ui_mut(&params.request_id) {
+            if let Modal::ExtensionUi { session_id, .. } = &*modal
+                && *session_id != current
+            {
+                return Vec::new();
+            }
+            replace_extension_ui_document(modal, params.document.clone());
         }
-        replace_extension_ui_document(modal, params.document.clone());
+        // Always update pending metadata even when the modal is temporarily
+        // absent (for example while a ModalCancel RPC is in flight), so a
+        // failed cancel reopens with the latest document.
         if let Some(pending) = self.pending_extension_ui.get_mut(&params.request_id) {
             pending.prompt = prompt;
             pending.params.document = params.document;
@@ -930,6 +932,48 @@ mod tests {
                 }) if request_id == "req-cancel" && err.contains("rpc failed")
             ),
             "failed cancel must reopen modal for retry"
+        );
+    }
+
+    #[test]
+    fn apply_extension_ui_update_while_cancel_in_flight_reopens_latest_document() {
+        let mut state = base_state();
+        let _ = state.apply_extension_ui_show(pending_ui("session-1", "req-upd", "V1"));
+        let _ = state.handle_term(crate::input::TermInput::Key(crate::input::KeyStroke::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        )));
+        assert!(state.modals.is_empty());
+        assert!(state.pending_extension_ui["req-upd"].cancelling);
+
+        let v2_doc = UiDocument {
+            title: Some("V2".to_string()),
+            body: vec![UiNode::Text {
+                text: "Updated while cancelling".to_string(),
+                link: None,
+            }],
+            actions: Vec::new(),
+        };
+        let _ = state.apply_extension_ui_update(ExtensionUiUpdateParams {
+            request_id: "req-upd".to_string(),
+            document: v2_doc.clone(),
+        });
+
+        state.apply_extension_ui_resolved(
+            "session-1".to_string(),
+            "req-upd".to_string(),
+            Err(ClientError::Protocol("cancel failed".to_string())),
+        );
+        assert!(
+            matches!(
+                state.modals.top(),
+                Some(Modal::ExtensionUi {
+                    request_id,
+                    document,
+                    ..
+                }) if request_id == "req-upd" && document == &v2_doc
+            ),
+            "reopened modal must carry V2 document received while cancel was in flight"
         );
     }
 }

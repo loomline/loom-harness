@@ -456,14 +456,20 @@ impl ConnectionState {
 
     /// Same as [`Self::ensure_subscribed`], but updates `runtime`'s UI
     /// capabilities directly without acquiring the `ownership.owners` lock.
+    /// Returns `false` without subscribing when the runtime wrapper has
+    /// already been detached or unsubscribed.
     /// Callers holding `runtime.shared.state` must use this to preserve the
     /// `owners -> state` lock ordering.
-    pub async fn ensure_subscribed_for_runtime(&self, runtime: &SessionRuntime) {
+    pub async fn ensure_subscribed_for_runtime(&self, runtime: &SessionRuntime) -> bool {
+        if runtime.is_detached() || runtime.shared.is_unsubscribed() {
+            return false;
+        }
         let session_id = runtime.shared.session_id.as_str();
         if self.register_subscriber(session_id).await {
             self.ownership
                 .sync_runtime_ui_capabilities_for(session_id, runtime);
         }
+        true
     }
 
     async fn register_subscriber(&self, session_id: &str) -> bool {

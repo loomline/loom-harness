@@ -356,4 +356,60 @@ mod tests {
         state.apply_resync(&other);
         assert!(state.attachments.is_empty());
     }
+
+    #[test]
+    fn paste_auto_attach_refused_on_read_only_tab() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("shot.png");
+        std::fs::write(&file, PNG_BYTES).expect("write");
+
+        let mut state = AppState::from_snapshot(&loom_app_client::Snapshot {
+            session_id: "s-ro".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: loom_app_client::SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: loom_app_client::SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        });
+        state.read_only = true;
+        state.capabilities.attachments = true;
+        state.capabilities.media = vec![MediaKind::Image];
+
+        let effects = state.handle_paste(&file.to_string_lossy());
+        assert!(
+            effects.is_empty(),
+            "read-only tab must refuse paste auto-attach, got {effects:?}"
+        );
+        assert!(
+            state
+                .status_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("read-only")),
+            "expected read-only hint, got {:?}",
+            state.status_hint
+        );
+    }
 }
