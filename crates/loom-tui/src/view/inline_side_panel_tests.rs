@@ -155,6 +155,7 @@ fn subsession_desc(child_id: &str, label: &str) -> loom_app_client::SubsessionDe
     loom_app_client::SubsessionDescriptor {
         child_session_id: child_id.to_string(),
         parent_session_id: "parent".to_string(),
+        root_session_id: None,
         label: label.to_string(),
         description: format!("task {label}"),
         state: loom_app_client::SubsessionState::Running,

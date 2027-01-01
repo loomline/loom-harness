@@ -501,7 +501,7 @@ fn select_collapsed_indices(entries: &[ActivityEntry], tool_indices: &[usize]) -
     if tool_indices.len() <= MAX_COLLAPSED_GROUP_ITEMS {
         return tool_indices.to_vec();
     }
-    let mut running: Vec<usize> = tool_indices
+    let running: Vec<usize> = tool_indices
         .iter()
         .copied()
         .filter(|&idx| {
@@ -513,10 +513,19 @@ fn select_collapsed_indices(entries: &[ActivityEntry], tool_indices: &[usize]) -
         .collect();
     if running.len() >= MAX_COLLAPSED_GROUP_ITEMS {
         let start = running.len() - MAX_COLLAPSED_GROUP_ITEMS;
-        return running.drain(start..).collect();
+        return running[start..].to_vec();
     }
-    let start = tool_indices.len() - MAX_COLLAPSED_GROUP_ITEMS;
-    tool_indices[start..].to_vec()
+    let remaining = MAX_COLLAPSED_GROUP_ITEMS - running.len();
+    let mut non_running: Vec<usize> = tool_indices
+        .iter()
+        .copied()
+        .filter(|idx| !running.contains(idx))
+        .collect();
+    let nr_start = non_running.len().saturating_sub(remaining);
+    let mut selected = running;
+    selected.extend(non_running.drain(nr_start..));
+    selected.sort_unstable();
+    selected
 }
 
 fn indent_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
@@ -738,5 +747,48 @@ impl Transcript {
             },
             _ => base,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool_entry(call_id: &str, status: ToolStatus) -> ActivityEntry {
+        ActivityEntry::Tool {
+            item_summary: call_id.to_string(),
+            tool: Box::new(ToolCellData {
+                call_id: call_id.to_string(),
+                name: "cmd".to_string(),
+                arguments: Value::Null,
+                output: String::new(),
+                live_output: None,
+                progress: None,
+                status,
+                is_error: false,
+                error_kind: None,
+                duration_ms: None,
+                started_at: None,
+                truncated: None,
+                structured_output: None,
+                render_text: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn collapsed_group_keeps_running_tool_plus_most_recent_completed() {
+        let entries = vec![
+            tool_entry("t0", ToolStatus::Running),
+            tool_entry("t1", ToolStatus::Done),
+            tool_entry("t2", ToolStatus::Done),
+            tool_entry("t3", ToolStatus::Done),
+            tool_entry("t4", ToolStatus::Done),
+        ];
+        let tool_indices = vec![0, 1, 2, 3, 4];
+        assert_eq!(
+            select_collapsed_indices(&entries, &tool_indices),
+            vec![0, 3, 4]
+        );
     }
 }

@@ -81,6 +81,7 @@ fn subsession_desc(
     SubsessionDescriptor {
         child_session_id: child_id.to_string(),
         parent_session_id: parent_id.to_string(),
+        root_session_id: None,
         label: child_id.to_string(),
         description: String::new(),
         state,

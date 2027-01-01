@@ -57,6 +57,7 @@ impl Runner<'_> {
         let connection_id = self.shell.tabs[index].connection_id.clone();
         let session_id = self.shell.tabs[index].state.session_id.clone();
         self.shell.remove_tab(tab_id);
+        self.sync_active_transcript_pager();
         self.effects.close_lane(tab_id);
         let (cancel, wait_on_busy) = match choice {
             Some(CloseTabChoice::CancelRunAndClose) => (busy, true),
@@ -85,6 +86,7 @@ impl Runner<'_> {
                 self.shell.drop_watcher(&connection_id, session_id);
             }
             if self.shell.focus_session(&connection_id, session_id) {
+                self.sync_active_transcript_pager();
                 self.coalescer.request_immediate(self.start.elapsed());
                 return Ok(());
             }
@@ -223,6 +225,7 @@ impl Runner<'_> {
         if let Some(index) = self.shell.tab_for_session(connection_id, &session_id) {
             self.shell.release_pending_open(connection_id, &session_id);
             self.shell.set_active(index);
+            self.sync_active_transcript_pager();
             self.coalescer.request_immediate(self.start.elapsed());
             return Ok(());
         }
@@ -266,6 +269,7 @@ impl Runner<'_> {
         });
         let buffered = self.shell.take_pending_open(connection_id, &session_id);
         self.shell.set_active(new_index);
+        self.sync_active_transcript_pager();
         let mut replay_effects = Vec::new();
         for notification in buffered {
             match notification {
@@ -357,8 +361,9 @@ impl Runner<'_> {
                     RunnerEffect::Suspend => {
                         self.term_events.pause();
                         let res = self.session.suspend();
-                        self.term_events.resume();
+                        let resumed = self.term_events.resume();
                         res?;
+                        resumed?;
                         let (width, height) = self.session.size()?;
                         for tab in &mut self.shell.tabs {
                             tab.state.set_viewport(width as usize, height as usize);
@@ -368,8 +373,9 @@ impl Runner<'_> {
                     RunnerEffect::OpenExternalEditor => {
                         self.term_events.pause();
                         let res = self.open_external_editor(tab_id);
-                        self.term_events.resume();
+                        let resumed = self.term_events.resume();
                         res?;
+                        resumed?;
                     }
                     RunnerEffect::CopySelection(text) => {
                         self.shell.tabs[index].copy_requests.push_back(text);
@@ -444,6 +450,7 @@ impl Runner<'_> {
                             {
                                 self.shell.drop_watcher(&connection_id, session_id);
                                 self.shell.set_active(existing);
+                                self.sync_active_transcript_pager();
                                 self.coalescer.request_immediate(self.start.elapsed());
                                 continue;
                             }
@@ -499,7 +506,17 @@ impl Runner<'_> {
                                 }
                             }
                             if !text.trim().is_empty() {
-                                store.append(&text);
+                                let entry = self
+                                    .shell
+                                    .tabs
+                                    .get(index)
+                                    .and_then(|tab| tab.state.composer.history().last())
+                                    .filter(|last| last.plain_text() == text)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        crate::editor::HistoryEntry::from_plain_text(&text)
+                                    });
+                                store.append(&entry);
                             }
                         }
                         let connection_id = self.shell.tabs[index].connection_id.clone();

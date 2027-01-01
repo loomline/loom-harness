@@ -660,7 +660,11 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         lines: below_lines.into_iter().take(rect.height as usize).collect(),
     });
     let queued_inputs = layout.queued_inputs.and_then(|rect| {
-        let lines = queued_inputs_lines(state, rect.width as usize, area.height, theme);
+        let lines: Vec<Line<'static>> =
+            queued_inputs_lines(state, rect.width as usize, area.height, theme)
+                .into_iter()
+                .take(rect.height as usize)
+                .collect();
         (!lines.is_empty()).then_some(SceneRegion { area: rect, lines })
     });
 

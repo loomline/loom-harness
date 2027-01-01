@@ -481,6 +481,7 @@ fn read_only_tabs_allow_inspection_and_block_mutating_commands() {
     non_interactive_child.subsession = Some(SubsessionDescriptor {
         child_session_id: SESSION.to_string(),
         parent_session_id: "parent".to_string(),
+        root_session_id: None,
         label: "worker".to_string(),
         description: String::new(),
         state: SubsessionState::Running,

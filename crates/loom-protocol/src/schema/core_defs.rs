@@ -670,6 +670,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
             vec![
                 ("child_session_id", string()),
                 ("parent_session_id", string()),
+                ("root_session_id", string()),
                 ("label", string()),
                 ("description", string()),
                 ("state", reference("SubsessionState")),

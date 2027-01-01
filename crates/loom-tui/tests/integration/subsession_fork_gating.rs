@@ -20,6 +20,7 @@ fn subsession_modal_gates_fork_key_for_child_sessions_and_missing_capability() {
     child_state.subsession = Some(SubsessionDescriptor {
         child_session_id: SESSION.to_string(),
         parent_session_id: "parent-1".to_string(),
+        root_session_id: None,
         label: "worker".to_string(),
         description: String::new(),
         state: SubsessionState::Idle,

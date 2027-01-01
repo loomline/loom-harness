@@ -109,7 +109,7 @@ pub fn parse_command_completion_context(text: &str) -> Option<(String, String)> 
     if command.is_empty() {
         return None;
     }
-    let rest = &body[ws_idx + ws_ch.len_utf8()..];
+    let rest = body[ws_idx + ws_ch.len_utf8()..].trim_start();
     Some((command.to_string(), rest.to_string()))
 }
 
@@ -119,6 +119,7 @@ pub struct CommandCompletionState {
     open: bool,
     command: String,
     prefix: String,
+    items_prefix: Option<String>,
     last_requested: Option<(String, String)>,
     items: Vec<TriggerItem>,
     selected: usize,
@@ -158,6 +159,7 @@ impl CommandCompletionState {
         self.open = false;
         self.command.clear();
         self.prefix.clear();
+        self.items_prefix = None;
         self.last_requested = None;
         self.items.clear();
         self.selected = 0;
@@ -226,8 +228,9 @@ impl CommandCompletionState {
         if self.open && self.last_requested.as_ref() == Some(&key) {
             return None;
         }
-        if self.command != command {
+        if self.command != command || self.prefix != prefix {
             self.items.clear();
+            self.items_prefix = None;
             self.selected = 0;
             self.truncated = false;
         }
@@ -243,6 +246,7 @@ impl CommandCompletionState {
         self.open = !items.is_empty();
         self.command = command.to_string();
         self.prefix = prefix.to_string();
+        self.items_prefix = (!items.is_empty()).then(|| prefix.to_string());
         self.last_requested = Some((command.to_string(), prefix.to_string()));
         self.items = items;
         self.truncated = false;
@@ -262,11 +266,13 @@ impl CommandCompletionState {
         match result {
             Ok(res) => {
                 self.items = res.items;
+                self.items_prefix = Some(prefix.to_string());
                 self.truncated = res.truncated;
                 self.selected = self.selected.min(self.items.len().saturating_sub(1));
             }
             Err(_) => {
                 self.items.clear();
+                self.items_prefix = None;
                 self.truncated = false;
                 self.selected = 0;
             }
@@ -293,7 +299,8 @@ impl CommandCompletionState {
             self.reset();
             return false;
         };
-        if ctx.command != self.command {
+        if ctx.command != self.command || self.items_prefix.as_deref() != Some(ctx.prefix.as_str())
+        {
             self.reset();
             return false;
         }
@@ -385,5 +392,45 @@ mod tests {
         );
         assert!(composer.undo());
         assert_eq!(composer.atoms(), before_atoms.as_slice());
+    }
+
+    #[test]
+    fn prefix_change_invalidates_stale_items_and_rejects_stale_accept() {
+        let mut cmd = SlashCommand::new("deploy", "", loom_app_client::CommandKind::Extension);
+        cmd.has_completions = true;
+        let mut state = CommandCompletionState::new();
+        let mut composer = Composer::new();
+        composer.set_text("/deploy s");
+        assert_eq!(
+            state.sync_composer(&composer, std::slice::from_ref(&cmd), true),
+            Some(("deploy".to_string(), "s".to_string()))
+        );
+        state.apply_result(
+            "deploy",
+            "s",
+            Ok(CommandCompleteResult {
+                items: vec![test_item("staging", "staging")],
+                truncated: false,
+            }),
+        );
+        assert_eq!(state.items().len(), 1);
+
+        // Typing another character clears stale items and rejects accept.
+        composer.set_text("/deploy sz");
+        assert_eq!(
+            state.sync_composer(&composer, &[cmd], true),
+            Some(("deploy".to_string(), "sz".to_string()))
+        );
+        assert!(state.items().is_empty());
+        assert!(!state.accept_selected(&mut composer));
+        assert_eq!(composer.expanded_text(), "/deploy sz");
+    }
+
+    #[test]
+    fn parse_command_completion_context_skips_all_leading_whitespace() {
+        assert_eq!(
+            parse_command_completion_context("/deploy  st"),
+            Some(("deploy".to_string(), "st".to_string()))
+        );
     }
 }

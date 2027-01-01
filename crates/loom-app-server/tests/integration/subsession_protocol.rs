@@ -267,6 +267,7 @@ fn subsession_desc(
     SubsessionDescriptor {
         child_session_id: child_session_id.to_string(),
         parent_session_id: parent_session_id.to_string(),
+        root_session_id: None,
         label: label.to_string(),
         description: description.to_string(),
         state,
@@ -310,6 +311,7 @@ async fn snapshot_and_list_merge_live_subsession_descriptors_and_filter_parent()
     let child_desc = SubsessionDescriptor {
         child_session_id: child_id.clone(),
         parent_session_id: parent_id.clone(),
+        root_session_id: None,
         label: "worker#1".to_string(),
         description: "runs checks".to_string(),
         state: SubsessionState::Running,
@@ -741,6 +743,7 @@ async fn narrowed_child_clamps_approved_always_and_attributes_pending_interactio
     let descriptor = SubsessionDescriptor {
         child_session_id: child_id.clone(),
         parent_session_id: parent_id.clone(),
+        root_session_id: None,
         label: "worker#2".to_string(),
         description: "edits files".to_string(),
         state: SubsessionState::Running,

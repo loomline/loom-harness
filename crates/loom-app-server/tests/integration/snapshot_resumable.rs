@@ -339,6 +339,7 @@ async fn snapshot_resumable_covers_all_subsession_states_for_load_and_read() {
         |child_id: &str, parent_id: &str, state: SubsessionState| SubsessionDescriptor {
             child_session_id: child_id.to_string(),
             parent_session_id: parent_id.to_string(),
+            root_session_id: None,
             label: "worker".to_string(),
             description: String::new(),
             state,

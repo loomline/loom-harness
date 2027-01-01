@@ -54,7 +54,15 @@ fn typing_and_enter_submits_prompt() {
         }] if content == &[PromptContent::Text { text: "hello world".to_string() }]
     ));
     assert!(state.composer.is_empty());
-    assert_eq!(state.composer.history(), &["hello world".to_string()]);
+    assert_eq!(
+        state
+            .composer
+            .history()
+            .iter()
+            .map(loom_tui::HistoryEntry::plain_text)
+            .collect::<Vec<_>>(),
+        vec!["hello world".to_string()]
+    );
     assert!(!state.palette.is_active());
 }
 

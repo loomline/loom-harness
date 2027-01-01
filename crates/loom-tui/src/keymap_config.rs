@@ -574,7 +574,20 @@ pub fn keymap_report(keymap: &KeyMap) -> String {
     for context in REPORT_CONTEXT_ORDER {
         let mut section = Vec::new();
         let mut mapped_tombstones: Vec<KeyStroke> = Vec::new();
-        for action in Action::ALL {
+        let mut actions: Vec<Action> = Action::ALL.to_vec();
+        let mut extra_actions: BTreeSet<Action> = BTreeSet::new();
+        for binding in keymap
+            .bindings_in_context(context)
+            .chain(defaults.iter().filter(|b| b.context == context))
+        {
+            if let BindingTarget::Action(action) = &binding.target
+                && !Action::ALL.contains(action)
+            {
+                extra_actions.insert(action.clone());
+            }
+        }
+        actions.extend(extra_actions);
+        for action in actions {
             let mut keys: Vec<KeyStroke> = keymap
                 .bindings_for_action(action.clone())
                 .filter(|binding| binding.context == context)
@@ -599,15 +612,20 @@ pub fn keymap_report(keymap: &KeyMap) -> String {
             if keys.is_empty() && tombstones.is_empty() {
                 continue;
             }
+            let action_label = match &action {
+                Action::SelectTab(index) => format!("select_tab_{}", index + 1),
+                Action::RunCommand(cmd) if !cmd.is_empty() => format!("run_command:{cmd}"),
+                _ => action.id().to_string(),
+            };
             let labels = keys
                 .iter()
                 .map(|key| key_label(*key))
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut line = if keys.is_empty() {
-                format!("  {}: (disabled)", action.id())
+                format!("  {action_label}: (disabled)")
             } else {
-                format!("  {}: {labels}", action.id())
+                format!("  {action_label}: {labels}")
             };
             if !tombstones.is_empty() {
                 let unbound = tombstones

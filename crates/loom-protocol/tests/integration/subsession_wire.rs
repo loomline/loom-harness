@@ -14,6 +14,7 @@ fn subsession_descriptor_and_event_roundtrip() {
     let descriptor = SubsessionDescriptor {
         child_session_id: "child-1".to_string(),
         parent_session_id: "parent-1".to_string(),
+        root_session_id: Some("parent-1".to_string()),
         label: "worker".to_string(),
         description: "runs unit tests".to_string(),
         state: SubsessionState::Paused,

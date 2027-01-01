@@ -348,7 +348,9 @@ pub(super) async fn command_run(
             drop(backend);
             let mut runtime_state = runtime.shared.state.lock().await;
             if let Some((commands, diagnostics)) = refreshed {
-                runtime_state.commands = commands.ok();
+                if let Ok(commands) = commands {
+                    runtime_state.commands = Some(commands);
+                }
                 runtime_state.resource_diagnostics = Some(diagnostics);
                 if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
                     runtime
@@ -387,7 +389,9 @@ pub(super) async fn command_run(
     let value = to_value(result)?;
     {
         let mut runtime_state = runtime.shared.state.lock().await;
-        runtime_state.commands = commands.ok();
+        if let Ok(commands) = commands {
+            runtime_state.commands = Some(commands);
+        }
         runtime_state.resource_diagnostics = Some(diagnostics);
         emit_extension_state_updates_locked(&runtime.shared, &mut runtime_state, extension_updates)
             .await;
@@ -522,8 +526,9 @@ pub(super) async fn extension_reload(
         .as_ref()
         .is_some_and(|ui| !ui.ui_resources(&session_id).is_empty());
     // Extension generations are immutable; pending UI from the old generation
-    // must not survive a reload.
-    if let Some(ui) = &runtime.extension_ui {
+    // must not survive a reload. Leave active UI prompts open when reload was
+    // a no-op (`reloaded == false`).
+    if reloaded && let Some(ui) = &runtime.extension_ui {
         ui.close_session(&session_id, "extensions_reloaded").await;
     }
     new_resources.sort_by(|left, right| left.uri.cmp(&right.uri));
@@ -533,9 +538,13 @@ pub(super) async fn extension_reload(
     }
     {
         let mut runtime_state = runtime.shared.state.lock().await;
-        runtime_state.commands = commands.ok();
+        if let Ok(commands) = commands {
+            runtime_state.commands = Some(commands);
+        }
         runtime_state.resource_diagnostics = Some(diagnostics.clone());
-        runtime_state.extensions = extensions.ok();
+        if let Ok(extensions) = extensions {
+            runtime_state.extensions = Some(extensions);
+        }
         runtime_state.models = Some(models);
         if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
             runtime_state.context_window = context_window;
@@ -634,7 +643,9 @@ pub(super) async fn resource_reload(
         .map(|session| latest_session_name(&session));
     {
         let mut runtime_state = runtime.shared.state.lock().await;
-        runtime_state.commands = commands.ok();
+        if let Ok(commands) = commands {
+            runtime_state.commands = Some(commands);
+        }
         runtime_state.resource_diagnostics = Some(diagnostics);
         if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
             runtime_state.context_window = context_window;

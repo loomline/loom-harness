@@ -503,6 +503,29 @@ fn drag_autoscroll_ticks_at_50ms_and_reports_earliest_timer_deadline() {
     state.selection.finish_drag();
     assert!(!state.tick_drag_autoscroll(next));
     assert_eq!(state.next_ui_timer_deadline(), Some(due + FLASH_NOTICE_TTL));
+
+    // Toast expiry is included in `next_ui_timer_deadline` and pruning reports changed=true.
+    let toast_ttl_ms = 200u64;
+    state.set_ui_descriptors(
+        &[loom_app_client::UiDescriptor {
+            extension: "ext".to_string(),
+            id: "t1".to_string(),
+            slot: loom_app_client::UiSlot::Toast,
+            text: "hi".to_string(),
+            title: None,
+            detail: None,
+            level: None,
+            progress: None,
+            custom_type: None,
+            ephemeral: true,
+            ttl_ms: Some(toast_ttl_ms),
+            lines: Vec::new(),
+        }],
+        &[],
+    );
+    let toast_deadline = state.next_ui_timer_deadline().expect("toast deadline");
+    let (_, changed) = state.handle_tick_at(toast_deadline + Duration::from_millis(10));
+    assert!(changed, "pruning an expired toast must request redraw");
 }
 
 #[test]

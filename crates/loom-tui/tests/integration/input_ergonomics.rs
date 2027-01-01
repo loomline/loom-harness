@@ -85,12 +85,17 @@ impl MemoryHistoryStore {
 }
 
 impl PromptHistoryStore for MemoryHistoryStore {
-    fn load(&self) -> Vec<String> {
-        self.entries.lock().unwrap().clone()
+    fn load(&self) -> Vec<loom_tui::HistoryEntry> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| loom_tui::HistoryEntry::from_plain_text(s))
+            .collect()
     }
 
-    fn append(&self, entry: &str) {
-        self.entries.lock().unwrap().push(entry.to_string());
+    fn append(&self, entry: &loom_tui::HistoryEntry) {
+        self.entries.lock().unwrap().push(entry.plain_text());
     }
 }
 
@@ -142,8 +147,9 @@ fn history_search_filters_cycles_accepts_and_restores_draft_on_escape() {
     assert_eq!(
         state
             .history_search
-            .selected_entry(state.composer.history()),
-        Some("Second ALPHA test")
+            .selected_entry(state.composer.history())
+            .map(loom_tui::HistoryEntry::plain_text),
+        Some("Second ALPHA test".to_string())
     );
 
     let theme = Theme::dark();
@@ -163,8 +169,9 @@ fn history_search_filters_cycles_accepts_and_restores_draft_on_escape() {
     assert_eq!(
         state
             .history_search
-            .selected_entry(state.composer.history()),
-        Some("first alpha build")
+            .selected_entry(state.composer.history())
+            .map(loom_tui::HistoryEntry::plain_text),
+        Some("first alpha build".to_string())
     );
     state.handle_term(key(KeyCode::Down, KeyModifiers::NONE));
     assert_eq!(state.history_search.selected_position(), Some((1, 2)));
@@ -400,4 +407,24 @@ fn read_only_tab_blocks_input_prefix_dispatch() {
     state.composer.set_text("!!status");
     let effects = state.handle_term(key(KeyCode::Enter, KeyModifiers::NONE));
     assert!(effects.is_empty(), "read-only tab dispatched: {effects:?}");
+}
+
+#[test]
+fn cancelling_history_search_preserves_editor_undo_stack() {
+    let mut state = empty_state();
+    state.composer.push_history("older prompt");
+    state.composer.insert_str("draft");
+    state.composer.insert_char('!');
+
+    state.handle_term(ctrl('r'));
+    assert!(state.history_search.is_active());
+    state.handle_term(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!state.history_search.is_active());
+    assert_eq!(state.composer.expanded_text(), "draft!");
+
+    assert!(
+        state.composer.undo(),
+        "undo stack must survive Ctrl+R followed by Esc"
+    );
+    assert_eq!(state.composer.expanded_text(), "draft");
 }

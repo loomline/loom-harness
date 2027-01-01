@@ -333,3 +333,37 @@ async fn close_session_direct_does_not_broadcast_to_other_ownership_subscribers(
         "new subscriber must not receive stale close"
     );
 }
+
+#[tokio::test]
+async fn close_session_clears_finished_waiters_left_after_resolve() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let shared = Arc::new(ExtensionUiShared::new(
+        tx,
+        CancellationToken::new(),
+        Duration::from_secs(30),
+    ));
+    shared.set_capabilities(ClientUiCapabilities::all());
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+    let handle = shared.show(test_request("s-leak")).await.expect("show");
+    assert_eq!(shared.lock_registry().waiters.len(), 1);
+    let resolved = shared
+        .resolve(
+            "s-leak",
+            &handle.request_id,
+            ExtensionUiResponse {
+                action: loom_protocol::ui::ExtensionUiAction::Cancelled,
+                action_id: None,
+                values: BTreeMap::new(),
+            },
+        )
+        .expect("resolve");
+    assert!(resolved);
+    // close_session removes finished waiters even when pending is already empty.
+    shared.close_session("s-leak", "done").await;
+    assert!(
+        shared.lock_registry().waiters.is_empty(),
+        "finished waiter must be cleared on close_session"
+    );
+    drop(drain);
+}

@@ -85,6 +85,13 @@ impl TriggerState {
         self.requested_query = None;
     }
 
+    /// Clear cached trigger groups and transient state on session open, switch,
+    /// or cross-session resync so foreign session entries can never leak.
+    pub fn clear_session_data(&mut self) {
+        self.groups.clear();
+        self.reset();
+    }
+
     /// Record that a new query is active; returns `true` when the caller should
     /// fetch `trigger/list` for `query`.
     pub fn sync_query(&mut self, query: &str) -> bool {
@@ -315,6 +322,12 @@ pub fn resolve_dm_route(atoms: &[Atom], subsessions: &[SubsessionDescriptor]) ->
         ..
     } = &atoms[first]
     {
+        if !subsessions
+            .iter()
+            .any(|desc| !desc.state.is_killed() && desc.child_session_id == *id)
+        {
+            return DmRoute::None;
+        }
         let mut tail = String::new();
         for atom in &atoms[first + 1..] {
             match atom {
@@ -477,5 +490,22 @@ mod tests {
         modal_state.apply_result(None, Ok(group("profiles")));
         assert_eq!(modal_state.groups().len(), 1);
         assert_eq!(modal_state.groups()[0].title, "profiles");
+
+        modal_state.clear_session_data();
+        assert!(modal_state.groups().is_empty());
+    }
+
+    #[test]
+    fn resolve_dm_route_rejects_foreign_mention_subsession_id() {
+        let atoms = vec![
+            Atom::Mention {
+                kind: TriggerKind::Subsession,
+                id: "foreign-child".to_string(),
+                label: "worker".to_string(),
+                insert_text: "@worker:".to_string(),
+            },
+            Atom::Text(" hello".to_string()),
+        ];
+        assert_eq!(resolve_dm_route(&atoms, &[]), DmRoute::None);
     }
 }

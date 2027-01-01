@@ -72,6 +72,7 @@ pub(crate) struct RevealBuffer {
     items: VecDeque<PendingItem>,
     total_chars: usize,
     in_fence: bool,
+    line_prefix: String,
 }
 
 impl RevealBuffer {
@@ -90,6 +91,7 @@ impl RevealBuffer {
         self.items.clear();
         self.total_chars = 0;
         self.in_fence = false;
+        self.line_prefix.clear();
     }
 
     pub(super) fn push(&mut self, message_id: &str, index: usize, kind: PartKind, text: &str) {
@@ -128,6 +130,7 @@ impl RevealBuffer {
         }
         self.total_chars = 0;
         self.in_fence = false;
+        self.line_prefix.clear();
         out
     }
 
@@ -141,22 +144,29 @@ impl RevealBuffer {
             return self.drain_all();
         }
         let item = self.items.front_mut().expect("front checked");
-        let take_bytes =
-            if item.kind == PartKind::Text && should_hold_line(&item.text, self.in_fence) {
-                match item.text.find('\n') {
-                    Some(pos) => pos + 1,
-                    None => return Vec::new(),
-                }
-            } else {
-                smooth_prefix_bytes(&item.text, SMOOTH_CHARS_PER_TICK)
-            };
+        let take_bytes = if item.kind == PartKind::Text
+            && should_hold_line(&self.line_prefix, &item.text, self.in_fence)
+        {
+            match item.text.find('\n') {
+                Some(pos) => pos + 1,
+                None => return Vec::new(),
+            }
+        } else {
+            let mut take = smooth_prefix_bytes(&item.text, SMOOTH_CHARS_PER_TICK);
+            if item.kind == PartKind::Text
+                && let Some(clamp) = first_held_line_start(&item.text, take)
+            {
+                take = clamp;
+            }
+            take
+        };
         if take_bytes == 0 {
             return Vec::new();
         }
         let chunk_text = item.text[..take_bytes].to_string();
         item.text.drain(..take_bytes);
         if item.kind == PartKind::Text {
-            update_fence_state(&mut self.in_fence, &chunk_text);
+            update_fence_state(&mut self.in_fence, &mut self.line_prefix, &chunk_text);
         }
         let chunk_chars = chunk_text.chars().count();
         self.total_chars = self.total_chars.saturating_sub(chunk_chars);
@@ -175,19 +185,75 @@ impl RevealBuffer {
     }
 }
 
-fn should_hold_line(text: &str, in_fence: bool) -> bool {
-    if in_fence {
-        return true;
-    }
-    let line = text.lines().next().unwrap_or(text);
+fn is_held_line_start(line: &str) -> bool {
     let trimmed = line.trim_start();
     trimmed.starts_with('|') || trimmed.starts_with("```")
 }
 
-fn update_fence_state(in_fence: &mut bool, emitted: &str) {
-    for line in emitted.lines() {
-        if line.trim_start().starts_with("```") {
-            *in_fence = !*in_fence;
+fn should_hold_line(line_prefix: &str, text: &str, in_fence: bool) -> bool {
+    if in_fence {
+        return true;
+    }
+    let first_line = text.lines().next().unwrap_or(text);
+    if line_prefix.is_empty() {
+        is_held_line_start(first_line)
+    } else {
+        let mut combined = String::with_capacity(line_prefix.len() + first_line.len());
+        combined.push_str(line_prefix);
+        combined.push_str(first_line);
+        is_held_line_start(&combined)
+    }
+}
+
+/// If `text[..take_bytes]` crosses a newline into a Markdown table or fenced
+/// code line, clamp to the end of the preceding line so the held line starts
+/// at index 0 on the next tick and is never split mid-row.
+fn first_held_line_start(text: &str, take_bytes: usize) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel_nl) = text[offset..take_bytes].find('\n') {
+        let line_start = offset + rel_nl + 1;
+        if line_start >= take_bytes {
+            break;
+        }
+        let next_line_end = text[line_start..]
+            .find('\n')
+            .map_or(text.len(), |n| line_start + n);
+        if is_held_line_start(&text[line_start..next_line_end]) {
+            return Some(line_start);
+        }
+        offset = line_start;
+    }
+    None
+}
+
+fn update_fence_state(in_fence: &mut bool, line_prefix: &mut String, emitted: &str) {
+    let mut start = 0usize;
+    while let Some(rel_nl) = emitted[start..].find('\n') {
+        let line = &emitted[start..start + rel_nl];
+        if line_prefix.is_empty() {
+            if line.trim_start().starts_with("```") {
+                *in_fence = !*in_fence;
+            }
+        } else {
+            let mut combined = String::with_capacity(line_prefix.len() + line.len());
+            combined.push_str(line_prefix);
+            combined.push_str(line);
+            if combined.trim_start().starts_with("```") {
+                *in_fence = !*in_fence;
+            }
+            line_prefix.clear();
+        }
+        start += rel_nl + 1;
+    }
+    let tail = &emitted[start..];
+    if !tail.is_empty() {
+        line_prefix.push_str(tail);
+        if line_prefix.len() > 16 {
+            // Only the leading whitespace + opening backticks matter for fence detection.
+            let trimmed_len = line_prefix.trim_start().len();
+            if trimmed_len > 3 {
+                line_prefix.truncate(line_prefix.floor_char_boundary(16));
+            }
         }
     }
 }
@@ -269,5 +335,30 @@ mod tests {
         assert!(buf.drain_tick(before).is_empty());
         assert_eq!(buf.drain_tick(wakeup).len(), 1);
         assert_eq!(buf.next_wakeup(), None);
+    }
+
+    #[test]
+    fn leading_prose_does_not_split_following_table_row() {
+        let mut buf = RevealBuffer::default();
+        buf.push("m1", 0, PartKind::Text, "hi\n| A | B |\n");
+        let now = Instant::now();
+        let first = buf.drain_tick(now);
+        assert_eq!(first[0].text, "hi\n");
+        let second = buf.drain_tick(now);
+        assert_eq!(second[0].text, "| A | B |\n");
+    }
+
+    #[test]
+    fn split_opening_fence_toggles_in_fence_accurately() {
+        let mut in_fence = false;
+        let mut prefix = String::new();
+        update_fence_state(&mut in_fence, &mut prefix, "``");
+        assert!(!in_fence);
+        update_fence_state(&mut in_fence, &mut prefix, "`rust\n");
+        assert!(in_fence, "split fence opening must set in_fence");
+        update_fence_state(&mut in_fence, &mut prefix, "fn main() {}\n");
+        assert!(in_fence);
+        update_fence_state(&mut in_fence, &mut prefix, "```\n");
+        assert!(!in_fence, "closing fence must clear in_fence");
     }
 }

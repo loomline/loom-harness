@@ -443,9 +443,12 @@ impl TerminalSession {
     }
 
     /// Clear and re-emit inline scrollback at the current terminal width.
-    pub fn reflow_inline(&mut self, state: &mut AppState, theme: &Theme) -> Result<(), TuiError> {
+    ///
+    /// Returns `Ok(true)` when a reflow frame was emitted, or `Ok(false)` when
+    /// skipped (fullscreen mode, inline transcript pager active, or empty frame).
+    pub fn reflow_inline(&mut self, state: &mut AppState, theme: &Theme) -> Result<bool, TuiError> {
         if self.mode != TerminalMode::Inline || self.transcript_pager_active {
-            return Ok(());
+            return Ok(false);
         }
         let (width, height) = self.size()?;
         self.width = width;
@@ -453,10 +456,11 @@ impl TerminalSession {
         let osc133 = should_emit_osc133(self.output.profile());
         let bytes = self.inline.reflow(state, width, height, theme, osc133);
         if bytes.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let output = &mut self.output;
-        output.frame(|writer| writer.write_all(&bytes).map_err(TuiError::from))
+        output.frame(|writer| writer.write_all(&bytes).map_err(TuiError::from))?;
+        Ok(true)
     }
 
     /// Toggle temporary alternate-screen viewing while keeping inline mode as

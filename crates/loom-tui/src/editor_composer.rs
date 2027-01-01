@@ -1,28 +1,100 @@
 //! Prompt composer combining [`super::Editor`] with bounded input history and
 //! draft preservation.
 
+use serde::{Deserialize, Serialize};
+
 use crate::input::KeyStroke;
 use crate::theme::Theme;
 use crate::width::sanitize_text;
 
-use super::{Atom, ComposerRender, Editor, EditorLayout, MentionAtom};
+use super::{Atom, ComposerRender, Editor, EditorLayout, MentionAtom, PasteBlock, sanitized_atoms};
 
 /// Maximum number of history entries retained by one composer.
 pub const MAX_HISTORY: usize = 200;
 
+/// Structured prompt history entry preserving paste and mention atoms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    /// Atom sequence recorded for this prompt submission.
+    pub atoms: Vec<Atom>,
+}
+
+impl HistoryEntry {
+    /// Build a history entry from explicit atoms, sanitizing text/labels.
+    pub fn from_atoms(atoms: Vec<Atom>) -> Self {
+        Self {
+            atoms: sanitize_atoms(atoms),
+        }
+    }
+
+    /// Build a plain-text history entry from sanitized graphemes.
+    pub fn from_plain_text(text: &str) -> Self {
+        let sanitized = sanitize_text(text);
+        Self {
+            atoms: sanitized_atoms(&sanitized),
+        }
+    }
+
+    /// Expanded plain text for submission, deduplication, search, and preview.
+    pub fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for atom in &self.atoms {
+            out.push_str(atom.expanded());
+        }
+        out
+    }
+
+    /// True when the expanded text is empty or whitespace-only.
+    pub fn is_blank(&self) -> bool {
+        self.plain_text().trim().is_empty()
+    }
+}
+
+fn sanitize_atoms(atoms: Vec<Atom>) -> Vec<Atom> {
+    let mut out = Vec::with_capacity(atoms.len());
+    for atom in atoms {
+        match atom {
+            Atom::Text(text) => {
+                let clean = sanitize_text(&text);
+                if !clean.is_empty() {
+                    out.extend(sanitized_atoms(&clean));
+                }
+            }
+            Atom::Paste(paste) => {
+                out.push(Atom::Paste(PasteBlock::new(paste.id, &paste.content)));
+            }
+            Atom::Mention {
+                kind,
+                id,
+                label,
+                insert_text,
+            } => {
+                out.push(Atom::Mention {
+                    kind,
+                    id,
+                    label: sanitize_text(&label),
+                    insert_text: sanitize_text(&insert_text),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Prompt composer: an [`Editor`] plus input history with draft preservation.
 ///
-/// History stores sanitized plain text. Consecutive duplicate pushes are
-/// ignored and the oldest entries are dropped beyond [`MAX_HISTORY`]. The
-/// first `history_prev` saves the current expanded text as the draft and pushes
-/// an undo snapshot so `Ctrl+Z` can recover the draft; `history_next` past the
-/// newest entry restores that draft.
+/// History stores structured [`HistoryEntry`] values so paste and mention atoms
+/// survive Up/Down recall and draft restoration. Consecutive duplicate pushes
+/// are ignored and the oldest entries are dropped beyond [`MAX_HISTORY`]. The
+/// first `history_prev` saves the current atoms as the draft and pushes an undo
+/// snapshot so `Ctrl+Z` can recover the draft; `history_next` past the newest
+/// entry restores that draft.
 #[derive(Debug, Clone, Default)]
 pub struct Composer {
     editor: Box<Editor>,
-    history: Vec<String>,
+    history: Vec<HistoryEntry>,
     history_index: Option<usize>,
-    pub(super) draft: String,
+    pub(super) draft: Vec<Atom>,
 }
 
 impl Composer {
@@ -42,7 +114,7 @@ impl Composer {
     }
 
     /// Stored history entries, oldest first.
-    pub fn history(&self) -> &[String] {
+    pub fn history(&self) -> &[HistoryEntry] {
         &self.history
     }
 
@@ -51,11 +123,21 @@ impl Composer {
         self.history_index
     }
 
-    /// Append a submission to history, ignoring consecutive duplicates.
+    /// Append a plain-text submission to history, ignoring consecutive duplicates.
     pub fn push_history(&mut self, text: &str) {
+        self.push_history_entry(HistoryEntry::from_plain_text(text));
+    }
+
+    /// Append a structured atom submission to history, ignoring consecutive duplicates.
+    pub fn push_history_atoms(&mut self, atoms: Vec<Atom>) {
+        self.push_history_entry(HistoryEntry::from_atoms(atoms));
+    }
+
+    /// Append a structured history entry, ignoring consecutive duplicates.
+    pub fn push_history_entry(&mut self, entry: HistoryEntry) {
         self.history_index = None;
         self.draft.clear();
-        let entry = sanitize_text(text);
+        let entry = HistoryEntry::from_atoms(entry.atoms);
         if self.history.last() == Some(&entry) {
             return;
         }
@@ -74,17 +156,19 @@ impl Composer {
         }
         match self.history_index {
             None => {
-                self.draft = self.editor.expanded_text();
+                self.draft = self.editor.atoms().to_vec();
                 let index = self.history.len() - 1;
                 self.history_index = Some(index);
-                self.editor.set_text_undoable(&self.history[index]);
+                self.editor
+                    .set_atoms_undoable(self.history[index].atoms.clone());
                 true
             }
             Some(0) => false,
             Some(index) => {
                 let next = index - 1;
                 self.history_index = Some(next);
-                self.editor.set_text_undoable(&self.history[next]);
+                self.editor
+                    .set_atoms_undoable(self.history[next].atoms.clone());
                 true
             }
         }
@@ -97,13 +181,14 @@ impl Composer {
             Some(index) if index + 1 < self.history.len() => {
                 let next = index + 1;
                 self.history_index = Some(next);
-                self.editor.set_text_undoable(&self.history[next]);
+                self.editor
+                    .set_atoms_undoable(self.history[next].atoms.clone());
                 true
             }
             Some(_) => {
                 self.history_index = None;
                 let draft = std::mem::take(&mut self.draft);
-                self.editor.set_text_undoable(&draft);
+                self.editor.set_atoms_undoable(draft);
                 true
             }
         }
@@ -158,6 +243,13 @@ impl Composer {
     /// Contiguous leading `Atom::Text` prefix before the first non-text atom.
     pub fn leading_typed_text(&self) -> String {
         self.editor.leading_typed_text()
+    }
+
+    /// Replace the buffer with explicit atoms as an undoable step and exit history browsing.
+    pub fn set_atoms_undoable(&mut self, atoms: Vec<Atom>) {
+        let before = self.snapshot_if_browsing();
+        self.editor.set_atoms_undoable(atoms);
+        self.exit_history_if_changed(before);
     }
 
     /// Replace the buffer atoms (preserving paste and mention atoms) and exit history browsing.

@@ -522,7 +522,7 @@ fn history_recall_draft_dedupe_and_cap() {
         composer
             .history()
             .iter()
-            .map(String::as_str)
+            .map(loom_tui::HistoryEntry::plain_text)
             .collect::<Vec<_>>(),
         ["first", "second"]
     );
@@ -558,9 +558,9 @@ fn history_recall_draft_dedupe_and_cap() {
         composer.push_history(&format!("item{index}"));
     }
     assert_eq!(composer.history().len(), MAX_HISTORY);
-    assert_eq!(composer.history()[0], "item5");
+    assert_eq!(composer.history()[0].plain_text(), "item5");
     assert_eq!(
-        composer.history()[MAX_HISTORY - 1],
+        composer.history()[MAX_HISTORY - 1].plain_text(),
         format!("item{}", MAX_HISTORY + 4)
     );
 }
@@ -570,7 +570,7 @@ fn history_recall_sanitizes_and_push_resets_browsing() {
     let mut composer = loom_tui::Composer::new();
     composer.push_history("a\x1b[31mred\x1b[0m");
     assert_eq!(composer.history().len(), 1);
-    assert_eq!(composer.history()[0], "ared");
+    assert_eq!(composer.history()[0].plain_text(), "ared");
     assert!(composer.history_prev());
     assert_eq!(composer.expanded_text(), "ared");
     composer.push_history("next");

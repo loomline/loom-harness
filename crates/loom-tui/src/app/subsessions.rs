@@ -93,10 +93,13 @@ impl AppState {
     }
 
     /// True when `descriptor` belongs to this session's subagent tree (direct
-    /// child, descendant of a tracked subsession, or explicit nested depth).
+    /// child, rooted at this session, or descendant of a tracked subsession).
     pub(crate) fn is_in_session_tree(&self, descriptor: &SubsessionDescriptor) -> bool {
-        descriptor.parent_session_id == self.session_id
-            || descriptor.depth.is_some_and(|depth| depth > 0)
+        if descriptor.child_session_id == self.session_id {
+            return false;
+        }
+        descriptor.root_session_id.as_deref() == Some(self.session_id.as_str())
+            || descriptor.parent_session_id == self.session_id
             || self
                 .subsessions
                 .iter()
@@ -132,11 +135,12 @@ impl AppState {
                     | SubsessionState::Interrupted
             );
             self.running = matches!(descriptor.state, SubsessionState::Running);
-            self.activity = if self.running {
+            let next_activity = if self.running {
                 Activity::Working
             } else {
                 Activity::Idle
             };
+            self.set_activity(next_activity);
             self.read_only = compute_read_only(self.status, Some(&descriptor), false);
             self.subsession = Some(descriptor.clone());
         }
@@ -585,8 +589,7 @@ impl AppState {
                     });
                 }
                 let behavior = self.streaming_behavior(follow_up, true);
-                let full_text = self.composer.expanded_text();
-                self.composer.push_history(&full_text);
+                self.composer.push_history_atoms(saved_atoms.clone());
                 let prompt_id = self.allocate_prompt_id();
                 self.pending_prompts.insert(
                     prompt_id,
@@ -644,5 +647,91 @@ impl AppState {
                 .max(counts.get(&desc.child_session_id).copied().unwrap_or(0));
         }
         self.seed_interaction_queue(&own);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_app_client::{SessionInfo, Snapshot, SubsessionPhase};
+
+    fn empty_state(session_id: &str) -> AppState {
+        AppState::from_snapshot(&Snapshot {
+            session_id: session_id.to_string(),
+            log_epoch: 1,
+            seq: 1,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        })
+    }
+
+    fn desc(child_id: &str, parent_id: &str, root_id: &str, depth: usize) -> SubsessionDescriptor {
+        SubsessionDescriptor {
+            child_session_id: child_id.to_string(),
+            parent_session_id: parent_id.to_string(),
+            root_session_id: Some(root_id.to_string()),
+            label: child_id.to_string(),
+            description: String::new(),
+            state: SubsessionState::Running,
+            pause_reason: None,
+            phase: SubsessionPhase::Running,
+            started_at_ms: Some(1_000),
+            ended_at_ms: None,
+            duration_ms: None,
+            model: None,
+            color: None,
+            tool_use_id: None,
+            pending_approvals: 0,
+            interactive: true,
+            depth: Some(depth),
+            usage: None,
+            last_activity_at_ms: None,
+            current_activity: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn subsession_tree_isolation_uses_root_session_id_and_excludes_self() {
+        let mut tab_a = empty_state("tab-a");
+        let mut tab_b = empty_state("tab-b");
+        let mut tab_c = empty_state("child-c");
+        let child_c = desc("child-c", "tab-b", "tab-b", 1);
+        let grandchild_d = desc("grand-d", "child-c", "tab-b", 2);
+
+        for item in [child_c.clone(), grandchild_d] {
+            tab_a.apply_subsession_updated(item.clone());
+            tab_b.apply_subsession_updated(item);
+        }
+        assert!(tab_a.subsessions.is_empty());
+        assert_eq!(tab_b.subsessions.len(), 2);
+
+        tab_c.apply_subsession_updated(child_c);
+        assert!(tab_c.subsessions.is_empty());
+        assert!(tab_c.activity_started_at.is_some());
     }
 }

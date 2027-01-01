@@ -436,3 +436,61 @@ fn unix_stdin_stream_stop_reader_does_not_deadlock_when_channel_is_full() {
     stopper.join().expect("stopper thread panicked");
     let _ = writer.join();
 }
+
+#[test]
+fn invalid_csi_discards_cleanly_without_injecting_enter_or_stalling() {
+    let mut parser = StdinParser::new(Duration::from_millis(10));
+    let now = Instant::now();
+
+    for payload in [
+        b"\x1b[\rhi" as &[u8],
+        b"\x1b[\x1fhi",
+        b"\x1b[\xc3\xa9hi",
+        b"\x1b[\r\x1b[A",
+    ] {
+        let events = parser.push(payload, now);
+        assert!(
+            !events.iter().any(
+                |e| matches!(e, RawTermEvent::Input(TermInput::Key(k)) if k.code == KeyCode::Enter)
+            ),
+            "malformed CSI {payload:?} must not inject Enter: {events:?}"
+        );
+        assert!(
+            events.contains(&key(KeyCode::Char('h'), KeyModifiers::NONE))
+                || events.contains(&key(KeyCode::Up, KeyModifiers::NONE)),
+            "subsequent valid input after malformed CSI {payload:?} must parse: {events:?}"
+        );
+    }
+
+    // Oversized incomplete CSI payload does not stall or emit spurious Enter.
+    let mut big = b"\x1b[".to_vec();
+    big.resize(MAX_CSI_LEN + 32, b'0');
+    let _ = parser.push(&big, now);
+    assert!(!parser.has_pending());
+    assert_eq!(
+        parser.push(b"ok", now),
+        vec![
+            key(KeyCode::Char('o'), KeyModifiers::NONE),
+            key(KeyCode::Char('k'), KeyModifiers::NONE),
+        ]
+    );
+}
+
+#[test]
+fn incomplete_ss3_and_alt_utf8_preserve_esc_deadline_and_flush_on_timeout() {
+    let timeout = Duration::from_millis(10);
+    for seq in [b"\x1bO" as &[u8], b"\x1b\xc3"] {
+        let mut parser = StdinParser::new(timeout);
+        let t0 = Instant::now();
+        assert!(parser.push(seq, t0).is_empty());
+        assert_eq!(
+            parser.next_deadline(),
+            Some(t0 + timeout),
+            "incomplete sequence {seq:?} must preserve ESC timeout deadline"
+        );
+        assert!(parser.flush_expired(t0 + timeout / 2).is_empty());
+        let flushed = parser.flush_expired(t0 + timeout);
+        assert_eq!(flushed, vec![key(KeyCode::Esc, KeyModifiers::NONE)]);
+        assert!(!parser.has_pending());
+    }
+}

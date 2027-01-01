@@ -3703,6 +3703,9 @@
         "phase": {
           "$ref": "#/definitions/SubsessionPhase"
         },
+        "root_session_id": {
+          "type": "string"
+        },
         "started_at_ms": {
           "minimum": 0,
           "type": "integer"

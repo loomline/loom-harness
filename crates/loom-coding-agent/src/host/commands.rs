@@ -214,16 +214,34 @@ impl RuntimeCommandHandler for ExtCommandHandler {
                     text
                 }
                 ext_commands::OpOutcome::ConsentRequired { added, request } => {
-                    let Some(broker) = super::setup_command::attached_ui_broker(ctx) else {
-                        return Err(LoomError::new(
+                    let guidance = || {
+                        LoomError::new(
                             ErrorKind::Permission,
                             format!(
                                 "new capabilities require consent: {}; run /ext interactively to approve",
                                 added.join(", ")
                             ),
-                        ));
+                        )
                     };
-                    if !prompt_ext_consent(ctx.session_id(), broker, &added).await? {
+                    let Some(broker) = super::setup_command::attached_ui_broker(ctx) else {
+                        return Err(guidance());
+                    };
+                    let approved = match prompt_ext_consent(ctx.session_id(), broker, &added).await
+                    {
+                        Ok(approved) => approved,
+                        Err(err)
+                            if err
+                                .details
+                                .as_ref()
+                                .and_then(|d| d.get("reason"))
+                                .and_then(serde_json::Value::as_str)
+                                == Some("extension_ui_unsupported") =>
+                        {
+                            return Err(guidance());
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if !approved {
                         return Err(LoomError::new(
                             ErrorKind::Permission,
                             format!(

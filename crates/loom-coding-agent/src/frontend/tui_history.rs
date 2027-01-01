@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use loom_tui::PromptHistoryStore;
+use loom_tui::{HistoryEntry, PromptHistoryStore};
 
 /// Maximum number of prompt history entries persisted in `tui_history.jsonl`.
 pub const DEFAULT_TUI_HISTORY_LIMIT: usize = 200;
@@ -92,7 +92,7 @@ impl FilePromptHistoryStore {
         &self.path
     }
 
-    fn read_entries(&self) -> Vec<String> {
+    fn read_entries(&self) -> Vec<HistoryEntry> {
         let Ok(file) = open_read_nofollow(&self.path) else {
             return Vec::new();
         };
@@ -111,16 +111,21 @@ impl FilePromptHistoryStore {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(entry) = serde_json::from_str::<String>(trimmed)
-                && !entry.trim().is_empty()
+            if let Ok(entry) = serde_json::from_str::<HistoryEntry>(trimmed) {
+                let entry = HistoryEntry::from_atoms(entry.atoms);
+                if !entry.is_blank() {
+                    entries.push(entry);
+                }
+            } else if let Ok(legacy) = serde_json::from_str::<String>(trimmed)
+                && !legacy.trim().is_empty()
             {
-                entries.push(entry);
+                entries.push(HistoryEntry::from_plain_text(&legacy));
             }
         }
         entries
     }
 
-    fn write_entries_atomic(&self, entries: &[String]) -> std::io::Result<()> {
+    fn write_entries_atomic(&self, entries: &[HistoryEntry]) -> std::io::Result<()> {
         if path_is_symlink(&self.path) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -193,7 +198,7 @@ impl FilePromptHistoryStore {
 }
 
 impl PromptHistoryStore for FilePromptHistoryStore {
-    fn load(&self) -> Vec<String> {
+    fn load(&self) -> Vec<HistoryEntry> {
         let mut entries = self.read_entries();
         if entries.len() > self.max_entries {
             let excess = entries.len() - self.max_entries;
@@ -202,15 +207,16 @@ impl PromptHistoryStore for FilePromptHistoryStore {
         entries
     }
 
-    fn append(&self, entry: &str) {
-        if entry.trim().is_empty() {
+    fn append(&self, entry: &HistoryEntry) {
+        let entry = HistoryEntry::from_atoms(entry.atoms.clone());
+        if entry.is_blank() {
             return;
         }
         if path_is_symlink(&self.path) {
             return;
         }
         let mut entries = self.read_entries();
-        if entries.last().map(String::as_str) == Some(entry) {
+        if entries.last() == Some(&entry) {
             return;
         }
         if entries.len() < self.max_entries {
@@ -220,7 +226,7 @@ impl PromptHistoryStore for FilePromptHistoryStore {
             {
                 return;
             }
-            let Ok(encoded) = serde_json::to_string(entry) else {
+            let Ok(encoded) = serde_json::to_string(&entry) else {
                 return;
             };
             match open_append_nofollow(&self.path) {
@@ -233,7 +239,7 @@ impl PromptHistoryStore for FilePromptHistoryStore {
                 Err(_) => {}
             }
         }
-        entries.push(entry.to_string());
+        entries.push(entry);
         if entries.len() > self.max_entries {
             let excess = entries.len() - self.max_entries;
             entries.drain(0..excess);
@@ -245,19 +251,26 @@ impl PromptHistoryStore for FilePromptHistoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loom_protocol::TriggerKind;
+    use loom_tui::{Atom, PasteBlock};
+
+    fn entry(text: &str) -> HistoryEntry {
+        HistoryEntry::from_plain_text(text)
+    }
 
     #[test]
     fn history_store_ignores_blank_and_deduplicates_consecutive_entries() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = FilePromptHistoryStore::new(dir.path().join("nested/tui_history.jsonl"));
-        store.append("");
-        store.append("   \n\t  ");
-        store.append("first prompt");
-        store.append("first prompt");
-        store.append("second\nmultiline");
-        store.append("first prompt");
+        store.append(&entry(""));
+        store.append(&entry("   \n\t  "));
+        store.append(&entry("first prompt"));
+        store.append(&entry("first prompt"));
+        store.append(&entry("second\nmultiline"));
+        store.append(&entry("first prompt"));
+        let loaded: Vec<String> = store.load().into_iter().map(|e| e.plain_text()).collect();
         assert_eq!(
-            store.load(),
+            loaded,
             vec!["first prompt", "second\nmultiline", "first prompt"]
         );
     }
@@ -268,10 +281,11 @@ mod tests {
         let path = dir.path().join("tui_history.jsonl");
         let store = FilePromptHistoryStore::with_limit(&path, 5);
         for index in 0..8 {
-            store.append(&format!("entry-{index}"));
+            store.append(&entry(&format!("entry-{index}")));
         }
+        let loaded: Vec<String> = store.load().into_iter().map(|e| e.plain_text()).collect();
         assert_eq!(
-            store.load(),
+            loaded,
             vec!["entry-3", "entry-4", "entry-5", "entry-6", "entry-7"]
         );
         let raw = fs::read_to_string(&path).expect("read history file");
@@ -284,7 +298,31 @@ mod tests {
         let path = dir.path().join("tui_history.jsonl");
         fs::write(&path, "\"valid\"\nnot-json\n\"  \"\n123\n\"last\"\n").expect("write");
         let store = FilePromptHistoryStore::new(&path);
-        assert_eq!(store.load(), vec!["valid", "last"]);
+        let loaded: Vec<String> = store.load().into_iter().map(|e| e.plain_text()).collect();
+        assert_eq!(loaded, vec!["valid", "last"]);
+    }
+
+    #[test]
+    fn history_store_round_trips_structured_atoms_and_reads_legacy_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tui_history.jsonl");
+        fs::write(&path, "\"legacy prompt\"\n").expect("write legacy");
+        let store = FilePromptHistoryStore::new(&path);
+        let structured = HistoryEntry::from_atoms(vec![
+            Atom::Paste(PasteBlock::new(7, "/quit\nsecond line")),
+            Atom::Text(" ".to_string()),
+            Atom::Mention {
+                kind: TriggerKind::Subsession,
+                id: "child-1".to_string(),
+                label: "worker".to_string(),
+                insert_text: "@worker:".to_string(),
+            },
+        ]);
+        store.append(&structured);
+        let loaded = store.load();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].plain_text(), "legacy prompt");
+        assert_eq!(loaded[1], structured);
     }
 
     #[cfg(unix)]
@@ -295,13 +333,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let created_path = dir.path().join("created.jsonl");
         let created_store = FilePromptHistoryStore::with_limit(&created_path, 2);
-        created_store.append("first");
+        created_store.append(&entry("first"));
         let mode = fs::metadata(&created_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
         // Trigger atomic compaction and verify permissions stay 0600.
-        created_store.append("second");
-        created_store.append("third");
+        created_store.append(&entry("second"));
+        created_store.append(&entry("third"));
         let mode = fs::metadata(&created_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
@@ -310,7 +348,7 @@ mod tests {
         fs::write(&existing_path, "\"old\"\n").unwrap();
         fs::set_permissions(&existing_path, fs::Permissions::from_mode(0o644)).unwrap();
         let existing_store = FilePromptHistoryStore::new(&existing_path);
-        existing_store.append("new");
+        existing_store.append(&entry("new"));
         let mode = fs::metadata(&existing_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
@@ -329,9 +367,9 @@ mod tests {
             store.load().is_empty(),
             "symlink must not be followed on load"
         );
-        store.append("should-not-write");
-        store.append("should-not-compact-1");
-        store.append("should-not-compact-2");
+        store.append(&entry("should-not-write"));
+        store.append(&entry("should-not-compact-1"));
+        store.append(&entry("should-not-compact-2"));
         assert_eq!(
             fs::read_to_string(&target).unwrap(),
             "\"secret\"\n",

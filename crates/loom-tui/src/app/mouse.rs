@@ -241,6 +241,16 @@ impl AppState {
         if let Some(flash) = &self.flash {
             consider(flash.expires_at);
         }
+        for (key, desc) in &self.ui_descriptors {
+            if desc.slot == loom_app_client::UiSlot::Toast
+                && let Some(&inserted_at) = self.toast_inserted_at.get(key)
+            {
+                let ttl_ms = desc
+                    .ttl_ms
+                    .unwrap_or(super::diagnostics_modal::DEFAULT_TOAST_TTL_MS);
+                consider(inserted_at + Duration::from_millis(ttl_ms));
+            }
+        }
         if self.terminal_mode == crate::term::TerminalMode::Fullscreen
             && self.scrollbar_timer_armed
             && !self.always_show_scrollbar

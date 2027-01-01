@@ -114,7 +114,12 @@ fn node_matches_mode(node: &SessionTreeNode, mode: TreeFilterMode) -> bool {
             true
         }
         TreeFilterMode::UserOnly => {
-            (node.kind == "message" && node.role.as_deref() == Some("user")) || node.kind == "label"
+            (node.kind == "message" && node.role.as_deref() == Some("user"))
+                || node.kind == "label"
+                || node
+                    .user_label
+                    .as_deref()
+                    .is_some_and(|label| !label.trim().is_empty())
         }
         TreeFilterMode::LabeledOnly => {
             node.kind == "label"
@@ -798,6 +803,18 @@ mod tests {
                 TreeFilterMode::Default,
             ]
         );
+    }
+
+    #[test]
+    fn user_only_filter_includes_nodes_with_user_label() {
+        let mut assistant = sample_node("a1", None, "message", Some("assistant"), None, None);
+        assistant.user_label = Some("checkpoint".to_string());
+        let plain_assistant = sample_node("a2", None, "message", Some("assistant"), None, None);
+        assert!(node_matches_mode(&assistant, TreeFilterMode::UserOnly));
+        assert!(!node_matches_mode(
+            &plain_assistant,
+            TreeFilterMode::UserOnly
+        ));
         assert_eq!(TreeFilterMode::NoTools.label(), "no-tools");
         assert_eq!(TreeFilterMode::LabeledOnly.label(), "labeled");
     }

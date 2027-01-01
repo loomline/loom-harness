@@ -8,6 +8,7 @@
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::TriggerKind;
+use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::input::KeyStroke;
@@ -21,7 +22,7 @@ mod kill_ring;
 #[path = "editor_layout.rs"]
 mod layout;
 
-pub use composer::{Composer, MAX_HISTORY};
+pub use composer::{Composer, HistoryEntry, MAX_HISTORY};
 pub use kill_ring::{KillRing, MAX_KILL_RING};
 pub use layout::{ComposerRender, EditorLayout, LayoutCell, LayoutCellKind, LayoutRow};
 
@@ -39,7 +40,7 @@ pub const MAX_UNDO: usize = 500;
 ///
 /// `label` is the short placeholder shown in the editor; `content` is the
 /// sanitized expanded text used for submission.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasteBlock {
     /// Monotonic paste identifier, unique per composer instance.
     pub id: usize,
@@ -92,7 +93,7 @@ pub struct MentionAtom {
 }
 
 /// One editor atom: a single grapheme cluster, paste block, or mention atom.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Atom {
     /// One grapheme cluster, including `"\n"` as an explicit line break.
     Text(String),
@@ -930,6 +931,19 @@ impl Editor {
         self.begin_edit(CoalesceState::None);
         self.atoms.splice(0..0, prefix_atoms);
         self.cursor += added;
+    }
+
+    /// Replace the buffer with explicit atoms as a single undoable step,
+    /// preserving paste and mention blocks on both the buffer and undo stack.
+    pub fn set_atoms_undoable(&mut self, atoms: Vec<Atom>) {
+        if atoms == self.atoms {
+            self.cursor = self.atoms.len();
+            self.break_transient_state();
+            return;
+        }
+        self.begin_edit(CoalesceState::None);
+        self.atoms = atoms;
+        self.cursor = self.atoms.len();
     }
 
     /// Replace the buffer atoms directly, placing the cursor at the end.

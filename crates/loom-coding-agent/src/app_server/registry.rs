@@ -545,6 +545,28 @@ fn latest_model(session: &Session) -> Option<String> {
     latest_model_identity(session).0
 }
 
+fn resolve_root_session_id(
+    parent_session_id: &str,
+    store: &Arc<dyn SessionStore>,
+) -> Option<String> {
+    let mut current = parent_session_id.to_string();
+    let mut visited = HashSet::new();
+    visited.insert(current.clone());
+    for _ in 0..64 {
+        let Ok(session) = store.load(&current) else {
+            break;
+        };
+        let Some(next) = child_metadata(&session).and_then(|m| m.parent_session_id) else {
+            break;
+        };
+        if !visited.insert(next.clone()) {
+            break;
+        }
+        current = next;
+    }
+    Some(current)
+}
+
 pub(crate) fn build_subsession_descriptor(
     child_session_id: &str,
     parent_session_id: &str,
@@ -639,9 +661,12 @@ pub(crate) fn build_subsession_descriptor(
     .flatten();
     let tool_use_id = telemetry.and_then(|t| t.tool_use_id);
 
+    let root_session_id = resolve_root_session_id(parent_session_id, store);
+
     SubsessionDescriptor {
         child_session_id: child_session_id.to_string(),
         parent_session_id: parent_session_id.to_string(),
+        root_session_id,
         label,
         description,
         state,

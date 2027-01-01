@@ -142,6 +142,9 @@ pub struct RuntimeShared {
     child_subsessions: std::sync::RwLock<Vec<SubsessionDescriptor>>,
     /// Optional lock-free model switch handle exposed by the backend.
     model_switch_handle: std::sync::RwLock<Option<Arc<dyn ModelSwitchHandle>>>,
+    /// Serializes concurrent `session/set_model` handle calls with
+    /// `SessionInfo` / `StateChanged` publication.
+    pub(crate) model_switch_lock: tokio::sync::Mutex<()>,
     /// Optional lock-free mid-turn permission mode switch handle exposed by the backend.
     permission_mode_switch_handle:
         std::sync::RwLock<Option<Arc<dyn crate::permission_control::PermissionModeSwitchHandle>>>,
@@ -375,6 +378,7 @@ impl RuntimeShared {
             subsession: std::sync::RwLock::new(None),
             child_subsessions: std::sync::RwLock::new(Vec::new()),
             model_switch_handle: std::sync::RwLock::new(None),
+            model_switch_lock: tokio::sync::Mutex::new(()),
             permission_mode_switch_handle: std::sync::RwLock::new(None),
             permission_mode_switch_lock: tokio::sync::Mutex::new(()),
             command_completer: std::sync::RwLock::new(None),

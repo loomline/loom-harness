@@ -136,7 +136,19 @@ impl StdinParser {
             events.push(esc_event(KeyModifiers::NONE));
         } else {
             self.pending_esc_since = None;
-            self.drain_buffer(&mut events, now);
+            if self.buffer.starts_with(b"\x1bO") && self.buffer.len() == 2 {
+                self.buffer.drain(..2);
+                events.push(esc_event(KeyModifiers::NONE));
+            } else if self.buffer.len() >= 2
+                && self.buffer[0] == 0x1b
+                && self.buffer[1] >= 0x80
+                && is_incomplete_utf8_prefix(&self.buffer[1..])
+            {
+                self.buffer.clear();
+                events.push(esc_event(KeyModifiers::NONE));
+            } else {
+                self.drain_buffer(&mut events, now);
+            }
         }
         events
     }
@@ -285,6 +297,12 @@ impl StdinParser {
                 self.drain_csi(events)
             }
             b'O' => {
+                if self.buffer.len() < 3 {
+                    if self.pending_esc_since.is_none() {
+                        self.pending_esc_since = Some(now);
+                    }
+                    return false;
+                }
                 self.pending_esc_since = None;
                 self.drain_ss3(events)
             }
@@ -298,8 +316,13 @@ impl StdinParser {
             }
             0x1b => self.drain_double_esc(events, now),
             _ => {
-                self.pending_esc_since = None;
-                self.drain_alt_key(events)
+                let consumed = self.drain_alt_key(events);
+                if consumed {
+                    self.pending_esc_since = None;
+                } else if self.pending_esc_since.is_none() {
+                    self.pending_esc_since = Some(now);
+                }
+                consumed
             }
         }
     }
@@ -315,13 +338,23 @@ impl StdinParser {
         }
         self.pending_esc_since = None;
         if self.buffer[2] == b'[' {
-            let Some((params_end, total_len)) = find_csi_bounds(&self.buffer[1..]) else {
-                if self.buffer.len() > MAX_CSI_LEN {
-                    self.buffer.remove(0);
-                    events.push(esc_event(KeyModifiers::NONE));
+            let (params_end, total_len) = match find_csi_bounds(&self.buffer[1..]) {
+                CsiScan::Complete {
+                    params_end,
+                    total_len,
+                } => (params_end, total_len),
+                CsiScan::Invalid { discard_len } => {
+                    self.buffer.drain(..1 + discard_len);
                     return true;
                 }
-                return false;
+                CsiScan::Incomplete => {
+                    if self.buffer.len() > MAX_CSI_LEN {
+                        self.buffer.remove(0);
+                        events.push(esc_event(KeyModifiers::NONE));
+                        return true;
+                    }
+                    return false;
+                }
             };
             let params = self.buffer[3..1 + params_end].to_vec();
             let final_byte = self.buffer[1 + params_end];
@@ -353,13 +386,22 @@ impl StdinParser {
     }
 
     fn drain_csi(&mut self, events: &mut Vec<RawTermEvent>) -> bool {
-        let Some((params_end, total_len)) = find_csi_bounds(&self.buffer) else {
-            if self.buffer.len() > MAX_CSI_LEN {
-                self.buffer.remove(0);
-                events.push(esc_event(KeyModifiers::NONE));
+        let (params_end, total_len) = match find_csi_bounds(&self.buffer) {
+            CsiScan::Complete {
+                params_end,
+                total_len,
+            } => (params_end, total_len),
+            CsiScan::Invalid { discard_len } => {
+                self.buffer.drain(..discard_len);
                 return true;
             }
-            return false;
+            CsiScan::Incomplete => {
+                if self.buffer.len() > MAX_CSI_LEN {
+                    self.buffer.clear();
+                    return false;
+                }
+                return false;
+            }
         };
         let params = self.buffer[2..params_end].to_vec();
         let final_byte = self.buffer[params_end];
@@ -551,16 +593,30 @@ fn emit_osc_reply(bytes: &[u8], events: &mut Vec<RawTermEvent>) {
     }
 }
 
-fn find_csi_bounds(bytes: &[u8]) -> Option<(usize, usize)> {
+enum CsiScan {
+    Complete { params_end: usize, total_len: usize },
+    Incomplete,
+    Invalid { discard_len: usize },
+}
+
+fn find_csi_bounds(bytes: &[u8]) -> CsiScan {
     let mut i = 2usize;
-    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
-        i += 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (0x20..=0x3f).contains(&b) {
+            i += 1;
+        } else if (0x40..=0x7e).contains(&b) {
+            return CsiScan::Complete {
+                params_end: i,
+                total_len: i + 1,
+            };
+        } else if b == 0x1b {
+            return CsiScan::Invalid { discard_len: i };
+        } else {
+            return CsiScan::Invalid { discard_len: i + 1 };
+        }
     }
-    if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
-        Some((i, i + 1))
-    } else {
-        None
-    }
+    CsiScan::Incomplete
 }
 
 fn parse_csi_event(params: &[u8], final_byte: u8) -> Option<RawTermEvent> {

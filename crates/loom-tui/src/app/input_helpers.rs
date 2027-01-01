@@ -203,6 +203,9 @@ impl AppState {
                 &self.capabilities.media,
             )
         {
+            if self.read_only {
+                return self.reject_read_only("attach file");
+            }
             return vec![Effect::AttachFile { path }];
         }
         {

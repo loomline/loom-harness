@@ -596,7 +596,8 @@ impl Runner<'_> {
                         let scrolled = tab.state.tick_drag_autoscroll(now_wall);
                         let flash = tab.state.prune_expired_flash(now_wall);
                         let sb = tab.state.prune_expired_scrollbar(now_wall);
-                        scrolled || flash || sb
+                        let toasts = tab.state.prune_expired_toasts(now_wall);
+                        scrolled || flash || sb || toasts
                     });
                     if changed {
                         self.coalescer.request_immediate(self.start.elapsed());
@@ -630,11 +631,12 @@ impl Runner<'_> {
                             .transcript
                             .advance_reveal(std::time::Instant::now());
                         let effective = tab.state.resolved_theme(base_theme);
-                        session.reflow_inline(&mut tab.state, &effective)?;
-                        reflow_drew = true;
-                        // Satisfy any pending immediate/resize redraw in the
-                        // same tick so reflow never emits a redundant frame.
-                        let _ = self.coalescer.take_due(elapsed);
+                        if session.reflow_inline(&mut tab.state, &effective)? {
+                            reflow_drew = true;
+                            // Satisfy any pending immediate/resize redraw in the
+                            // same tick so reflow never emits a redundant frame.
+                            let _ = self.coalescer.take_due(elapsed);
+                        }
                         if tab.state.transcript.has_pending_reveal() {
                             let now = std::time::Instant::now();
                             let reveal_elapsed = now.saturating_duration_since(self.start);
@@ -736,11 +738,28 @@ impl Runner<'_> {
                         tab.state.tab_bar_mouse_click(mouse.column, mouse.row)
                 {
                     self.shell.set_active(target_index);
+                    self.sync_active_transcript_pager();
                     self.coalescer.request_immediate(self.start.elapsed());
                     return Ok(());
                 }
                 self.apply_term_active(TermInput::Mouse(mouse))
             }
+        }
+    }
+
+    pub(super) fn sync_active_transcript_pager(&mut self) {
+        if self.session.mode() != TerminalMode::Inline {
+            return;
+        }
+        let active = self
+            .shell
+            .active_tab()
+            .is_some_and(|tab| tab.state.transcript_pager_active);
+        if let Err(error) = self.session.set_transcript_pager(active)
+            && let Some(tab) = self.shell.active_tab_mut()
+        {
+            tab.state.transcript_pager_active = false;
+            tab.state.status_hint = Some(format!("failed to toggle transcript viewer: {error}"));
         }
     }
 
@@ -809,13 +828,19 @@ impl Runner<'_> {
             }
             Some(Action::CloseTab) => self.handle_close_action()?,
             Some(Action::NextTab) => {
-                self.shell.next_tab();
+                if self.shell.next_tab() {
+                    self.sync_active_transcript_pager();
+                }
             }
             Some(Action::PreviousTab) => {
-                self.shell.previous_tab();
+                if self.shell.previous_tab() {
+                    self.sync_active_transcript_pager();
+                }
             }
             Some(Action::SelectTab(index)) => {
-                self.shell.set_active(index);
+                if self.shell.set_active(index) {
+                    self.sync_active_transcript_pager();
+                }
             }
             _ => {
                 let use_paste_burst = self

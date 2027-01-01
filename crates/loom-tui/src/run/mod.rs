@@ -532,8 +532,8 @@ pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.input_prefixes = options.input_prefixes.clone();
     if let Some(store) = &options.history_store {
         for entry in store.load() {
-            if !entry.trim().is_empty() {
-                state.composer.push_history(&entry);
+            if !entry.is_blank() {
+                state.composer.push_history_entry(entry);
             }
         }
     }

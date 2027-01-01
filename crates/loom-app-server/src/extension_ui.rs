@@ -152,10 +152,46 @@ struct PendingUi {
     sender: oneshot::Sender<Result<ExtensionUiResponse, LoomError>>,
 }
 
+struct WaiterEntry {
+    session_id: String,
+    receiver: oneshot::Receiver<Result<ExtensionUiResponse, LoomError>>,
+    finished_at: Option<std::time::Instant>,
+}
+
+const MAX_FINISHED_WAITERS: usize = 64;
+
 #[derive(Default)]
 struct Registry {
     pending: HashMap<String, PendingUi>,
-    waiters: HashMap<String, oneshot::Receiver<Result<ExtensionUiResponse, LoomError>>>,
+    waiters: HashMap<String, WaiterEntry>,
+}
+
+impl Registry {
+    fn prune_finished_waiters(&mut self, max_age: Duration) {
+        let now = std::time::Instant::now();
+        self.waiters.retain(|_, entry| {
+            entry
+                .finished_at
+                .is_none_or(|at| now.saturating_duration_since(at) < max_age)
+        });
+        let finished_count = self
+            .waiters
+            .values()
+            .filter(|entry| entry.finished_at.is_some())
+            .count();
+        if finished_count > MAX_FINISHED_WAITERS {
+            let mut finished: Vec<(String, std::time::Instant)> = self
+                .waiters
+                .iter()
+                .filter_map(|(id, entry)| entry.finished_at.map(|at| (id.clone(), at)))
+                .collect();
+            finished.sort_by_key(|(_, at)| *at);
+            let remove = finished_count - MAX_FINISHED_WAITERS;
+            for (id, _) in finished.into_iter().take(remove) {
+                self.waiters.remove(&id);
+            }
+        }
+    }
 }
 
 fn invalid_request(reason: &str, message: impl Into<String>) -> LoomError {
@@ -529,10 +565,15 @@ impl ExtensionUiShared {
                 return Ok(false);
             };
             validate_ui_response_for_document(&existing.params.document, &response)?;
-            registry
+            let entry = registry
                 .pending
                 .remove(request_id)
-                .expect("pending entry checked")
+                .expect("pending entry checked");
+            if let Some(waiter) = registry.waiters.get_mut(request_id) {
+                waiter.finished_at = Some(std::time::Instant::now());
+            }
+            registry.prune_finished_waiters(self.timeout);
+            entry
         };
         let _ = entry.sender.send(Ok(response));
         Ok(true)
@@ -585,7 +626,10 @@ impl ExtensionUiShared {
         self.clear_session_resources(session_id);
         let target = session_id.to_string();
         let session_ids = {
-            let registry = self.lock_registry();
+            let mut registry = self.lock_registry();
+            registry
+                .waiters
+                .retain(|_, entry| entry.session_id != target || entry.finished_at.is_none());
             registry
                 .pending
                 .iter()
@@ -614,6 +658,9 @@ impl ExtensionUiShared {
         self.clear_session_resources(session_id);
         let (closed, senders) = {
             let mut registry = self.lock_registry();
+            registry
+                .waiters
+                .retain(|_, entry| entry.session_id != session_id || entry.finished_at.is_none());
             let ids: Vec<String> = registry
                 .pending
                 .iter()
@@ -658,6 +705,7 @@ impl ExtensionUiShared {
     pub async fn close_all(&self, reason: &str) {
         self.clear_all_resources();
         self.close_matching(|_| true, reason).await;
+        self.lock_registry().waiters.clear();
     }
 
     async fn show(&self, request: ExtensionUiRequest) -> Result<ExtensionUiHandle, LoomError> {
@@ -746,6 +794,7 @@ impl ExtensionUiShared {
         let (sender, receiver) = oneshot::channel();
         {
             let mut registry = self.lock_registry();
+            registry.prune_finished_waiters(self.timeout);
             registry.pending.insert(
                 request_id.clone(),
                 PendingUi {
@@ -754,7 +803,14 @@ impl ExtensionUiShared {
                     sender,
                 },
             );
-            registry.waiters.insert(request_id.clone(), receiver);
+            registry.waiters.insert(
+                request_id.clone(),
+                WaiterEntry {
+                    session_id: request.session_id.clone(),
+                    receiver,
+                    finished_at: None,
+                },
+            );
         }
         if !self
             .emit(&request.session_id, methods::EXTENSION_UI_SHOW, value)
@@ -825,7 +881,12 @@ impl ExtensionUiShared {
             }
             // Keep the receiver buffered so a `wait` that starts after `close`
             // still observes the close error rather than an unknown-request
-            // error. A concurrent `wait` already took its receiver out.
+            // error, while marking it finished so pruning and `close_session`
+            // bound memory. A concurrent `wait` already took its receiver out.
+            if let Some(waiter) = registry.waiters.get_mut(&handle.request_id) {
+                waiter.finished_at = Some(std::time::Instant::now());
+            }
+            registry.prune_finished_waiters(self.timeout);
             registry
                 .pending
                 .remove(&handle.request_id)
@@ -853,7 +914,7 @@ impl ExtensionUiShared {
     async fn wait(&self, handle: &ExtensionUiHandle) -> Result<ExtensionUiResponse, LoomError> {
         let mut receiver = {
             let mut registry = self.lock_registry();
-            let receiver = registry.waiters.remove(&handle.request_id).ok_or_else(|| {
+            let waiter = registry.waiters.remove(&handle.request_id).ok_or_else(|| {
                 invalid_request(
                     "unknown_extension_ui_request",
                     "extension UI request is not pending or was already awaited",
@@ -862,13 +923,13 @@ impl ExtensionUiShared {
             if let Some(entry) = registry.pending.get(&handle.request_id)
                 && !handles_match(&entry.handle, handle)
             {
-                registry.waiters.insert(handle.request_id.clone(), receiver);
+                registry.waiters.insert(handle.request_id.clone(), waiter);
                 return Err(invalid_request(
                     "unknown_extension_ui_request",
                     "extension UI request belongs to another session or extension",
                 ));
             }
-            receiver
+            waiter.receiver
         };
         let timeout = self.timeout;
         tokio::select! {

@@ -266,6 +266,23 @@ impl Action {
 
     /// Parse an action from its stable string id.
     pub fn from_id(id: &str) -> Option<Self> {
+        if let Some(rest) = id.strip_prefix("select_tab_")
+            && let Ok(num) = rest.parse::<usize>()
+            && (1..=9).contains(&num)
+        {
+            return Some(Self::SelectTab(num - 1));
+        }
+        if id == "select_tab" {
+            return Some(Self::SelectTab(0));
+        }
+        if let Some(cmd) = id.strip_prefix("run_command:")
+            && !cmd.is_empty()
+        {
+            return Some(Self::RunCommand(cmd.to_string()));
+        }
+        if id == "run_command" {
+            return Some(Self::RunCommand(String::new()));
+        }
         Self::ALL.iter().find(|action| action.id() == id).cloned()
     }
 }
@@ -273,5 +290,27 @@ impl Action {
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.id())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_id_and_keymap_report_cover_parameterized_actions() {
+        assert_eq!(Action::from_id("select_tab"), Some(Action::SelectTab(0)));
+        assert_eq!(Action::from_id("select_tab_3"), Some(Action::SelectTab(2)));
+        assert_eq!(
+            Action::from_id("run_command"),
+            Some(Action::RunCommand(String::new()))
+        );
+        assert_eq!(
+            Action::from_id("run_command:demo"),
+            Some(Action::RunCommand("demo".to_string()))
+        );
+        let report = crate::keymap_config::keymap_report(&crate::keymap::default_keymap());
+        assert!(report.contains("select_tab_1: Alt+1"), "report:\n{report}");
+        assert!(report.contains("select_tab_9: Alt+9"), "report:\n{report}");
     }
 }

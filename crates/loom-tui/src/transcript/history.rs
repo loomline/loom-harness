@@ -118,6 +118,9 @@ impl Transcript {
         if let Some(compaction_index) = self.active_compaction_cell.as_mut() {
             *compaction_index += prepended;
         }
+        if self.committed_cell_count > 0 {
+            self.committed_cell_count += prepended;
+        }
         self.rebuild_tool_index();
         self.generation = super::next_generation();
         if !self.follow
@@ -431,5 +434,18 @@ mod tests {
             transcript.tool_images("call-merge")[0].name.as_deref(),
             Some("merged.png")
         );
+    }
+
+    #[test]
+    fn prepend_snapshot_messages_advances_committed_cell_count() {
+        let mut transcript = Transcript::new();
+        transcript.push_snapshot_message(&Message::user("existing"));
+        transcript.committed_cell_count = 1;
+        let older = SnapshotMessage {
+            entry_id: Some("e-old".to_string()),
+            message: Message::user("older"),
+        };
+        transcript.prepend_snapshot_messages(&[older]);
+        assert_eq!(transcript.committed_cell_count, 2);
     }
 }

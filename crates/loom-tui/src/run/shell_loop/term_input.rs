@@ -57,13 +57,14 @@ impl TermInputStream {
     }
 
     /// Resume reading stdin after returning from an external editor or suspend.
-    pub(super) fn resume(&mut self) {
+    pub(super) fn resume(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         if let Self::Unix { stdin, .. } = self
             && stdin.is_none()
         {
-            *stdin = UnixStdinStream::new(default_esc_timeout(), &[]).ok();
+            *stdin = Some(UnixStdinStream::new(default_esc_timeout(), &[])?);
         }
+        Ok(())
     }
 
     /// Receive the next decoded terminal event.

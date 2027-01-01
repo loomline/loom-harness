@@ -4,7 +4,7 @@
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::action::Action;
-use crate::editor::Atom;
+use crate::editor::{Atom, HistoryEntry};
 use crate::input::KeyStroke;
 use crate::keymap::Context;
 
@@ -18,9 +18,9 @@ use super::state::AppState;
 /// or omit it to disable persistence.
 pub trait PromptHistoryStore: Send + Sync {
     /// Load saved history entries in oldest-first order.
-    fn load(&self) -> Vec<String>;
+    fn load(&self) -> Vec<HistoryEntry>;
     /// Persist one submitted prompt entry.
-    fn append(&self, entry: &str);
+    fn append(&self, entry: &HistoryEntry);
 }
 
 /// Interactive state for `Ctrl+R` incremental reverse history search.
@@ -67,13 +67,13 @@ impl HistorySearchState {
     }
 
     /// Currently selected history entry from `history`, if any.
-    pub fn selected_entry<'a>(&self, history: &'a [String]) -> Option<&'a str> {
+    pub fn selected_entry<'a>(&self, history: &'a [HistoryEntry]) -> Option<&'a HistoryEntry> {
         let index = *self.matches.get(self.selected)?;
-        history.get(index).map(String::as_str)
+        history.get(index)
     }
 
     /// Open search, saving the composer draft atoms and cursor.
-    pub fn open(&mut self, draft_atoms: Vec<Atom>, draft_cursor: usize, history: &[String]) {
+    pub fn open(&mut self, draft_atoms: Vec<Atom>, draft_cursor: usize, history: &[HistoryEntry]) {
         self.active = true;
         self.query.clear();
         self.draft_atoms = draft_atoms;
@@ -94,14 +94,14 @@ impl HistorySearchState {
     }
 
     /// Append a character to the query and recompute matches.
-    pub fn push_char(&mut self, ch: char, history: &[String]) {
+    pub fn push_char(&mut self, ch: char, history: &[HistoryEntry]) {
         self.query.push(ch);
         self.selected = 0;
         self.recompute(history);
     }
 
     /// Remove the last character from the query and recompute matches.
-    pub fn backspace(&mut self, history: &[String]) -> bool {
+    pub fn backspace(&mut self, history: &[HistoryEntry]) -> bool {
         if self.query.pop().is_none() {
             return false;
         }
@@ -124,13 +124,15 @@ impl HistorySearchState {
         }
     }
 
-    fn recompute(&mut self, history: &[String]) {
+    fn recompute(&mut self, history: &[HistoryEntry]) {
         let needle = self.query.to_lowercase();
         self.matches = history
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, entry)| needle.is_empty() || entry.to_lowercase().contains(&needle))
+            .filter(|(_, entry)| {
+                needle.is_empty() || entry.plain_text().to_lowercase().contains(&needle)
+            })
             .map(|(index, _)| index)
             .collect();
         if self.selected >= self.matches.len() {
@@ -160,9 +162,11 @@ impl AppState {
 
     pub(crate) fn cancel_history_search(&mut self) {
         let (atoms, cursor) = self.history_search.reset();
-        self.composer.set_atoms(atoms);
-        self.composer.editor_mut().set_cursor(cursor);
-        self.vim.reconcile(self.composer.editor_mut());
+        if self.composer.atoms() != atoms.as_slice() {
+            self.composer.set_atoms(atoms);
+            self.composer.editor_mut().set_cursor(cursor);
+            self.vim.reconcile(self.composer.editor_mut());
+        }
         self.sync_palette();
     }
 
@@ -170,15 +174,16 @@ impl AppState {
         let accepted = self
             .history_search
             .selected_entry(self.composer.history())
-            .map(str::to_string);
+            .cloned();
         let (atoms, cursor) = self.history_search.reset();
         if let Some(entry) = accepted {
-            self.composer.set_text(&entry);
-        } else {
+            self.composer.set_atoms_undoable(entry.atoms);
+            self.vim.reconcile(self.composer.editor_mut());
+        } else if self.composer.atoms() != atoms.as_slice() {
             self.composer.set_atoms(atoms);
             self.composer.editor_mut().set_cursor(cursor);
+            self.vim.reconcile(self.composer.editor_mut());
         }
-        self.vim.reconcile(self.composer.editor_mut());
         self.sync_palette();
         self.sync_mentions()
     }

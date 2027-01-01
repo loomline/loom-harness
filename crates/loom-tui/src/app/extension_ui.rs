@@ -26,6 +26,8 @@ const PROMPT_WIDTH: usize = 120;
 pub(crate) struct PendingExtensionUi {
     pub(crate) session_id: String,
     pub(crate) prompt: String,
+    pub(crate) params: ExtensionUiShowParams,
+    pub(crate) cancelling: bool,
 }
 
 /// Interactive state for one id-bearing node in a UI document.
@@ -444,10 +446,11 @@ impl AppState {
                 && let Modal::ExtensionUi { session_id, .. } = &*modal
                 && *session_id == current
             {
-                replace_extension_ui_document(modal, params.document);
+                replace_extension_ui_document(modal, params.document.clone());
             }
             if let Some(pending) = self.pending_extension_ui.get_mut(&params.request_id) {
                 pending.prompt = prompt;
+                pending.params.document = params.document;
             }
             return Vec::new();
         }
@@ -456,9 +459,9 @@ impl AppState {
         self.modals.push(Modal::ExtensionUi {
             request_id: request_id.clone(),
             session_id: params.session_id.clone(),
-            extension: params.extension,
+            extension: params.extension.clone(),
             generation: params.generation,
-            document: params.document,
+            document: params.document.clone(),
             controls,
             focus: 0,
             selected_action: 0,
@@ -470,8 +473,10 @@ impl AppState {
         self.pending_extension_ui.insert(
             request_id.clone(),
             PendingExtensionUi {
-                session_id: params.session_id,
+                session_id: params.session_id.clone(),
                 prompt: prompt.clone(),
+                params,
+                cancelling: false,
             },
         );
         self.notify_extension_ui_wait(request_id, prompt);
@@ -501,9 +506,10 @@ impl AppState {
         {
             return Vec::new();
         }
-        replace_extension_ui_document(modal, params.document);
+        replace_extension_ui_document(modal, params.document.clone());
         if let Some(pending) = self.pending_extension_ui.get_mut(&params.request_id) {
             pending.prompt = prompt;
+            pending.params.document = params.document;
         }
         Vec::new()
     }
@@ -532,15 +538,16 @@ impl AppState {
         let tracked = self
             .pending_extension_ui
             .get(&request_id)
-            .is_some_and(|pending| pending.session_id == session_id);
+            .filter(|pending| pending.session_id == session_id)
+            .map(|pending| pending.cancelling);
         match result {
             Ok(resolved) => {
-                if !tracked {
+                let Some(was_cancelling) = tracked else {
                     return;
-                }
+                };
                 self.pending_extension_ui.remove(&request_id);
                 self.modals.remove_extension_ui(&request_id);
-                if !resolved.resolved {
+                if !resolved.resolved && !was_cancelling {
                     let message = "extension UI request is no longer active";
                     self.transcript.push_notice(message, NoticeLevel::Warning);
                     self.status_hint = Some(message.to_string());
@@ -548,8 +555,11 @@ impl AppState {
             }
             Err(error) => {
                 self.report_error("resolve extension UI", &error);
-                if !tracked {
+                if tracked.is_none() {
                     return;
+                }
+                if let Some(pending) = self.pending_extension_ui.get_mut(&request_id) {
+                    pending.cancelling = false;
                 }
                 if let Some(Modal::ExtensionUi {
                     session_id: modal_session,
@@ -561,6 +571,25 @@ impl AppState {
                 {
                     *submitting = false;
                     *modal_error = Some(error.to_string());
+                } else if let Some(pending) = self.pending_extension_ui.get(&request_id).cloned()
+                    && pending.session_id == session_id
+                {
+                    let params = pending.params;
+                    let controls = controls_from_document(&params.document);
+                    self.modals.push(Modal::ExtensionUi {
+                        request_id: params.request_id,
+                        session_id: params.session_id,
+                        extension: params.extension,
+                        generation: params.generation,
+                        document: params.document,
+                        controls,
+                        focus: 0,
+                        selected_action: 0,
+                        scroll: 0,
+                        follow_focus: true,
+                        submitting: false,
+                        error: Some(error.to_string()),
+                    });
                 }
             }
         }
@@ -854,6 +883,53 @@ mod tests {
                 Effect::FileSearchCancel { search_id } if search_id == &expected_id
             )),
             "expected FileSearchCancel effect, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn modal_cancel_keeps_pending_entry_and_reopens_on_resolve_error() {
+        let mut state = base_state();
+        let _ = state.apply_extension_ui_show(pending_ui("session-1", "req-cancel", "Confirm"));
+        assert!(state.pending_extension_ui.contains_key("req-cancel"));
+        assert!(matches!(
+            state.modals.top(),
+            Some(Modal::ExtensionUi { request_id, .. }) if request_id == "req-cancel"
+        ));
+
+        let effects =
+            state.handle_term(crate::input::TermInput::Key(crate::input::KeyStroke::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            )));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::ExtensionUiResolve {
+                request_id,
+                action: ExtensionUiAction::Cancelled,
+                ..
+            } if request_id == "req-cancel"
+        )));
+        assert!(state.modals.is_empty());
+        assert!(
+            state.pending_extension_ui.contains_key("req-cancel"),
+            "pending_extension_ui must stay tracked until RPC completes"
+        );
+
+        state.apply_extension_ui_resolved(
+            "session-1".to_string(),
+            "req-cancel".to_string(),
+            Err(ClientError::Protocol("rpc failed".to_string())),
+        );
+        assert!(
+            matches!(
+                state.modals.top(),
+                Some(Modal::ExtensionUi {
+                    request_id,
+                    error: Some(err),
+                    ..
+                }) if request_id == "req-cancel" && err.contains("rpc failed")
+            ),
+            "failed cancel must reopen modal for retry"
         );
     }
 }

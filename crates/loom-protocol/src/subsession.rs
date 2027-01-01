@@ -50,6 +50,8 @@ pub enum SubsessionPhase {
 pub struct SubsessionDescriptor {
     pub child_session_id: String,
     pub parent_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_session_id: Option<String>,
     pub label: String,
     #[serde(default)]
     pub description: String,

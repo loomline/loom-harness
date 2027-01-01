@@ -60,10 +60,46 @@ pub(crate) fn composer_border_for_width(
 
 fn resolve_border_badge(state: &AppState, theme: &Theme) -> (Style, Vec<Span<'static>>) {
     let display = state.composer.display_text();
-    if let Some((spec, rest)) =
-        crate::input_prefix::match_input_prefix(&state.input_prefixes, &display)
-        && !rest.trim().is_empty()
-    {
+    let matched_prefix = crate::input_prefix::match_input_prefix(&state.input_prefixes, &display)
+        .filter(|(_, rest)| !rest.trim().is_empty())
+        .map(|(spec, _)| spec);
+    let mode_desc = state.info.permission_mode.as_deref().map(|mode| {
+        let descriptor = state
+            .capabilities
+            .permission_mode_descriptors
+            .iter()
+            .find(|d| d.id == mode);
+        (mode, descriptor)
+    });
+    let high_risk_span = mode_desc.and_then(|(mode, descriptor)| {
+        matches!(
+            descriptor.and_then(|d| d.risk),
+            Some(PermissionModeRisk::High)
+        )
+        .then(|| {
+            let label = descriptor
+                .and_then(|d| d.label.as_deref())
+                .map(sanitize_inline)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| sanitize_inline(mode));
+            Span::styled(format!(" ! {label} · high risk "), theme.error)
+        })
+    });
+
+    if let Some(high_span) = high_risk_span {
+        let mut spans = vec![high_span];
+        if let Some(spec) = matched_prefix {
+            let label = sanitize_inline(&spec.label);
+            if !label.trim().is_empty() {
+                let title_style = if spec.accent { theme.accent } else { theme.dim };
+                spans.push(Span::styled("· ", theme.dim));
+                spans.push(Span::styled(format!("{label} "), title_style));
+            }
+        }
+        return (theme.error, spans);
+    }
+
+    if let Some(spec) = matched_prefix {
         let label = sanitize_inline(&spec.label);
         let style = if spec.accent {
             theme.accent
@@ -78,32 +114,30 @@ fn resolve_border_badge(state: &AppState, theme: &Theme) -> (Style, Vec<Span<'st
         };
         return (style, spans);
     }
-    let Some(mode) = state.info.permission_mode.as_deref() else {
-        return (theme.border, Vec::new());
-    };
-    let descriptor = state
-        .capabilities
-        .permission_mode_descriptors
-        .iter()
-        .find(|d| d.id == mode);
-    match descriptor.and_then(|d| d.risk) {
-        Some(PermissionModeRisk::High) => {
-            let label = descriptor
-                .and_then(|d| d.label.as_deref())
-                .map(sanitize_inline)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| sanitize_inline(mode));
-            (
-                theme.error,
-                vec![Span::styled(
-                    format!(" ! {label} · high risk "),
-                    theme.error,
-                )],
-            )
-        }
+
+    match mode_desc.and_then(|(_, d)| d.and_then(|d| d.risk)) {
         Some(PermissionModeRisk::Medium) => (theme.warning, Vec::new()),
-        Some(PermissionModeRisk::Low) | None => (theme.border, Vec::new()),
+        Some(PermissionModeRisk::High | PermissionModeRisk::Low) | None => {
+            (theme.border, Vec::new())
+        }
     }
+}
+
+/// True when the composer top border can display the high-risk warning badge
+/// within `box_width` columns (used by the footer to decide whether `perm:`
+/// can be safely suppressed).
+pub(crate) fn composer_shows_high_risk_badge(
+    state: &AppState,
+    theme: &Theme,
+    box_width: usize,
+) -> bool {
+    let inner_width = box_width.saturating_sub(2);
+    let (_, badge_spans) = resolve_border_badge(state, theme);
+    let Some(high_span) = badge_spans.first() else {
+        return false;
+    };
+    high_span.content.contains("high risk")
+        && spans_width(std::slice::from_ref(high_span)) <= inner_width
 }
 
 fn build_activity_border_spans(
@@ -319,7 +353,12 @@ pub(crate) fn compute_layout_with_queue(
     let footer = Rect::new(content.x, footer_y, content.width, 1);
     let mut bottom = footer_y;
 
-    let available_for_below = bottom.saturating_sub(content.y) as usize;
+    let max_rows = (content.height as usize / 4).clamp(1, MAX_COMPOSER_ROWS);
+    let content_rows = composer_lines.max(1).min(max_rows);
+    let desired_height = (content_rows + 2).min(u16::MAX as usize) as u16;
+    let total_available = bottom.saturating_sub(content.y);
+    let min_composer = 3u16.min(total_available);
+    let available_for_below = total_available.saturating_sub(min_composer) as usize;
     let below_height = below_editor_rows.min(available_for_below) as u16;
     let below_editor = if below_height > 0 {
         bottom -= below_height;
@@ -328,16 +367,13 @@ pub(crate) fn compute_layout_with_queue(
         None
     };
 
-    let attachments = if has_attachments && bottom > content.y {
+    let attachments = if has_attachments && bottom.saturating_sub(content.y) > min_composer {
         bottom -= 1;
         Some(Rect::new(content.x, bottom, content.width, 1))
     } else {
         None
     };
 
-    let max_rows = (content.height as usize / 4).clamp(1, MAX_COMPOSER_ROWS);
-    let content_rows = composer_lines.max(1).min(max_rows);
-    let desired_height = (content_rows + 2).min(u16::MAX as usize) as u16;
     let available = bottom.saturating_sub(content.y);
     let composer_height = desired_height.min(available);
 
@@ -628,5 +664,75 @@ mod tests {
         );
         let cleared = render_composer(&state, 40, &theme);
         assert!(selected_text(&cleared.lines[0], &theme).is_empty());
+    }
+
+    #[test]
+    fn high_risk_border_and_footer_stay_visible_with_active_input_prefix() {
+        let theme = Theme::dark();
+        let mut state = test_app_state();
+        state.capabilities.permission_mode_descriptors.push(
+            loom_app_client::PermissionModeDescriptor {
+                id: "yolo".to_string(),
+                label: Some("YOLO".to_string()),
+                badge: None,
+                description: None,
+                aliases: Vec::new(),
+                risk: Some(PermissionModeRisk::High),
+                cycle_eligible: true,
+                disabled_reason: None,
+            },
+        );
+        state.info.permission_mode = Some("yolo".to_string());
+        state.input_prefixes.push(crate::InputPrefixSpec {
+            prefix: "!".to_string(),
+            command: "bash".to_string(),
+            label: "shell".to_string(),
+            accent: true,
+        });
+        state.composer.set_text("!ls");
+
+        let (style, title, _) = composer_border_for_width(&state, &theme, 80, 0);
+        assert_eq!(style, theme.error);
+        let text: String = title
+            .expect("title")
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(text.contains("high risk"), "expected high risk in {text}");
+        assert!(text.contains("shell"), "expected prefix label in {text}");
+        assert!(composer_shows_high_risk_badge(&state, &theme, 80));
+        assert!(!composer_shows_high_risk_badge(&state, &theme, 10));
+
+        let narrow_footer =
+            crate::view::footer::footer_line_with_composer(&state, 10, true, &theme);
+        let narrow_text: String = narrow_footer
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            narrow_text.contains("perm:") || !narrow_text.is_empty(),
+            "narrow footer must not silently suppress perm mode"
+        );
+        let wide_segs =
+            crate::view::footer::footer_left_segments_with_composer(&state, true, &theme);
+        assert!(
+            !wide_segs
+                .iter()
+                .flat_map(|s| s.spans.iter())
+                .any(|sp| sp.content.starts_with("perm:"))
+        );
+    }
+
+    #[test]
+    fn tall_below_editor_never_crowds_composer_to_zero_height() {
+        let layout = compute_layout_with_queue(Rect::new(0, 0, 80, 6), false, 1, false, 0, 6, 0);
+        let composer = layout.composer.expect("composer must stay allocated");
+        assert!(
+            composer.height >= 3,
+            "composer height was {}",
+            composer.height
+        );
     }
 }

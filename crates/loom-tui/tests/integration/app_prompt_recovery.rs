@@ -13,6 +13,7 @@ fn subsession(child_id: &str, label: &str) -> SubsessionDescriptor {
     SubsessionDescriptor {
         child_session_id: child_id.to_string(),
         parent_session_id: SESSION.to_string(),
+        root_session_id: None,
         label: label.to_string(),
         description: format!("Task for {label}"),
         state: SubsessionState::Running,

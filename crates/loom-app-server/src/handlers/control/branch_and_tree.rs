@@ -336,6 +336,11 @@ pub(in crate::handlers) async fn session_switch_leaf(
         if runtime.shared.is_deleting() || runtime.shared.is_deleted() {
             return Err(RpcError::session_not_found(&params.session_id));
         }
+        crate::ownership::check_expected_revision(
+            runtime.shared.store.as_ref(),
+            &runtime.shared.session_id,
+            params.expected_revision,
+        )?;
         let control = backend.control_facet_mut().ok_or_else(|| {
             map_backend_error(unsupported_facet_error(
                 "control",
@@ -416,6 +421,11 @@ pub(in crate::handlers) async fn session_fork(
         if runtime.shared.is_deleting() {
             return Err(RpcError::session_not_found(&params.session_id));
         }
+        crate::ownership::check_expected_revision(
+            runtime.shared.store.as_ref(),
+            &runtime.shared.session_id,
+            params.expected_revision,
+        )?;
         let control = backend.control_facet_mut().ok_or_else(|| {
             map_backend_error(unsupported_facet_error(
                 "control",

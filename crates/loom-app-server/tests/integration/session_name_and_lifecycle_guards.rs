@@ -414,6 +414,7 @@ fn descriptor(
     SubsessionDescriptor {
         child_session_id: child_id.to_string(),
         parent_session_id: parent_id.to_string(),
+        root_session_id: None,
         label: "worker".to_string(),
         description: String::new(),
         state,

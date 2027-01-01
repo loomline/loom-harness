@@ -727,6 +727,7 @@ async fn non_interactive_child_rejects_mutating_rpcs() {
         SubsessionDescriptor {
             child_session_id: child_id.clone(),
             parent_session_id: "parent-1".to_string(),
+            root_session_id: None,
             label: "readonly-worker".to_string(),
             description: String::new(),
             state: SubsessionState::Idle,

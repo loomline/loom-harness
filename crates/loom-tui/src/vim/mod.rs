@@ -339,12 +339,12 @@ impl VimState {
         if !self.enabled() {
             return;
         }
+        self.reset_transients();
+        if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+            self.mode = VimMode::Normal;
+        }
         if self.mode != VimMode::Insert {
             motion::clamp_normal_cursor(editor);
-        }
-        if let Some(anchor) = self.visual_anchor {
-            let len = editor.atoms().len();
-            self.visual_anchor = Some(if len == 0 { 0 } else { anchor.min(len - 1) });
         }
     }
 

@@ -51,6 +51,7 @@ pub(in crate::handlers) async fn session_set_model(
     };
     if is_running || is_paused {
         if let Some(handle) = runtime.shared.model_switch_handle() {
+            let _model_guard = runtime.shared.model_switch_lock.lock().await;
             let outcome = handle
                 .request_model_switch_with_provider(&params.model, explicit_provider)
                 .map_err(map_backend_error)?;

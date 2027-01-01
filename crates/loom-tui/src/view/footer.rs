@@ -34,7 +34,7 @@ pub(crate) fn footer_line_with_composer(
     if state.search.is_active() {
         return super::search::search_footer_line(state, width, theme);
     }
-    let left = footer_left_segments_with_composer(state, composer_visible, theme);
+    let left = footer_left_segments_for_width(state, composer_visible, Some(width), theme);
     let right = footer_right_segments(state, composer_visible, theme);
     Line::from(compose_prioritized_footer(&left, &right, width, theme))
 }
@@ -65,7 +65,7 @@ pub(crate) fn history_search_footer_line(
         .history_search
         .selected_entry(state.composer.history())
     {
-        let preview = sanitize_inline(entry);
+        let preview = sanitize_inline(&entry.plain_text());
         spans.push(Span::styled(format!("  {preview}"), theme.dim));
     }
     Line::from(truncate_spans(&spans, width))
@@ -87,9 +87,19 @@ pub(crate) fn history_search_footer_cursor(state: &AppState, width: usize) -> Op
 /// - `High`: `⚠ N` diagnostics badge, Vim mode, host footer descriptors (model/permission/plan/thinking).
 /// - `Normal`: footer metadata, extension states, `PgUp: older history`.
 /// - `Low`: brand label, session id, scroll percentage.
+#[cfg(test)]
 pub(crate) fn footer_left_segments_with_composer(
     state: &AppState,
     composer_visible: bool,
+    theme: &Theme,
+) -> Vec<FooterSegment> {
+    footer_left_segments_for_width(state, composer_visible, None, theme)
+}
+
+fn footer_left_segments_for_width(
+    state: &AppState,
+    composer_visible: bool,
+    composer_width: Option<usize>,
     theme: &Theme,
 ) -> Vec<FooterSegment> {
     let mut segs = Vec::new();
@@ -286,11 +296,16 @@ pub(crate) fn footer_left_segments_with_composer(
             .iter()
             .find(|desc| desc.id == mode_id)
             .and_then(|desc| desc.risk);
-        // When the composer is visible, High-risk modes are already prominently
-        // displayed on the composer top border (`! <label> · high risk`); avoid
-        // duplicating them in the single-row footer where they crowd out
-        // extension status and context usage on 80–100 col terminals.
-        if !(composer_visible && risk == Some(loom_app_client::PermissionModeRisk::High)) {
+        // When the composer is visible and wide enough to display the high-risk
+        // badge (`! <label> · high risk`), avoid duplicating it in the single-row
+        // footer where it crowds out extension status and context usage on
+        // 80–100 col terminals. If the terminal is too narrow to show the
+        // border badge, keep `perm:` visible in the footer.
+        let high_risk_on_border = risk == Some(loom_app_client::PermissionModeRisk::High)
+            && composer_visible
+            && composer_width
+                .is_none_or(|w| super::composer::composer_shows_high_risk_badge(state, theme, w));
+        if !high_risk_on_border {
             let mode_label =
                 crate::app::permission_modes::mode_display_label(&state.capabilities, mode_id);
             let label = format!("perm: {mode_label}");

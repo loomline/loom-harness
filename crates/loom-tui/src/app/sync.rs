@@ -91,7 +91,7 @@ impl AppState {
         self.composer.set_text("");
         self.vim.after_submit();
         self.palette.reset();
-        self.triggers.reset();
+        self.triggers.clear_session_data();
         self.command_completion.reset();
         self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
         self.notification_policy.clear_dedupe();
@@ -206,7 +206,7 @@ impl AppState {
             self.modals.clear();
             self.interaction_queue.clear();
             self.palette.reset();
-            self.triggers.reset();
+            self.triggers.clear_session_data();
             self.command_completion.reset();
             self.seen_diagnostics.clear();
             self.diagnostics.clear();
@@ -352,6 +352,7 @@ impl AppState {
             self.reconcile_interaction_queue(snapshot);
             effects.extend(self.reconcile_pending_extension_ui(&snapshot.pending_extension_ui));
         } else {
+            self.triggers.clear_session_data();
             self.attachments.clear();
             self.pending_quick_switch.clear();
             self.modals.clear();

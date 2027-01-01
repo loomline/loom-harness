@@ -169,7 +169,8 @@ impl AppState {
             }
             let name = spec.command.clone();
             let arguments = rest.trim().to_string();
-            self.composer.push_history(&text);
+            self.composer
+                .push_history_atoms(self.composer.atoms().to_vec());
             self.composer.set_text("");
             self.vim.after_submit();
             self.palette.reset();
@@ -199,7 +200,7 @@ impl AppState {
         }
         let behavior = self.streaming_behavior(follow_up, self.running);
         if !text_is_blank {
-            self.composer.push_history(&text);
+            self.composer.push_history_atoms(saved_atoms.clone());
         }
         let prompt_id = self.allocate_prompt_id();
         self.pending_prompts.insert(

@@ -274,6 +274,45 @@ fn history_and_palette_precedence_work_when_vim_enabled() {
 }
 
 #[test]
+fn reconcile_clears_pending_operator_and_visual_anchor_after_undo() {
+    let mut state = vim_state();
+    press(&mut state, ch('i'));
+    type_text(&mut state, "abc");
+    press(&mut state, esc());
+
+    // Enter pending delete operator, then undo externally (Ctrl+Z path calls reconcile).
+    press(&mut state, ch('d'));
+    press(
+        &mut state,
+        KeyStroke::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
+    );
+    press(&mut state, ch('h'));
+    assert_eq!(
+        state.composer.expanded_text(),
+        "",
+        "h after Ctrl+Z with pending d must not trigger stale delete on subsequent text"
+    );
+
+    // Visual mode is exited cleanly on Ctrl+Z undo.
+    press(&mut state, ch('i'));
+    type_text(&mut state, "abc");
+    press(&mut state, esc());
+    press(&mut state, ch('v'));
+    assert_eq!(state.vim.mode(), VimMode::Visual);
+    press(
+        &mut state,
+        KeyStroke::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
+    );
+    assert_eq!(state.vim.mode(), VimMode::Normal);
+    assert!(
+        state
+            .vim
+            .visual_selection_range(state.composer.editor())
+            .is_none()
+    );
+}
+
+#[test]
 fn file_search_insertion_works_in_vim_insert_mode() {
     let mut state = vim_state();
     press(&mut state, ch('i'));

@@ -478,3 +478,40 @@ fn soft_wrap_hard_breaks_instead_of_overflowing_width_with_wide_cells() {
         assert!(w <= 5, "row width {w} exceeded 5: {row:?}");
     }
 }
+
+#[test]
+fn history_round_trips_paste_and_mention_atoms_across_prev_next() {
+    let mut composer = Composer::new();
+    composer.insert_str("/quit\nsecond\nline3\nline4\nline5");
+    composer.insert_str(" ");
+    let at = composer.cursor();
+    composer.replace_range_with_mention(at, at, mention("child-1"));
+    assert!(composer.starts_with_paste_atom());
+
+    let submitted = composer.atoms().to_vec();
+    composer.push_history_atoms(submitted.clone());
+    composer.set_text("draft");
+
+    assert!(composer.history_prev());
+    assert!(
+        composer.starts_with_paste_atom(),
+        "recalled history entry must preserve leading Atom::Paste"
+    );
+    assert!(
+        composer
+            .atoms()
+            .iter()
+            .any(|atom| matches!(atom, Atom::Mention { id, .. } if id == "child-1")),
+        "recalled history entry must preserve Atom::Mention"
+    );
+    assert!(composer.history_next());
+    assert_eq!(composer.expanded_text(), "draft");
+
+    // Draft paste atom also survives history_prev -> history_next.
+    composer.set_text("");
+    composer.insert_str("/exit\nl2\nl3\nl4\nl5");
+    assert!(composer.starts_with_paste_atom());
+    assert!(composer.history_prev());
+    assert!(composer.history_next());
+    assert!(composer.starts_with_paste_atom());
+}

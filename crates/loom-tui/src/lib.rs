@@ -63,8 +63,8 @@ pub use diff::{
     render_file_diff_with_options, render_unified_diff, render_unified_diff_with_options,
 };
 pub use editor::{
-    Atom, Composer, ComposerRender, Editor, EditorLayout, LayoutCell, LayoutCellKind, LayoutRow,
-    MAX_HISTORY, MAX_UNDO, MentionAtom, PASTE_MAX_CHARS, PASTE_MAX_NEWLINES, PasteBlock,
+    Atom, Composer, ComposerRender, Editor, EditorLayout, HistoryEntry, LayoutCell, LayoutCellKind,
+    LayoutRow, MAX_HISTORY, MAX_UNDO, MentionAtom, PASTE_MAX_CHARS, PASTE_MAX_NEWLINES, PasteBlock,
     paste_label,
 };
 pub use error::TuiError;

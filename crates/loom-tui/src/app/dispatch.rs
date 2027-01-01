@@ -180,7 +180,26 @@ impl AppState {
                         }
                         _ => {}
                     }
-                    self.cleanup_closed_modal(&modal);
+                    let keep_pending_ext_ui = match &effect {
+                        Effect::ExtensionUiResolve { request_id, .. }
+                            if matches!(
+                                &modal,
+                                super::modals::Modal::ExtensionUi {
+                                    request_id: modal_id,
+                                    ..
+                                } if modal_id == request_id
+                            ) =>
+                        {
+                            if let Some(pending) = self.pending_extension_ui.get_mut(request_id) {
+                                pending.cancelling = true;
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !keep_pending_ext_ui {
+                        self.cleanup_closed_modal(&modal);
+                    }
                     was_interaction
                 } else {
                     false

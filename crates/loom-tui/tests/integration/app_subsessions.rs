@@ -28,6 +28,7 @@ fn descriptor(
     SubsessionDescriptor {
         child_session_id: child_id.to_string(),
         parent_session_id: parent_id.to_string(),
+        root_session_id: None,
         label: label.to_string(),
         description: format!("Task for {label}"),
         state,

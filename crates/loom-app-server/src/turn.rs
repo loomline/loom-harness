@@ -422,9 +422,13 @@ async fn run_turn_task(
         .map_or_else(Vec::new, |facet| facet.models());
     {
         let mut state = shared.state.lock().await;
-        state.commands = commands.ok();
+        if let Ok(commands) = commands {
+            state.commands = Some(commands);
+        }
         state.resource_diagnostics = Some(diagnostics);
-        state.extensions = extensions.ok();
+        if let Ok(extensions) = extensions {
+            state.extensions = Some(extensions);
+        }
         state.models = Some(models);
     }
     let steer = backend.prepare_turn_steering();
@@ -721,7 +725,9 @@ async fn run_turn_task(
             }
         } else {
             if let Some((commands, diagnostics)) = refreshed_commands {
-                state.commands = commands.ok();
+                if let Ok(commands) = commands {
+                    state.commands = Some(commands);
+                }
                 state.resource_diagnostics = Some(diagnostics);
                 shared
                     .emit_locked(&mut state, SessionEvent::CommandsChanged)
@@ -806,7 +812,9 @@ async fn run_turn_task(
                     )
                     .await;
                     if let Some((commands, diagnostics)) = settled_commands {
-                        state.commands = commands.ok();
+                        if let Ok(commands) = commands {
+                            state.commands = Some(commands);
+                        }
                         state.resource_diagnostics = Some(diagnostics);
                         shared
                             .emit_locked(&mut state, SessionEvent::CommandsChanged)

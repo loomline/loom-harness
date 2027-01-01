@@ -55,7 +55,7 @@ impl AppState {
                 self.status_hint = None;
             }
         }
-        let _ = self.prune_expired_toasts(now);
+        let toasts_pruned = self.prune_expired_toasts(now);
         for modal in self.modals.iter_mut() {
             if let Modal::Approval { guard_until, .. } = modal
                 && guard_until.is_some_and(|until| now >= until)
@@ -71,7 +71,7 @@ impl AppState {
             self.sync_palette();
             effects.extend(self.sync_mentions());
         }
-        (effects, reveal_changed)
+        (effects, reveal_changed || toasts_pruned)
     }
 
     /// Queue position `(1-based current, total)` for the active or queued
@@ -215,6 +215,9 @@ impl AppState {
                     modal.replace_interaction(updated);
                 }
             } else if !self.child_pending_approvals.contains_key(&active_id) {
+                if let Some(modal) = self.modals.interaction_modal_mut(&active_id).cloned() {
+                    self.preserve_ask_user_draft(&modal);
+                }
                 self.modals.remove_interaction(&active_id);
             }
         }
