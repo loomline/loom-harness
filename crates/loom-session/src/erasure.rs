@@ -561,6 +561,7 @@ pub fn apply_erasure_in_memory(
 
     let mut related_call_ids: HashSet<String> = HashSet::new();
     let mut related_invocation_ids: HashSet<String> = HashSet::new();
+    let mut related_interaction_ids: HashSet<String> = HashSet::new();
     let target_id_set: HashSet<&str> = target_entry_ids.iter().map(String::as_str).collect();
     for target_id in target_entry_ids {
         let idx = index_by_id[target_id];
@@ -588,12 +589,26 @@ pub fn apply_erasure_in_memory(
                 if !request.tool_call_id().is_empty() {
                     related_call_ids.insert(request.tool_call_id().to_string());
                 }
+                if !request.header().interaction_id.is_empty() {
+                    related_interaction_ids.insert(request.header().interaction_id.clone());
+                }
                 if !execution.invocation_id.is_empty() {
                     related_invocation_ids.insert(execution.invocation_id.clone());
                 }
             }
-            EntryKind::SuspensionResolved { execution, .. }
-            | EntryKind::InvocationStarted { execution, .. }
+            EntryKind::SuspensionResolved {
+                execution,
+                interaction_id,
+                ..
+            } => {
+                if !interaction_id.is_empty() {
+                    related_interaction_ids.insert(interaction_id.clone());
+                }
+                if !execution.invocation_id.is_empty() {
+                    related_invocation_ids.insert(execution.invocation_id.clone());
+                }
+            }
+            EntryKind::InvocationStarted { execution, .. }
             | EntryKind::InvocationEnded { execution, .. }
             | EntryKind::StateDelta { execution, .. } => {
                 if !execution.invocation_id.is_empty() {
@@ -601,11 +616,17 @@ pub fn apply_erasure_in_memory(
                 }
             }
             EntryKind::PendingInteraction { interaction } => {
+                if !interaction.id.is_empty() {
+                    related_interaction_ids.insert(interaction.id.clone());
+                }
                 if let InteractionKind::ToolApproval { call_id, .. } = &interaction.kind
                     && !call_id.is_empty()
                 {
                     related_call_ids.insert(call_id.clone());
                 }
+            }
+            EntryKind::InteractionResolved { interaction_id, .. } if !interaction_id.is_empty() => {
+                related_interaction_ids.insert(interaction_id.clone());
             }
             _ => {}
         }
@@ -665,12 +686,40 @@ pub fn apply_erasure_in_memory(
         }
     }
 
+    // Collect interaction IDs from companion `PendingInteraction` and
+    // `SuspensionRecord` entries linked via `related_call_ids` before
+    // redacting `InteractionResolved` / `SuspensionResolved` regardless of order.
+    if !related_call_ids.is_empty() {
+        for entry in entries.iter() {
+            match &entry.kind {
+                EntryKind::PendingInteraction { interaction } => {
+                    if matches!(
+                        &interaction.kind,
+                        InteractionKind::ToolApproval { call_id, .. }
+                            if related_call_ids.contains(call_id)
+                    ) && !interaction.id.is_empty()
+                    {
+                        related_interaction_ids.insert(interaction.id.clone());
+                    }
+                }
+                EntryKind::SuspensionRecord { request, .. }
+                    if related_call_ids.contains(request.tool_call_id())
+                        && !request.header().interaction_id.is_empty() =>
+                {
+                    related_interaction_ids.insert(request.header().interaction_id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
     let erased_blobs: HashSet<String> = erased_blob_ids
         .iter()
         .map(|id| id.to_ascii_lowercase())
         .collect();
     if !related_call_ids.is_empty()
         || !related_invocation_ids.is_empty()
+        || !related_interaction_ids.is_empty()
         || !erased_blobs.is_empty()
     {
         for entry in entries.iter_mut() {
@@ -698,6 +747,14 @@ pub fn apply_erasure_in_memory(
                         });
                     }
                 }
+                EntryKind::TaskNotification { artifact_ref, .. }
+                    if !erased_blobs.is_empty()
+                        && artifact_ref.as_ref().is_some_and(|artifact| {
+                            erased_blobs.contains(&artifact.id.to_ascii_lowercase())
+                        }) =>
+                {
+                    *artifact_ref = None;
+                }
                 EntryKind::PendingInteraction { interaction } => {
                     let matches_call = matches!(
                         &interaction.kind,
@@ -721,6 +778,16 @@ pub fn apply_erasure_in_memory(
                         *interaction = redact_pending_interaction(old);
                     }
                 }
+                EntryKind::InteractionResolved {
+                    interaction_id,
+                    resolution,
+                } if related_interaction_ids.contains(interaction_id) => {
+                    let old = std::mem::replace(
+                        resolution,
+                        InteractionResolution::Approved { grant_scope: None },
+                    );
+                    *resolution = redact_interaction_resolution(old);
+                }
                 EntryKind::SuspensionRecord { request, .. }
                     if related_call_ids.contains(request.tool_call_id()) =>
                 {
@@ -733,6 +800,19 @@ pub fn apply_erasure_in_memory(
                         },
                     );
                     *request = redact_suspension_request(old);
+                }
+                EntryKind::SuspensionResolved {
+                    interaction_id,
+                    resolution,
+                    grant_ref,
+                    ..
+                } if related_interaction_ids.contains(interaction_id) => {
+                    let old = std::mem::replace(
+                        resolution,
+                        InteractionResolution::Approved { grant_scope: None },
+                    );
+                    *resolution = redact_interaction_resolution(old);
+                    *grant_ref = None;
                 }
                 _ => {}
             }

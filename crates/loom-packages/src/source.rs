@@ -176,15 +176,26 @@ fn validate_git_ref(reference: &str) -> PackageResult<()> {
     Ok(())
 }
 
+const ALLOWED_GIT_SCHEMES: &[&str] = &["https://", "http://", "ssh://", "git://", "file://"];
+
 fn validate_git_url(url: &str) -> PackageResult<()> {
     // URLs are argv elements passed to `git clone`; reject anything that could
-    // be parsed as an option or smuggle control characters.
+    // be parsed as an option, invoke a remote helper (such as `ext::`), or
+    // smuggle control characters.
     if url.is_empty()
         || url.starts_with('-')
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(invalid_request(format!(
             "invalid git package source URL `{url}`: URLs must not start with `-` or contain whitespace"
+        )));
+    }
+    if !ALLOWED_GIT_SCHEMES
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+    {
+        return Err(invalid_request(format!(
+            "invalid git package source URL `{url}`: scheme must be one of https://, http://, ssh://, git://, or file://"
         )));
     }
     Ok(())
@@ -394,8 +405,14 @@ async fn clone_git(
     staging: &Path,
     git_timeout: Duration,
 ) -> PackageResult<String> {
+    validate_git_url(url)?;
+    if let Some(reference) = reference {
+        validate_git_ref(reference)?;
+    }
     let mut clone = Command::new("git");
     clone
+        .arg("-c")
+        .arg("protocol.ext.allow=never")
         .arg("clone")
         .arg("--quiet")
         .arg("--")
@@ -409,6 +426,9 @@ async fn clone_git(
     )
     .await?;
     if let Some(reference) = reference {
+        // Place `--` after `reference`: `git checkout --detach -- <ref>` rejects
+        // the ref as a pathspec, while trailing `--` prevents ref/path ambiguity
+        // and `validate_git_ref` blocks leading `-` option flags.
         let mut checkout = Command::new("git");
         checkout
             .arg("-C")
@@ -416,7 +436,8 @@ async fn clone_git(
             .arg("checkout")
             .arg("--quiet")
             .arg("--detach")
-            .arg(reference);
+            .arg(reference)
+            .arg("--");
         git_stdout(
             checkout,
             &format!("git checkout of ref `{reference}` in `{url}`"),
@@ -890,6 +911,48 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidRequest, "{error:?}");
         drop(staging);
         assert!(!staging_path.exists(), "failed staging dir must be removed");
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn git_url_allowlist_accepts_safe_schemes_and_rejects_ext_and_unknown_schemes() {
+        for allowed in [
+            "https://example.invalid/repo.git",
+            "http://example.invalid/repo.git",
+            "ssh://git@example.invalid/repo.git",
+            "git://example.invalid/repo.git",
+            "file:///tmp/repo.git",
+        ] {
+            assert!(
+                validate_git_url(allowed).is_ok(),
+                "expected allowed git URL: {allowed}"
+            );
+        }
+        for rejected in [
+            "ext::/bin/sh -c id",
+            "ext::sh -c touch% /tmp/pwn",
+            "ftp://example.invalid/repo.git",
+            "git::https://example.invalid/repo.git",
+            "git@example.invalid:org/repo.git",
+            "/tmp/bare/path",
+            "--upload-pack=sh",
+        ] {
+            let err = validate_git_url(rejected).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidRequest, "{rejected}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn clone_git_rejects_ext_remote_helper_even_when_bypassing_parse() {
+        let parent = temp_parent();
+        let staging = StagingDir::new_in(&parent).unwrap();
+        let spec = SourceSpec::Git {
+            url: "ext::/bin/sh -c id".to_string(),
+            reference: None,
+        };
+        let err = materialize(&spec, staging.path(), None).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidRequest, "{err:?}");
+        drop(staging);
         let _ = fs::remove_dir_all(&parent);
     }
 }

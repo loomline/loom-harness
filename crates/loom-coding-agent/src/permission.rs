@@ -386,11 +386,18 @@ impl PlanModeState {
         {
             return None;
         }
-        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        let file = opts.open(&path).ok()?;
+        let metadata = file.metadata().ok()?;
         if !metadata.is_file() || metadata.len() > PLAN_MAX_BYTES as u64 {
             return None;
         }
-        let file = std::fs::File::open(&path).ok()?;
         let mut bytes = Vec::new();
         file.take(PLAN_MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)

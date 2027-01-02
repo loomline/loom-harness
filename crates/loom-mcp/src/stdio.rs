@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, channel, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -24,6 +24,8 @@ use crate::transport::{
     parse_server_notification, progress_token, rpc_notification, rpc_request,
 };
 
+/// Default maximum number of buffered server-initiated notifications.
+pub const DEFAULT_NOTIFICATION_CHANNEL_CAPACITY: usize = 256;
 /// Default maximum size (bytes) of one newline-delimited JSON-RPC frame on stdout.
 pub const DEFAULT_MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Default maximum number of recent stderr lines retained in the ring buffer.
@@ -410,7 +412,7 @@ fn fail_reader(state: &StdMutex<ReaderState>, error: LoomError) {
 
 async fn dispatch_reader_message(
     state: &StdMutex<ReaderState>,
-    notifications: &UnboundedSender<ServerNotification>,
+    notifications: &Sender<ServerNotification>,
     stdin: &Mutex<Option<ChildStdin>>,
     value: Value,
 ) {
@@ -459,8 +461,18 @@ async fn dispatch_reader_message(
     }
     if let Some(notification) = parse_server_notification(&value)
         && notification.method != "notifications/progress"
+        && let Err(err) = notifications.try_send(notification)
     {
-        let _ = notifications.send(notification);
+        match err {
+            tokio::sync::mpsc::error::TrySendError::Full(dropped) => {
+                tracing::warn!(
+                    method = %dropped.method,
+                    capacity = DEFAULT_NOTIFICATION_CHANNEL_CAPACITY,
+                    "mcp stdio notification channel full; dropping notification"
+                );
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {}
+        }
     }
 }
 
@@ -556,7 +568,7 @@ struct StdioInner {
     stderr_task: StdMutex<Option<JoinHandle<()>>>,
     exited: watch::Receiver<bool>,
     close_started: AtomicBool,
-    notification_rx: StdMutex<Option<UnboundedReceiver<ServerNotification>>>,
+    notification_rx: StdMutex<Option<Receiver<ServerNotification>>>,
     #[cfg(not(unix))]
     kill_tx: UnboundedSender<ChildSignal>,
 }
@@ -699,7 +711,7 @@ impl StdioTransport {
             let _ = stderr_done_tx.send(true);
             None
         };
-        let (notifications, notification_rx) = unbounded_channel();
+        let (notifications, notification_rx) = channel(DEFAULT_NOTIFICATION_CHANNEL_CAPACITY);
         let (kill_tx, kill_rx) = unbounded_channel();
         let state = Arc::new(StdMutex::new(ReaderState::default()));
         let stdin = Arc::new(Mutex::new(Some(stdin)));
@@ -790,7 +802,7 @@ async fn wait_for_stderr_flush(mut done: watch::Receiver<bool>) {
 async fn read_stdout(
     stdout: ChildStdout,
     state: Arc<StdMutex<ReaderState>>,
-    notifications: UnboundedSender<ServerNotification>,
+    notifications: Sender<ServerNotification>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     stderr: Arc<StdMutex<StderrRing>>,
     stderr_done: watch::Receiver<bool>,
@@ -918,7 +930,7 @@ impl Transport for StdioTransport {
             || *self.inner.exited.borrow()
     }
 
-    fn take_notifications(&self) -> Option<UnboundedReceiver<ServerNotification>> {
+    fn take_notifications(&self) -> Option<Receiver<ServerNotification>> {
         self.inner
             .notification_rx
             .lock()

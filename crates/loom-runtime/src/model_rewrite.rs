@@ -14,7 +14,7 @@
 //! - S2 untrusted provenance framing and S3 budget checks on rewritten messages
 //!   and `ephemeral_tail`.
 //! - Post-`Verdict::Ask` approval TOCTOU rejection via canonical digest binding
-//!   across `(model, system, tools, messages, ephemeral_tail, params, prompt_cache_key)`.
+//!   across `(model, system, tools, messages, ephemeral_tail, ephemeral_tail_meta, params, prompt_cache_key)`.
 //! - Re-evaluation of host/extension `model.request` (`before_provider_request`)
 //!   gates on semantic rewrites (including `once: true` hooks, failing closed
 //!   if a gate denies, asks, errors, or requires transforming the rewritten request).
@@ -245,6 +245,7 @@ async fn validate_runtime_model_rewrite(
         || rewrite.tools_changed()
         || rewrite.params_changed()
         || rewrite.prompt_cache_key_changed()
+        || rewrite.ephemeral_tail_meta_changed()
         || msg_diff != MessageDiffClass::Equivalent
         || tail_diff != MessageDiffClass::Equivalent;
 
@@ -271,6 +272,7 @@ async fn validate_runtime_model_rewrite(
         curr_tail: &curr_tail,
         msgs_changed: msg_diff != MessageDiffClass::Equivalent,
         tail_changed: tail_diff != MessageDiffClass::Equivalent,
+        tail_meta_changed: rewrite.ephemeral_tail_meta_changed(),
     })?;
 
     if semantic_rewrite && !ctx.gate_hooks.is_empty() {
@@ -596,6 +598,7 @@ struct S2S3Check<'a> {
     curr_tail: &'a [Message],
     msgs_changed: bool,
     tail_changed: bool,
+    tail_meta_changed: bool,
 }
 
 fn validate_s2_s3_invariants(check: S2S3Check<'_>) -> Result<(), LoomError> {
@@ -608,6 +611,7 @@ fn validate_s2_s3_invariants(check: S2S3Check<'_>) -> Result<(), LoomError> {
         curr_tail,
         msgs_changed: msgs_semantically_changed,
         tail_changed: tail_semantically_changed,
+        tail_meta_changed,
     } = check;
     let formatter = ctx
         .provenance_formatter
@@ -630,46 +634,46 @@ fn validate_s2_s3_invariants(check: S2S3Check<'_>) -> Result<(), LoomError> {
         }
     }
 
-    if tail_semantically_changed {
-        if let Some(fmt) = formatter.as_deref() {
-            for msg in curr_tail {
-                let matches_orig = orig_tail.iter().any(|orig| {
-                    classify_single_message_diff(orig, msg) == MessageDiffClass::Equivalent
-                });
-                if matches_orig {
-                    continue;
-                }
-                let mut probe = msg.clone();
-                fmt.format_s3_message(&mut probe);
-                if probe != *msg {
-                    return Err(unformatted_untrusted_error("ephemeral_tail"));
-                }
+    if tail_semantically_changed && let Some(fmt) = formatter.as_deref() {
+        for msg in curr_tail {
+            let matches_orig = orig_tail.iter().any(|orig| {
+                classify_single_message_diff(orig, msg) == MessageDiffClass::Equivalent
+            });
+            if matches_orig {
+                continue;
+            }
+            let mut probe = msg.clone();
+            fmt.format_s3_message(&mut probe);
+            if probe != *msg {
+                return Err(unformatted_untrusted_error("ephemeral_tail"));
             }
         }
+    }
 
-        if let Some(budget_slot) = &ctx.s3_budget {
-            let s3_cfg = *budget_slot.lock().unwrap_or_else(|e| e.into_inner());
-            if s3_cfg.enabled {
-                let mut probe_req = rewrite.current.clone();
-                let stats = S3BudgetGate::new(s3_cfg).apply_request(&mut probe_req, None);
-                if stats.dropped_count > 0 || stats.trimmed_count > 0 {
-                    return Err(LoomError::new(
-                        ErrorKind::Permission,
-                        format!(
-                            "model_call middleware ephemeral_tail rewrite exceeds S3 budget (max_tokens={}, retrieval_max_tokens={})",
-                            s3_cfg.max_tokens, s3_cfg.retrieval_max_tokens
-                        ),
-                    )
-                    .with_retryable(false)
-                    .with_phase(ErrorPhase::Middleware)
-                    .with_details(json!({
-                        "code": "model_rewrite_s3_budget_exceeded",
-                        "max_tokens": s3_cfg.max_tokens,
-                        "retrieval_max_tokens": s3_cfg.retrieval_max_tokens,
-                        "dropped_count": stats.dropped_count,
-                        "trimmed_count": stats.trimmed_count,
-                    })));
-                }
+    if (tail_semantically_changed || tail_meta_changed)
+        && let Some(budget_slot) = &ctx.s3_budget
+    {
+        let s3_cfg = *budget_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if s3_cfg.enabled {
+            let mut probe_req = rewrite.current.clone();
+            let stats = S3BudgetGate::new(s3_cfg).apply_request(&mut probe_req, None);
+            if stats.dropped_count > 0 || stats.trimmed_count > 0 {
+                return Err(LoomError::new(
+                    ErrorKind::Permission,
+                    format!(
+                        "model_call middleware ephemeral_tail rewrite exceeds S3 budget (max_tokens={}, retrieval_max_tokens={})",
+                        s3_cfg.max_tokens, s3_cfg.retrieval_max_tokens
+                    ),
+                )
+                .with_retryable(false)
+                .with_phase(ErrorPhase::Middleware)
+                .with_details(json!({
+                    "code": "model_rewrite_s3_budget_exceeded",
+                    "max_tokens": s3_cfg.max_tokens,
+                    "retrieval_max_tokens": s3_cfg.retrieval_max_tokens,
+                    "dropped_count": stats.dropped_count,
+                    "trimmed_count": stats.trimmed_count,
+                })));
             }
         }
     }

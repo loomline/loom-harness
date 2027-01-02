@@ -25,6 +25,7 @@ mod projection_system_free;
 mod prompt_snapshot;
 mod prompt_snapshot_race;
 mod security_erasure;
+mod security_erasure_companions;
 mod session_metadata;
 mod session_store;
 mod session_tree;

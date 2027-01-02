@@ -474,9 +474,13 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (base_epoch, _file_lock) =
+            check_commit_authority(&path, 0, lease.map(|l| l.writer_epoch))?;
         let (session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
-        let writer_epoch =
-            check_commit_authority(&path, session.writer_epoch, lease.map(|l| l.writer_epoch))?;
+        let writer_epoch = match lease {
+            Some(_) => base_epoch,
+            None => base_epoch.max(session.writer_epoch),
+        };
         if let Some(expected) = expected_revision
             && session.commit_seq != expected
         {
@@ -522,8 +526,9 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (base_epoch, _file_lock) = check_commit_authority(&path, 0, None)?;
         let (session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
-        let writer_epoch = check_commit_authority(&path, session.writer_epoch, None)?;
+        let writer_epoch = base_epoch.max(session.writer_epoch);
         if let Some(leaf) = session.leaf.as_deref()
             && session.get(leaf).is_none()
         {
@@ -574,8 +579,9 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (base_epoch, _file_lock) = check_commit_authority(&path, 0, None)?;
         let (session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
-        let writer_epoch = check_commit_authority(&path, session.writer_epoch, None)?;
+        let writer_epoch = base_epoch.max(session.writer_epoch);
         if session.get(leaf).is_none() {
             return Err(LoomError::session(format!("unknown leaf entry: {leaf}")));
         }
@@ -601,8 +607,9 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (base_epoch, _file_lock) = check_commit_authority(&path, 0, None)?;
         let (mut session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
-        let writer_epoch = check_commit_authority(&path, session.writer_epoch, None)?;
+        let writer_epoch = base_epoch.max(session.writer_epoch);
         if session.get(entry_id).is_none() {
             return Err(LoomError::session(format!(
                 "unknown fork entry: {entry_id}"
@@ -649,8 +656,9 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (base_epoch, _file_lock) = check_commit_authority(&path, 0, None)?;
         let (session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
-        let writer_epoch = check_commit_authority(&path, session.writer_epoch, None)?;
+        let writer_epoch = base_epoch.max(session.writer_epoch);
         if session.get(entry_id).is_none() {
             return Err(LoomError::session(format!(
                 "unknown fork entry: {entry_id}"
@@ -684,8 +692,9 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (base_epoch, _file_lock) = check_commit_authority(&path, 0, None)?;
         let (session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
-        let writer_epoch = check_commit_authority(&path, session.writer_epoch, None)?;
+        let writer_epoch = base_epoch.max(session.writer_epoch);
         if session.leaf.as_ref() != expected_leaf {
             return Err(LoomError::session("session branch changed concurrently"));
         }
@@ -731,8 +740,8 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (_, _file_lock) = check_commit_authority(&path, 0, lease.map(|l| l.writer_epoch))?;
         let (session, _, _, _) = self.load_for_mutation(id)?;
-        let _ = check_commit_authority(&path, session.writer_epoch, lease.map(|l| l.writer_epoch))?;
         validate_erasure_targets(&session.entries, &validated.entry_ids)
     }
 
@@ -755,9 +764,13 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (base_epoch, _file_lock) =
+            check_commit_authority(&path, 0, lease.map(|l| l.writer_epoch))?;
         let (mut session, _, _, _) = self.load_for_mutation(id)?;
-        let writer_epoch =
-            check_commit_authority(&path, session.writer_epoch, lease.map(|l| l.writer_epoch))?;
+        let writer_epoch = match lease {
+            Some(_) => base_epoch,
+            None => base_epoch.max(session.writer_epoch),
+        };
 
         apply_erasure_in_memory(
             &mut session.entries,

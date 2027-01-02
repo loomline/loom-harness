@@ -10,7 +10,7 @@ use loom_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::entry::{EntryId, EntryKind, SessionEntry};
+use crate::entry::{EntryId, EntryKind, ExtensionContentVisibility, SessionEntry};
 use crate::session::{Session, subagent_notification_message};
 
 /// Default output token cap for [`search_session_history`].
@@ -239,6 +239,10 @@ fn render_searchable_entry(entry: &SessionEntry) -> Option<RenderedEntry> {
             content: render_message(message),
         }),
         EntryKind::ExtensionContent {
+            visibility: ExtensionContentVisibility::UserOnly,
+            ..
+        } => None,
+        EntryKind::ExtensionContent {
             provenance,
             content,
             ..
@@ -277,12 +281,23 @@ fn render_searchable_entry(entry: &SessionEntry) -> Option<RenderedEntry> {
     }
 }
 
-fn render_any_entry(entry: &SessionEntry) -> RenderedEntry {
+fn render_any_entry(entry: &SessionEntry) -> Result<RenderedEntry, LoomError> {
     if let Some(rendered) = render_searchable_entry(entry) {
-        return rendered;
+        return Ok(rendered);
     }
     match &entry.kind {
-        EntryKind::Custom { data, namespace } => RenderedEntry {
+        EntryKind::ExtensionContent {
+            visibility: ExtensionContentVisibility::UserOnly,
+            ..
+        }
+        | EntryKind::CustomMessage { display: false, .. } => Err(LoomError::new(
+            ErrorKind::Permission,
+            format!(
+                "session entry is not visible to model history: {}",
+                entry.id
+            ),
+        )),
+        EntryKind::Custom { data, namespace } => Ok(RenderedEntry {
             role: None,
             kind: "custom",
             provenance: None,
@@ -290,13 +305,13 @@ fn render_any_entry(entry: &SessionEntry) -> RenderedEntry {
                 Some(ns) => format!("[custom:{ns}] {data}"),
                 None => data.to_string(),
             },
-        },
-        other => RenderedEntry {
+        }),
+        other => Ok(RenderedEntry {
             role: None,
             kind: "metadata",
             provenance: None,
             content: serde_json::to_string(other).unwrap_or_default(),
-        },
+        }),
     }
 }
 
@@ -526,7 +541,7 @@ pub fn read_session_entry_page(
             )
         })?;
 
-    let rendered = render_any_entry(entry);
+    let rendered = render_any_entry(entry)?;
     let effective_limit = if limit == 0 {
         DEFAULT_CONTEXT_READ_PAGE_BYTES
     } else {

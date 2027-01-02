@@ -3,7 +3,7 @@
 //! registrations.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,7 @@ use crate::builder_fields::{
 pub(crate) use crate::builder_fields::{sha256_hex, validate_yaml_frontmatter};
 use crate::diagnostics::ResourceDiagnostic;
 use crate::frontmatter::{ParsedFrontmatter, parse_yaml_mapping, strip_line_ending};
+use crate::fs_util::open_regular_nofollow;
 use crate::model::{FileIntegrity, Skill, SkillBodySource, SkillOrigin};
 use crate::validate::{validate_skill_description, validate_skill_name};
 
@@ -471,7 +472,7 @@ fn scan_skill_file(
     diag_path: &Path,
     compute_sha256: bool,
 ) -> Result<ScannedSkillFile, SkillBuildError> {
-    let file = File::open(skill_md).map_err(|err| {
+    let file = open_regular_nofollow(skill_md).map_err(|err| {
         SkillBuildError::io(
             diag_path.to_path_buf(),
             format!("failed to read file: {err}"),
@@ -625,4 +626,25 @@ fn count_str_body(body: &str) -> (usize, usize) {
     }
     let lines = body.lines().count();
     (bytes, lines)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn scan_skill_file_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.md");
+        std::fs::write(&target, "---\ndescription: x\n---\nbody\n").unwrap();
+        let link = dir.path().join("SKILL.md");
+        symlink(&target, &link).unwrap();
+
+        let err = scan_skill_file(&link, &link, false)
+            .err()
+            .expect("symlink must be rejected");
+        assert!(err.message.contains("failed to read file"), "{err:?}");
+    }
 }

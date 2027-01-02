@@ -595,3 +595,250 @@ fn persistent_grants_reload_across_sessions_and_config_reload_preserves_session_
         Some(PermissionMode::DONT_ASK)
     );
 }
+
+#[tokio::test]
+async fn switch_session_and_reset_restore_permission_mode_and_rollback_preserves_previous() {
+    use loom_runtime::session::{RebuildHook, RebuildView};
+    use loom_session::SessionStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleRebuildHook {
+        reject: AtomicBool,
+    }
+
+    impl RebuildHook for ToggleRebuildHook {
+        fn before_commit(&self, _view: &RebuildView<'_>) -> Result<(), LoomError> {
+            if self.reject.load(Ordering::SeqCst) {
+                return Err(LoomError::new(ErrorKind::Config, "rebuild rejected"));
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(loom_testing::MemorySessionStore::new());
+    let hook = Arc::new(ToggleRebuildHook {
+        reject: AtomicBool::new(false),
+    });
+    let model = loom_runtime::ResolvedModel {
+        model: "m".to_string(),
+        provider: "mock".to_string(),
+        base_url: None,
+        params: loom_core::ModelParams::default(),
+        info: fallback_model_info("m", "mock"),
+    };
+    let mut session = RuntimeSession::new(
+        SessionPaths::new(ws, ".test"),
+        RuntimeConfig::default(),
+        model,
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        SessionOptions::default().with_session_store(Arc::clone(&store)),
+        RuntimeHooks::new().with_rebuild_hook(Arc::clone(&hook) as Arc<dyn RebuildHook>),
+    )
+    .unwrap();
+    let live_policy = session.live_permission_policy();
+    let session_a = session.session_id().to_string();
+    session
+        .set_permission_mode(PermissionMode::new(PermissionMode::BYPASS))
+        .unwrap();
+    assert_eq!(
+        session.live_permission_mode().as_str(),
+        PermissionMode::BYPASS
+    );
+
+    let session_b = store.create().unwrap().id;
+    let session_c = store.create().unwrap().id;
+    store
+        .append(
+            &session_c,
+            EntryKind::PermissionMode {
+                mode: PermissionMode::ACCEPT_EDITS.to_string(),
+            },
+        )
+        .unwrap();
+
+    // Failed switch_session rollback preserves previous permission mode.
+    hook.reject.store(true, Ordering::SeqCst);
+    assert!(session.switch_session(&session_b).await.is_err());
+    assert_eq!(session.session_id(), session_a);
+    assert_eq!(session.permission_mode().as_str(), PermissionMode::BYPASS);
+    assert_eq!(
+        session.live_permission_mode().as_str(),
+        PermissionMode::BYPASS
+    );
+    assert_eq!(
+        live_policy.evaluate(&shell_req(PermissionMode::DEFAULT, "mkdir x", None)),
+        PermissionDecision::Allow
+    );
+
+    // Switching to session B (no persisted mode) resets to configured default.
+    hook.reject.store(false, Ordering::SeqCst);
+    session.switch_session(&session_b).await.unwrap();
+    assert_eq!(session.permission_mode().as_str(), PermissionMode::DEFAULT);
+    assert_eq!(
+        session.live_permission_mode().as_str(),
+        PermissionMode::DEFAULT
+    );
+    assert!(matches!(
+        live_policy.evaluate(&shell_req(PermissionMode::DEFAULT, "mkdir x", None)),
+        PermissionDecision::Ask { .. }
+    ));
+
+    // Switching to session C restores C's persisted permission mode.
+    session.switch_session(&session_c).await.unwrap();
+    assert_eq!(
+        session.permission_mode().as_str(),
+        PermissionMode::ACCEPT_EDITS
+    );
+    assert_eq!(
+        session.live_permission_mode().as_str(),
+        PermissionMode::ACCEPT_EDITS
+    );
+
+    // Switching back to A restores A's bypass mode.
+    session.switch_session(&session_a).await.unwrap();
+    assert_eq!(
+        session.live_permission_mode().as_str(),
+        PermissionMode::BYPASS
+    );
+
+    // Failed reset_to_new_session rollback preserves previous permission mode.
+    hook.reject.store(true, Ordering::SeqCst);
+    assert!(session.reset_to_new_session().is_err());
+    assert_eq!(session.session_id(), session_a);
+    assert_eq!(session.permission_mode().as_str(), PermissionMode::BYPASS);
+    assert_eq!(
+        session.live_permission_mode().as_str(),
+        PermissionMode::BYPASS
+    );
+
+    // Successful reset_to_new_session resets to configured default mode.
+    hook.reject.store(false, Ordering::SeqCst);
+    let session_d = session.reset_to_new_session().unwrap();
+    assert_ne!(session_d, session_a);
+    assert_eq!(session.permission_mode().as_str(), PermissionMode::DEFAULT);
+    assert_eq!(
+        session.live_permission_mode().as_str(),
+        PermissionMode::DEFAULT
+    );
+    assert!(matches!(
+        live_policy.evaluate(&shell_req(PermissionMode::DEFAULT, "mkdir x", None)),
+        PermissionDecision::Ask { .. }
+    ));
+}
+
+#[cfg(feature = "app-server")]
+#[test]
+fn set_mode_atomic_persists_before_publishing_live_mode() {
+    use loom_app_server::SessionBackend;
+    use loom_runtime::RuntimeSessionBackend;
+    use std::sync::{Mutex, mpsc};
+
+    struct BlockingStore {
+        inner: Arc<dyn loom_session::SessionStore>,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl loom_session::SessionStore for BlockingStore {
+        fn create(&self) -> Result<loom_session::Session, LoomError> {
+            self.inner.create()
+        }
+        fn load(&self, id: &str) -> Result<loom_session::Session, LoomError> {
+            self.inner.load(id)
+        }
+        fn append(
+            &self,
+            id: &str,
+            kind: EntryKind,
+        ) -> Result<loom_session::SessionEntry, LoomError> {
+            if matches!(kind, EntryKind::PermissionMode { .. })
+                && let Some(tx) = self.entered_tx.lock().unwrap().take()
+            {
+                let _ = tx.send(());
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                return Err(LoomError::new(ErrorKind::Config, "append failed"));
+            }
+            self.inner.append(id, kind)
+        }
+        fn append_from(
+            &self,
+            id: &str,
+            parent_id: &loom_session::EntryId,
+            kind: EntryKind,
+        ) -> Result<loom_session::SessionEntry, LoomError> {
+            self.inner.append_from(id, parent_id, kind)
+        }
+        fn set_leaf(&self, id: &str, leaf: &loom_session::EntryId) -> Result<(), LoomError> {
+            self.inner.set_leaf(id, leaf)
+        }
+        fn fork(
+            &self,
+            id: &str,
+            entry_id: &loom_session::EntryId,
+        ) -> Result<loom_session::Session, LoomError> {
+            self.inner.fork(id, entry_id)
+        }
+        fn list(&self) -> Result<Vec<loom_session::SessionSummary>, LoomError> {
+            self.inner.list()
+        }
+        fn delete(&self, id: &str) -> Result<(), LoomError> {
+            self.inner.delete(id)
+        }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let store: Arc<dyn loom_session::SessionStore> = Arc::new(BlockingStore {
+        inner: Arc::new(loom_testing::MemorySessionStore::new()),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let model = loom_runtime::ResolvedModel {
+        model: "m".to_string(),
+        provider: "mock".to_string(),
+        base_url: None,
+        params: loom_core::ModelParams::default(),
+        info: fallback_model_info("m", "mock"),
+    };
+    let session = RuntimeSession::new(
+        SessionPaths::new(ws, ".test"),
+        RuntimeConfig::default(),
+        model,
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        SessionOptions::default().with_session_store(store),
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+    let live_policy = session.live_permission_policy();
+    let live_source = session.live_permission_source();
+    let initial_fp = live_source.policy_fingerprint();
+    let backend = RuntimeSessionBackend::new(session);
+    let handle = backend.permission_mode_switch_handle().unwrap();
+
+    let switcher = std::thread::spawn(move || handle.set_permission_mode(PermissionMode::BYPASS));
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("store.append must be reached");
+
+    // While store.append is still uncommitted, concurrent readers must NEVER
+    // observe the widened mode or a mutated policy fingerprint.
+    assert_eq!(live_source.mode().as_str(), PermissionMode::DEFAULT);
+    assert_eq!(live_source.policy_fingerprint(), initial_fp);
+    assert!(matches!(
+        live_policy.evaluate(&shell_req(PermissionMode::DEFAULT, "mkdir foo", None)),
+        PermissionDecision::Ask { .. }
+    ));
+
+    release_tx.send(()).unwrap();
+    assert!(switcher.join().unwrap().is_err());
+    assert_eq!(live_source.mode().as_str(), PermissionMode::DEFAULT);
+    assert_eq!(live_source.policy_fingerprint(), initial_fp);
+}

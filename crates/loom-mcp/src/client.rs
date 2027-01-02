@@ -10,7 +10,7 @@ use loom_core::error::{ErrorKind, ErrorPhase};
 use loom_core::{CancellationToken, ContentBlock, LoomError};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 use crate::http::{HttpConfig, HttpTransport};
 use crate::stdio::{StdioConfig, StdioTransport};
@@ -28,7 +28,7 @@ pub struct McpClient {
     server_info: McpServerInfo,
     request_timeout: Duration,
     next_progress_token: AtomicU64,
-    notifications: Mutex<Option<UnboundedReceiver<ServerNotification>>>,
+    notifications: Mutex<Option<Receiver<ServerNotification>>>,
 }
 
 impl Drop for McpClient {
@@ -197,7 +197,7 @@ impl McpClient {
     /// transport. Returns `None` when the transport does not expose a
     /// notification stream (the HTTP transport does not) or the receiver was
     /// already taken.
-    pub fn take_notifications(&self) -> Option<UnboundedReceiver<ServerNotification>> {
+    pub fn take_notifications(&self) -> Option<Receiver<ServerNotification>> {
         self.notifications
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

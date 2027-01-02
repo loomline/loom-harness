@@ -571,12 +571,43 @@ fn resource_uri_parsing_and_declaration_validation() {
     );
 
     // CSP restrictions.
+    for valid_origin in [
+        "https://cdn.example.com",
+        "https://example.com:8443",
+        "https://[::1]:8443",
+        "https://[::1]",
+        "https://127.0.0.1:443",
+    ] {
+        let mut ok = r.clone();
+        ok.csp.script_src = vec![valid_origin.into()];
+        validate_ui_resource_declaration(&ok)
+            .unwrap_or_else(|err| panic!("expected valid origin {valid_origin}: {err}"));
+    }
     for bad_origin in [
         "http://cdn.example.com",
         "https://*.example.com",
         "https://cdn.example.com/path",
         "https://",
         "https://cdn.example.com bad",
+        "https://a.com;default-src",
+        "https://a.com,b.com",
+        "https://a.com'x",
+        "https://a.com\"x",
+        "https://a.com\\x",
+        "https://a.com?x=1",
+        "https://a.com#f",
+        "https://u@a.com",
+        "https://a.com:",
+        "https://a.com:0",
+        "https://a.com:65536",
+        "https://[::1]:0",
+        "https://[::1",
+        "https://[not-ipv6]",
+        "https://-bad.example.com",
+        "https://bad-.example.com",
+        "https://a..b.example.com",
+        "https://a.com.",
+        "https://::1",
         &format!(
             "https://{}.example.com",
             "a".repeat(MAX_UI_CSP_ORIGIN_BYTES)

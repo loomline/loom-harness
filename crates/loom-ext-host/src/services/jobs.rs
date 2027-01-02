@@ -152,6 +152,7 @@ pub type ActiveGenerationCheck = Arc<dyn Fn(&str, u64) -> bool + Send + Sync>;
 struct JobEntry {
     record: JobRecord,
     cancel: CancellationToken,
+    cancel_persisted: bool,
 }
 
 type JobKey = (String, String, String);
@@ -693,6 +694,7 @@ impl JobService for ScopedJobService {
                 JobEntry {
                     record: record.clone(),
                     cancel: cancel.clone(),
+                    cancel_persisted: false,
                 },
             );
         }
@@ -807,7 +809,7 @@ impl ScopedJobService {
             extension_id.to_string(),
             job_id.to_string(),
         );
-        let mut transitioned: Option<(JobStatus, JobRecord)> = None;
+        let mut record_to_persist: Option<JobRecord> = None;
         {
             let mut entries = self.entries.write().expect("job entries lock poisoned");
             let Some(entry) = entries.get_mut(&key) else {
@@ -827,26 +829,34 @@ impl ScopedJobService {
             };
             entry.cancel.cancel();
             if entry.record.status.is_active() {
-                let prev = entry.record.status;
                 entry.record.status = JobStatus::Cancelled;
-                transitioned = Some((prev, entry.record.clone()));
+                record_to_persist = Some(entry.record.clone());
+            } else if entry.record.status == JobStatus::Cancelled && !entry.cancel_persisted {
+                record_to_persist = Some(entry.record.clone());
             }
         }
-        if let Some((prev_status, record)) = transitioned {
-            if let Some(executor) = self
+        if let Some(record) = record_to_persist {
+            // Keep the job cancelled once `entry.cancel` has fired so the
+            // record status never diverges from the cancellation token and
+            // `active_job_count` / `is_idle()` cannot stall on persistence errors,
+            // while tracking `cancel_persisted` so callers can retry durable
+            // cancellation writes after transient store failures.
+            let executor = self
                 .executor
                 .read()
                 .expect("job executor lock poisoned")
-                .clone()
-                && let Err(err) = executor.on_cancelled(&record)
-            {
-                let mut entries = self.entries.write().expect("job entries lock poisoned");
-                if let Some(entry) = entries.get_mut(&key) {
-                    entry.record.status = prev_status;
-                }
-                return Err(err);
-            }
+                .clone();
+            let callback_result = executor.map_or(Ok(()), |exec| exec.on_cancelled(&record));
             self.notify_idle();
+            callback_result?;
+            if let Some(entry) = self
+                .entries
+                .write()
+                .expect("job entries lock poisoned")
+                .get_mut(&key)
+            {
+                entry.cancel_persisted = true;
+            }
             Ok(true)
         } else {
             Ok(false)

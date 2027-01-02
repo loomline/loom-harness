@@ -1,7 +1,7 @@
 //! Hardened on-demand skill body reading, code-span-aware argument expansion,
 //! and UTF-8-safe byte paging.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Component, Path};
 
@@ -14,6 +14,7 @@ use crate::builder::{
 use crate::frontmatter::{
     ParsedFrontmatter, normalize_body, parse_yaml_mapping, strip_line_ending,
 };
+use crate::fs_util::{is_symlink_open_error, open_regular_nofollow};
 use crate::model::{FileIntegrity, Skill, SkillBodySource};
 
 /// Default single-page cap for expanded skill bodies returned by
@@ -133,14 +134,24 @@ fn read_verified_file_body(
         ));
     }
 
-    let file = File::open(skill_md).map_err(|err| {
-        LoomError::new(
-            ErrorKind::Internal,
-            format!(
-                "failed to open skill `{skill_name}` at {}: {err}",
-                skill_md.display()
-            ),
-        )
+    let file = open_regular_nofollow(skill_md).map_err(|err| {
+        if is_symlink_open_error(&err) {
+            LoomError::new(
+                ErrorKind::Config,
+                format!(
+                    "skill `{skill_name}` at {} is a symbolic link and cannot be read",
+                    skill_md.display()
+                ),
+            )
+        } else {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!(
+                    "failed to open skill `{skill_name}` at {}: {err}",
+                    skill_md.display()
+                ),
+            )
+        }
     })?;
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_file_bytes));
     file.take((max_file_bytes as u64).saturating_add(1))
@@ -814,5 +825,25 @@ pub fn paginate_utf8(text: &str, offset: usize, max_bytes: usize) -> PagedSlice<
         end_offset: end,
         next_offset,
         total_bytes,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn read_verified_file_body_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.md");
+        std::fs::write(&target, "---\ndescription: x\n---\nbody\n").unwrap();
+        let link = dir.path().join("SKILL.md");
+        symlink(&target, &link).unwrap();
+
+        let err = read_verified_file_body("demo", &link, None, "unused", None, 1024).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert!(err.message.contains("symbolic link"), "{}", err.message);
     }
 }

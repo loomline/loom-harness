@@ -807,3 +807,190 @@ fn guarded_dangerous_heuristic_flags_destructive_git_operations() {
         PermissionDecision::Allow
     );
 }
+
+#[test]
+fn restrictive_command_rules_strip_arbitrary_leading_env_assignments() {
+    let engine = PolicyEngine::with_rules(
+        PermissionMode::new(PermissionMode::DEFAULT),
+        vec![
+            PermissionRule::new("run_cmd", PermissionDecision::deny("no push"))
+                .with_command("git push *"),
+            PermissionRule::new("run_cmd", PermissionDecision::ask("ask deploy"))
+                .with_command("deploy-cli *"),
+            PermissionRule::new("run_cmd", PermissionDecision::allow())
+                .with_command("cargo test *"),
+        ],
+    )
+    .with_readonly_shell_classifier(
+        ReadOnlyShellPolicy::default().with_extra_safe_env_vars(["CUSTOM_DIAG"]),
+    );
+
+    // Deny rule must match regardless of leading arbitrary env vars or safe wrappers.
+    for cmd in [
+        "FOO=1 git push origin main",
+        "GIT_SSH_COMMAND=evil git push",
+        "FOO=1 BAR=2 time -p git push origin main",
+        "CUSTOM_DIAG=1 git push origin main",
+        "echo ok && FOO=1 git push origin main",
+    ] {
+        assert!(
+            matches!(
+                engine.evaluate(&shell_req(PermissionMode::DEFAULT, "run_cmd", cmd, None)),
+                PermissionDecision::Deny { .. }
+            ),
+            "Deny rule must match `{cmd}`"
+        );
+    }
+
+    // Ask rule must match through arbitrary leading env vars even when otherwise allowed.
+    let ask_engine = PolicyEngine::with_rules(
+        PermissionMode::new(PermissionMode::GUARDED),
+        vec![
+            PermissionRule::new("run_cmd", PermissionDecision::ask("ask deploy"))
+                .with_command("deploy-cli *"),
+        ],
+    );
+    for cmd in ["FOO=1 deploy-cli prod", "GIT_SSH_COMMAND=evil deploy-cli"] {
+        assert!(
+            matches!(
+                ask_engine.evaluate(&shell_req(PermissionMode::GUARDED, "run_cmd", cmd, None)),
+                PermissionDecision::Ask { .. }
+            ),
+            "Ask rule must match `{cmd}`"
+        );
+    }
+
+    // Allow rule must remain strict: custom extra safe env var matches, arbitrary env does not.
+    assert_eq!(
+        engine.evaluate(&shell_req(
+            PermissionMode::DEFAULT,
+            "run_cmd",
+            "CUSTOM_DIAG=1 cargo test -p loom-policy",
+            None
+        )),
+        PermissionDecision::Allow
+    );
+    for cmd in [
+        "FOO=1 cargo test -p loom-policy",
+        "GIT_SSH_COMMAND=evil cargo test",
+    ] {
+        assert!(
+            matches!(
+                engine.evaluate(&shell_req(PermissionMode::DEFAULT, "run_cmd", cmd, None)),
+                PermissionDecision::Ask { .. }
+            ),
+            "Allow rule must NOT match arbitrary env prefix `{cmd}`"
+        );
+    }
+}
+
+#[test]
+fn readonly_shell_strict_allowlists_for_tree_sort_git_tag_and_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let policy = ReadOnlyShellPolicy::default();
+
+    for safe in [
+        "tree -a -L 2",
+        "tree -- -ao",
+        "sort -rn -k2,2 file.txt",
+        "sort -t: -k 1,1 file.txt",
+        "sort --numeric-sort --reverse --unique file.txt",
+        "sort --key=2,2 --field-separator=, file.txt",
+        "sort -",
+        "git tag",
+        "git tag -l \"v*\"",
+        "git tag -l --sort=-creatordate --format='%(refname:short)'",
+        "git tag --verify v1.0",
+        "git tag -n5 -l",
+        "date",
+        "date -u +%Y-%m-%d",
+        "date -Iseconds",
+        "date -R",
+        "date -d yesterday +%F",
+        "date -r 0 +%F",
+        "date -j -f '%Y-%m-%d' '2027-01-01' '+%s'",
+        "date -- '+%Y-%m-%d'",
+    ] {
+        assert!(
+            policy.is_read_only(safe, Some(&ws)),
+            "expected safe read-only command to be accepted: {safe}"
+        );
+    }
+
+    for unsafe_cmd in [
+        "tree -ao /tmp/out",
+        "tree -fo /tmp/out",
+        "tree -aio /tmp/out",
+        "tree --output=/tmp/out",
+        "tree --output /tmp/out",
+        "sort --o=/tmp/x",
+        "sort --ou=/tmp/x",
+        "sort --com=sh",
+        "sort --compr=sh",
+        "sort -ro /tmp/x",
+        "sort --files0-from=list.txt",
+        "sort file.txt --o=/tmp/x",
+        "sort -T /tmp file.txt",
+        "sort -k",
+        "git tag -l -df v1",
+        "git tag -l -am msg v1",
+        "git tag -l --message=msg v1",
+        "git tag -l --unknown",
+        "git tag -- v1",
+        "git tag -l --sort",
+        "date -s '2027-01-01'",
+        "date --set='2027-01-01'",
+        "date --set=2027-01-01",
+        "date 01020304",
+        "date -f '%Y' '2027'",
+        "date -- 01020304",
+        "date -us",
+    ] {
+        assert!(
+            !policy.is_read_only(unsafe_cmd, Some(&ws)),
+            "expected unsafe command to be rejected: {unsafe_cmd}"
+        );
+    }
+}
+
+#[test]
+fn policy_engine_enforces_path_arg_on_read_only_search_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let engine =
+        PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT)).with_workspace_root(&ws);
+    let annotations = ToolAnnotations {
+        read_only_hint: true,
+        ..ToolAnnotations::default()
+    }
+    .with_path_arg("path");
+
+    let inside_req = PermissionRequest::new(
+        "c1",
+        "glob",
+        json!({ "path": "src", "pattern": "*.rs" }),
+        PermissionMode::new(PermissionMode::DEFAULT),
+        true,
+    )
+    .with_annotations(annotations.clone());
+    assert_eq!(engine.evaluate(&inside_req), PermissionDecision::Allow);
+
+    let outside_req = PermissionRequest::new(
+        "c2",
+        "glob",
+        json!({ "path": outside.to_str().unwrap(), "pattern": "*.rs" }),
+        PermissionMode::new(PermissionMode::DEFAULT),
+        true,
+    )
+    .with_annotations(annotations);
+    assert!(matches!(
+        engine.evaluate(&outside_req),
+        PermissionDecision::Ask { .. }
+    ));
+}

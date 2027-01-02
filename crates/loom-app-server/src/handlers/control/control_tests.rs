@@ -179,3 +179,39 @@ async fn session_list_maps_live_subsession_state_for_resumable() {
     assert_eq!(idle.status.as_deref(), Some("idle"));
     assert!(idle.resumable);
 }
+
+#[tokio::test]
+async fn branch_op_cancel_guard_rejects_while_command_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session_id = store.create().unwrap().id;
+    let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+    let runtime = Arc::new(SessionRuntime {
+        shared: Arc::new(RuntimeShared::new(
+            session_id.clone(),
+            store.clone(),
+            outbound,
+            8,
+        )),
+        backend: tokio::sync::Mutex::new(Box::new(ParentBackend {
+            session_id,
+            store,
+            children: Vec::new(),
+        })),
+        extension_ui: None,
+        extensions_enabled: true,
+        detached: std::sync::atomic::AtomicBool::new(false),
+        background_tasks: std::sync::Mutex::new(Vec::new()),
+    });
+    runtime.shared.state.lock().await.command_cancel = Some(loom_core::CancellationToken::new());
+    let err = match super::BranchOpCancelGuard::begin(&runtime, "busy").await {
+        Ok(_) => panic!("BranchOpCancelGuard::begin must reject while command is running"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
+    runtime.shared.state.lock().await.command_cancel = None;
+    let guard = super::BranchOpCancelGuard::begin(&runtime, "busy")
+        .await
+        .expect("succeeds once command completes");
+    guard.clear().await;
+}

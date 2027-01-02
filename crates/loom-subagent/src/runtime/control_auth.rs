@@ -89,6 +89,14 @@ impl SubagentRuntime {
             if target.parent_session_id == caller_session_id {
                 return Ok(());
             }
+            // Direct child -> parent reply when the parent is itself a tracked
+            // child (depth >= 2 delegation chains).
+            if children
+                .get(caller_session_id)
+                .is_some_and(|sender| sender.parent_session_id == target_session_id)
+            {
+                return Ok(());
+            }
             // Explicit peer grant within the same session tree with capability
             // dominance enforcement (prevents confused-deputy escalation).
             if peer_grants.contains(&(caller_session_id.to_string(), target_session_id.to_string()))

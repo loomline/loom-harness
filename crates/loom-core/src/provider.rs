@@ -14,7 +14,7 @@ use crate::tool::ToolDefinition;
 /// Providers ignore this field and never emit it on the wire; runtime S3
 /// budget gates consume it to honor explicit `priority`, `dedupe_key`, and
 /// `estimated_tokens` without guessing from provenance `kind`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EphemeralItemMeta {
     pub priority: u8,
     pub dedupe_key: Option<String>,

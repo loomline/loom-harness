@@ -25,7 +25,7 @@ use crate::erasure::{EntryErasureRequest, EntryErasureResult};
 use crate::session::Session;
 
 use super::file::FileSessionStore;
-use super::lock::{check_commit_authority, session_lock};
+use super::lock::{FileLockGuard, check_commit_authority, lock_file_path, session_lock};
 use super::{SessionStore, SessionSummary, validate_session_id};
 
 /// Default capacity of the bounded background writer queue.
@@ -203,6 +203,7 @@ enum WriterCommand {
     WriteLines {
         path: PathBuf,
         buffer: String,
+        unleased: bool,
     },
     Flush {
         path: Option<PathBuf>,
@@ -215,7 +216,7 @@ struct WriterWorker {
     rx: mpsc::Receiver<WriterCommand>,
     errors: Arc<SharedErrorState>,
     failed_paths: HashSet<PathBuf>,
-    pending_batch: Option<(PathBuf, String)>,
+    pending_batch: Option<(PathBuf, String, bool)>,
 }
 
 impl WriterWorker {
@@ -238,20 +239,27 @@ impl WriterWorker {
     /// Handle one command; returns `true` when the worker should exit.
     fn handle_command(&mut self, cmd: WriterCommand) -> bool {
         match cmd {
-            WriterCommand::WriteLines { path, buffer } => {
+            WriterCommand::WriteLines {
+                path,
+                buffer,
+                unleased,
+            } => {
                 if self.failed_paths.contains(&path) {
                     return false;
                 }
                 match &mut self.pending_batch {
-                    Some((pending_path, pending_buf)) if *pending_path == path => {
+                    Some((pending_path, pending_buf, pending_unleased))
+                        if *pending_path == path =>
+                    {
                         pending_buf.push_str(&buffer);
+                        *pending_unleased |= unleased;
                     }
                     Some(_) => {
                         self.flush_pending();
-                        self.pending_batch = Some((path, buffer));
+                        self.pending_batch = Some((path, buffer, unleased));
                     }
                     None => {
-                        self.pending_batch = Some((path, buffer));
+                        self.pending_batch = Some((path, buffer, unleased));
                     }
                 }
                 false
@@ -282,7 +290,7 @@ impl WriterWorker {
     }
 
     fn flush_pending(&mut self) {
-        let Some((path, buffer)) = self.pending_batch.take() else {
+        let Some((path, buffer, unleased)) = self.pending_batch.take() else {
             return;
         };
         if self.failed_paths.contains(&path) {
@@ -290,6 +298,18 @@ impl WriterWorker {
         }
         let lock = session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let _file_lock = if unleased {
+            match FileLockGuard::try_acquire(&lock_file_path(&path)) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    self.failed_paths.insert(path.clone());
+                    self.errors.record(path, err);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         if let Err(err) =
             FileSessionStore::write_append_buffer(&path, &buffer, DurabilityLevel::Process)
         {
@@ -588,8 +608,13 @@ impl AsyncFileSessionStoreInner {
             .head_cache
             .get(id)
             .expect("head state populated above");
-        let writer_epoch =
-            check_commit_authority(&path, head.writer_epoch, lease.map(|l| l.writer_epoch))?;
+        let writer_epoch = {
+            let lock = session_lock(&path);
+            let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+            let (writer_epoch, _file_lock) =
+                check_commit_authority(&path, head.writer_epoch, lease.map(|l| l.writer_epoch))?;
+            writer_epoch
+        };
         if let Some(expected) = expected_revision
             && head.commit_seq != expected
         {
@@ -682,7 +707,14 @@ impl AsyncFileSessionStoreInner {
         let Some(tx) = state.tx.as_ref() else {
             return Err(Self::shutdown_error());
         };
-        if tx.send(WriterCommand::WriteLines { path, buffer }).is_err() {
+        if tx
+            .send(WriterCommand::WriteLines {
+                path,
+                buffer,
+                unleased: lease.is_none(),
+            })
+            .is_err()
+        {
             state.tx = None;
             return Err(Self::shutdown_error());
         }

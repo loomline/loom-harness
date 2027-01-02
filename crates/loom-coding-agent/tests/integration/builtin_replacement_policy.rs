@@ -587,7 +587,7 @@ async fn disabled_output_budget_middleware_keeps_full_tool_output() {
     let (reason, _) = run_turn(&mut session, "print zeros").await;
     assert_eq!(reason, AgentEndReason::Completed);
     let text = tool_message_text(&session);
-    assert!(text.contains("[output truncated:"), "{text}");
+    assert!(text.contains("[output truncated; blob:"), "{text}");
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ use loom_core::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::path::resolve_path;
 use crate::search::{GrepRequest, LocalWalkSearchBackend, SearchBackend};
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -23,6 +24,7 @@ struct GrepArgs {
 pub struct GrepTool {
     root: PathBuf,
     backend: Arc<dyn SearchBackend>,
+    confine_to_workspace: bool,
 }
 
 impl GrepTool {
@@ -34,7 +36,15 @@ impl GrepTool {
         Self {
             root: root.into(),
             backend,
+            confine_to_workspace: false,
         }
+    }
+
+    /// Require every search path (including explicit absolute paths) to
+    /// resolve within the workspace root.
+    pub fn with_workspace_confinement(mut self, confine: bool) -> Self {
+        self.confine_to_workspace = confine;
+        self
     }
 }
 
@@ -61,6 +71,7 @@ impl Tool for GrepTool {
             read_only_hint: true,
             ..ToolAnnotations::default()
         }
+        .with_path_arg("path")
     }
 
     fn is_read_only(&self) -> bool {
@@ -76,6 +87,18 @@ impl Tool for GrepTool {
             Ok(args) => args,
             Err(err) => return err,
         };
+        if self.confine_to_workspace
+            && let Some(ref raw_path) = args.path
+        {
+            let target = resolve_path(&self.root, raw_path);
+            if let Err(err) = self
+                .backend
+                .verify_search_target(&target, &self.root, raw_path, ctx.cancel.clone())
+                .await
+            {
+                return ToolResult::error_kind(err.kind, err.message);
+            }
+        }
         let request = GrepRequest {
             root: self.root.clone(),
             pattern: args.pattern,

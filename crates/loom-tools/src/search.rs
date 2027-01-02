@@ -10,6 +10,7 @@ use ignore::WalkBuilder;
 use loom_core::{CancellationToken, ErrorKind, ToolResult};
 use regex::Regex;
 
+use crate::fs::FsError;
 use crate::path::{display_path, truncate_to_bytes};
 
 const GLOB_MAX_MATCHES: usize = 1000;
@@ -42,6 +43,28 @@ pub struct GrepRequest {
 pub trait SearchBackend: Send + Sync {
     async fn glob(&self, request: GlobRequest, cancel: CancellationToken) -> ToolResult;
     async fn grep(&self, request: GrepRequest, cancel: CancellationToken) -> ToolResult;
+
+    /// Optional search-target confinement check run by [`crate::GlobTool`] and
+    /// [`crate::GrepTool`] when workspace confinement is enabled. The default
+    /// checks lexical containment without touching the host filesystem;
+    /// [`LocalWalkSearchBackend`] also resolves symlinks.
+    async fn verify_search_target(
+        &self,
+        target: &Path,
+        root: &Path,
+        display_path: &str,
+        cancel: CancellationToken,
+    ) -> Result<(), FsError> {
+        if cancel.is_cancelled() {
+            return Err(FsError::cancelled("search cancelled"));
+        }
+        if !crate::path::lexical_within_root(target, root) {
+            return Err(FsError::permission(format!(
+                "refusing to search outside workspace root: {display_path}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Default local filesystem search backend backed by `ignore::WalkBuilder` and
@@ -68,10 +91,18 @@ impl SearchBackend for LocalWalkSearchBackend {
         };
         let absolute = Path::new(&request.pattern).is_absolute();
         let (walk_root, pattern) = if absolute {
-            (
-                absolute_walk_root(&request.pattern),
-                normalize_pattern(&request.pattern),
-            )
+            let abs_root = absolute_walk_root(&request.pattern);
+            if !crate::path::lexical_within_root(&abs_root, &base) {
+                return ToolResult::error_kind(
+                    ErrorKind::Permission,
+                    format!(
+                        "absolute glob pattern `{}` escapes search root `{}`; pass `path` and a relative `pattern` instead",
+                        request.pattern,
+                        base.display()
+                    ),
+                );
+            }
+            (abs_root, normalize_pattern(&request.pattern))
         } else {
             (base, normalize_pattern(&request.pattern))
         };
@@ -133,13 +164,37 @@ impl SearchBackend for LocalWalkSearchBackend {
             Err(err) => ToolResult::error(format!("grep task failed: {err}")),
         }
     }
+
+    async fn verify_search_target(
+        &self,
+        target: &Path,
+        root: &Path,
+        display_path: &str,
+        cancel: CancellationToken,
+    ) -> Result<(), FsError> {
+        if cancel.is_cancelled() {
+            return Err(FsError::cancelled("search cancelled"));
+        }
+        let target = target.to_path_buf();
+        let root = root.to_path_buf();
+        let display = display_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err(FsError::cancelled("search cancelled"));
+            }
+            crate::path::verify_path_in_workspace(&root, &display, &target)
+                .map_err(FsError::permission)
+        })
+        .await
+        .map_err(|err| FsError::tool_error(format!("verify task failed: {err}")))?
+    }
 }
 
 fn is_glob_meta(segment: &str) -> bool {
     segment.contains(['*', '?', '['])
 }
 
-fn absolute_walk_root(pattern: &str) -> PathBuf {
+pub(crate) fn absolute_walk_root(pattern: &str) -> PathBuf {
     let mut prefix = PathBuf::new();
     for component in Path::new(pattern).components() {
         match component {

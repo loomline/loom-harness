@@ -124,11 +124,11 @@ pub fn base_tools(root: impl Into<PathBuf>, config: BaseToolsConfig) -> Vec<Arc<
             EditTool::with_backend(root.clone(), file_backend).with_workspace_confinement(confine),
         ),
         Arc::new(BashTool::with_backend(root.clone(), shell_backend)),
-        Arc::new(GlobTool::with_backend(
-            root.clone(),
-            Arc::clone(&search_backend),
-        )),
-        Arc::new(GrepTool::with_backend(root, search_backend)),
+        Arc::new(
+            GlobTool::with_backend(root.clone(), Arc::clone(&search_backend))
+                .with_workspace_confinement(confine),
+        ),
+        Arc::new(GrepTool::with_backend(root, search_backend).with_workspace_confinement(confine)),
     ]
 }
 

@@ -237,3 +237,76 @@ fn read_session_entry_page_paginates_pre_compaction_entry_on_utf8_boundaries() {
     let err = read_session_entry_page(&session, "e-abandoned", 0, 100).unwrap_err();
     assert_eq!(err.kind, ErrorKind::NotFound);
 }
+
+#[test]
+fn history_search_and_read_exclude_user_only_and_hidden_custom_entries() {
+    use loom_session::ExtensionContentVisibility;
+
+    let prov = MessageProvenance {
+        source: "extension:ui".to_string(),
+        trust: ContextTrust::Untrusted,
+        kind: "note".to_string(),
+    };
+    let e1 = SessionEntry::new(
+        "e-user-only",
+        None,
+        EntryKind::ExtensionContent {
+            extension: "ext-ui".into(),
+            custom_type: "secret_panel".into(),
+            visibility: ExtensionContentVisibility::UserOnly,
+            provenance: prov.clone(),
+            content: vec![ContentBlock::text("USER_ONLY_SECRET_TOKEN")],
+        },
+    );
+    let e2 = SessionEntry::new(
+        "e-hidden-custom",
+        Some("e-user-only".into()),
+        EntryKind::CustomMessage {
+            custom_type: "internal_state".into(),
+            content: serde_json::json!("HIDDEN_CUSTOM_SECRET_TOKEN"),
+            display: false,
+            details: None,
+        },
+    );
+    let e3 = SessionEntry::new(
+        "e-visible",
+        Some("e-hidden-custom".into()),
+        EntryKind::ExtensionContent {
+            extension: "ext-ui".into(),
+            custom_type: "shared".into(),
+            visibility: ExtensionContentVisibility::Both,
+            provenance: prov,
+            content: vec![ContentBlock::text("VISIBLE_SHARED_TOKEN")],
+        },
+    );
+    let session = Session::from_entries("sess-vis", vec![e1, e2, e3], Some("e-visible".into()));
+
+    assert!(
+        search_session_history(
+            &session,
+            &HistorySearchOptions::new("USER_ONLY_SECRET_TOKEN")
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        search_session_history(
+            &session,
+            &HistorySearchOptions::new("HIDDEN_CUSTOM_SECRET_TOKEN")
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let visible_hits =
+        search_session_history(&session, &HistorySearchOptions::new("VISIBLE_SHARED_TOKEN"))
+            .unwrap();
+    assert_eq!(visible_hits.len(), 1);
+    assert_eq!(visible_hits[0].entry_id, "e-visible");
+
+    let err_user_only = read_session_entry_page(&session, "e-user-only", 0, 4096).unwrap_err();
+    assert_eq!(err_user_only.kind, ErrorKind::Permission);
+    let err_hidden = read_session_entry_page(&session, "e-hidden-custom", 0, 4096).unwrap_err();
+    assert_eq!(err_hidden.kind, ErrorKind::Permission);
+    let visible_page = read_session_entry_page(&session, "e-visible", 0, 4096).unwrap();
+    assert!(visible_page.content.contains("VISIBLE_SHARED_TOKEN"));
+}

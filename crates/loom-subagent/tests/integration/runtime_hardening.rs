@@ -543,3 +543,38 @@ fn finalizer_runs_without_holding_children_lock_and_before_permit_release() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].kind, ChildRunEndKind::Completed);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_stop_during_finalizer_preserves_interrupted_state() {
+    let control = FinalizerControl::new();
+    let (reached_rx, release_tx) = control.set_block();
+    let runtime = Arc::new(runtime_with(SubagentLimits::new(1, 5)));
+    let launcher = IdLauncher::new();
+    let runner = RecordingRunner::new(control).run_result(Ok(completed("done", None)));
+
+    let delegate_runtime = Arc::clone(&runtime);
+    let handle = tokio::spawn(async move {
+        delegate_runtime
+            .delegate(
+                &launcher,
+                &runner,
+                fresh_spec(),
+                "work",
+                CancellationToken::new(),
+                loom_subagent::ForegroundCallbacks::default(),
+            )
+            .await
+    });
+
+    reached_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("foreground finalizer must be reached");
+    runtime.stop_child("child-1").unwrap();
+    release_tx.send(()).unwrap();
+
+    let _ = handle.await.unwrap();
+    assert_eq!(
+        runtime.child_status("child-1").unwrap().state,
+        ChildState::Interrupted
+    );
+}

@@ -53,7 +53,7 @@ pub(crate) struct FileLockGuard {
 }
 
 impl FileLockGuard {
-    fn try_acquire(lock_path: &Path) -> Result<Self, LoomError> {
+    pub(crate) fn try_acquire(lock_path: &Path) -> Result<Self, LoomError> {
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
                 LoomError::session(format!(
@@ -232,12 +232,13 @@ pub(crate) fn current_epoch(session_path: &Path, log_epoch: u64) -> u64 {
 }
 
 /// Validate writer ownership before a commit and return the `writer_epoch` to
-/// stamp onto the `CommitRecord`.
+/// stamp onto the `CommitRecord`, plus an advisory [`FileLockGuard`] that
+/// unleased writers must hold across read/write/rename/sync.
 pub(crate) fn check_commit_authority(
     session_path: &Path,
     log_epoch: u64,
     lease_epoch: Option<u64>,
-) -> Result<u64, LoomError> {
+) -> Result<(u64, Option<FileLockGuard>), LoomError> {
     let key = lock_key(session_path);
     let lock_path = lock_file_path(session_path);
     let registry = lease_registry()
@@ -245,7 +246,7 @@ pub(crate) fn check_commit_authority(
         .unwrap_or_else(|error| error.into_inner());
     match lease_epoch {
         Some(epoch) => match registry.get(&key).and_then(|entry| entry.active_epoch) {
-            Some(active) if active == epoch => Ok(epoch),
+            Some(active) if active == epoch => Ok((epoch, None)),
             Some(active) => Err(LoomError::writer_fenced(format!(
                 "stale writer epoch {epoch} (active epoch is {active})"
             ))),
@@ -261,13 +262,10 @@ pub(crate) fn check_commit_authority(
                     "session is locked by active writer epoch {active}"
                 )));
             }
-            // Probe cross-process flock briefly without holding a persistent lease.
-            if lock_path.exists() {
-                let _probe = FileLockGuard::try_acquire(&lock_path)?;
-            }
-            let disk_epoch = read_epoch_from_disk(&lock_path);
+            let mut file_lock = FileLockGuard::try_acquire(&lock_path)?;
+            let disk_epoch = file_lock.read_epoch();
             let mem_epoch = registry.get(&key).map_or(0, |entry| entry.last_epoch);
-            Ok(log_epoch.max(disk_epoch).max(mem_epoch))
+            Ok((log_epoch.max(disk_epoch).max(mem_epoch), Some(file_lock)))
         }
     }
 }

@@ -543,3 +543,49 @@ fn trigger_list_without_files_search_opens_mentions_without_emitting_file_search
     assert!(state.mention_popup_open());
     assert_eq!(state.triggers.items_of_kind(TriggerKind::Profile).len(), 1);
 }
+
+#[test]
+fn read_only_busy_tab_blocks_cancel_on_esc_and_ctrl_c_while_preserving_side_panel_and_quit() {
+    let mut state = quick_switch_state();
+    state.read_only = true;
+    state.running = true;
+    assert!(state.session_busy());
+
+    // Side panel still closes on Esc without emitting Cancel.
+    state.side_panel = Some(loom_tui::SubagentSidePanel::loading("child-1"));
+    let panel_effects = press(&mut state, key(KeyCode::Esc));
+    assert!(panel_effects.is_empty());
+    assert!(state.side_panel.is_none());
+
+    // Esc on busy read-only tab rejects cancel and emits no Effect::Cancel.
+    let esc_effects = press(&mut state, key(KeyCode::Esc));
+    assert!(esc_effects.is_empty());
+    assert!(
+        state
+            .status_hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("read-only")),
+        "expected read-only hint, got {:?}",
+        state.status_hint
+    );
+
+    // Ctrl+C on empty busy read-only tab arms quit instead of emitting Effect::Cancel.
+    let ctrl_c = KeyStroke::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let first_ctrl_c = press(&mut state, ctrl_c);
+    assert!(first_ctrl_c.is_empty());
+    assert!(state.quit_armed);
+    assert!(!state.quit);
+    assert!(
+        state
+            .status_hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("read-only")),
+        "expected read-only quit hint, got {:?}",
+        state.status_hint
+    );
+
+    // Second Ctrl+C within QUIT_ARM_TIMEOUT quits cleanly.
+    let second_ctrl_c = press(&mut state, ctrl_c);
+    assert_eq!(second_ctrl_c, vec![Effect::Quit]);
+    assert!(state.quit);
+}

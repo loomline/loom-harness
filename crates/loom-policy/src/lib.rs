@@ -7,6 +7,7 @@ mod guard;
 mod narrow;
 mod path_match;
 mod readonly_shell;
+mod readonly_shell_commands;
 
 pub use command_rules::{
     BANNED_LAUNCHER_PREFIXES, BANNED_PREFIX_ROOTS, MAX_PREFIX_SEGMENTS, MAX_SUGGESTED_SUBRULES,

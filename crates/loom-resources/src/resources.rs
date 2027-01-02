@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
 use crate::filter::{ResourceFilterSet, ResourceKind, ResourceScope};
 use crate::frontmatter::parse_markdown;
+use crate::fs_util::read_bounded_regular_file_to_string;
 use crate::manifest::{ManifestFailurePolicy, resolve_manifests};
 pub use crate::model::{ResourceSource, Skill, SkillOriginScope};
 pub use crate::options::{
@@ -26,6 +27,11 @@ use crate::snapshot::ResourceLoadRequest;
 pub(crate) use crate::validate::{
     parse_theme_content, validate_resource_token_name, validate_theme_name,
 };
+
+/// Default maximum byte size for a single prompt template file (1 MiB).
+pub const DEFAULT_MAX_TEMPLATE_BYTES: usize = 1024 * 1024;
+/// Default maximum byte size for a single theme file (1 MiB).
+pub const DEFAULT_MAX_THEME_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptTemplate {
@@ -835,16 +841,20 @@ fn load_templates(
             );
             continue;
         };
-        let content = match fs::read_to_string(&path) {
+        let content = match read_bounded_regular_file_to_string(
+            &path,
+            DEFAULT_MAX_TEMPLATE_BYTES,
+            "template",
+        ) {
             Ok(content) => content,
-            Err(err) => {
+            Err(message) => {
                 push_diagnostic_error(
                     errors,
                     diagnostics,
                     Some(ResourceKind::Prompt),
                     Some(name),
                     &path,
-                    format!("failed to read file: {err}"),
+                    message,
                 );
                 continue;
             }
@@ -935,20 +945,21 @@ fn load_themes(
         if !metadata.is_file() {
             continue;
         }
-        let content = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(err) => {
-                push_diagnostic_error(
-                    errors,
-                    diagnostics,
-                    Some(ResourceKind::Theme),
-                    None,
-                    &path,
-                    format!("failed to read file: {err}"),
-                );
-                continue;
-            }
-        };
+        let content =
+            match read_bounded_regular_file_to_string(&path, DEFAULT_MAX_THEME_BYTES, "theme") {
+                Ok(content) => content,
+                Err(message) => {
+                    push_diagnostic_error(
+                        errors,
+                        diagnostics,
+                        Some(ResourceKind::Theme),
+                        None,
+                        &path,
+                        message,
+                    );
+                    continue;
+                }
+            };
         match parse_theme_content(&path, source, &content, is_toml) {
             Ok(theme) => themes.push(theme),
             Err(message) => {

@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use loom_core::LoomError;
 use loom_core::error::{ErrorKind, ErrorPhase};
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 pub use crate::http::{HttpConfig, HttpTransport, OAuthConfig, OAuthToken, OAuthTokenStore};
 pub use crate::oauth_store::{JsonFileOAuthTokenStore, MemoryOAuthTokenStore};
@@ -139,7 +139,7 @@ pub trait Transport: Send + Sync {
     /// Take the stream of server-initiated JSON-RPC notifications when the
     /// transport can deliver them; returns `None` (or `None` again once taken)
     /// otherwise.
-    fn take_notifications(&self) -> Option<UnboundedReceiver<ServerNotification>> {
+    fn take_notifications(&self) -> Option<Receiver<ServerNotification>> {
         None
     }
 

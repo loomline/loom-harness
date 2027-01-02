@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod discovery;
 pub mod filter;
 mod frontmatter;
+mod fs_util;
 mod index;
 mod manifest;
 mod manifest_path;

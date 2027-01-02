@@ -161,7 +161,95 @@ fn spec(id: &str, runtime: &str) -> ExtensionLoadSpec {
 }
 
 #[tokio::test]
-async fn cancelling_commit_reload_during_quiesce_rolls_back_staged_candidate() {
+async fn dropping_commit_reload_before_commit_keeps_outgoing_generation_intact() {
+    let ui = Arc::new(ScopedUiService::new());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let adapter = Arc::new(BlockingShutdownAdapter {
+        load_calls: Arc::new(AtomicUsize::new(0)),
+        block_gen: 1,
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let host = Arc::new(
+        CompositeExtensionHost::builder()
+            .with_adapter(adapter)
+            .with_ui(ui.clone())
+            .with_capability(UI_REQUEST)
+            .build(),
+    );
+
+    let scope = AbiExecutionScope::root("s-commit-drop-pre");
+    let source = InMemoryExtensionSource::new(vec![spec("ext-a", "fake")]);
+    host.load(&source, scope.clone()).await.unwrap();
+    let prepared = host.prepare_reload(&source, &scope, None).await.unwrap();
+    assert_eq!(prepared.generation(), 2);
+
+    // Drop the commit future before polling it past the synchronous commit point.
+    let commit_future = host.commit_reload(prepared);
+    drop(commit_future);
+
+    // Outgoing generation 1 stays completely intact (never shut down), while
+    // candidate generation 2 is rolled back by PreparedReload::drop.
+    assert_eq!(host.current_generation(), 1);
+    assert_eq!(ui.active_generation(), 1);
+    assert_eq!(
+        ui.descriptors_for_session("s-commit-drop-pre")[0].text,
+        "gen-1"
+    );
+    let stale = host
+        .router()
+        .invoke(ServiceCall::new(
+            "ext-a",
+            2,
+            scope.clone(),
+            CancellationToken::new(),
+            SERVICE_UI,
+            "clear_descriptors",
+            json!({}),
+        ))
+        .await;
+    assert!(
+        stale.is_err(),
+        "dropped pre-commit reload must roll back staged generation 2"
+    );
+    let lease_guard = host.router().leases().mint_guarded(
+        loom_ext::abi::CallLeaseClaims {
+            extension_id: "ext-a".to_string(),
+            generation: 1,
+            session_id: scope.session_id.clone(),
+            invocation_id: "test-live-gen1".to_string(),
+            operation_id: Some("clear_descriptors".to_string()),
+            scope: scope.clone(),
+        },
+        None,
+        CancellationToken::new(),
+    );
+    let live_gen1 = host
+        .router()
+        .invoke(
+            ServiceCall::new(
+                "ext-a",
+                1,
+                scope,
+                CancellationToken::new(),
+                SERVICE_UI,
+                "clear_descriptors",
+                json!({}),
+            )
+            .with_lease(lease_guard.lease().clone()),
+        )
+        .await;
+    drop(lease_guard);
+    assert!(
+        live_gen1.is_ok(),
+        "outgoing generation 1 must remain usable when commit is dropped before commit: {live_gen1:?}"
+    );
+    release.notify_one();
+}
+
+#[tokio::test]
+async fn cancelling_commit_reload_during_post_commit_teardown_keeps_new_generation_live() {
     let ui = Arc::new(ScopedUiService::new());
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -193,12 +281,14 @@ async fn cancelling_commit_reload_during_quiesce_rolls_back_staged_candidate() {
     task.abort();
     let _ = task.await;
 
-    // Candidate generation 2 must have been rolled back by PreparedReload::drop.
+    // Destructive outgoing teardown now runs strictly post-commit, so aborting
+    // during outgoing adapter shutdown leaves generation 2 atomically live and
+    // generation 1 stale.
     let stale = host
         .router()
         .invoke(ServiceCall::new(
             "ext-a",
-            2,
+            1,
             scope.clone(),
             CancellationToken::new(),
             SERVICE_UI,
@@ -207,13 +297,20 @@ async fn cancelling_commit_reload_during_quiesce_rolls_back_staged_candidate() {
         ))
         .await;
     assert!(
-        stale.is_err(),
-        "cancelled commit must roll back staged generation 2"
+        matches!(
+            stale,
+            Err(loom_ext::abi::ServiceError::StaleGeneration {
+                expected: 2,
+                actual: 1
+            })
+        ),
+        "outgoing generation 1 must be stale once teardown begins: {stale:?}"
     );
-    assert_eq!(host.current_generation(), 1);
+    assert_eq!(host.current_generation(), 2);
+    assert_eq!(ui.active_generation(), 2);
     assert_eq!(
         ui.descriptors_for_session("s-commit-cancel")[0].text,
-        "gen-1"
+        "gen-2"
     );
     release.notify_one();
 }

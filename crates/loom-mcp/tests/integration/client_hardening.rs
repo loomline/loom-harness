@@ -307,3 +307,110 @@ async fn stale_catalog_generation_fails_closed_without_invoking_client() {
     );
     let _ = ContentBlock::text("");
 }
+
+#[tokio::test]
+async fn http_transport_bounds_oversized_json_and_error_bodies() {
+    use loom_mcp::{DEFAULT_MAX_STDIO_LINE_BYTES, HttpConfig, HttpTransport};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let huge_json = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"result":{{"blob":"{}"}}}}"#,
+        "a".repeat(DEFAULT_MAX_STDIO_LINE_BYTES + 1024)
+    );
+    Mock::given(method("POST"))
+        .and(path("/huge-json"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(huge_json, "application/json"))
+        .mount(&server)
+        .await;
+
+    let transport = HttpTransport::new(HttpConfig::new(format!("{}/huge-json", server.uri())));
+    let err = transport
+        .request("tools/list", json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("exceeded maximum size"),
+        "expected bounded body error, got: {err:?}"
+    );
+
+    let huge_err = "e".repeat(128 * 1024);
+    Mock::given(method("POST"))
+        .and(path("/huge-err"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(huge_err))
+        .mount(&server)
+        .await;
+
+    let err_transport = HttpTransport::new(HttpConfig::new(format!("{}/huge-err", server.uri())));
+    let err = err_transport
+        .request("tools/list", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Upstream);
+    assert_eq!(loom_providers::http_status_of(&err), Some(500));
+    assert!(
+        err.message.len() < 1024,
+        "error message should stay bounded, len={}",
+        err.message.len()
+    );
+}
+
+#[tokio::test]
+async fn stdio_notification_channel_is_bounded_and_keeps_rpc_healthy() {
+    use loom_mcp::{DEFAULT_NOTIFICATION_CHANNEL_CAPACITY, StdioConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("flood.py");
+    let flood_count = DEFAULT_NOTIFICATION_CHANNEL_CAPACITY + 100;
+    std::fs::write(
+        &script,
+        format!(
+            r#"
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": "2025-06-18", "serverInfo": {{"name": "flood", "version": "1"}}}}}}), flush=True)
+    elif method == "tools/call":
+        for i in range({flood_count}):
+            print(json.dumps({{"jsonrpc": "2.0", "method": "notifications/message", "params": {{"seq": i}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"content": [{{"type": "text", "text": "done"}}], "isError": False}}}}), flush=True)
+"#
+        ),
+    )
+    .unwrap();
+
+    let client = McpClient::connect_stdio(StdioConfig::new(
+        "python3",
+        vec![script.to_string_lossy().into_owned()],
+    ))
+    .await
+    .unwrap();
+    // Do not call take_notifications() before flooding; RPC must complete cleanly.
+    let result = tokio::time::timeout(Duration::from_secs(5), client.call_tool("flood", json!({})))
+        .await
+        .expect("RPC must not deadlock when notification channel fills")
+        .unwrap();
+    assert_eq!(result.content, vec![ContentBlock::text("done")]);
+
+    let mut notifications = client.take_notifications().expect("notification receiver");
+    let mut received = 0usize;
+    while let Ok(Some(_)) =
+        tokio::time::timeout(Duration::from_millis(50), notifications.recv()).await
+    {
+        received += 1;
+    }
+    assert_eq!(
+        received, DEFAULT_NOTIFICATION_CHANNEL_CAPACITY,
+        "queue must stay capped at capacity"
+    );
+    client.close().await;
+}

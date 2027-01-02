@@ -323,10 +323,11 @@ fn is_valid_json_object_prefix(input: &str) -> bool {
                     i += 1;
                 } else if b == b'"' {
                     i += 1;
-                    if !consume_json_string(bytes, &mut i) {
-                        return true;
+                    match consume_json_string(bytes, &mut i) {
+                        JsonStringScan::Complete => expect = Expect::Colon,
+                        JsonStringScan::Truncated => return true,
+                        JsonStringScan::Invalid => return false,
                     }
-                    expect = Expect::Colon;
                 } else {
                     return false;
                 }
@@ -376,10 +377,11 @@ fn is_valid_json_object_prefix(input: &str) -> bool {
                 }
                 b'"' => {
                     i += 1;
-                    if !consume_json_string(bytes, &mut i) {
-                        return true;
+                    match consume_json_string(bytes, &mut i) {
+                        JsonStringScan::Complete => expect = Expect::CommaOrEnd,
+                        JsonStringScan::Truncated => return true,
+                        JsonStringScan::Invalid => return false,
                     }
-                    expect = Expect::CommaOrEnd;
                 }
                 b't' => {
                     if !consume_literal_prefix(bytes, &mut i, b"true") {
@@ -424,28 +426,36 @@ fn is_valid_json_object_prefix(input: &str) -> bool {
     !stack.is_empty()
 }
 
-/// Returns `true` if the closing quote was consumed, `false` if input ended
-/// cleanly inside the string or escape sequence.
-fn consume_json_string(bytes: &[u8], i: &mut usize) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonStringScan {
+    Complete,
+    Truncated,
+    Invalid,
+}
+
+/// Scans a JSON string starting after its opening quote, distinguishing a
+/// closing quote, a clean truncation mid-string/escape, and an invalid `\u`
+/// escape sequence.
+fn consume_json_string(bytes: &[u8], i: &mut usize) -> JsonStringScan {
     while *i < bytes.len() {
         let b = bytes[*i];
         if b == b'"' {
             *i += 1;
-            return true;
+            return JsonStringScan::Complete;
         }
         if b == b'\\' {
             *i += 1;
             if *i >= bytes.len() {
-                return false;
+                return JsonStringScan::Truncated;
             }
             if bytes[*i] == b'u' {
                 *i += 1;
                 for _ in 0..4 {
                     if *i >= bytes.len() {
-                        return false;
+                        return JsonStringScan::Truncated;
                     }
                     if !bytes[*i].is_ascii_hexdigit() {
-                        return false;
+                        return JsonStringScan::Invalid;
                     }
                     *i += 1;
                 }
@@ -456,7 +466,7 @@ fn consume_json_string(bytes: &[u8], i: &mut usize) -> bool {
             *i += 1;
         }
     }
-    false
+    JsonStringScan::Truncated
 }
 
 fn consume_literal_prefix(bytes: &[u8], i: &mut usize, literal: &[u8]) -> bool {
@@ -519,4 +529,18 @@ fn consume_number_prefix(bytes: &[u8], i: &mut usize) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_json_object_prefix;
+
+    #[test]
+    fn json_object_prefix_rejects_invalid_unicode_escape_and_allows_truncated_escape() {
+        assert!(!is_valid_json_object_prefix(r#"{"a":"\uZZZZ"#));
+        assert!(!is_valid_json_object_prefix(r#"{"\uZZZZ":1"#));
+        assert!(is_valid_json_object_prefix(r#"{"a":"\u00"#));
+        assert!(is_valid_json_object_prefix(r#"{"a":"\"#));
+        assert!(is_valid_json_object_prefix(r#"{"a":"\u0041"#));
+    }
 }

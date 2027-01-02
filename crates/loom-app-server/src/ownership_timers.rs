@@ -128,6 +128,15 @@ impl SessionTimers {
             .is_some_and(|entry| entry.kind == TimerKind::Idle)
     }
 
+    #[cfg(test)]
+    pub(crate) fn timer_kind(&self, session_id: &str) -> Option<TimerKind> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .map(|entry| entry.kind)
+    }
+
     pub(crate) fn take_if_matching(&self, session_id: &str, token: u64) -> bool {
         let mut entries = self
             .entries
@@ -205,20 +214,15 @@ pub(crate) async fn teardown_runtimes(runtimes: Vec<Arc<SessionRuntime>>) {
     }
 }
 
-pub(crate) fn spawn_reclaim_timer(
+fn spawn_reclaim_task(
+    handle_rt: &tokio::runtime::Handle,
     ownership: Arc<crate::ownership::SessionOwnershipRegistry>,
     session_id: String,
+    token: u64,
     duration: Duration,
     only_idle: bool,
-    timers: &SessionTimers,
-    replace_only_if_idle: bool,
-) {
-    let Ok(handle_rt) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let token = timers.allocate_token();
-    let timer_sid = session_id.clone();
-    let join = handle_rt.spawn(async move {
+) -> tokio::task::JoinHandle<()> {
+    handle_rt.spawn(async move {
         tokio::time::sleep(duration).await;
         let runtime = {
             let mut owners = ownership.lock_owners().await;
@@ -233,8 +237,7 @@ pub(crate) fn spawn_reclaim_timer(
             };
             if only_idle {
                 let Ok(rt_state) = candidate.shared.state.try_lock() else {
-                    drop(owners);
-                    ownership.schedule_idle_reclaim(&session_id, duration);
+                    ownership.schedule_idle_reclaim_if_unowned_and_not_grace(&session_id, duration);
                     return;
                 };
                 if rt_state.active.is_some()
@@ -243,8 +246,7 @@ pub(crate) fn spawn_reclaim_timer(
                     || rt_state.branch_op_cancel.is_some()
                 {
                     drop(rt_state);
-                    drop(owners);
-                    ownership.schedule_idle_reclaim(&session_id, duration);
+                    ownership.schedule_idle_reclaim_if_unowned_and_not_grace(&session_id, duration);
                     return;
                 }
                 if ownership.subscriber_count(&session_id) > 0 {
@@ -265,7 +267,61 @@ pub(crate) fn spawn_reclaim_timer(
         if let Some(runtime) = runtime {
             teardown_runtimes(vec![runtime]).await;
         }
-    });
+    })
+}
+
+pub(crate) fn spawn_idle_reclaim_if_absent(
+    ownership: Arc<crate::ownership::SessionOwnershipRegistry>,
+    session_id: String,
+    duration: Duration,
+    timers: &SessionTimers,
+) -> bool {
+    let Ok(handle_rt) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    let mut entries = timers
+        .entries
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if entries.contains_key(&session_id) {
+        return false;
+    }
+    let token = timers.allocate_token();
+    let join = spawn_reclaim_task(
+        &handle_rt,
+        ownership,
+        session_id.clone(),
+        token,
+        duration,
+        true,
+    );
+    entries.insert(
+        session_id,
+        TimerEntry {
+            token,
+            kind: TimerKind::Idle,
+            handle: join,
+        },
+    );
+    true
+}
+
+pub(crate) fn spawn_reclaim_timer(
+    ownership: Arc<crate::ownership::SessionOwnershipRegistry>,
+    session_id: String,
+    duration: Duration,
+    only_idle: bool,
+    timers: &SessionTimers,
+    replace_only_if_idle: bool,
+) {
+    let Ok(handle_rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let token = timers.allocate_token();
+    let timer_sid = session_id.clone();
+    let join = spawn_reclaim_task(
+        &handle_rt, ownership, session_id, token, duration, only_idle,
+    );
     if replace_only_if_idle {
         timers.replace_if_idle(timer_sid, token, join);
     } else {
@@ -275,5 +331,43 @@ pub(crate) fn spawn_reclaim_timer(
             TimerKind::Grace
         };
         timers.replace(timer_sid, token, kind, join);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ownership::SessionOwnershipRegistry;
+    use loom_core::CancellationToken;
+
+    #[tokio::test]
+    async fn deferred_idle_reclaim_never_overwrites_grace_timer_or_active_subscriber() {
+        let ownership = Arc::new(SessionOwnershipRegistry::new());
+        let sid = "s-timer-guard";
+
+        ownership.schedule_grace_teardown(sid, Duration::from_secs(60));
+        assert_eq!(ownership.timers.timer_kind(sid), Some(TimerKind::Grace));
+        assert!(
+            !ownership.schedule_idle_reclaim_if_unowned_and_not_grace(sid, Duration::from_secs(1)),
+            "deferred idle re-arm must not overwrite TimerKind::Grace"
+        );
+        assert_eq!(ownership.timers.timer_kind(sid), Some(TimerKind::Grace));
+
+        ownership.cancel_detach_timer(sid);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let sub_id = ownership.add_subscriber(sid, tx, CancellationToken::new());
+        assert!(
+            !ownership.schedule_idle_reclaim_if_unowned_and_not_grace(sid, Duration::from_secs(1)),
+            "deferred idle re-arm must not install timer when subscriber exists"
+        );
+        assert_eq!(ownership.timers.timer_kind(sid), None);
+
+        ownership.remove_subscriber(sid, sub_id);
+        assert!(
+            ownership.schedule_idle_reclaim_if_unowned_and_not_grace(sid, Duration::from_secs(60)),
+            "idle re-arm succeeds when unowned and no timer exists"
+        );
+        assert_eq!(ownership.timers.timer_kind(sid), Some(TimerKind::Idle));
+        ownership.cancel_detach_timer(sid);
     }
 }

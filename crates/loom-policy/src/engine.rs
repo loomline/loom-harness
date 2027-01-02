@@ -169,7 +169,7 @@ impl PermissionRule {
                 if !command_matches_for_allow_with_env(pattern, command, extra_safe_env) {
                     return false;
                 }
-            } else if !command_matches_for_restrict(pattern, command) {
+            } else if !command_matches_for_restrict(pattern, command, extra_safe_env) {
                 return false;
             }
         }

@@ -576,3 +576,44 @@ fn post_model_request_hook_append_normalizes_before_ask_digest_and_post_validati
     assert!(matches!(&events[0], ModelEvent::Error(_)));
     assert_eq!(blocked_post_calls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn rewrite_validator_and_digest_track_ephemeral_tail_meta_mutation() {
+    use loom_core::EphemeralItemMeta;
+
+    let seen = Arc::new(Mutex::new(false));
+    let seen_clone = Arc::clone(&seen);
+    let registry = MiddlewareRegistry::new()
+        .with(Arc::new(MutatingMiddleware {
+            name: "tail-meta-mutator",
+            mutate: Arc::new(|req| {
+                req.ephemeral_tail_meta.push(EphemeralItemMeta {
+                    priority: 5,
+                    dedupe_key: Some("k".into()),
+                    estimated_tokens: Some(4),
+                    content_digest: "sha256:00".into(),
+                    provenance: None,
+                });
+            }),
+        }))
+        .with_model_rewrite_validator(sync_model_rewrite_validator(move |rewrite| {
+            assert!(rewrite.ephemeral_tail_meta_changed());
+            assert!(rewrite.any_gated_field_changed());
+            assert_ne!(rewrite.original_digest, rewrite.current_digest);
+            *seen_clone.lock().unwrap() = true;
+            Err(LoomError::new(
+                ErrorKind::Permission,
+                "ephemeral_tail_meta rewrite blocked",
+            ))
+        }));
+
+    let fut = registry.run_model_call(base_request(), |_req| {
+        panic!("terminal must not run after ephemeral_tail_meta rejection")
+    });
+    let events: Vec<ModelEvent> = block_on(block_on(fut).collect());
+    assert!(matches!(
+        &events[0],
+        ModelEvent::Error(err) if err.kind == ErrorKind::Permission
+    ));
+    assert!(*seen.lock().unwrap());
+}

@@ -570,13 +570,16 @@ impl Toolkit {
             let was_active = replaced_entry.is_some_and(|prev| {
                 Self::entry_active(&groups, prev, &shared, derived.overlay.as_deref())
             });
-            let changed = was_active
-                && replaced_entry.is_some_and(|prev| {
-                    prev.origin != replacement.origin
-                        || prev.tool.description() != replacement.tool.description()
-                        || prev.tool.parameters() != replacement.tool.parameters()
-                });
-            if Self::entry_active(&groups, &replacement, &shared, derived.overlay.as_deref()) {
+            let replacement_active =
+                Self::entry_active(&groups, &replacement, &shared, derived.overlay.as_deref());
+            let changed = replaced_entry.is_some_and(|prev| {
+                was_active != replacement_active
+                    || (was_active
+                        && (prev.origin != replacement.origin
+                            || prev.tool.description() != replacement.tool.description()
+                            || prev.tool.parameters() != replacement.tool.parameters()))
+            });
+            if replacement_active {
                 shared.record_activated(replacement.tool.name());
             }
             changed

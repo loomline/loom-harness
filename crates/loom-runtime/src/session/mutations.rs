@@ -244,6 +244,7 @@ impl RuntimeSession {
                 return Err(error);
             }
         }
+        let prev_mode = self.live_permission_mode();
         let old_id = self.session_id.clone();
         let old_branch_id = self.branch_id.clone();
         let old_lease = self.writer_lease.get();
@@ -260,10 +261,13 @@ impl RuntimeSession {
             .session_id_shared
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = new_id.clone();
+        self.restore_default_permission_mode();
         self.activated_groups.clear();
         self.activated_tools.clear();
         self.toolkit = Toolkit::new(Vec::new(), Vec::new());
         if let Err(error) = self.rebuild_agent() {
+            self.permission_mode = prev_mode.clone();
+            self.live_permissions.set_mode(prev_mode);
             self.branch_id = old_branch_id;
             self.writer_lease.set(old_lease);
             if let Some(lease) = new_lease {
@@ -279,6 +283,8 @@ impl RuntimeSession {
             &self.branch_id,
             &self.resolved,
         ) {
+            self.permission_mode = prev_mode.clone();
+            self.live_permissions.set_mode(prev_mode);
             self.branch_id = old_branch_id;
             self.writer_lease.set(old_lease);
             if let Some(lease) = new_lease {

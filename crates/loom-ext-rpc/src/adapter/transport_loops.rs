@@ -202,10 +202,11 @@ pub(super) async fn writer_loop(
     mut frame_rx: mpsc::Receiver<WriterCmd>,
     mut cancel_rx: mpsc::Receiver<Vec<u8>>,
 ) {
+    let mut cancel_open = true;
     loop {
         tokio::select! {
             biased;
-            maybe_cancel = cancel_rx.recv() => {
+            maybe_cancel = cancel_rx.recv(), if cancel_open => {
                 match maybe_cancel {
                     Some(bytes) => {
                         if let Err(error) = write_and_flush(&mut stdin, &bytes).await {
@@ -215,7 +216,9 @@ pub(super) async fn writer_loop(
                             break;
                         }
                     }
-                    None => break,
+                    // Disable only the cancel lane so queued frames (including
+                    // `shutdown` notifications) finish draining before stdin EOF.
+                    None => cancel_open = false,
                 }
             }
             maybe_cmd = frame_rx.recv() => {
@@ -435,5 +438,54 @@ pub(super) async fn supervisor_loop(
                 .with_phase(ErrorPhase::Transport),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
+
+    #[tokio::test]
+    async fn writer_loop_drains_queued_shutdown_frame_after_cancel_channel_closes() {
+        let mut child = Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn cat");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout = child.stdout.take().expect("piped stdout");
+
+        let (frame_tx, frame_rx) = mpsc::channel(4);
+        let (cancel_tx, cancel_rx) = mpsc::channel(4);
+        let shutdown_frame = br#"{"jsonrpc":"2.0","method":"shutdown","params":{}}"#.to_vec();
+        frame_tx
+            .send(WriterCmd::Frame(shutdown_frame.clone()))
+            .await
+            .unwrap();
+        frame_tx.send(WriterCmd::Close).await.unwrap();
+        // Close cancel lane BEFORE writer_loop starts polling so the biased
+        // select arm observes None immediately.
+        drop(cancel_tx);
+        drop(frame_tx);
+
+        writer_loop(
+            Weak::new(),
+            "ext-test".to_string(),
+            stdin,
+            frame_rx,
+            cancel_rx,
+        )
+        .await;
+
+        let mut received = Vec::new();
+        stdout.read_to_end(&mut received).await.unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "cat exited with {status}");
+        assert_eq!(
+            received, shutdown_frame,
+            "writer_loop must flush queued shutdown frame before closing stdin"
+        );
     }
 }

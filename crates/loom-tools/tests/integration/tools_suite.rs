@@ -545,3 +545,197 @@ async fn read_tool_decodes_resizes_and_rejects_corrupt_images() {
         other => panic!("expected base64 image media, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn glob_and_grep_declare_path_arg_and_confine_absolute_patterns() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let sub = ws.join("sub");
+    let other = ws.join("other");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(sub.join("inside.rs"), "fn inside() {}\n").unwrap();
+    fs::write(other.join("other.rs"), "fn other() {}\n").unwrap();
+    fs::write(outside.join("secret.rs"), "fn secret() {}\n").unwrap();
+
+    let glob = GlobTool::new(&ws);
+    let grep = GrepTool::new(&ws);
+    assert_eq!(glob.annotations().path_arg.as_deref(), Some("path"));
+    assert_eq!(grep.annotations().path_arg.as_deref(), Some("path"));
+
+    // Absolute pattern escaping root is rejected with actionable guidance.
+    let esc = glob
+        .execute(json!({"pattern": "/etc/**"}), ctx("glob"))
+        .await;
+    assert!(esc.is_error, "absolute escaping pattern must fail");
+    assert_eq!(esc.error_kind_of(), Some(ErrorKind::Permission));
+    let esc_msg = text_of(&esc);
+    assert!(
+        esc_msg.contains("path") && esc_msg.contains("relative"),
+        "expected actionable error message, got: {esc_msg}"
+    );
+
+    // Lexical parent traversal in absolute pattern is rejected.
+    let parent_pat = format!("{}/../outside/*.rs", ws.display());
+    let esc_parent = glob
+        .execute(json!({"pattern": parent_pat}), ctx("glob"))
+        .await;
+    assert!(esc_parent.is_error);
+    assert_eq!(esc_parent.error_kind_of(), Some(ErrorKind::Permission));
+
+    // Absolute pattern inside workspace root succeeds.
+    let inside_pat = format!("{}/**/*.rs", ws.display());
+    let ok_inside = glob
+        .execute(json!({"pattern": inside_pat}), ctx("glob"))
+        .await;
+    assert!(!ok_inside.is_error, "{ok_inside:?}");
+    assert!(text_of(&ok_inside).contains("inside.rs"));
+
+    // Absolute pattern inside root but outside explicit `path` base is rejected.
+    let other_pat = format!("{}/other/*.rs", ws.display());
+    let esc_base = glob
+        .execute(json!({"path": "sub", "pattern": other_pat}), ctx("glob"))
+        .await;
+    assert!(esc_base.is_error);
+    assert_eq!(esc_base.error_kind_of(), Some(ErrorKind::Permission));
+
+    // Explicit workspace confinement rejects escaping `path` on both tools.
+    let confined_glob = GlobTool::new(&ws).with_workspace_confinement(true);
+    let confined_grep = GrepTool::new(&ws).with_workspace_confinement(true);
+    for path in ["../outside", outside.to_str().unwrap()] {
+        let g = confined_glob
+            .execute(json!({"pattern": "*.rs", "path": path}), ctx("glob"))
+            .await;
+        assert!(g.is_error, "confined glob must reject path={path}");
+        assert_eq!(g.error_kind_of(), Some(ErrorKind::Permission));
+
+        let r = confined_grep
+            .execute(json!({"pattern": "secret", "path": path}), ctx("grep"))
+            .await;
+        assert!(r.is_error, "confined grep must reject path={path}");
+        assert_eq!(r.error_kind_of(), Some(ErrorKind::Permission));
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
+        let g = confined_glob
+            .execute(
+                json!({"pattern": "*.rs", "path": "escape_link"}),
+                ctx("glob"),
+            )
+            .await;
+        assert!(g.is_error, "confined glob must reject symlink escape");
+        assert_eq!(g.error_kind_of(), Some(ErrorKind::Permission));
+
+        let r = confined_grep
+            .execute(
+                json!({"pattern": "secret", "path": "escape_link"}),
+                ctx("grep"),
+            )
+            .await;
+        assert!(r.is_error, "confined grep must reject symlink escape");
+        assert_eq!(r.error_kind_of(), Some(ErrorKind::Permission));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_fs_backend_metadata_reports_symlinks_accurately() {
+    use loom_tools::{FsBackend, LocalFsBackend};
+
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("target.txt");
+    fs::write(&target, "hello world").unwrap();
+    let link = dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let broken = dir.path().join("broken.txt");
+    std::os::unix::fs::symlink(dir.path().join("missing.txt"), &broken).unwrap();
+
+    let backend = LocalFsBackend::new();
+    let cancel = CancellationToken::new();
+
+    let target_meta = backend.metadata(&target, cancel.clone()).await.unwrap();
+    assert!(!target_meta.is_symlink);
+    assert!(target_meta.is_file);
+    assert_eq!(target_meta.len, 11);
+
+    let link_meta = backend.metadata(&link, cancel.clone()).await.unwrap();
+    assert!(link_meta.is_symlink, "valid symlink must set is_symlink");
+    assert!(link_meta.is_file, "valid symlink must preserve target type");
+    assert_eq!(link_meta.len, 11, "valid symlink must preserve target size");
+
+    let broken_meta = backend.metadata(&broken, cancel).await.unwrap();
+    assert!(broken_meta.is_symlink, "broken symlink must set is_symlink");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_shell_backend_handles_high_volume_output_and_cancellation() {
+    use loom_tools::LocalShellBackend;
+
+    let dir = tempdir().unwrap();
+    let backend = LocalShellBackend::new();
+    let mut noop = |_s, _c: &str| {};
+
+    // High-volume output exercises bounded channel backpressure + spill file.
+    let res = backend
+        .exec(
+            ShellExecRequest {
+                command: "yes 0123456789abcdef0123456789abcdef | head -n 8000".into(),
+                workdir: dir.path().to_path_buf(),
+                timeout: None,
+            },
+            CancellationToken::new(),
+            &mut noop,
+        )
+        .await
+        .unwrap();
+    match res {
+        ShellExecOutput::Exited {
+            output, exit_code, ..
+        } => {
+            assert_eq!(exit_code, Some(0));
+            assert!(
+                output.contains("output truncated; full output:"),
+                "expected spill marker in output"
+            );
+            if let Some(start) = output.find("full output: ") {
+                let path_str = output[start + "full output: ".len()..]
+                    .split(')')
+                    .next()
+                    .unwrap();
+                let path = PathBuf::from(path_str);
+                let len = fs::metadata(&path).unwrap().len();
+                let _ = fs::remove_file(&path);
+                assert!(len >= 8000 * 32, "spill file missing bytes: {len}");
+            }
+        }
+        other => panic!("expected Exited, got {other:?}"),
+    }
+
+    // Cancellation mid-stream returns Cancelled promptly without hanging.
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancel_trigger.cancel();
+    });
+    let cancelled = backend
+        .exec(
+            ShellExecRequest {
+                command: "while true; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n'; done".into(),
+                workdir: dir.path().to_path_buf(),
+                timeout: Some(std::time::Duration::from_secs(5)),
+            },
+            cancel,
+            &mut noop,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(cancelled, ShellExecOutput::Cancelled { .. }),
+        "expected Cancelled, got {cancelled:?}"
+    );
+}

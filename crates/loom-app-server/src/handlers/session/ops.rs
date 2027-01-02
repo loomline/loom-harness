@@ -797,6 +797,11 @@ pub(in crate::handlers) async fn compact(
         if runtime_state.compacting {
             return Err(RpcError::invalid_state("compaction already in progress"));
         }
+        if runtime_state.command_cancel.is_some() {
+            return Err(RpcError::invalid_state(
+                "cannot compact while a command is running",
+            ));
+        }
         if runtime_state.branch_op_cancel.is_some() {
             return Err(RpcError::invalid_state(
                 "cannot compact while switching leaf or forking",
@@ -805,6 +810,55 @@ pub(in crate::handlers) async fn compact(
         runtime_state.compacting = true;
         runtime_state.compact_cancel = Some(cancel.clone());
     }
+    struct CompactCancelGuard {
+        shared: Arc<crate::runtime::RuntimeShared>,
+        token: CancellationToken,
+        cleared: bool,
+    }
+    impl CompactCancelGuard {
+        fn disarm(&mut self) {
+            self.cleared = true;
+        }
+    }
+    impl Drop for CompactCancelGuard {
+        fn drop(&mut self) {
+            if self.cleared {
+                return;
+            }
+            self.cleared = true;
+            if let Ok(mut runtime_state) = self.shared.state.try_lock() {
+                if runtime_state
+                    .compact_cancel
+                    .as_ref()
+                    .is_some_and(|existing| existing.same_token(&self.token))
+                {
+                    runtime_state.compacting = false;
+                    runtime_state.compact_cancel = None;
+                }
+                return;
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let shared = Arc::clone(&self.shared);
+                let token = self.token.clone();
+                handle.spawn(async move {
+                    let mut runtime_state = shared.state.lock().await;
+                    if runtime_state
+                        .compact_cancel
+                        .as_ref()
+                        .is_some_and(|existing| existing.same_token(&token))
+                    {
+                        runtime_state.compacting = false;
+                        runtime_state.compact_cancel = None;
+                    }
+                });
+            }
+        }
+    }
+    let mut cancel_guard = CompactCancelGuard {
+        shared: Arc::clone(&shared),
+        token: cancel.clone(),
+        cleared: false,
+    };
     let outcome: Result<CompactStatus, RpcError> = async {
         let mut backend = runtime.backend.lock().await;
         super::super::subsession::ensure_mutable_locked(&runtime, backend.as_ref())?;
@@ -872,8 +926,15 @@ pub(in crate::handlers) async fn compact(
     .await;
     {
         let mut runtime_state = shared.state.lock().await;
-        runtime_state.compacting = false;
-        runtime_state.compact_cancel = None;
+        if runtime_state
+            .compact_cancel
+            .as_ref()
+            .is_some_and(|existing| existing.same_token(&cancel))
+        {
+            runtime_state.compacting = false;
+            runtime_state.compact_cancel = None;
+        }
+        cancel_guard.disarm();
         // Wake inputs arriving during compaction were queued as follow-ups;
         // start the first one now that the backend is idle again unless the
         // session was cancelled, killed, or closed while compacting.

@@ -46,7 +46,7 @@ pub(crate) fn resolve_bridge_handle(
 }
 
 /// Creates a hardened Lua state for isolated extensions:
-/// - omits `io`, `debug`, `loadfile`, and `dofile`,
+/// - omits `coroutine`, `io`, `debug`, `loadfile`, and `dofile`,
 /// - strips `string.dump`, `package.loadlib`, `package.searchpath`,
 ///   `package.path`, `package.cpath`, and all `package.searchers` except
 ///   `package.preload` (index 1),
@@ -55,13 +55,8 @@ pub(crate) fn resolve_bridge_handle(
 ///   (`time`, `date`, `clock`, `difftime`),
 /// - caps VM memory at [`DEFAULT_LUA_MEMORY_LIMIT_BYTES`].
 pub(crate) fn create_sandboxed_lua() -> LuaResult<Lua> {
-    let stdlib = StdLib::COROUTINE
-        | StdLib::TABLE
-        | StdLib::STRING
-        | StdLib::UTF8
-        | StdLib::MATH
-        | StdLib::OS
-        | StdLib::PACKAGE;
+    let stdlib =
+        StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH | StdLib::OS | StdLib::PACKAGE;
     let lua = Lua::new_with(stdlib, LuaOptions::default())?;
     lua.set_memory_limit(DEFAULT_LUA_MEMORY_LIMIT_BYTES)?;
     let globals = lua.globals();

@@ -798,11 +798,24 @@ async fn shutdown(state: &Arc<ConnectionState>) {
     let subscribed: Vec<(String, u64)> = state.subscriptions.lock().await.drain().collect();
     let mut runtimes: Vec<Arc<SessionRuntime>> = Vec::new();
     for (session_id, sub_id) in subscribed {
-        let remaining = state.ownership.remove_subscriber(&session_id, sub_id);
-        if remaining == 0 {
+        let mut sessions = state.ownership.lock_owners().await;
+        state.ownership.remove_subscriber(&session_id, sub_id);
+        if !state.ownership.has_other_subscribers(&session_id, None) {
             match state.config.detach_policy {
                 SessionDetachPolicy::Immediate => {
-                    if let Some(runtime) = state.ownership.remove(&session_id).await {
+                    state.ownership.cancel_detach_timer(&session_id);
+                    if let Some(runtime) = sessions.remove(&session_id) {
+                        let is_parent_hosted_child = state
+                            .ownership
+                            .get_child_shared(&session_id)
+                            .await
+                            .is_some_and(|child_shared| {
+                                Arc::ptr_eq(&child_shared, &runtime.shared)
+                            });
+                        runtime.mark_detached();
+                        if !is_parent_hosted_child {
+                            runtime.shared.mark_unsubscribed();
+                        }
                         runtimes.push(runtime);
                     }
                 }
@@ -813,11 +826,10 @@ async fn shutdown(state: &Arc<ConnectionState>) {
                 }
                 SessionDetachPolicy::KeepAlive => {}
             }
-        } else {
+        } else if let Some(runtime) = sessions.get(&session_id) {
             state
                 .ownership
-                .sync_runtime_ui_capabilities(&session_id)
-                .await;
+                .sync_runtime_ui_capabilities_for(&session_id, runtime);
         }
     }
     state.extension_ui.close_all("connection_closed").await;
@@ -925,169 +937,5 @@ fn fit_outbound_frame(message: &Outbound, max_frame_bytes: usize) -> Option<Stri
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use loom_protocol::{DEFAULT_MAX_FRAME_BYTES, read_frame};
-    use serde_json::json;
-    use tokio::io::BufReader;
-
-    #[tokio::test]
-    async fn oversized_outbound_frames_degrade_within_limit_and_read_cleanly() {
-        let huge = "x".repeat(DEFAULT_MAX_FRAME_BYTES + 1024);
-
-        let oversized_response = Outbound::Response(Response::success(
-            RequestId::Number(7),
-            json!({ "payload": huge }),
-        ));
-        let response_line = fit_outbound_frame(&oversized_response, DEFAULT_MAX_FRAME_BYTES)
-            .expect("error fallback response fits");
-        assert!(response_line.len() <= DEFAULT_MAX_FRAME_BYTES);
-        let wire = format!("{response_line}\n");
-        let mut reader = BufReader::new(wire.as_bytes());
-        let frame = read_frame(&mut reader, DEFAULT_MAX_FRAME_BYTES)
-            .await
-            .expect("read_frame succeeds")
-            .expect("frame present");
-        let parsed: Value = serde_json::from_slice(&frame).unwrap();
-        assert_eq!(parsed["id"], 7);
-        assert!(parsed.get("error").is_some());
-
-        let oversized_event = Outbound::Notification(
-            Notification::new(methods::SESSION_EVENT).with_params(json!({
-                "session_id": "s-1",
-                "log_epoch": 3,
-                "seq": 42,
-                "event_id": "ev-42",
-                "timestamp": 1234,
-                "event": {
-                    "type": "custom",
-                    "data": { "blob": "y".repeat(DEFAULT_MAX_FRAME_BYTES + 1024) }
-                }
-            })),
-        );
-        let event_line = fit_outbound_frame(&oversized_event, DEFAULT_MAX_FRAME_BYTES)
-            .expect("error fallback event fits");
-        assert!(event_line.len() <= DEFAULT_MAX_FRAME_BYTES);
-        let wire = format!("{event_line}\n");
-        let mut reader = BufReader::new(wire.as_bytes());
-        let frame = read_frame(&mut reader, DEFAULT_MAX_FRAME_BYTES)
-            .await
-            .expect("read_frame succeeds")
-            .expect("frame present");
-        let parsed: Value = serde_json::from_slice(&frame).unwrap();
-        assert_eq!(parsed["params"]["session_id"], "s-1");
-        assert_eq!(parsed["params"]["log_epoch"], 3);
-        assert_eq!(parsed["params"]["seq"], 42);
-        assert_eq!(parsed["params"]["event_id"], "ev-42");
-        assert_eq!(parsed["params"]["event"]["type"], "error");
-    }
-
-    #[test]
-    fn oversized_non_session_notification_is_dropped_when_above_limit() {
-        let oversized = Outbound::Notification(
-            Notification::new("custom/huge").with_params(json!({ "blob": "z".repeat(256) })),
-        );
-        assert!(fit_outbound_frame(&oversized, 64).is_none());
-    }
-
-    #[tokio::test]
-    async fn fit_outbound_frame_strips_metadata_and_truncates_event_id_to_preserve_durable_seq() {
-        let limit = 512usize;
-        let oversized = Outbound::Notification(
-            Notification::new(methods::SESSION_EVENT).with_params(json!({
-                "session_id": "s-1",
-                "log_epoch": 7,
-                "seq": 99,
-                "event_id": "e".repeat(2048),
-                "timestamp": 1234,
-                "execution": { "session_id": "s-1", "agent_id": "a", "invocation_id": "i".repeat(2048) },
-                "frame": { "kind": "step", "index": 1, "extra": "f".repeat(2048) },
-                "event": { "type": "custom", "data": { "blob": "x".repeat(2048) } }
-            })),
-        );
-        let line = fit_outbound_frame(&oversized, limit)
-            .expect("durable seq error fallback must not be dropped");
-        assert!(
-            line.len() <= limit,
-            "fallback frame {} exceeded limit {limit}: {line}",
-            line.len()
-        );
-        let parsed: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(parsed["params"]["session_id"], "s-1");
-        assert_eq!(parsed["params"]["log_epoch"], 7);
-        assert_eq!(parsed["params"]["seq"], 99);
-        assert!(parsed["params"].get("execution").is_none());
-        assert!(parsed["params"].get("frame").is_none());
-        assert_eq!(parsed["params"]["event"]["type"], "error");
-    }
-
-    #[tokio::test]
-    async fn configured_max_frame_bytes_below_default_limits_outbound_frames() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-
-        let dir = tempfile::tempdir().unwrap();
-        let blob_store = Arc::new(loom_artifacts::FileBlobStore::for_dir(
-            dir.path().join("blobs"),
-        ));
-        let limit = 4096usize;
-        let mut config =
-            ServerConfig::new(blob_store).with_method("custom/huge_reply", |_state, _req| async {
-                Ok(MethodOutcome::Result(json!({
-                    "payload": "x".repeat(16 * 1024)
-                })))
-            });
-        config.max_frame_bytes = limit;
-        let factory: crate::backend::BackendFactory =
-            Arc::new(|_req| Err(LoomError::new(ErrorKind::Internal, "unused")));
-
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (sr, sw) = tokio::io::split(server_io);
-        let server = tokio::spawn(serve(sr, sw, config, factory));
-        let (read, mut write) = tokio::io::split(client_io);
-        let mut reader = BufReader::new(read);
-
-        let init = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": methods::INITIALIZE,
-            "params": { "client_info": { "name": "test", "version": "0.1.0" } }
-        });
-        write
-            .write_all(format!("{init}\n").as_bytes())
-            .await
-            .unwrap();
-        write.flush().await.unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        assert!(line.len() <= limit);
-
-        let huge_call = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "custom/huge_reply",
-            "params": {}
-        });
-        write
-            .write_all(format!("{huge_call}\n").as_bytes())
-            .await
-            .unwrap();
-        write.flush().await.unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        assert!(
-            line.len() <= limit,
-            "outbound frame {} exceeded configured max_frame_bytes {limit}",
-            line.len()
-        );
-        let parsed: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(parsed["id"], 2);
-        assert!(
-            parsed.get("error").is_some(),
-            "expected degraded error: {parsed}"
-        );
-
-        drop(write);
-        drop(reader);
-        let _ = server.await;
-    }
-}
+#[path = "server_tests.rs"]
+mod tests;

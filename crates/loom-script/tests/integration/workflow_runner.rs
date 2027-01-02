@@ -543,3 +543,81 @@ fn discovery_rejects_symlinks_escaping_root() {
     assert!(report.workflows.is_empty());
     assert!(!report.diagnostics.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runner_enforces_hardened_sandbox_without_coroutines_bytecode_or_unbounded_memory() {
+    let executor = Arc::new(TestExecutor::new());
+    let runner = LuaWorkflowRunner::new();
+
+    let script = r#"
+        local bc_fn, bc_err = load("\x1bLua\x54\x00")
+        local mode_b_fn, mode_b_err = load("return 1", "x", "b")
+        local mode_bt_fn, mode_bt_err = load("return 1", "x", "bt")
+        local text_fn, text_err = load("return 2 + 2")
+        local text_ok = text_fn ~= nil and text_fn() == 4
+        local alloc_ok, alloc_err = pcall(string.rep, "a", 128 * 1024 * 1024)
+        return {
+            coroutine_nil = coroutine == nil,
+            os_nil = os == nil,
+            package_nil = package == nil,
+            string_dump_nil = string.dump == nil,
+            bytecode_blocked = bc_fn == nil and type(bc_err) == "string",
+            mode_b_blocked = mode_b_fn == nil and type(mode_b_err) == "string",
+            mode_bt_blocked = mode_bt_fn == nil and type(mode_bt_err) == "string",
+            text_load_works = text_ok and text_err == nil,
+            oversized_alloc_blocked = not alloc_ok and type(alloc_err) == "string",
+        }
+    "#;
+
+    let result = runner
+        .run(
+            executor,
+            WorkflowRunRequest::inline("sandbox-check", script, "parent-session"),
+        )
+        .await
+        .expect("workflow probe succeeds");
+
+    for key in [
+        "coroutine_nil",
+        "os_nil",
+        "package_nil",
+        "string_dump_nil",
+        "bytecode_blocked",
+        "mode_b_blocked",
+        "mode_bt_blocked",
+        "text_load_works",
+        "oversized_alloc_blocked",
+    ] {
+        assert_eq!(
+            result.output[key],
+            json!(true),
+            "expected {key} == true: {}",
+            result.output
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runner_cancel_terminates_pure_lua_infinite_loop() {
+    let executor = Arc::new(TestExecutor::new());
+    let runner = LuaWorkflowRunner::new();
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let task = tokio::spawn(async move {
+        runner
+            .run(
+                executor,
+                WorkflowRunRequest::inline("spin-cancel", "while true do end", "parent")
+                    .with_cancel(cancel),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    trigger.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("workflow must terminate promptly on cancel")
+        .expect("join ok")
+        .expect_err("cancelled workflow returns error");
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+}

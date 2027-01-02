@@ -13,7 +13,8 @@ use serde_json::json;
 use crate::backend::{RunningTask, TaskOutputSink};
 use crate::supervisor::supervise_task;
 use crate::types::{
-    TaskError, TaskId, TaskOutputState, TaskRecord, TaskSnapshot, TaskSpec, TaskState,
+    TaskCancelReason, TaskError, TaskId, TaskOutputState, TaskRecord, TaskSnapshot, TaskSpec,
+    TaskState,
 };
 
 use super::TaskRegistry;
@@ -31,18 +32,6 @@ impl TaskRegistry {
             return Err(LoomError::new(
                 ErrorKind::Permission,
                 "task launch authority session_id must match task session_id",
-            )
-            .with_retryable(false));
-        }
-
-        let live_count = self.active_count(&session_id);
-        if live_count >= self.inner.limits.max_live_per_session {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!(
-                    "live task cap ({}) reached for session `{session_id}`",
-                    self.inner.limits.max_live_per_session
-                ),
             )
             .with_retryable(false));
         }
@@ -80,6 +69,23 @@ impl TaskRegistry {
         ));
         {
             let mut tasks = self.inner.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let live_count = tasks
+                .values()
+                .filter(|existing| {
+                    let record = existing.record.lock().unwrap_or_else(|e| e.into_inner());
+                    record.session_id == session_id && !record.state.is_terminal()
+                })
+                .count();
+            if live_count >= self.inner.limits.max_live_per_session {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "live task cap ({}) reached for session `{session_id}`",
+                        self.inner.limits.max_live_per_session
+                    ),
+                )
+                .with_retryable(false));
+            }
             if tasks.contains_key(&task_id) {
                 return Err(LoomError::new(
                     ErrorKind::Conflict,
@@ -90,11 +96,13 @@ impl TaskRegistry {
             tasks.insert(task_id.clone(), Arc::clone(&entry));
         }
 
+        let mut spawn_guard = SpawnGuard::new(Arc::clone(&self.inner), Arc::clone(&entry));
+
         let output_sink = make_output_sink(
             Arc::clone(&entry),
             Arc::clone(&self.inner),
             session_id.clone(),
-            task_id,
+            task_id.clone(),
         );
 
         let spawned = self
@@ -113,17 +121,51 @@ impl TaskRegistry {
                         ),
                     )
                     .await;
+                spawn_guard.disarm();
                 return Err(err);
             }
         };
+        spawn_guard.set_running(Arc::clone(&running));
 
-        {
+        let cancelled_during_spawn = {
             let mut record = entry.record.lock().unwrap_or_else(|e| e.into_inner());
-            record.state = TaskState::Running;
-            record.interactive = running.is_interactive();
-            record.updated_at_ms = self.inner.now_ms();
+            if entry.is_finalized() || record.state.is_terminal() || entry.cancel.is_cancelled() {
+                true
+            } else {
+                record.state = TaskState::Running;
+                record.interactive = running.is_interactive();
+                record.updated_at_ms = self.inner.now_ms();
+                false
+            }
+        };
+        if cancelled_during_spawn {
+            let _ = AssertUnwindSafe(running.stop()).catch_unwind().await;
+            let reason = entry.cancel_reason().unwrap_or(TaskCancelReason::Requested);
+            self.inner
+                .finalize_and_notify(&entry, TaskState::Cancelled { reason })
+                .await;
+            spawn_guard.disarm();
+            return Err(LoomError::new(
+                ErrorKind::Cancelled,
+                format!("task cancelled during spawn: {task_id}"),
+            )
+            .with_retryable(false));
         }
         entry.attach_running(Arc::clone(&running));
+        if entry.is_finalized() || entry.cancel.is_cancelled() {
+            let _ = entry.take_running();
+            let _ = AssertUnwindSafe(running.stop()).catch_unwind().await;
+            let reason = entry.cancel_reason().unwrap_or(TaskCancelReason::Requested);
+            self.inner
+                .finalize_and_notify(&entry, TaskState::Cancelled { reason })
+                .await;
+            spawn_guard.disarm();
+            return Err(LoomError::new(
+                ErrorKind::Cancelled,
+                format!("task cancelled during spawn: {task_id}"),
+            )
+            .with_retryable(false));
+        }
 
         let (spawned_task_id, spawned_kind) = {
             let record = entry.record.lock().unwrap_or_else(|e| e.into_inner());
@@ -173,6 +215,7 @@ impl TaskRegistry {
             };
             guard.finalize(terminal).await;
         }));
+        spawn_guard.disarm();
 
         if clocks.spawn_yield_ms > 0 && !entry.is_finalization_complete() {
             let notified = entry.completed_notify.notified();
@@ -198,6 +241,69 @@ impl TaskRegistry {
             omitted_bytes,
             truncated,
         })
+    }
+}
+
+/// Disarmable RAII guard covering the window between `tasks.insert` and
+/// handoff to [`TaskFinalizeGuard`]. Dropping the `spawn` future early cancels
+/// the entry, stops any already-spawned backend handle, and finalizes the
+/// record as `Cancelled` so `active_count` cannot leak.
+struct SpawnGuard {
+    inner: Arc<TaskRegistryInner>,
+    entry: Arc<LiveTaskEntry>,
+    running: Option<Arc<dyn RunningTask>>,
+    armed: bool,
+}
+
+impl SpawnGuard {
+    fn new(inner: Arc<TaskRegistryInner>, entry: Arc<LiveTaskEntry>) -> Self {
+        Self {
+            inner,
+            entry,
+            running: None,
+            armed: true,
+        }
+    }
+
+    fn set_running(&mut self, running: Arc<dyn RunningTask>) {
+        self.running = Some(running);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.running = None;
+    }
+}
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let reason = self
+            .entry
+            .cancel_reason()
+            .unwrap_or(TaskCancelReason::Requested);
+        self.entry.cancel.cancel();
+        if let Some(running) = self.running.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = AssertUnwindSafe(running.stop()).catch_unwind().await;
+            });
+        }
+        if let Some(record) = self
+            .inner
+            .finalize_sync(&self.entry, TaskState::Cancelled { reason })
+        {
+            self.entry.mark_finalization_complete();
+            self.inner.observers.emit_best_effort(HookEvent::TaskEnded {
+                session_id: Some(record.session_id),
+                task_id: record.id.to_string(),
+                status: record.state.status_label().to_string(),
+            });
+        }
     }
 }
 

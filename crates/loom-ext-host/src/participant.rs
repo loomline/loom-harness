@@ -36,12 +36,13 @@ pub struct GenerationCommitContext<'a> {
 /// - [`Self::on_stage`] and [`Self::on_rollback_sync`] run synchronously.
 /// - [`Self::on_quiesce`] runs asynchronously while `PreparedReload` remains
 ///   armed, so cancelling `commit_reload` mid-await triggers
-///   [`Self::on_rollback_sync`].
+///   [`Self::on_rollback_sync`] while outgoing adapters remain alive.
 /// - [`Self::on_commit_sync`] runs synchronously with zero `.await` points
 ///   alongside the router grant update and active generation swap.
-/// - [`Self::on_post_commit`] runs asynchronously strictly after
-///   `PreparedReload` is disarmed, so cancelling external broker/I/O awaits
-///   never leaves in-memory state split-brain.
+/// - Outgoing adapter shutdown and [`Self::on_post_commit`] run asynchronously
+///   strictly after `PreparedReload` is disarmed, so cancelling teardown or
+///   external broker/I/O awaits never destroys the outgoing generation before
+///   commit or leaves in-memory state split-brain.
 #[async_trait]
 pub trait GenerationParticipant: Send + Sync {
     /// Called synchronously when `candidate_generation` is staged before

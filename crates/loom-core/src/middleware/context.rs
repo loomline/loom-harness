@@ -86,7 +86,7 @@ impl<'a> MiddlewareContext<'a> {
 
 /// Canonical SHA-256 digest of the security-relevant fields gated by
 /// `model.request` (`model`, `system`, `tools`, `messages`, `ephemeral_tail`,
-/// `params`, `prompt_cache_key`).
+/// `ephemeral_tail_meta`, `params`, `prompt_cache_key`).
 pub fn model_request_gate_digest(request: &ModelRequest) -> String {
     let payload = json!({
         "model": &request.model,
@@ -94,6 +94,7 @@ pub fn model_request_gate_digest(request: &ModelRequest) -> String {
         "tools": &request.tools,
         "messages": &request.messages,
         "ephemeral_tail": &request.ephemeral_tail,
+        "ephemeral_tail_meta": &request.ephemeral_tail_meta,
         "params": &request.params,
         "prompt_cache_key": &request.prompt_cache_key,
     });
@@ -154,6 +155,10 @@ impl ModelCallRewrite {
         self.current.ephemeral_tail != self.original.ephemeral_tail
     }
 
+    pub fn ephemeral_tail_meta_changed(&self) -> bool {
+        self.current.ephemeral_tail_meta != self.original.ephemeral_tail_meta
+    }
+
     pub fn params_changed(&self) -> bool {
         self.current.params != self.original.params
     }
@@ -168,6 +173,7 @@ impl ModelCallRewrite {
             || self.tools_changed()
             || self.messages_changed()
             || self.ephemeral_tail_changed()
+            || self.ephemeral_tail_meta_changed()
             || self.params_changed()
             || self.prompt_cache_key_changed()
     }

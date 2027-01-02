@@ -2,12 +2,13 @@
 //! inline virtual-resource skills.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::Path;
 
 use loom_core::{ErrorKind, LoomError};
 
+use crate::fs_util::open_regular_nofollow;
 use crate::model::{FileIntegrity, Skill, SkillBodySource};
 
 /// Default maximum rendered byte size for a skill's Level 3 bundle manifest
@@ -438,7 +439,7 @@ fn verify_no_missing_expected_bundle_files(
 
 fn stream_file_sha256(path: &Path) -> std::io::Result<String> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut file = File::open(path)?;
+    let mut file = open_regular_nofollow(path)?;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0u8; 8192];
     loop {
@@ -524,5 +525,24 @@ fn format_manifest_entries(
         included_entries: 0,
         omitted_entries: total,
         warnings,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn stream_file_sha256_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "payload").unwrap();
+        let link = dir.path().join("link.txt");
+        symlink(&target, &link).unwrap();
+
+        let err = stream_file_sha256(&link).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err:?}");
     }
 }

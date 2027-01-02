@@ -196,7 +196,7 @@ impl ResponsesState {
             );
             return matches.then_some(index);
         }
-        if kind == SlotKind::Tool {
+        if matches!(kind, SlotKind::Tool | SlotKind::Text) {
             self.prune_trailing_empty_thinking();
         }
         let index = self.slots.len();
@@ -327,23 +327,71 @@ impl ResponsesState {
     /// Store the canonical reasoning item JSON as the thinking block signature
     /// so later requests can replay the item (including encrypted content).
     /// Allocates the thinking slot when the reasoning item was never streamed.
+    /// If the slot was pruned before a later text or tool block because its
+    /// encrypted content had not arrived yet, re-insert it before later output
+    /// indices so canonical block order is preserved.
     fn set_thinking_signature(&mut self, key: OutputKey, item: &Value) {
-        let Some(index) = self.slot_index(key, SlotKind::Thinking) else {
+        if self.output_slots.contains_key(&key) {
+            let Some(index) = self.slot_index(key, SlotKind::Thinking) else {
+                return;
+            };
+            let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
+                return;
+            };
+            entry.signature = Some(match entry.signature.take() {
+                Some(existing) => merge_reasoning_signature(&existing, item),
+                None => item.to_string(),
+            });
             return;
-        };
-        let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
+        }
+        let serialized = item.to_string();
+        if !has_replay_signature(Some(&serialized)) {
             return;
+        }
+        let entry = ResponsesTextState {
+            signature: Some(serialized),
+            ..Default::default()
         };
-        entry.signature = Some(match entry.signature.take() {
-            Some(existing) => merge_reasoning_signature(&existing, item),
-            None => item.to_string(),
-        });
+        self.insert_slot_before_later_indices(key, ResponsesSlot::Thinking(entry));
     }
 
-    /// Tool call deltas emit their block index as soon as the item is added,
+    fn insert_slot_before_later_indices(&mut self, key: OutputKey, slot: ResponsesSlot) -> usize {
+        let insert_at = match &key {
+            OutputKey::Index(target) => self
+                .output_slots
+                .iter()
+                .filter_map(|(existing, &slot_idx)| match existing {
+                    OutputKey::Index(idx) if idx > target => Some(slot_idx),
+                    _ => None,
+                })
+                .min()
+                .unwrap_or(self.slots.len()),
+            _ => self.slots.len(),
+        };
+        if insert_at < self.slots.len() {
+            for slot_idx in self.output_slots.values_mut() {
+                if *slot_idx >= insert_at {
+                    *slot_idx += 1;
+                }
+            }
+            for slot_idx in self.item_slots.values_mut() {
+                if *slot_idx >= insert_at {
+                    *slot_idx += 1;
+                }
+            }
+        }
+        self.slots.insert(insert_at, slot);
+        if let OutputKey::Item(id) = &key {
+            self.item_slots.insert(id.clone(), insert_at);
+        }
+        self.output_slots.insert(key, insert_at);
+        insert_at
+    }
+
+    /// Text and tool deltas emit their block index as soon as the item starts,
     /// while finalize omits an empty unsigned thinking slot. Drop such a slot
-    /// before allocating the tool so streamed tool indices stay aligned with
-    /// the terminal message.
+    /// before allocating text or tool slots so streamed indices stay aligned
+    /// with the terminal message.
     fn prune_trailing_empty_thinking(&mut self) {
         while matches!(
             self.slots.last(),
@@ -519,5 +567,50 @@ impl StreamDecoder for ResponsesState {
 
     fn missing_termination(&self) -> LoomError {
         stream_transport_error("openai-responses stream ended before response.completed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use loom_core::{ContentBlock, ModelEvent};
+
+    use super::ResponsesState;
+    use crate::transport::StreamDecoder;
+
+    #[test]
+    fn empty_unsigned_reasoning_before_text_keeps_text_index_at_zero() {
+        let mut state = ResponsesState::new("openai-responses".into(), "gpt-5".into());
+        let mut all_events = Vec::new();
+        for payload in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}"#,
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#,
+            r#"{"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","content_index":0,"delta":"hello"}"#,
+            r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"id":"rs_1","type":"reasoning","summary":[]},{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":5,"output_tokens":2}}}"#,
+        ] {
+            let (events, _) = state.handle_payload(payload);
+            all_events.extend(events);
+        }
+
+        let text_delta_indices: Vec<usize> = all_events
+            .iter()
+            .filter_map(|event| match event {
+                ModelEvent::TextDelta { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        let block_end_indices: Vec<usize> = all_events
+            .iter()
+            .filter_map(|event| match event {
+                ModelEvent::BlockEnd { index } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_delta_indices, vec![0], "events: {all_events:?}");
+        assert_eq!(block_end_indices, vec![0], "events: {all_events:?}");
+        assert!(matches!(
+            all_events.last(),
+            Some(ModelEvent::Message(msg))
+                if msg.content == vec![ContentBlock::Text { text: "hello".into() }]
+        ));
     }
 }

@@ -129,3 +129,80 @@ fn compact_summary_claim_replaces_default_and_fails_open_on_error() {
     assert_eq!(fail_calls.load(Ordering::SeqCst), 3);
     assert!(hooks.is_quarantined(&sub, loom_core::HookPoint::CompactSummary));
 }
+
+#[test]
+fn proactive_compact_before_error_emits_only_failed_end_event() {
+    use loom_compaction::{CompactionHandler, CompactionMiddleware, CompactionRequest};
+    use loom_core::{
+        CompactionOutcome, MiddlewareRegistry, ModelAttemptContext, ModelEvent, ModelRequest,
+        ModelStream,
+    };
+
+    struct FailBeforeHook;
+
+    #[async_trait]
+    impl Hook for FailBeforeHook {
+        async fn compact_before(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            _messages: &[Message],
+        ) -> Result<Verdict, LoomError> {
+            Err(LoomError::provider("compact.before failed"))
+        }
+    }
+
+    struct AlwaysCompactHandler;
+
+    #[async_trait]
+    impl CompactionHandler for AlwaysCompactHandler {
+        fn should_compact_threshold(&self, _estimated_tokens: usize) -> bool {
+            true
+        }
+
+        async fn compact(
+            &self,
+            _request: CompactionRequest<'_>,
+        ) -> Result<Option<Vec<Message>>, LoomError> {
+            Ok(Some(vec![Message::user("summary")]))
+        }
+    }
+
+    let mut hooks = HookRegistry::new();
+    hooks.add(Arc::new(FailBeforeHook));
+    let mw = CompactionMiddleware::new(Arc::new(AlwaysCompactHandler)).with_hooks(hooks);
+    let registry = MiddlewareRegistry::new().with(Arc::new(mw));
+    let request = ModelRequest {
+        model: "m".into(),
+        messages: vec![Message::user("hello")],
+        attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
+        ..Default::default()
+    };
+
+    let events: Vec<ModelEvent> = block_on(async {
+        use futures::StreamExt;
+        let stream = registry
+            .run_model_call(request, |_req| {
+                Box::pin(async {
+                    Box::pin(futures::stream::once(async {
+                        ModelEvent::Message(Message::assistant_text("ok"))
+                    })) as ModelStream
+                })
+            })
+            .await;
+        stream.collect().await
+    });
+
+    let starts = events
+        .iter()
+        .filter(|e| matches!(e, ModelEvent::CompactionStart { .. }))
+        .count();
+    let ends: Vec<CompactionOutcome> = events
+        .iter()
+        .filter_map(|e| match e {
+            ModelEvent::CompactionEnd { outcome, .. } => Some(*outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, 1, "events: {events:?}");
+    assert_eq!(ends, vec![CompactionOutcome::Failed], "events: {events:?}");
+}

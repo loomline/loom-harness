@@ -13,7 +13,8 @@ use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::http_sse::{SseReplyContext, read_sse_response};
+use crate::http_sse::{SseReplyContext, read_bounded_body, read_sse_response};
+use crate::stdio::DEFAULT_MAX_STDIO_LINE_BYTES;
 use crate::transport::{
     DEFAULT_REQUEST_TIMEOUT_MS, PROTOCOL_VERSION, ProgressSink, Transport, initialize_params,
     parse_response, progress_token, rpc_notification, rpc_request, truncate,
@@ -22,6 +23,9 @@ use crate::transport::{
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const MAX_ERROR_BODY_CHARS: usize = 500;
+/// Cap raw bytes read from non-2xx HTTP error responses so huge error pages
+/// cannot cause unbounded allocation before truncation.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// Bound best-effort session termination so shutdown never blocks long.
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -557,12 +561,14 @@ impl HttpTransport {
                 .get("www-authenticate")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string);
-            let body = tokio::time::timeout(timeout, response.text())
-                .await
-                .map_err(|_| {
-                    request_timeout_error("mcp http error body read failed: request timed out")
-                })?
-                .map_err(|e| transport_error("mcp http error body read failed", &e))?;
+            let body = read_bounded_body(
+                response,
+                MAX_ERROR_BODY_BYTES,
+                timeout,
+                "mcp http error body read failed",
+                true,
+            )
+            .await?;
             return Err(status_error(
                 status.as_u16(),
                 retry_after.as_deref(),
@@ -612,10 +618,14 @@ impl HttpTransport {
             )
             .await
         } else {
-            let body = tokio::time::timeout(self.request_timeout(), response.text())
-                .await
-                .map_err(|_| request_timeout_error("mcp http body read failed: request timed out"))?
-                .map_err(|e| transport_error("mcp http body read failed", &e))?;
+            let body = read_bounded_body(
+                response,
+                DEFAULT_MAX_STDIO_LINE_BYTES,
+                self.request_timeout(),
+                "mcp http body read failed",
+                false,
+            )
+            .await?;
             let value: Value = serde_json::from_str(&body)
                 .map_err(|e| malformed_json(format!("invalid JSON from mcp http server: {e}")))?;
             parse_response(id, value)

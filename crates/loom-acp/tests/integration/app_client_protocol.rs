@@ -391,3 +391,131 @@ async fn extension_ui_events_surface_plain_text_and_resolve_cancelled() {
 
     finish(backend, server).await;
 }
+
+#[tokio::test]
+async fn resolve_permission_rejects_allow_always_for_child_interaction_even_when_enabled() {
+    use loom_acp::RequestPermissionOutcome;
+
+    let (backend, server) = connect_fake_backend(|request| match request["method"].as_str() {
+        Some("session/subscribe") => result_reply(
+            &request,
+            json!({"snapshot": snapshot("parent-1", 1, 0, None), "replayed": false}),
+        ),
+        Some("session/prompt") => result_reply_with_notifications(
+            &request,
+            json!({"turn_id": "turn-1", "queued": false}),
+            vec![
+                session_event_notification(
+                    "parent-1",
+                    1,
+                    1,
+                    json!({"type": "turn_start", "turn_id": "turn-1", "index": 0}),
+                ),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/event",
+                    "params": {
+                        "session_id": "child-1",
+                        "log_epoch": 1,
+                        "seq": 1,
+                        "event_id": "evt-child-1",
+                        "timestamp": 1,
+                        "event": {
+                            "type": "interaction_pending",
+                            "interaction": {
+                                "id": "int-child-aa",
+                                "session_id": "child-1",
+                                "parent_session_id": "parent-1",
+                                "invocation_id": "inv-1",
+                                "operation_id": "op-1",
+                                "attempt": 1,
+                                "argument_digest": "sha256:abc",
+                                "kind": {
+                                    "type": "tool_approval",
+                                    "call_id": "call-1",
+                                    "tool_name": "write",
+                                    "arguments": {"path": "a.txt"}
+                                }
+                            }
+                        }
+                    }
+                }),
+            ],
+        ),
+        Some("interaction/resolve") => result_reply_with_notifications(
+            &request,
+            json!({"interaction_id": "int-child-aa", "status": "resolved"}),
+            vec![session_event_notification(
+                "parent-1",
+                1,
+                2,
+                json!({"type": "agent_end", "reason": "completed"}),
+            )],
+        ),
+        _ => default_reply(&request),
+    })
+    .await;
+    let backend = Arc::new(backend.with_always_allow(true));
+
+    let (perm_tx, perm_rx) = tokio::sync::oneshot::channel();
+    let perm_tx = Arc::new(Mutex::new(Some(perm_tx)));
+    let sink: AcpEventSink = Arc::new(move |event| {
+        if let AcpEvent::PermissionRequest { interaction_id, .. } = event
+            && let Some(tx) = perm_tx.lock().unwrap().take()
+        {
+            let _ = tx.send(interaction_id);
+        }
+    });
+
+    let prompt_backend = Arc::clone(&backend);
+    let prompt_task = tokio::spawn(async move {
+        prompt_backend
+            .prompt("parent-1", vec![AcpPromptBlock::Text("go".into())], sink)
+            .await
+    });
+
+    let perm_id = tokio::time::timeout(Duration::from_secs(2), perm_rx)
+        .await
+        .expect("timed out waiting for child permission request")
+        .expect("permission channel dropped");
+    assert_eq!(perm_id, "int-child-aa");
+
+    let err = backend
+        .resolve_permission(
+            "int-child-aa",
+            RequestPermissionOutcome::Selected {
+                option_id: "allow_always".to_string(),
+            },
+        )
+        .await
+        .expect_err("child interaction must reject allow_always");
+    assert!(
+        matches!(err, AcpError::InvalidParams(ref msg) if msg.contains("not allowed for child")),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        server
+            .requests_with_method("interaction/resolve")
+            .is_empty(),
+        "rejected allow_always must not call interaction/resolve"
+    );
+
+    // allow_once for the same child interaction must still succeed and finish the turn.
+    backend
+        .resolve_permission(
+            "int-child-aa",
+            RequestPermissionOutcome::Selected {
+                option_id: "allow_once".to_string(),
+            },
+        )
+        .await
+        .expect("allow_once should still resolve child interaction");
+    assert_eq!(server.requests_with_method("interaction/resolve").len(), 1);
+
+    let stop = prompt_task.await.unwrap().unwrap();
+    assert_eq!(stop, AcpStopReason::EndTurn);
+
+    let _ = backend.shutdown().await;
+    drop(backend);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server.handle).await;
+}

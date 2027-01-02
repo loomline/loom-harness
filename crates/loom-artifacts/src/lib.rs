@@ -173,11 +173,7 @@ fn build_receipt_for_store(
     if full.chars().count() < max_chars {
         return full;
     }
-    let compact = format!("\n[output truncated; blob:{}]", stored.id);
-    if compact.chars().count() <= max_chars {
-        return compact;
-    }
-    full
+    format!("\n[output truncated; blob:{}]", stored.id)
 }
 
 fn build_receipt_no_store(shown: usize, total: usize) -> String {
@@ -737,3 +733,22 @@ pub use handle::{
     paginate_utf8, parse_context_handle_ref, read_artifact_page,
 };
 pub use scoped::{DEFAULT_ARTIFACT_PAGE_BYTES, ScopedArtifactFacade};
+
+#[cfg(test)]
+mod tests {
+    use super::build_receipt_for_store;
+    use loom_core::ArtifactRef;
+
+    #[test]
+    fn build_receipt_for_store_prefers_compact_when_max_chars_smaller_than_compact() {
+        let stored = ArtifactRef {
+            id: "0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            location: "file:///tmp/very/long/artifact/path/blob.json".into(),
+            bytes: 12_345,
+            sha256: None,
+        };
+        let receipt = build_receipt_for_store(10, 500, &stored, 60);
+        let expected_compact = format!("\n[output truncated; blob:{}]", stored.id);
+        assert_eq!(receipt, expected_compact);
+    }
+}

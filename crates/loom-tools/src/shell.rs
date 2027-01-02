@@ -16,6 +16,8 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
 pub const MAX_OUTPUT_CHARS: usize = 30_000;
+const OUTPUT_CHANNEL_CAPACITY: usize = 64;
+const MAX_SPILL_BYTES: u64 = 64 * 1024 * 1024;
 const COALESCE_WINDOW: Duration = Duration::from_millis(30);
 const FLUSH_THRESHOLD_BYTES: usize = 16 * 1024;
 const EXIT_IDLE_GRACE: Duration = Duration::from_millis(150);
@@ -116,7 +118,7 @@ fn resolve_shell() -> String {
 fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     kind: u8,
-    tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
+    tx: mpsc::Sender<(u8, Vec<u8>)>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 8192];
@@ -124,13 +126,23 @@ fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
             match reader.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if tx.send((kind, buf[..n].to_vec())).is_err() {
+                    if tx.send((kind, buf[..n].to_vec())).await.is_err() {
                         break;
                     }
                 }
             }
         }
     })
+}
+
+fn run_blocking_io<F: FnOnce()>(f: F) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(f);
+    } else {
+        f();
+    }
 }
 
 /// Ensures stdout/stderr reader tasks are aborted on exit or future drop, and
@@ -277,16 +289,26 @@ struct OutputAccumulator {
     truncated: bool,
     full_path: Option<PathBuf>,
     spill: Option<std::fs::File>,
+    spill_bytes: u64,
+    spill_capped: bool,
+    max_spill_bytes: u64,
 }
 
 impl OutputAccumulator {
     fn new() -> Self {
+        Self::with_spill_cap(MAX_SPILL_BYTES)
+    }
+
+    fn with_spill_cap(max_spill_bytes: u64) -> Self {
         Self {
             text: String::new(),
             total_chars: 0,
             truncated: false,
             full_path: None,
             spill: None,
+            spill_bytes: 0,
+            spill_capped: false,
+            max_spill_bytes,
         }
     }
 
@@ -316,25 +338,60 @@ impl OutputAccumulator {
             std::process::id(),
             NEXT_SPILL_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        if let Ok(mut file) = opts.open(&path)
-            && file.write_all(self.text.as_bytes()).is_ok()
-        {
+        let initial = self.text.as_bytes();
+        let cap = self.max_spill_bytes;
+        let mut written = 0u64;
+        let mut capped = false;
+        let mut opened: Option<std::fs::File> = None;
+        run_blocking_io(|| {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut file) = opts.open(&path) {
+                let to_write = (initial.len() as u64).min(cap) as usize;
+                if file.write_all(&initial[..to_write]).is_ok() {
+                    written = to_write as u64;
+                    capped = to_write < initial.len() || written >= cap;
+                    opened = Some(file);
+                }
+            }
+        });
+        if let Some(file) = opened {
             self.full_path = Some(path);
             self.spill = Some(file);
+            self.spill_bytes = written;
+            self.spill_capped = capped;
         }
         self.trim_tail_exact();
     }
 
     fn write_spill(&mut self, chunk: &str) {
-        if let Some(file) = self.spill.as_mut() {
-            let _ = file.write_all(chunk.as_bytes());
+        if self.spill_capped || self.spill.is_none() {
+            return;
+        }
+        let remaining = self.max_spill_bytes.saturating_sub(self.spill_bytes);
+        if remaining == 0 {
+            self.spill_capped = true;
+            return;
+        }
+        let bytes = chunk.as_bytes();
+        let to_write = (bytes.len() as u64).min(remaining) as usize;
+        let file = self.spill.as_mut().expect("checked is_some above");
+        let mut ok = false;
+        run_blocking_io(|| {
+            ok = file.write_all(&bytes[..to_write]).is_ok();
+        });
+        if ok {
+            self.spill_bytes = self.spill_bytes.saturating_add(to_write as u64);
+            if to_write < bytes.len() || self.spill_bytes >= self.max_spill_bytes {
+                self.spill_capped = true;
+            }
+        } else {
+            self.spill_capped = true;
         }
     }
 
@@ -354,6 +411,11 @@ impl OutputAccumulator {
         let tail = trim_trailing_newlines(&self.text);
         if self.truncated {
             let marker = match &self.full_path {
+                Some(path) if self.spill_capped => format!(
+                    "... (output truncated; spill capped at {} bytes: {})",
+                    self.max_spill_bytes,
+                    path.display()
+                ),
                 Some(path) => format!("... (output truncated; full output: {})", path.display()),
                 None => "... (output truncated)".to_string(),
             };
@@ -539,7 +601,7 @@ impl ShellBackend for LocalShellBackend {
             .map_err(|err| format!("failed to run command: {err}"))?;
         let pid = child.id();
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
+        let (tx, mut rx) = mpsc::channel::<(u8, Vec<u8>)>(OUTPUT_CHANNEL_CAPACITY);
         let mut readers = Vec::with_capacity(2);
         if let Some(stdout) = child.stdout.take() {
             readers.push(spawn_reader(stdout, 0, tx.clone()));
@@ -653,5 +715,29 @@ impl ShellBackend for LocalShellBackend {
             exit_code: status.code(),
             signal: exit_signal(&status),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_accumulator_enforces_spill_byte_cap() {
+        let cap = (MAX_OUTPUT_CHARS + 512) as u64;
+        let mut acc = OutputAccumulator::with_spill_cap(cap);
+        let initial = "a".repeat(MAX_OUTPUT_CHARS + 100);
+        acc.push(&initial);
+        let extra = "b".repeat(4096);
+        acc.push(&extra);
+        let rendered = acc.render();
+        let path = acc.full_path.expect("spill file must be created");
+        let meta = std::fs::metadata(&path).expect("spill file must exist");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(meta.len(), cap, "spill file must stop at configured cap");
+        assert!(
+            rendered.contains("spill capped at"),
+            "rendered marker must note spill cap: {rendered}"
+        );
     }
 }

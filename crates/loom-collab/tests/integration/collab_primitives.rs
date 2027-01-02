@@ -505,3 +505,67 @@ fn handoff_descriptor_validates_and_round_trips_json() {
     // Sanity check memory board store is also object-safe.
     let _dyn_store: Arc<dyn BoardStore> = Arc::new(MemoryBoardStore::new());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn posts_for_member_returns_atomic_snapshot_under_concurrent_appends() {
+    async fn assert_consistent(store: Arc<dyn BoardStore>, board_id: &str, total: usize) {
+        let service = Arc::new(SharedBoardService::new(store));
+        service.set_cursor(board_id, "reader", 5).await.unwrap();
+
+        let writer = Arc::clone(&service);
+        let board_for_writer = board_id.to_string();
+        let write_task = tokio::spawn(async move {
+            for i in 0..total {
+                writer
+                    .post(
+                        &board_for_writer,
+                        "worker",
+                        format!("post {i}"),
+                        vec![],
+                        None,
+                        BTreeMap::new(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let reader = Arc::clone(&service);
+        let board_for_reader = board_id.to_string();
+        let read_task = tokio::spawn(async move {
+            let mut snapshots = 0usize;
+            loop {
+                let view = reader
+                    .posts_for_member(&board_for_reader, "reader", &BoardFilter::default())
+                    .await
+                    .unwrap();
+                let last_seq = view.posts.last().map_or(0, |post| post.seq);
+                assert!(
+                    last_seq <= view.latest_seq,
+                    "snapshot saw post seq {last_seq} > latest_seq {}",
+                    view.latest_seq
+                );
+                assert_eq!(view.posts.len() as u64, view.latest_seq);
+                let expected_unread: Vec<u64> = view
+                    .posts
+                    .iter()
+                    .filter(|post| post.seq > 5)
+                    .map(|post| post.seq)
+                    .collect();
+                assert_eq!(view.unread_count, expected_unread.len());
+                assert_eq!(view.unread_from_seq, expected_unread.first().copied());
+                snapshots += 1;
+                if view.latest_seq as usize >= total && snapshots >= 2 {
+                    break;
+                }
+            }
+        });
+
+        write_task.await.unwrap();
+        read_task.await.unwrap();
+    }
+
+    assert_consistent(Arc::new(MemoryBoardStore::new()), "mem-board", 80).await;
+    let dir = TempDir::new().unwrap();
+    assert_consistent(Arc::new(FileBoardStore::new(dir.path())), "file-board", 40).await;
+}

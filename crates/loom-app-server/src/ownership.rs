@@ -62,7 +62,7 @@ pub struct SessionOwnershipRegistry {
     /// snapshots across every connection sharing this registry.
     child_event_sync: Arc<StdMutex<()>>,
     /// Per-session grace-period and idle cold-load reclamation timers.
-    timers: Arc<crate::ownership_timers::SessionTimers>,
+    pub(crate) timers: Arc<crate::ownership_timers::SessionTimers>,
     /// Committed `(artifact_id, sha256) -> owner session_id` sets.
     attachment_owners: StdMutex<crate::attachment_processor::AttachmentOwnership>,
     /// Bounded server-wide idempotency cache keyed by
@@ -236,6 +236,28 @@ impl SessionOwnershipRegistry {
             &self.timers,
             false,
         );
+    }
+
+    /// Re-arms an idle reclamation timer only when no subscriber is attached
+    /// and no timer (in particular `TimerKind::Grace`) is already installed.
+    pub(crate) fn schedule_idle_reclaim_if_unowned_and_not_grace(
+        self: &Arc<Self>,
+        session_id: &str,
+        ttl: Duration,
+    ) -> bool {
+        let map = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.get(session_id).is_some_and(|subs| !subs.is_empty()) {
+            return false;
+        }
+        crate::ownership_timers::spawn_idle_reclaim_if_absent(
+            Arc::clone(self),
+            session_id.to_string(),
+            ttl,
+            &self.timers,
+        )
     }
 
     /// Extends an already-scheduled idle-reclamation timer without overwriting

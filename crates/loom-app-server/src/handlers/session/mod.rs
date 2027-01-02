@@ -699,10 +699,37 @@ pub(super) async fn resolve_interaction(
             );
             crate::ownership::verify_interaction_correlation(&pending_wire, &params)?;
             let ready_rx = {
+                if let Ok(backend) = runtime.backend.try_lock() {
+                    runtime.shared.sync_from_backend(backend.as_ref());
+                }
                 let mut runtime_state = runtime.shared.state.lock().await;
-                if runtime_state.active.is_some() || runtime_state.compacting {
+                if shared.is_deleted()
+                    || shared.is_deleting()
+                    || shared.is_unsubscribed()
+                    || runtime.shared.is_deleted()
+                    || runtime.shared.is_deleting()
+                    || runtime.shared.is_unsubscribed()
+                {
+                    return Err(RpcError::invalid_state(format!(
+                        "session {} is unavailable",
+                        params.session_id
+                    )));
+                }
+                if shared.is_killed() || runtime.shared.is_killed() {
+                    return Err(crate::error::session_killed_error(&params.session_id));
+                }
+                if super::subsession::is_non_interactive_child(&runtime) {
+                    return Err(crate::error::session_non_interactive_error(
+                        &params.session_id,
+                    ));
+                }
+                if runtime_state.active.is_some()
+                    || runtime_state.compacting
+                    || runtime_state.branch_op_cancel.is_some()
+                    || runtime_state.command_cancel.is_some()
+                {
                     return Err(RpcError::invalid_state(
-                        "cannot resume suspension while a turn or compaction is running",
+                        "cannot resume suspension while a turn, compaction, command, or branch operation is running",
                     ));
                 }
                 crate::turn::activate_suspension_resume_locked(

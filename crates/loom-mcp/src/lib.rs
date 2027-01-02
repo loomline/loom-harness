@@ -37,8 +37,8 @@ pub use naming::{
 };
 pub use oauth_store::{JsonFileOAuthTokenStore, MemoryOAuthTokenStore};
 pub use stdio::{
-    DEFAULT_MAX_STDIO_LINE_BYTES, DEFAULT_STDERR_MAX_BYTES, DEFAULT_STDERR_MAX_LINES, StdioConfig,
-    StdioTransport,
+    DEFAULT_MAX_STDIO_LINE_BYTES, DEFAULT_NOTIFICATION_CHANNEL_CAPACITY, DEFAULT_STDERR_MAX_BYTES,
+    DEFAULT_STDERR_MAX_LINES, StdioConfig, StdioTransport,
 };
 pub use tool::{McpToolAdapter, adapt_tools, filter_tools, select_tools};
 pub use transport::{

@@ -72,6 +72,59 @@ fn sse_buffer_overflow_error() -> LoomError {
     .with_phase(ErrorPhase::Protocol)
 }
 
+/// Read an HTTP response body incrementally while enforcing a hard byte cap
+/// and a single overall deadline. When `truncate_on_overflow` is true (used
+/// for non-2xx error bodies), reading stops at `max_bytes` and returns a lossy
+/// UTF-8 string so status classification stays intact. Otherwise overflow
+/// fails closed with an error and invalid UTF-8 is rejected.
+pub(crate) async fn read_bounded_body(
+    mut response: Response,
+    max_bytes: usize,
+    timeout: Duration,
+    context: &str,
+    truncate_on_overflow: bool,
+) -> Result<String, LoomError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = match tokio::time::timeout_at(deadline, response.chunk()).await {
+            Ok(result) => result.map_err(|e| transport_error(context, &e))?,
+            Err(_) => {
+                return Err(request_timeout_error(&format!(
+                    "{context}: request timed out"
+                )));
+            }
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            if truncate_on_overflow {
+                let remaining = max_bytes.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..remaining]);
+                break;
+            }
+            return Err(LoomError::new(
+                ErrorKind::Upstream,
+                format!("{context}: response body exceeded maximum size of {max_bytes} bytes"),
+            )
+            .with_phase(ErrorPhase::Protocol));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if truncate_on_overflow {
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        String::from_utf8(bytes).map_err(|e| {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!("{context}: response body was not valid UTF-8: {e}"),
+            )
+            .with_phase(ErrorPhase::Transport)
+        })
+    }
+}
+
 /// Read a minimal SSE stream incrementally so progress notifications are
 /// forwarded as chunks arrive, server-initiated requests are answered using the
 /// shared handler, and the matching response returns without waiting for the

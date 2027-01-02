@@ -14,7 +14,7 @@ use loom_protocol::ui_descriptors::ClientUiCapabilities;
 use loom_session::{EntryKind, FileSessionStore, SessionStore};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{load_or_get, read, resolve_interaction, unsubscribe};
+use super::{compact, load_or_get, read, resolve_interaction, unsubscribe};
 use crate::backend::{BackendFactory, BackendRequest, SessionBackend, SteerSink};
 use crate::runtime::{QueuedTurn, RuntimeShared, SessionRuntime};
 use crate::server::{ConnectionState, Outbound, ServerConfig, SessionDetachPolicy};
@@ -606,4 +606,238 @@ async fn load_or_get_child_shared_preserves_parent_metadata_and_skips_resolved_p
         Some("parent"),
         "existing parent approval_recorder must not be overwritten"
     );
+}
+
+#[tokio::test]
+async fn compact_abort_clears_state_and_rejects_while_command_running() {
+    struct GatedCompactBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl SessionBackend for GatedCompactBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let ownership = Arc::new(crate::ownership::SessionOwnershipRegistry::new());
+    let session_id = store.create().unwrap().id;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (tx, _rx) = mpsc::channel(32);
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))))
+        .with_store(store.clone())
+        .with_ownership(ownership.clone())
+        .with_detach_policy(SessionDetachPolicy::KeepAlive)
+        .with_idle_runtime_ttl(None);
+    let factory_store = store.clone();
+    let factory_started = started.clone();
+    let factory_release = release.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        Ok(Box::new(GatedCompactBackend {
+            session_id: request.session_id.unwrap(),
+            store: factory_store.clone(),
+            started: factory_started.clone(),
+            release: factory_release.clone(),
+        }))
+    });
+    let conn = Arc::new(ConnectionState::new(config, factory, tx));
+    let runtime = load_or_get(&conn, &session_id).await.expect("load");
+    conn.ensure_subscribed(&session_id).await;
+
+    // Fix #40: compact rejects while a command is running.
+    {
+        let mut rt_state = runtime.shared.state.lock().await;
+        rt_state.command_cancel = Some(CancellationToken::new());
+    }
+    let req = Request::new(1, methods::SESSION_COMPACT)
+        .with_params(serde_json::json!({ "session_id": session_id }));
+    let err = compact(&conn, &req).await.unwrap_err();
+    assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
+    {
+        runtime.shared.state.lock().await.command_cancel = None;
+    }
+
+    // Fix #39: aborting compact mid-flight clears compacting and compact_cancel.
+    let conn_abort = conn.clone();
+    let req_abort = req.clone();
+    let task = tokio::spawn(async move { compact(&conn_abort, &req_abort).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact must enter backend");
+    {
+        let rt_state = runtime.shared.state.lock().await;
+        assert!(rt_state.compacting);
+        assert!(rt_state.compact_cancel.is_some());
+    }
+    task.abort();
+    let _ = task.await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let rt_state = runtime.shared.state.lock().await;
+            if !rt_state.compacting && rt_state.compact_cancel.is_none() {
+                break;
+            }
+            drop(rt_state);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("CompactCancelGuard must clear compacting and compact_cancel on abort");
+
+    // Subsequent compact runs cleanly instead of wedging in "already in progress".
+    release.notify_one();
+    let res = compact(&conn, &req)
+        .await
+        .expect("compact succeeds after abort");
+    assert_eq!(res["status"], "compacted");
+}
+
+#[tokio::test]
+async fn resolve_interaction_durable_suspension_enforces_busy_and_lifecycle_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let ownership = Arc::new(crate::ownership::SessionOwnershipRegistry::new());
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let session_id = store.create().unwrap().id;
+    let (conn, _rx) = make_connection(dir.path(), store.clone(), ownership.clone(), shutdowns);
+    let runtime = load_or_get(&conn, &session_id).await.expect("load");
+    conn.ensure_subscribed(&session_id).await;
+
+    let call_args = serde_json::json!({ "path": "notes.md" });
+    let digest = loom_core::canonical_arguments_digest(&call_args);
+    store
+        .append(
+            &session_id,
+            EntryKind::Message {
+                message: loom_core::Message::assistant(vec![loom_core::ContentBlock::tool_call(
+                    "call-guard-1",
+                    "write",
+                    call_args,
+                )]),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &session_id,
+            EntryKind::SuspensionRecord {
+                execution: loom_core::ExecutionRef::new(&session_id, "agent", "inv-guard-1")
+                    .for_operation("op-guard-1"),
+                request: loom_core::SuspensionRequest::ConfirmationRequired {
+                    header: loom_core::SuspensionHeader {
+                        interaction_id: "ix-guard-1".to_string(),
+                        tool_call_id: "call-guard-1".to_string(),
+                        operation_id: "op-guard-1".to_string(),
+                        attempt: 1,
+                        argument_digest: Some(digest.clone()),
+                        ..loom_core::SuspensionHeader::default()
+                    },
+                    tool_name: "write".to_string(),
+                    reason: "requires approval".to_string(),
+                    suggestions: Vec::new(),
+                    scope_options: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+
+    let req = Request::new(1, methods::INTERACTION_RESOLVE).with_params(serde_json::json!({
+        "session_id": session_id,
+        "interaction_id": "ix-guard-1",
+        "invocation_id": "inv-guard-1",
+        "operation_id": "op-guard-1",
+        "attempt": 1,
+        "argument_digest": digest,
+        "resolution": { "type": "approved" }
+    }));
+
+    // Busy: branch_op_cancel.
+    {
+        runtime.shared.state.lock().await.branch_op_cancel = Some(CancellationToken::new());
+    }
+    let err = resolve_interaction(&conn, &req).await.unwrap_err();
+    assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
+    runtime.shared.state.lock().await.branch_op_cancel = None;
+
+    // Busy: command_cancel.
+    {
+        runtime.shared.state.lock().await.command_cancel = Some(CancellationToken::new());
+    }
+    let err = resolve_interaction(&conn, &req).await.unwrap_err();
+    assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
+    runtime.shared.state.lock().await.command_cancel = None;
+
+    // Non-interactive child (hold backend lock so sync_from_backend preserves
+    // the test-injected descriptor/killed state on runtime.shared, exercising
+    // both the guard and lock-free non-blocking check).
+    let _backend_guard = runtime.backend.lock().await;
+    runtime.shared.set_subsession_descriptor(Some(
+        loom_protocol::subsession::SubsessionDescriptor {
+            child_session_id: session_id.clone(),
+            parent_session_id: "parent-1".to_string(),
+            root_session_id: None,
+            label: "worker".to_string(),
+            description: String::new(),
+            state: loom_protocol::subsession::SubsessionState::Idle,
+            pause_reason: None,
+            phase: loom_protocol::subsession::SubsessionPhase::Finished,
+            started_at_ms: None,
+            ended_at_ms: None,
+            duration_ms: None,
+            model: None,
+            color: None,
+            tool_use_id: None,
+            pending_approvals: 0,
+            interactive: false,
+            depth: Some(1),
+            usage: None,
+            last_activity_at_ms: None,
+            current_activity: None,
+            error: None,
+        },
+    ));
+    let err = resolve_interaction(&conn, &req).await.unwrap_err();
+    assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
+    runtime.shared.set_subsession_descriptor(None);
+
+    // Killed.
+    runtime.shared.set_killed(true);
+    let err = resolve_interaction(&conn, &req).await.unwrap_err();
+    assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
+
+    // Deleting / unsubscribed / deleted.
+    runtime.shared.set_killed(false);
+    runtime.shared.mark_deleting();
+    let err = resolve_interaction(&conn, &req).await.unwrap_err();
+    assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
+    drop(_backend_guard);
 }

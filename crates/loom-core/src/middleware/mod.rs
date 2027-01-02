@@ -121,6 +121,7 @@ fn has_gated_field_change(original: &ModelRequest, current: &ModelRequest) -> bo
         || current.tools != original.tools
         || current.messages != original.messages
         || current.ephemeral_tail != original.ephemeral_tail
+        || current.ephemeral_tail_meta != original.ephemeral_tail_meta
         || current.params != original.params
         || current.prompt_cache_key != original.prompt_cache_key
 }

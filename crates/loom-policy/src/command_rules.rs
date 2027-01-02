@@ -497,11 +497,28 @@ pub(crate) fn command_matches_for_allow_with_env(
     })
 }
 
+/// Strip all leading valid `KEY=VAL` environment assignments (regardless of
+/// whether the variable is on the safe diagnostic allowlist). Used only for
+/// restrictive (`Deny`/`Ask`) matching so arbitrary env prefixes cannot evade
+/// a deny/ask rule.
+fn strip_leading_env_assignments(tokens: &[String]) -> &[String] {
+    let mut index = 0;
+    while index < tokens.len() && is_env_assignment_syntax(&tokens[index]) {
+        index += 1;
+    }
+    &tokens[index..]
+}
+
 /// Match a command glob rule for a restrictive (`Deny` or `Ask`) decision.
 ///
 /// Matches if the full command string matches OR if ANY individual subcommand
-/// (raw or wrapper-stripped) matches.
-pub(crate) fn command_matches_for_restrict(pattern: &str, command: &str) -> bool {
+/// (raw, safe-env/wrapper-stripped, or arbitrary-leading-env/wrapper-stripped)
+/// matches.
+pub(crate) fn command_matches_for_restrict(
+    pattern: &str,
+    command: &str,
+    extra_safe_env: &[String],
+) -> bool {
     if command_matches_pattern(pattern, command) {
         return true;
     }
@@ -511,14 +528,22 @@ pub(crate) fn command_matches_for_restrict(pattern: &str, command: &str) -> bool
             if command_matches_pattern(pattern, &raw) {
                 return true;
             }
-            if let Ok(stripped) = strip_safe_env_then_wrappers(seg, &[])
+            if let Ok(stripped) = strip_safe_env_then_wrappers(seg, extra_safe_env)
                 && !stripped.is_empty()
                 && command_matches_pattern(pattern, &stripped.join(" "))
             {
                 return true;
             }
-            let wrapped = strip_safe_wrappers(seg);
-            !wrapped.is_empty() && command_matches_pattern(pattern, &wrapped.join(" "))
+            let env_stripped = strip_leading_env_assignments(seg);
+            if !env_stripped.is_empty()
+                && env_stripped.len() != seg.len()
+                && command_matches_pattern(pattern, &env_stripped.join(" "))
+            {
+                return true;
+            }
+            let env_and_wrapped = strip_safe_wrappers(env_stripped);
+            !env_and_wrapped.is_empty()
+                && command_matches_pattern(pattern, &env_and_wrapped.join(" "))
         });
     }
     false

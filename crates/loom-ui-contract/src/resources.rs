@@ -187,6 +187,66 @@ pub fn parse_ui_resource_uri(uri: &str) -> Result<(&str, &str), UiContractError>
     Ok((authority, path))
 }
 
+fn is_valid_csp_authority(rest: &str) -> bool {
+    if rest.is_empty() {
+        return false;
+    }
+    let is_bracketed_ipv6 = rest.starts_with('[');
+    let (host, port_str) = if let Some(after_open) = rest.strip_prefix('[') {
+        let Some((ipv6, suffix)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if suffix.is_empty() {
+            (ipv6, None)
+        } else if let Some(port) = suffix.strip_prefix(':') {
+            (ipv6, Some(port))
+        } else {
+            return false;
+        }
+    } else {
+        if rest.contains('[') || rest.contains(']') {
+            return false;
+        }
+        match rest.rsplit_once(':') {
+            Some((h, port)) => (h, Some(port)),
+            None => (rest, None),
+        }
+    };
+    if let Some(port) = port_str
+        && (port.is_empty()
+            || port.starts_with('0')
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    if is_bracketed_ipv6 {
+        return true;
+    }
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn check_csp_origins(entries: &[String], path: &str) -> Result<(), UiContractError> {
     let reason = REASON_INVALID_UI_RESOURCE;
     if entries.len() > MAX_UI_CSP_ENTRIES {
@@ -206,18 +266,11 @@ fn check_csp_origins(entries: &[String], path: &str) -> Result<(), UiContractErr
                 "CSP origins must use https://",
             ));
         };
-        if rest.is_empty()
-            || rest.contains('*')
-            || rest.contains('/')
-            || rest.contains(' ')
-            || origin
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control())
-        {
+        if !is_valid_csp_authority(rest) {
             return Err(UiContractError::invalid(
                 reason,
                 &item_path,
-                "CSP origins must be exact https origins without wildcards or paths",
+                "CSP origins must be exact https://<host>[:<port>] origins",
             ));
         }
     }

@@ -101,3 +101,60 @@ async fn scoped_job_service_namespaces_job_ids_by_extension_within_same_session(
             .is_active()
     );
 }
+
+#[tokio::test]
+async fn cancel_job_with_failing_on_cancelled_stays_cancelled_and_idle() {
+    struct FailingCancelExecutor;
+
+    #[async_trait]
+    impl JobExecutor for FailingCancelExecutor {
+        async fn run(
+            &self,
+            _record: JobRecord,
+            cancel: CancellationToken,
+        ) -> Result<Value, String> {
+            cancel.cancelled().await;
+            Err("cancelled".to_string())
+        }
+
+        fn on_cancelled(&self, _record: &JobRecord) -> Result<(), loom_ext::abi::ServiceError> {
+            Err(loom_ext::abi::ServiceError::Internal(
+                "simulated persistence failure".to_string(),
+            ))
+        }
+    }
+
+    let service = Arc::new(ScopedJobService::new());
+    service.set_executor(Arc::new(FailingCancelExecutor));
+    let admission = Arc::new(loom_ext_host::DefaultInputAdmissionService::new());
+    admission.set_job_service(Arc::clone(&service));
+
+    let scope = AbiExecutionScope::root("sess-cancel-fail");
+    let job_id = service
+        .submit_model_job(&scope, "ext-a", 1, json!({ "prompt": "wait" }))
+        .await
+        .expect("submit succeeds");
+    assert_eq!(service.active_job_count(&scope.session_id), 1);
+
+    let err = service
+        .cancel_job(&scope, "ext-a", &job_id)
+        .await
+        .expect_err("persistence error should still be reported");
+    assert!(err.to_string().contains("simulated persistence failure"));
+
+    let record = service
+        .get_record_for(&scope.session_id, "ext-a", &job_id)
+        .expect("job record present");
+    assert!(
+        !record.status.is_active(),
+        "cancelled job must not revert to active status: {:?}",
+        record.status
+    );
+    assert_eq!(service.active_job_count(&scope.session_id), 0);
+    assert!(
+        admission
+            .wait_for_idle(&scope.session_id, Duration::from_secs(1))
+            .await,
+        "session must become idle immediately when cancel_job fails in on_cancelled"
+    );
+}

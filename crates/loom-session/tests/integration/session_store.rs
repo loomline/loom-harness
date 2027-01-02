@@ -775,3 +775,42 @@ fn commit_with_empty_or_whitespace_branch_id_is_rejected_on_load_and_commit() {
         assert_session_error_contains(store.load(name), "branch_id");
     }
 }
+
+#[test]
+fn unleased_write_creates_lock_file_and_fails_closed_when_flock_is_held() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    let store = FileSessionStore::new(&root);
+    let session = store.create().unwrap();
+
+    // First unleased append creates the sibling `.lock` file via try_acquire.
+    store.append(&session.id, user("before lock")).unwrap();
+    let lock_path = store
+        .session_path(&session.id)
+        .with_file_name(format!("{}.jsonl.lock", session.id));
+    assert!(
+        lock_path.exists(),
+        "unleased write must materialize lock file"
+    );
+
+    // Holding an exclusive flock on a separate file description (modeling
+    // another process) must cause unleased writes to fail closed.
+    let external_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    external_lock.try_lock().unwrap();
+
+    let err = store.append(&session.id, user("blocked")).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Conflict);
+    assert_eq!(
+        err.details.as_ref().and_then(|d| d.get("code")),
+        Some(&json!("session_active"))
+    );
+
+    drop(external_lock);
+    store.append(&session.id, user("after unlock")).unwrap();
+    let loaded = store.load(&session.id).unwrap();
+    assert_eq!(loaded.entries.len(), 2);
+}

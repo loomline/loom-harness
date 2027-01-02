@@ -195,6 +195,22 @@ fn plan_contents_ignores_symlink_target() {
     assert_eq!(plan.plan_contents(), None);
 }
 
+#[cfg(unix)]
+#[test]
+fn plan_contents_rejects_fifo_without_blocking() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let plan = PlanModeState::new(&workspace, "sess1");
+    std::fs::create_dir_all(plan.plan_dir()).unwrap();
+    let c_path = CString::new(plan.plan_path().as_os_str().as_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+    assert_eq!(plan.plan_contents(), None);
+}
+
 #[test]
 fn plan_contents_caps_size_and_rejects_non_regular_files() {
     let dir = tempfile::tempdir().unwrap();

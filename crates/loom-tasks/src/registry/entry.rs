@@ -88,6 +88,10 @@ impl LiveTaskEntry {
         u64::try_from(self.origin_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    pub(super) fn is_finalized(&self) -> bool {
+        self.finalized.load(Ordering::Acquire)
+    }
+
     pub(super) fn is_finalization_complete(&self) -> bool {
         self.finalization_complete.load(Ordering::Acquire)
     }
@@ -125,7 +129,7 @@ impl LiveTaskEntry {
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
     }
 
-    fn take_running(&self) -> Option<Arc<dyn RunningTask>> {
+    pub(super) fn take_running(&self) -> Option<Arc<dyn RunningTask>> {
         self.running
             .lock()
             .unwrap_or_else(|e| e.into_inner())

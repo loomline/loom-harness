@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,27 @@ fn fail_stream(
     let _ = events.unbounded_send(ModelEvent::Error(LoomError::provider(format!(
         "extension provider `{name}` failed: {message}"
     ))));
+}
+
+struct StreamCallGuard<'a> {
+    state: &'a Rc<RefCell<IsolatedSetupState>>,
+    deadline: &'a Rc<Cell<Option<Instant>>>,
+    active_cancel: &'a Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    previous_call: Option<ActiveVmCall>,
+    previous_deadline: Option<Instant>,
+    previous_cancel: Option<Arc<AtomicBool>>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for StreamCallGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+        self.deadline.set(self.previous_deadline);
+        *self.active_cancel.borrow_mut() = self.previous_cancel.take();
+        self.state.borrow_mut().active_call = self.previous_call.take();
+    }
 }
 
 pub(crate) fn handle_stream_provider(ctx: StreamVmContext<'_>, req: StreamProviderRequest) {
@@ -145,15 +166,42 @@ pub(crate) fn handle_stream_provider(ctx: StreamVmContext<'_>, req: StreamProvid
         }
     };
 
+    if cancel.is_cancelled() {
+        fail_stream(
+            &name,
+            "extension callback cancelled",
+            &events,
+            runtime_errors,
+        );
+        events.close_channel();
+        return;
+    }
+
     let at = Instant::now() + callback_timeout;
-    let (slot, shutdown) = {
+    let (slot, shutdown, bridge_handle) = {
         let st = state.borrow();
-        (Arc::clone(&st.active_call_cancel), Arc::clone(&st.shutdown))
+        (
+            Arc::clone(&st.active_call_cancel),
+            Arc::clone(&st.shutdown),
+            st.bridge_handle.clone(),
+        )
     };
     let _slot_guard =
         crate::thread_bridge::ActiveCancelSlotGuard::enter(&slot, &shutdown, cancel.clone());
     let cancel_flag = Arc::new(AtomicBool::new(cancel.is_cancelled()));
-    let previous = state.borrow_mut().active_call.replace(ActiveVmCall {
+    // Watch async cancellation on the multi-threaded bridge runtime so the
+    // instruction hook stays lock-free while Lua executes synchronously on
+    // this VM thread.
+    let watcher = {
+        let handle = crate::thread_bridge::resolve_bridge_handle(bridge_handle.as_ref());
+        let watch_cancel = cancel.clone();
+        let watch_flag = Arc::clone(&cancel_flag);
+        Some(handle.spawn(async move {
+            watch_cancel.cancelled().await;
+            watch_flag.store(true, Ordering::Release);
+        }))
+    };
+    let previous_call = state.borrow_mut().active_call.replace(ActiveVmCall {
         scope,
         cancel,
         updates: None,
@@ -162,12 +210,20 @@ pub(crate) fn handle_stream_provider(ctx: StreamVmContext<'_>, req: StreamProvid
         call_lease,
         resume: None,
     });
-    *active_cancel.borrow_mut() = Some(cancel_flag);
-    deadline.set(Some(at));
+    let previous_cancel = active_cancel.borrow_mut().replace(cancel_flag);
+    let previous_deadline = deadline.replace(Some(at));
+    let _call_guard = StreamCallGuard {
+        state,
+        deadline,
+        active_cancel,
+        previous_call,
+        previous_deadline,
+        previous_cancel,
+        watcher,
+    };
     let result = func.call::<Value>((request_value, emit_fn));
-    deadline.set(None);
-    *active_cancel.borrow_mut() = None;
-    state.borrow_mut().active_call = previous;
+    drop(_call_guard);
+    drop(_slot_guard);
 
     match result {
         Ok(value) => {

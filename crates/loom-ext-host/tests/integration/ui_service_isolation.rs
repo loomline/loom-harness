@@ -604,3 +604,192 @@ async fn declare_resource_post_await_validation_failure_withdraws_from_broker() 
         loom_ui_contract::MAX_UI_RESOURCES
     );
 }
+
+#[tokio::test]
+async fn apply_broker_plan_withdraws_orphaned_resource_on_stale_generation() {
+    let broker = Arc::new(TrackingBroker::new());
+    let ui = Arc::new(ScopedUiService::new());
+    ui.set_broker(Arc::clone(&broker) as Arc<dyn UiBrokerBackend>);
+
+    let scope = AbiExecutionScope::root("s-plan-stale");
+    ui.stage_generation(1);
+    loom_ext::abi::ServiceHandler::invoke(
+        ui.as_ref(),
+        ServiceCall::new(
+            "ext-a",
+            1,
+            scope.clone(),
+            CancellationToken::new(),
+            SERVICE_UI,
+            "declare_resource",
+            json!({
+                "uri": "ui://ext-a/staged",
+                "extension": "ext-a",
+                "fallback_text": "staged",
+            }),
+        ),
+    )
+    .await
+    .expect("staging resource should succeed");
+
+    let plan = ui.commit_generation_store(1);
+    assert_eq!(ui.active_generation(), 1);
+
+    let apply_task = tokio::spawn({
+        let ui = Arc::clone(&ui);
+        async move {
+            ui.apply_broker_plan(plan).await;
+        }
+    });
+
+    broker.declare_entered.notified().await;
+    // Advance active generation while generation 1's broker declaration is in flight.
+    ui.commit_generation(2);
+    broker.allow_declare_finish.notify_one();
+    apply_task.await.unwrap();
+
+    assert!(ui.resources_for_session("s-plan-stale").is_empty());
+    assert_eq!(
+        *broker.withdrawn.lock().unwrap(),
+        vec!["ui://ext-a/staged".to_string()],
+        "apply_broker_plan must withdraw broker-declared resource rejected for stale generation"
+    );
+}
+
+#[tokio::test]
+async fn apply_broker_plan_withdraws_orphaned_resource_on_post_await_validation_failure() {
+    let broker = Arc::new(TrackingBroker::new());
+    let ui = Arc::new(ScopedUiService::new());
+    ui.set_broker(Arc::clone(&broker) as Arc<dyn UiBrokerBackend>);
+
+    let scope = AbiExecutionScope::root("s-plan-overflow");
+    ui.stage_generation(1);
+    loom_ext::abi::ServiceHandler::invoke(
+        ui.as_ref(),
+        ServiceCall::new(
+            "ext-a",
+            1,
+            scope.clone(),
+            CancellationToken::new(),
+            SERVICE_UI,
+            "declare_resource",
+            json!({
+                "uri": "ui://ext-a/overflow",
+                "extension": "ext-a",
+                "fallback_text": "overflow",
+            }),
+        ),
+    )
+    .await
+    .expect("staging overflow resource should succeed");
+
+    let plan = ui.commit_generation_store(1);
+    let apply_task = tokio::spawn({
+        let ui = Arc::clone(&ui);
+        async move {
+            ui.apply_broker_plan(plan).await;
+        }
+    });
+
+    broker.declare_entered.notified().await;
+
+    // Switch broker to non-blocking so we can fill MAX_UI_RESOURCES before apply_task resumes.
+    struct ImmediateBroker;
+    #[async_trait]
+    impl UiBrokerBackend for ImmediateBroker {
+        async fn show(
+            &self,
+            _scope: &AbiExecutionScope,
+            extension_id: &str,
+            request: ExtensionUiRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ExtensionUiHandle, ServiceError> {
+            Ok(ExtensionUiHandle {
+                request_id: "r".to_string(),
+                extension: extension_id.to_string(),
+                generation: request.generation,
+            })
+        }
+        async fn update(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _handle: &ExtensionUiHandle,
+            _document: UiDocument,
+        ) -> Result<(), ServiceError> {
+            Ok(())
+        }
+        async fn close(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _handle: &ExtensionUiHandle,
+            _reason: Option<String>,
+        ) -> Result<(), ServiceError> {
+            Ok(())
+        }
+        async fn wait(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _handle: &ExtensionUiHandle,
+            _cancel: CancellationToken,
+        ) -> Result<ExtensionUiResponse, ServiceError> {
+            Ok(ExtensionUiResponse {
+                action: loom_ui_contract::ExtensionUiAction::Submitted,
+                action_id: None,
+                values: Default::default(),
+            })
+        }
+        async fn declare_resource(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _declaration: UiResourceDeclaration,
+        ) -> Result<(), ServiceError> {
+            Ok(())
+        }
+        async fn withdraw_resource(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _uri: &str,
+        ) -> Result<(), ServiceError> {
+            Ok(())
+        }
+    }
+    ui.set_broker(Arc::new(ImmediateBroker));
+    for i in 0..loom_ui_contract::MAX_UI_RESOURCES {
+        loom_ext::abi::ServiceHandler::invoke(
+            ui.as_ref(),
+            ServiceCall::new(
+                "ext-a",
+                1,
+                scope.clone(),
+                CancellationToken::new(),
+                SERVICE_UI,
+                "declare_resource",
+                json!({
+                    "uri": format!("ui://ext-a/r{i}"),
+                    "extension": "ext-a",
+                    "fallback_text": format!("r{i}"),
+                }),
+            ),
+        )
+        .await
+        .expect("fill declare should succeed");
+    }
+
+    broker.allow_declare_finish.notify_one();
+    apply_task.await.unwrap();
+
+    assert_eq!(
+        *broker.withdrawn.lock().unwrap(),
+        vec!["ui://ext-a/overflow".to_string()],
+        "apply_broker_plan must withdraw resource rejected by post-await validation"
+    );
+    assert_eq!(
+        ui.resources_for_session("s-plan-overflow").len(),
+        loom_ui_contract::MAX_UI_RESOURCES
+    );
+}

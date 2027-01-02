@@ -601,10 +601,12 @@ impl CompositeExtensionHost {
         }
     }
 
-    /// Commits a [`PreparedReload`]: quiesces the outgoing generation, promotes
-    /// staged participants and host capabilities, atomically swaps router
-    /// grants and active snapshot, runs post-commit plans, and dispatches
-    /// `SessionStart`.
+    /// Commits a [`PreparedReload`]: dispatches `SessionShutdown` and runs
+    /// participant `on_quiesce` while `prepared` stays armed (leaving outgoing
+    /// adapters alive), synchronously promotes staged participants/host
+    /// capabilities and atomically swaps router grants + active snapshot,
+    /// disarms `prepared`, and then shuts down outgoing adapters, runs
+    /// post-commit plans, and dispatches `SessionStart`.
     pub async fn commit_reload(
         &self,
         mut prepared: PreparedReload,
@@ -616,21 +618,24 @@ impl CompositeExtensionHost {
             .clone();
 
         let quiesce_states = if outgoing.generation > 0 {
-            self.quiesce_generation(&outgoing, &prepared.scope, SessionShutdownReason::Reload)
+            self.dispatch_session_shutdown(
+                &outgoing,
+                &prepared.scope,
+                SessionShutdownReason::Reload,
+            )
+            .await;
+            self.quiesce_participants(&outgoing, SessionShutdownReason::Reload)
                 .await
         } else {
             Vec::new()
         };
-        if outgoing.generation > 0 {
-            self.router.leases().revoke_generation(outgoing.generation);
-        }
 
         let next_generation = prepared.generation;
         let outgoing_generation = (outgoing.generation > 0).then_some(outgoing.generation);
-        // Keep `prepared` armed across all async quiesce awaits above so
-        // mid-await cancellation triggers `Drop` rollback. Run the entire
-        // in-memory commit synchronously with zero `.await` points before
-        // invoking async post-commit/broker notifications.
+        // Run the entire in-memory commit synchronously with zero `.await` points
+        // before destructive outgoing adapter shutdown or async post-commit/broker
+        // notifications so pre-commit cancellation rolls back `prepared` without
+        // shutting down the live outgoing adapters.
         if let Some(caps) = prepared.candidate_host_capabilities.take() {
             self.set_host_capabilities(caps);
         }
@@ -673,8 +678,8 @@ impl CompositeExtensionHost {
         });
 
         // Commit all participants, router grants, and the active snapshot
-        // synchronously before post-commit/SessionStart awaits so handlers
-        // observe the live generation with no split-brain window.
+        // synchronously before outgoing teardown/post-commit/SessionStart awaits
+        // so handlers observe the live generation with no split-brain window.
         let commit_ctx = GenerationCommitContext {
             outgoing_generation,
             new_generation: next_generation,
@@ -690,6 +695,10 @@ impl CompositeExtensionHost {
             .sync_generation(next_generation, committed_grants);
         *self.active.write().expect("composite active lock poisoned") = new_active.clone();
         prepared.armed = false;
+
+        if outgoing.generation > 0 {
+            self.shutdown_adapters(&outgoing).await;
+        }
 
         for (participant, plan) in post_commit_plans {
             participant.on_post_commit(plan).await;

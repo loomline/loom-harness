@@ -737,3 +737,37 @@ fn skill_expand_includes_directory_guidance_and_verbatim_args() {
         "{with_args:?}"
     );
 }
+
+#[test]
+fn oversized_template_and_theme_files_are_skipped_with_diagnostics() {
+    let temp = TempDir::new("oversized");
+    let oversized_template = "x".repeat(1024 * 1024 + 1);
+    let oversized_theme = format!(
+        "{{\"name\":\"big\",\"pad\":\"{}\"}}",
+        "y".repeat(1024 * 1024)
+    );
+    temp.write("config/prompts/huge.md", &oversized_template);
+    temp.write("config/prompts/ok.md", "small template");
+    temp.write("config/themes/huge.json", &oversized_theme);
+    temp.write("config/themes/ok.toml", "name = \"ok\"\n");
+
+    let set = load_resources(&layout(&temp), false);
+    assert!(set.template("huge").is_none());
+    assert!(set.template("ok").is_some());
+    assert!(set.theme("big").is_none());
+    assert!(set.theme("ok").is_some());
+    assert!(
+        set.errors
+            .iter()
+            .any(|e| e.path.ends_with("huge.md") && e.message.contains("exceeds maximum size")),
+        "errors: {:?}",
+        set.errors
+    );
+    assert!(
+        set.errors
+            .iter()
+            .any(|e| e.path.ends_with("huge.json") && e.message.contains("exceeds maximum size")),
+        "errors: {:?}",
+        set.errors
+    );
+}

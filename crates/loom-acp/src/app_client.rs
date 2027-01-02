@@ -56,6 +56,7 @@ struct InteractionCorrelation {
     operation_id: String,
     attempt: u32,
     argument_digest: String,
+    allow_always: bool,
 }
 
 struct RouterShared {
@@ -389,6 +390,11 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
                                 .clone()
                                 .filter(|v| !v.trim().is_empty()),
                         ) {
+                            let is_child = target_session != session_id
+                                || interaction
+                                    .parent_session_id
+                                    .as_deref()
+                                    .is_some_and(|parent| !parent.trim().is_empty());
                             shared
                                 .interactions
                                 .lock()
@@ -401,6 +407,7 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
                                         operation_id,
                                         attempt,
                                         argument_digest,
+                                        allow_always: !is_child,
                                     },
                                 );
                         }
@@ -781,31 +788,43 @@ impl AcpBackend for AppClientBackend {
         interaction_id: &str,
         outcome: RequestPermissionOutcome,
     ) -> Result<(), AcpError> {
-        let resolution = match outcome {
+        let (resolution, is_allow_always) = match outcome {
             RequestPermissionOutcome::Selected { option_id } => match option_id.as_str() {
-                "allow_once" => loom_app_client::InteractionResolution::approved(),
+                "allow_once" => (loom_app_client::InteractionResolution::approved(), false),
                 "allow_always" => {
                     if !self.always_allow {
                         return Err(AcpError::invalid_params(
                             "allow_always is not supported by this backend",
                         ));
                     }
-                    loom_app_client::InteractionResolution::approved_always()
+                    (
+                        loom_app_client::InteractionResolution::approved_always(),
+                        true,
+                    )
                 }
-                "reject_once" => loom_app_client::InteractionResolution::denied(Some(
-                    "rejected by client".to_string(),
-                )),
+                "reject_once" => (
+                    loom_app_client::InteractionResolution::denied(Some(
+                        "rejected by client".to_string(),
+                    )),
+                    false,
+                ),
                 "reject_always" => {
                     return Err(AcpError::invalid_params(
                         "reject_always is not supported by this backend",
                     ));
                 }
-                other => loom_app_client::InteractionResolution::denied(Some(format!(
-                    "unsupported permission option: {other}"
-                ))),
+                other => (
+                    loom_app_client::InteractionResolution::denied(Some(format!(
+                        "unsupported permission option: {other}"
+                    ))),
+                    false,
+                ),
             },
-            RequestPermissionOutcome::Cancelled => loom_app_client::InteractionResolution::denied(
-                Some("permission request cancelled".to_string()),
+            RequestPermissionOutcome::Cancelled => (
+                loom_app_client::InteractionResolution::denied(Some(
+                    "permission request cancelled".to_string(),
+                )),
+                false,
             ),
         };
         let correlation = self
@@ -820,6 +839,11 @@ impl AcpBackend for AppClientBackend {
                     "unknown pending interaction correlation: {interaction_id}"
                 ))
             })?;
+        if is_allow_always && !correlation.allow_always {
+            return Err(AcpError::invalid_params(
+                "allow_always is not allowed for child session interactions",
+            ));
+        }
         self.client
             .interaction_resolve_params(InteractionResolveParams {
                 session_id: correlation.session_id,

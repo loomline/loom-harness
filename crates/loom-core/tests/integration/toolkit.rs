@@ -882,3 +882,61 @@ fn migrate_state_never_decreases_catalog_generation_with_local_bumps() {
         "migrating onto a derived view with local bumps must never decrease its catalog_generation"
     );
 }
+
+#[test]
+fn with_replaced_tool_origin_bumps_generation_when_active_visibility_changes() {
+    use loom_core::ToolExposure;
+
+    struct ExposedTool {
+        exposure: ToolExposure,
+    }
+
+    #[async_trait]
+    impl Tool for ExposedTool {
+        fn name(&self) -> &str {
+            "alpha"
+        }
+
+        fn description(&self) -> &str {
+            "same description"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn exposure(&self) -> ToolExposure {
+            self.exposure
+        }
+
+        async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+            ToolResult::text("ok")
+        }
+    }
+
+    let base = Toolkit::new(
+        vec![Arc::new(ExposedTool {
+            exposure: ToolExposure::Direct,
+        })],
+        vec![],
+    );
+    let gen_before = base.catalog_generation();
+
+    let hidden = base.with_replaced_tool(Arc::new(ExposedTool {
+        exposure: ToolExposure::Hidden,
+    }));
+    assert!(
+        hidden.catalog_generation() > gen_before,
+        "replacing an active Direct tool with a Hidden tool of identical metadata must bump catalog_generation"
+    );
+    assert!(hidden.active_tools().is_empty());
+
+    let restored = hidden.with_replaced_tool(Arc::new(ExposedTool {
+        exposure: ToolExposure::Direct,
+    }));
+    assert!(
+        restored.catalog_generation() > hidden.catalog_generation(),
+        "replacing a Hidden tool with an active Direct tool must bump catalog_generation"
+    );
+    assert_eq!(restored.active_tools().len(), 1);
+}

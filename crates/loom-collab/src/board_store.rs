@@ -57,6 +57,42 @@ pub trait BoardStore: Send + Sync {
 
     /// Lists all saved read cursors for `board_id`.
     async fn list_cursors(&self, board_id: &str) -> Result<Vec<BoardReadCursor>, LoomError>;
+
+    /// Reads a consistent point-in-time snapshot combining `latest_seq`,
+    /// `member_id`'s cursor, filtered `posts`, and unread boundary metrics.
+    async fn snapshot_for_member(
+        &self,
+        board_id: &str,
+        member_id: &str,
+        filter: &BoardFilter,
+    ) -> Result<BoardPostsView, LoomError>;
+}
+
+fn build_posts_view(
+    posts: &[BoardPost],
+    latest_seq: u64,
+    last_read_seq: u64,
+    filter: &BoardFilter,
+) -> BoardPostsView {
+    let mut filtered: Vec<BoardPost> = posts
+        .iter()
+        .filter(|post| filter.matches(post))
+        .cloned()
+        .collect();
+    if let Some(limit) = filter.limit {
+        filtered.truncate(limit);
+    }
+    let unread_from_seq = posts
+        .iter()
+        .find(|post| post.seq > last_read_seq)
+        .map(|post| post.seq);
+    let unread_count = posts.iter().filter(|post| post.seq > last_read_seq).count();
+    BoardPostsView {
+        posts: filtered,
+        unread_from_seq,
+        unread_count,
+        latest_seq,
+    }
 }
 
 #[derive(Default)]
@@ -165,6 +201,34 @@ impl BoardStore for MemoryBoardStore {
             .get(board_id)
             .map(|state| state.cursors.values().cloned().collect())
             .unwrap_or_default())
+    }
+
+    async fn snapshot_for_member(
+        &self,
+        board_id: &str,
+        member_id: &str,
+        filter: &BoardFilter,
+    ) -> Result<BoardPostsView, LoomError> {
+        validate_safe_id("board_id", board_id)?;
+        let boards = self.boards.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = boards.get(board_id) else {
+            return Ok(BoardPostsView {
+                posts: Vec::new(),
+                unread_from_seq: None,
+                unread_count: 0,
+                latest_seq: 0,
+            });
+        };
+        let last_read_seq = state
+            .cursors
+            .get(member_id)
+            .map_or(0, |cursor| cursor.last_read_seq);
+        Ok(build_posts_view(
+            &state.posts,
+            state.next_seq,
+            last_read_seq,
+            filter,
+        ))
     }
 }
 
@@ -377,6 +441,24 @@ impl BoardStore for FileBoardStore {
         let path = self.cursors_path(board_id)?;
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         Ok(self.read_cursors_locked(&path)?.into_values().collect())
+    }
+
+    async fn snapshot_for_member(
+        &self,
+        board_id: &str,
+        member_id: &str,
+        filter: &BoardFilter,
+    ) -> Result<BoardPostsView, LoomError> {
+        let posts_path = self.posts_path(board_id)?;
+        let cursors_path = self.cursors_path(board_id)?;
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let posts = self.read_posts_locked(&posts_path)?;
+        let latest_seq = posts.last().map_or(0, |last| last.seq);
+        let last_read_seq = self
+            .read_cursors_locked(&cursors_path)?
+            .get(member_id)
+            .map_or(0, |cursor| cursor.last_read_seq);
+        Ok(build_posts_view(&posts, latest_seq, last_read_seq, filter))
     }
 }
 
@@ -626,31 +708,9 @@ impl SharedBoardService {
         member_id: &str,
         filter: &BoardFilter,
     ) -> Result<BoardPostsView, LoomError> {
-        let latest_seq = self.store.latest_seq(board_id).await?;
-        let last_read_seq = self
-            .store
-            .get_cursor(board_id, member_id)
-            .await?
-            .map_or(0, |cursor| cursor.last_read_seq);
-        let posts = self.store.list_posts(board_id, filter).await?;
-        let unread_posts = self
-            .store
-            .list_posts(
-                board_id,
-                &BoardFilter {
-                    after_seq: Some(last_read_seq),
-                    ..BoardFilter::default()
-                },
-            )
-            .await?;
-        let unread_from_seq = unread_posts.first().map(|post| post.seq);
-        let unread_count = unread_posts.len();
-        Ok(BoardPostsView {
-            posts,
-            unread_from_seq,
-            unread_count,
-            latest_seq,
-        })
+        self.store
+            .snapshot_for_member(board_id, member_id, filter)
+            .await
     }
 
     /// Computes directed `(from, to, count)` mention adjacency edges across all

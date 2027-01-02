@@ -2,7 +2,7 @@
 //! DAG resolution, and failure policy handling.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::diagnostics::ResourceDiagnostic;
 use crate::filter::ResourceKind;
+use crate::fs_util::open_regular_nofollow;
 use crate::manifest_path::{
     ManifestPathRequest, has_wildcard, resolve_manifest_path, verify_root_manifest_confined,
 };
@@ -531,7 +532,7 @@ fn read_bounded_manifest_bytes(
     report_path: &Path,
     current_manifest: &Path,
 ) -> Result<Vec<u8>, ManifestError> {
-    let file = File::open(canonical_manifest).map_err(|err| {
+    let file = open_regular_nofollow(canonical_manifest).map_err(|err| {
         ManifestError::in_file(
             report_path,
             current_manifest,
@@ -623,4 +624,26 @@ fn validate_exclude_name(
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn read_bounded_manifest_bytes_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, "{}").unwrap();
+        let link = dir.path().join("manifest.json");
+        symlink(&target, &link).unwrap();
+
+        let err = read_bounded_manifest_bytes(&link, &link, &link).unwrap_err();
+        assert!(
+            err.message.contains("failed to open discovery manifest"),
+            "{err:?}"
+        );
+    }
 }

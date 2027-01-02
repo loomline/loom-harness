@@ -639,6 +639,8 @@ impl AppState {
             Action::Cancel => {
                 if self.close_side_panel() {
                     Vec::new()
+                } else if self.session_busy() && self.read_only {
+                    self.reject_read_only("cancel")
                 } else if self.session_busy() {
                     vec![Effect::Cancel]
                 } else {
@@ -895,7 +897,7 @@ impl AppState {
             return self.reset_file_search();
         }
         // Tier 3: cancel an active running turn, compaction, or server command.
-        if self.session_busy() {
+        if self.session_busy() && !self.read_only {
             self.disarm_quit();
             self.status_hint = Some(if self.running {
                 "cancelling turn...".to_string()
@@ -910,7 +912,11 @@ impl AppState {
             return vec![Effect::Quit];
         }
         self.arm_quit_at(now);
-        self.status_hint = Some(super::state::QUIT_ARM_HINT.to_string());
+        self.status_hint = Some(if self.session_busy() {
+            "read-only: cancel disabled; press Ctrl+C again within 2s to quit".to_string()
+        } else {
+            super::state::QUIT_ARM_HINT.to_string()
+        });
         Vec::new()
     }
 

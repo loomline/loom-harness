@@ -167,28 +167,45 @@ impl ScopedUiService {
                 continue;
             }
             let uri = entry.declaration.uri.clone();
-            let mut store = self.store.write().expect("ui store lock poisoned");
-            if store.active_generation != generation {
-                continue;
-            }
-            let live = store.sessions.entry(session_id).or_default();
-            let mut candidate: Vec<UiResourceDeclaration> = live
-                .resources
-                .iter()
-                .filter(|(existing_uri, _)| *existing_uri != &uri)
-                .map(|(_, existing)| existing.declaration.clone())
-                .collect();
-            candidate.push(entry.declaration.clone());
-            if validate_ui_resources(&candidate).is_ok() {
-                live.resources.insert(
-                    uri,
-                    LiveResourceEntry {
-                        generation,
-                        scope: entry.scope,
-                        declaration: entry.declaration,
-                        inbox: VecDeque::new(),
-                    },
-                );
+            let should_withdraw = {
+                let mut store = self.store.write().expect("ui store lock poisoned");
+                if store.active_generation != generation {
+                    let owned_by_other = store
+                        .sessions
+                        .get(&session_id)
+                        .and_then(|s| s.resources.get(&uri))
+                        .is_some_and(|existing| existing.generation != generation);
+                    !owned_by_other
+                } else {
+                    let live = store.sessions.entry(session_id).or_default();
+                    let already_registered = live.resources.contains_key(&uri);
+                    let mut candidate: Vec<UiResourceDeclaration> = live
+                        .resources
+                        .iter()
+                        .filter(|(existing_uri, _)| *existing_uri != &uri)
+                        .map(|(_, existing)| existing.declaration.clone())
+                        .collect();
+                    candidate.push(entry.declaration.clone());
+                    if validate_ui_resources(&candidate).is_ok() {
+                        live.resources.insert(
+                            uri.clone(),
+                            LiveResourceEntry {
+                                generation,
+                                scope: entry.scope.clone(),
+                                declaration: entry.declaration,
+                                inbox: VecDeque::new(),
+                            },
+                        );
+                        false
+                    } else {
+                        !already_registered
+                    }
+                }
+            };
+            if should_withdraw {
+                let _ = broker
+                    .withdraw_resource(&entry.scope, &entry.extension_id, &uri)
+                    .await;
             }
         }
     }

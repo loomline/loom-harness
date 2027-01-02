@@ -199,13 +199,19 @@ impl FsBackend for LocalFsBackend {
             if cancel.is_cancelled() {
                 return Err(FsError::cancelled("operation cancelled"));
             }
-            let meta =
-                std::fs::metadata(&path).map_err(|err| FsError::tool_error(format!("{err}")))?;
+            let sym_meta = std::fs::symlink_metadata(&path)
+                .map_err(|err| FsError::tool_error(format!("{err}")))?;
+            let is_symlink = sym_meta.file_type().is_symlink();
+            let meta = if is_symlink {
+                std::fs::metadata(&path).unwrap_or(sym_meta)
+            } else {
+                sym_meta
+            };
             Ok(FsMetadata {
                 len: meta.len(),
                 is_file: meta.is_file(),
                 is_dir: meta.is_dir(),
-                is_symlink: meta.file_type().is_symlink(),
+                is_symlink,
             })
         })
         .await

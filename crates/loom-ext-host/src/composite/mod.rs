@@ -404,6 +404,19 @@ impl CompositeExtensionHost {
         scope: &AbiExecutionScope,
         reason: SessionShutdownReason,
     ) -> Vec<(Arc<dyn GenerationParticipant>, ParticipantState)> {
+        self.dispatch_session_shutdown(outgoing, scope, reason)
+            .await;
+        let states = self.quiesce_participants(outgoing, reason).await;
+        self.shutdown_adapters(outgoing).await;
+        states
+    }
+
+    pub(crate) async fn dispatch_session_shutdown(
+        &self,
+        outgoing: &ActiveGeneration,
+        scope: &AbiExecutionScope,
+        reason: SessionShutdownReason,
+    ) {
         let (_guards, leases) = self.mint_guarded_leases(
             outgoing.generation,
             outgoing.effective_grants.keys(),
@@ -428,6 +441,13 @@ impl CompositeExtensionHost {
                 );
             }
         }
+    }
+
+    pub(crate) async fn quiesce_participants(
+        &self,
+        outgoing: &ActiveGeneration,
+        reason: SessionShutdownReason,
+    ) -> Vec<(Arc<dyn GenerationParticipant>, ParticipantState)> {
         let mut quiesce_states = Vec::new();
         for participant in &self.participants {
             match reason {
@@ -446,6 +466,10 @@ impl CompositeExtensionHost {
                 }
             }
         }
+        quiesce_states
+    }
+
+    pub(crate) async fn shutdown_adapters(&self, outgoing: &ActiveGeneration) {
         for adapter in &outgoing.adapters {
             if let Err(err) = adapter.shutdown(self.shutdown_grace).await {
                 warn!(
@@ -455,6 +479,5 @@ impl CompositeExtensionHost {
                 );
             }
         }
-        quiesce_states
     }
 }

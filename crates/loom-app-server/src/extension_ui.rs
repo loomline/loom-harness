@@ -153,7 +153,7 @@ struct PendingUi {
 }
 
 struct WaiterEntry {
-    session_id: String,
+    handle: ExtensionUiHandle,
     receiver: oneshot::Receiver<Result<ExtensionUiResponse, LoomError>>,
     finished_at: Option<std::time::Instant>,
 }
@@ -627,9 +627,9 @@ impl ExtensionUiShared {
         let target = session_id.to_string();
         let session_ids = {
             let mut registry = self.lock_registry();
-            registry
-                .waiters
-                .retain(|_, entry| entry.session_id != target || entry.finished_at.is_none());
+            registry.waiters.retain(|_, entry| {
+                entry.handle.session_id != target || entry.finished_at.is_none()
+            });
             registry
                 .pending
                 .iter()
@@ -658,9 +658,9 @@ impl ExtensionUiShared {
         self.clear_session_resources(session_id);
         let (closed, senders) = {
             let mut registry = self.lock_registry();
-            registry
-                .waiters
-                .retain(|_, entry| entry.session_id != session_id || entry.finished_at.is_none());
+            registry.waiters.retain(|_, entry| {
+                entry.handle.session_id != session_id || entry.finished_at.is_none()
+            });
             let ids: Vec<String> = registry
                 .pending
                 .iter()
@@ -806,7 +806,7 @@ impl ExtensionUiShared {
             registry.waiters.insert(
                 request_id.clone(),
                 WaiterEntry {
-                    session_id: request.session_id.clone(),
+                    handle: handle.clone(),
                     receiver,
                     finished_at: None,
                 },
@@ -914,22 +914,27 @@ impl ExtensionUiShared {
     async fn wait(&self, handle: &ExtensionUiHandle) -> Result<ExtensionUiResponse, LoomError> {
         let mut receiver = {
             let mut registry = self.lock_registry();
-            let waiter = registry.waiters.remove(&handle.request_id).ok_or_else(|| {
-                invalid_request(
-                    "unknown_extension_ui_request",
-                    "extension UI request is not pending or was already awaited",
-                )
-            })?;
-            if let Some(entry) = registry.pending.get(&handle.request_id)
-                && !handles_match(&entry.handle, handle)
-            {
-                registry.waiters.insert(handle.request_id.clone(), waiter);
-                return Err(invalid_request(
-                    "unknown_extension_ui_request",
-                    "extension UI request belongs to another session or extension",
-                ));
+            match registry.waiters.get(&handle.request_id) {
+                None => {
+                    return Err(invalid_request(
+                        "unknown_extension_ui_request",
+                        "extension UI request is not pending or was already awaited",
+                    ));
+                }
+                Some(waiter) if !handles_match(&waiter.handle, handle) => {
+                    return Err(invalid_request(
+                        "unknown_extension_ui_request",
+                        "extension UI request belongs to another session or extension",
+                    ));
+                }
+                Some(_) => {
+                    registry
+                        .waiters
+                        .remove(&handle.request_id)
+                        .expect("waiter checked")
+                        .receiver
+                }
             }
-            waiter.receiver
         };
         let timeout = self.timeout;
         tokio::select! {

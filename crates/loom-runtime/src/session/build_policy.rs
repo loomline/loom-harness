@@ -187,24 +187,15 @@ impl LivePermissionHandle {
             .mode_switch_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let previous = {
-            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-            let prev = guard.mode.clone();
-            guard.mode = mode.clone();
-            guard.recompute_fingerprint();
-            prev
-        };
-        if let Err(error) = store.append(
+        store.append(
             session_id,
             EntryKind::PermissionMode {
                 mode: mode.as_str().to_string(),
             },
-        ) {
-            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-            guard.mode = previous;
-            guard.recompute_fingerprint();
-            return Err(error);
-        }
+        )?;
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.mode = mode;
+        guard.recompute_fingerprint();
         Ok(())
     }
 
@@ -573,6 +564,23 @@ impl RuntimeSession {
         Ok(())
     }
 
+    pub(crate) fn restore_default_permission_mode(&mut self) {
+        let default_mode = self
+            .hook_config
+            .permissions
+            .default_mode
+            .as_deref()
+            .unwrap_or(PermissionMode::DEFAULT)
+            .trim();
+        if let Ok(config_mode) = self
+            .config
+            .resolved_permission_mode_with_custom(default_mode, &self.custom_permission_modes)
+        {
+            self.permission_mode = config_mode.clone();
+            self.live_permissions.set_mode(config_mode);
+        }
+    }
+
     pub(crate) fn restore_permission_mode_from_session(&mut self, session: &loom_session::Session) {
         if let Ok(Some(mode_name)) = loom_session::latest_permission_mode(session)
             && self.is_valid_permission_mode(&mode_name)
@@ -581,20 +589,7 @@ impl RuntimeSession {
             self.permission_mode = mode.clone();
             self.live_permissions.set_mode(mode);
         } else {
-            let default_mode = self
-                .hook_config
-                .permissions
-                .default_mode
-                .as_deref()
-                .unwrap_or(PermissionMode::DEFAULT)
-                .trim();
-            if let Ok(config_mode) = self
-                .config
-                .resolved_permission_mode_with_custom(default_mode, &self.custom_permission_modes)
-            {
-                self.permission_mode = config_mode.clone();
-                self.live_permissions.set_mode(config_mode);
-            }
+            self.restore_default_permission_mode();
         }
     }
 }

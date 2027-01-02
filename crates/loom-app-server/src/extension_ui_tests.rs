@@ -367,3 +367,64 @@ async fn close_session_clears_finished_waiters_left_after_resolve() {
     );
     drop(drain);
 }
+
+#[tokio::test]
+async fn mismatched_handle_cannot_consume_finished_buffered_waiter() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let shared = Arc::new(ExtensionUiShared::new(
+        tx,
+        CancellationToken::new(),
+        Duration::from_secs(30),
+    ));
+    shared.set_capabilities(ClientUiCapabilities::all());
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+    let real = shared.show(test_request("session-a")).await.expect("show");
+    let resolved = shared
+        .resolve(
+            "session-a",
+            &real.request_id,
+            ExtensionUiResponse {
+                action: loom_protocol::ui::ExtensionUiAction::Cancelled,
+                action_id: None,
+                values: BTreeMap::new(),
+            },
+        )
+        .expect("resolve");
+    assert!(resolved);
+    // pending is now removed while the finished waiter remains buffered.
+    assert!(shared.lock_registry().pending.is_empty());
+    assert_eq!(shared.lock_registry().waiters.len(), 1);
+
+    for spoofed in [
+        ExtensionUiHandle {
+            extension: "other-ext".to_string(),
+            ..real.clone()
+        },
+        ExtensionUiHandle {
+            generation: real.generation + 1,
+            ..real.clone()
+        },
+        ExtensionUiHandle {
+            session_id: "session-b".to_string(),
+            ..real.clone()
+        },
+    ] {
+        let err = shared
+            .wait(&spoofed)
+            .await
+            .expect_err("mismatched handle must not consume finished waiter");
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
+        assert_eq!(shared.lock_registry().waiters.len(), 1);
+    }
+
+    let response = shared
+        .wait(&real)
+        .await
+        .expect("owning handle can still consume finished waiter");
+    assert_eq!(
+        response.action,
+        loom_protocol::ui::ExtensionUiAction::Cancelled
+    );
+    drop(drain);
+}

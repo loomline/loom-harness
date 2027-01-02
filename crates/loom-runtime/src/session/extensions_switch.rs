@@ -298,7 +298,8 @@ impl RuntimeSession {
     }
 
     fn apply_switch_session(&mut self, session_id: &str) -> Result<(), LoomError> {
-        self.permission_mode = self.live_permission_mode();
+        let prev_mode = self.live_permission_mode();
+        self.permission_mode = prev_mode.clone();
         let old_id = self.session_id.clone();
         let target_session = self.store.load(session_id)?;
         let new_branch_id = if target_session.branch_id.is_empty() {
@@ -335,6 +336,7 @@ impl RuntimeSession {
             .unwrap_or_else(|error| error.into_inner()) = self.session_id.clone();
         self.set_last_trigger("resume");
         if session_id != old_id {
+            self.restore_permission_mode_from_session(&target_session);
             let (target_groups, target_tools) =
                 activation::read_persisted_activation(&target_session);
             self.activated_groups = target_groups;
@@ -343,6 +345,8 @@ impl RuntimeSession {
             self.settled_wake_continuations = 0;
         }
         if let Err(error) = self.rebuild_agent() {
+            self.permission_mode = prev_mode.clone();
+            self.live_permissions.set_mode(prev_mode);
             self.session_id = old_id.clone();
             self.branch_id = old_branch_id;
             self.writer_lease.set(old_lease);

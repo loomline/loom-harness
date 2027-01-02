@@ -19,6 +19,9 @@ toml.workspace = true
 tracing.workspace = true
 loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 futures.workspace = true
 tempfile.workspace = true

@@ -7,7 +7,7 @@ use std::time::Duration;
 use loom_core::LoomError;
 use loom_core::error::{ErrorKind, ErrorPhase};
 use loom_mcp::{McpClient, ServerNotification};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -127,7 +127,7 @@ async fn refresh_discovery_raw(
 pub(super) async fn listen_for_refreshes(
     name: String,
     client: Arc<McpClient>,
-    mut notifications: UnboundedReceiver<ServerNotification>,
+    mut notifications: Receiver<ServerNotification>,
     mut commands: UnboundedReceiver<ListenerCommand>,
     results: UnboundedSender<RefreshOutcome>,
     timeout: Duration,

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 use loom_subagent::{ParallelOptions, ParallelResult, WorkflowExecutor, WorkflowTaskSpec};
-use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value as LuaValue, VmState};
+use mlua::{Function, HookTriggers, Lua, Table, Value as LuaValue, VmState};
 use serde_json::{Map, Value as JsonValue};
 
 use crate::convert::{field, json_to_lua, lua_to_json};
@@ -207,15 +207,14 @@ fn effective_timeout_ms(request_ms: Option<u64>, descriptor_ms: Option<u64>) -> 
 }
 
 fn create_sandboxed_lua() -> Result<Lua, LoomError> {
-    let stdlib = StdLib::COROUTINE | StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH;
-    let lua = Lua::new_with(stdlib, LuaOptions::default()).map_err(|err| {
+    let lua = crate::thread_bridge::create_sandboxed_lua().map_err(|err| {
         LoomError::new(
             ErrorKind::Internal,
             format!("failed to create workflow Lua VM: {err}"),
         )
     })?;
     let globals = lua.globals();
-    for forbidden in ["io", "os", "package", "debug", "loadfile", "dofile"] {
+    for forbidden in ["os", "package"] {
         let _ = globals.set(forbidden, LuaValue::Nil);
     }
     Ok(lua)

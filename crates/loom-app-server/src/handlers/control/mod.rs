@@ -117,7 +117,11 @@ impl BranchOpCancelGuard {
         if runtime.shared.is_deleting() || runtime.shared.is_deleted() {
             return Err(RpcError::session_not_found(&runtime.shared.session_id));
         }
-        if state.active.is_some() || state.compacting || state.branch_op_cancel.is_some() {
+        if state.active.is_some()
+            || state.compacting
+            || state.command_cancel.is_some()
+            || state.branch_op_cancel.is_some()
+        {
             return Err(RpcError::invalid_state(busy_message));
         }
         state.branch_op_cancel = Some(token.clone());

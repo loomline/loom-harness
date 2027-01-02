@@ -12,7 +12,7 @@ use loom_core::observability::SPAN_SUBAGENT_INVOCATION;
 
 use crate::budget::{bound_failure_with_diff, bound_subagent_payload};
 use crate::contracts::{
-    ChildPhase, ChildSessionLauncher, ChildSessionSpec, ChildState, SubAgentEvent,
+    ChildPhase, ChildSessionLauncher, ChildSessionSpec, ChildState, StopMode, SubAgentEvent,
 };
 use crate::definition::SubagentDefinition;
 use crate::gate_hooks::{SpawnGateState, run_spawn_gates};
@@ -502,8 +502,16 @@ impl SubagentRuntime {
         {
             let mut children = self.inner.lock_children();
             if let Some(child) = children.get_mut(&child_session_id) {
+                let effective_stop_mode = child
+                    .stop_mode
+                    .or_else(|| child.stop_requested.then_some(StopMode::Interrupt));
                 child.state = if child.state == ChildState::Killed {
                     ChildState::Killed
+                } else if let Some(mode) = effective_stop_mode {
+                    match mode {
+                        StopMode::Kill => ChildState::Killed,
+                        StopMode::Interrupt => ChildState::Interrupted,
+                    }
                 } else {
                     final_state
                 };
