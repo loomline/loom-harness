@@ -6,9 +6,12 @@ Run with:
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -98,6 +101,7 @@ class PlanTests(unittest.TestCase):
                 "test",
                 "-p",
                 "loom-protocol",
+                "--all-features",
                 "--test",
                 "integration",
                 "schema::",
@@ -127,7 +131,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(len(em_names), 9)
 
     def test_full_plan_matches_ci_gates(self):
-        steps = checks.full_plan()
+        steps = checks.full_plan(use_nextest=False)
         expected = [
             "cargo fmt",
             "cargo clippy",
@@ -141,8 +145,74 @@ class PlanTests(unittest.TestCase):
         ]
         self.assertEqual(names(steps), expected)
         self.assertIn("--workspace", command_for(steps, "cargo clippy"))
+        self.assertIn("--all-features", command_for(steps, "protocol schema"))
         self.assertIn("--all-features", command_for(steps, "cargo test"))
         self.assertIn("--no-fail-fast", command_for(steps, "cargo test"))
+        self.assertEqual(command_for(steps, "cargo test")[:2], ["cargo", "test"])
+
+    def test_full_plan_uses_nextest_when_enabled(self):
+        steps = checks.full_plan(use_nextest=True)
+        self.assertEqual(
+            command_for(steps, "cargo test"),
+            ["cargo", "nextest", "run", "--workspace", "--all-features", "--no-fail-fast"],
+        )
+        self.assertEqual(
+            command_for(steps, "cargo doctest"),
+            ["cargo", "test", "-p", "loom-embed", "--doc", "--all-features"],
+        )
+        self.assertIn("--all-features", command_for(steps, "protocol schema"))
+
+    def test_nextest_emits_loom_embed_doctest_when_applicable(self):
+        full_nx = names(checks.full_plan(use_nextest=True))
+        self.assertEqual(full_nx.index("cargo doctest"), full_nx.index("cargo test") + 1)
+        self.assertNotIn("cargo doctest", names(checks.full_plan(use_nextest=False)))
+
+        embed_nx = checks.plan_steps(["crates/loom-embed/src/lib.rs"], ROOT, use_nextest=True)
+        self.assertEqual(
+            command_for(embed_nx, "cargo doctest"),
+            ["cargo", "test", "-p", "loom-embed", "--doc", "--all-features"],
+        )
+        embed_cargo = checks.plan_steps(["crates/loom-embed/src/lib.rs"], ROOT, use_nextest=False)
+        self.assertNotIn("cargo doctest", names(embed_cargo))
+
+        root_nx = checks.plan_steps(["Cargo.toml"], ROOT, use_nextest=True)
+        self.assertIn("cargo doctest", names(root_nx))
+        root_cargo = checks.plan_steps(["Cargo.toml"], ROOT, use_nextest=False)
+        self.assertNotIn("cargo doctest", names(root_cargo))
+
+        core_nx = checks.plan_steps(["crates/loom-core/src/lib.rs"], ROOT, use_nextest=True)
+        self.assertNotIn("cargo doctest", names(core_nx))
+
+    def test_plan_steps_uses_nextest_and_fallback(self):
+        nextest_steps = checks.plan_steps(
+            ["crates/loom-core/src/lib.rs"], ROOT, use_nextest=True
+        )
+        self.assertEqual(
+            command_for(nextest_steps, "cargo test"),
+            ["cargo", "nextest", "run", "-p", "loom-core", "--all-features", "--no-fail-fast"],
+        )
+        nextest_ff = checks.plan_steps(
+            ["crates/loom-core/src/lib.rs"], ROOT, test_fail_fast=True, use_nextest=True
+        )
+        self.assertEqual(
+            command_for(nextest_ff, "cargo test"),
+            ["cargo", "nextest", "run", "-p", "loom-core", "--all-features", "--fail-fast"],
+        )
+        cargo_steps = checks.plan_steps(
+            ["crates/loom-core/src/lib.rs"], ROOT, use_nextest=False
+        )
+        self.assertEqual(
+            command_for(cargo_steps, "cargo test"),
+            ["cargo", "test", "-p", "loom-core", "--all-features", "--no-fail-fast"],
+        )
+
+    def test_nextest_auto_detection_uses_shutil_which(self):
+        with mock.patch("check_changes.shutil.which", return_value="/usr/bin/cargo-nextest"):
+            steps = checks.plan_steps(["Cargo.lock"], ROOT)
+            self.assertEqual(command_for(steps, "cargo test")[:3], ["cargo", "nextest", "run"])
+        with mock.patch("check_changes.shutil.which", return_value=None):
+            steps = checks.plan_steps(["Cargo.lock"], ROOT)
+            self.assertEqual(command_for(steps, "cargo test")[:2], ["cargo", "test"])
 
     def test_test_fail_fast_omits_no_fail_fast_flag(self):
         steps = checks.plan_steps(["crates/loom-core/src/lib.rs"], ROOT, test_fail_fast=True)
@@ -167,6 +237,35 @@ class RunnerTests(unittest.TestCase):
         steps = [checks.Step("cargo test", [sys.executable, "-c", script])]
         rc = checks.run_steps(steps, ROOT, fail_fast=True, hung_test_grace=0.1)
         self.assertEqual(rc, 1)
+
+    def test_run_steps_reports_nextest_failed_test_names(self):
+        script = (
+            "import sys\n"
+            "print('        FAIL [   0.142s] (50/51) loom-core::integration my_test', flush=True)\n"
+            "print('        FAIL [   0.250s] loom-core::integration other_test', flush=True)\n"
+            "sys.exit(100)\n"
+        )
+        steps = [checks.Step("cargo test", [sys.executable, "-c", script])]
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = checks.run_steps(steps, ROOT, fail_fast=True, hung_test_grace=0.1)
+        self.assertEqual(rc, 1)
+        err = stderr.getvalue()
+        self.assertIn("  - loom-core::integration my_test", err)
+        self.assertIn("  - loom-core::integration other_test", err)
+
+    def test_run_steps_aborts_on_nextest_slow_warning(self):
+        script = (
+            "import time\n"
+            "print('        SLOW [> 30.000s] (1/2) loom-core::integration slow_demo', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        steps = [checks.Step("cargo test", [sys.executable, "-c", script])]
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = checks.run_steps(steps, ROOT, fail_fast=True, hung_test_grace=0.1)
+        self.assertEqual(rc, 1)
+        self.assertIn("hung test `loom-core::integration slow_demo`", stderr.getvalue())
 
     def test_run_steps_aborts_on_step_timeout(self):
         script = "import time; time.sleep(30)"

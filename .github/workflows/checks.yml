@@ -14,43 +14,68 @@ jobs:
   rust:
     name: Rust fmt + clippy + tests
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: rustfmt, clippy
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+      - uses: taiki-e/install-action@nextest
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Protocol schema drift gate
-        run: cargo test -p loom-protocol --test integration schema::
+        run: "cargo nextest run --profile ci --cargo-profile ci-test -p loom-protocol --all-features --test integration schema::"
       - name: Tests
-        run: cargo test --workspace --all-features
+        run: cargo nextest run --profile ci --cargo-profile ci-test --workspace --all-features --timings
+      - name: Doctests
+        run: cargo test --profile ci-test -p loom-embed --doc --all-features
+      - name: Upload cargo timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-timings
+          path: target/cargo-timings/
+          if-no-files-found: ignore
 
   # Feature-flag compilation matrix for loom-runtime and loom-embed.
   feature-matrix:
-    name: Feature-flag matrix
+    name: Feature-flag matrix (${{ matrix.crate }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: loom-runtime
+            features: "extensions packages mcp app-server tasks"
+          - crate: loom-embed
+            features: "extensions packages mcp app-server tools tasks scripting"
+    env:
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
-      - name: Check loom-runtime feature matrix
+        with:
+          cache-targets: false
+      - name: Check ${{ matrix.crate }} feature matrix
         run: |
-          cargo check -p loom-runtime --no-default-features --all-targets
-          for feat in extensions packages mcp app-server tasks; do
-            cargo check -p loom-runtime --no-default-features --features "$feat" --all-targets
+          cargo check -p "${{ matrix.crate }}" --no-default-features --all-targets
+          for feat in ${{ matrix.features }}; do
+            cargo check -p "${{ matrix.crate }}" --no-default-features --features "$feat" --all-targets
           done
-          cargo check -p loom-runtime --all-features --all-targets
-      - name: Check loom-embed feature matrix
-        run: |
-          cargo check -p loom-embed --no-default-features --all-targets
-          for feat in extensions packages mcp app-server tools tasks scripting; do
-            cargo check -p loom-embed --no-default-features --features "$feat" --all-targets
-          done
-          cargo check -p loom-embed --all-features --all-targets
+          cargo check -p "${{ matrix.crate }}" --all-features --all-targets
 
   # Cross-platform compile and tests for the protocol client and terminal UI.
   platform:
@@ -60,12 +85,20 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+      - uses: taiki-e/install-action@nextest
       - name: Tests
-        run: cargo test -p loom-app-client -p loom-tui --all-features
+        run: cargo nextest run --profile ci --cargo-profile ci-test -p loom-app-client -p loom-tui --all-features
 
   # Agent Notes: path/format gate + frozen archive seals. Rules live in
   # .agents/notes/README.md; the gate checks structure and hashes, not prose.

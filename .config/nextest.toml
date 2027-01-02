@@ -1,0 +1,40 @@
+# Nextest configuration for workspace test parallelism and CI stability.
+# See https://nexte.st/docs/configuration/
+
+[test-groups.process-env]
+# process_env binaries mutate process-global env vars or cwd; run serially.
+max-threads = 1
+
+[test-groups.pty-tui]
+# Bound PTY/terminal integration concurrency to avoid timing-sensitive flakes.
+max-threads = 2
+
+[test-groups.app-server-integration]
+max-threads = 4
+
+[test-groups.app-server-integration-ci]
+max-threads = 2
+
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+filter = 'binary(process_env)'
+test-group = 'process-env'
+
+[[profile.default.overrides]]
+filter = 'package(loom-tui) & kind(test)'
+test-group = 'pty-tui'
+
+[[profile.default.overrides]]
+filter = 'package(loom-app-server) & kind(test)'
+test-group = 'app-server-integration'
+
+[profile.ci]
+fail-fast = false
+retries = 1
+
+[[profile.ci.overrides]]
+filter = 'package(loom-app-server) & kind(test)'
+test-group = 'app-server-integration-ci'

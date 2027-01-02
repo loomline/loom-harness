@@ -12,7 +12,7 @@ and then ``HEAD``. Only the checks whose inputs changed are run:
 - ``Cargo.toml``, ``crates/loom-runtime/``, or ``crates/loom-embed/``: the
   feature-flag compilation matrix for ``loom-runtime`` and ``loom-embed``
 - ``crates/loom-protocol/`` or ``docs/protocol/schema.json``: the protocol
-  schema drift gate (``cargo test -p loom-protocol --test integration schema::``)
+  schema drift gate (``cargo test -p loom-protocol --all-features --test integration schema::``)
 - crate/extension changes or ``tools/check_boundaries.py``: the harness
   boundary checks
 - ``.agents/notes`` or note tooling: ``tools/verify_agent_notes.py``
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -48,7 +49,13 @@ FEATURE_MATRIX_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 PACKAGE_NAME_RE = re.compile(r'^\s*name\s*=\s*"(?P<name>[^"]+)"')
 HUNG_TEST_RE = re.compile(r"^test\s+(?P<name>\S+)\s+has been running for over \d+ seconds")
+NEXTEST_HUNG_TEST_RE = re.compile(
+    r"^SLOW\s+\[>\s*[\d.]+s\]\s+(?:\(\d+/\d+\)\s+)?(?P<name>.+?)\s*$"
+)
 FAILED_TEST_RE = re.compile(r"^test\s+(?P<name>\S+)\s+\.\.\.\s+FAILED\b")
+NEXTEST_FAILED_TEST_RE = re.compile(
+    r"^FAIL\s+\[[^\]]+\]\s+(?:\(\d+/\d+\)\s+)?(?P<name>.+?)\s*$"
+)
 DEFAULT_HUNG_TEST_GRACE_SECS = 10.0
 
 
@@ -160,11 +167,26 @@ def feature_matrix_steps(
     return steps
 
 
+def has_nextest() -> bool:
+    """Return True when cargo-nextest is installed on PATH."""
+    return shutil.which("cargo-nextest") is not None
+
+
+def _test_runner_command(*, use_nextest: bool, test_fail_fast: bool) -> tuple[list[str], list[str]]:
+    """Return (runner prefix, fail-fast flags) for cargo nextest or cargo test."""
+    if use_nextest:
+        extra = ["--fail-fast"] if test_fail_fast else ["--no-fail-fast"]
+        return (["cargo", "nextest", "run"], extra)
+    extra = [] if test_fail_fast else ["--no-fail-fast"]
+    return (["cargo", "test"], extra)
+
+
 def plan_steps(
     changed: list[str],
     root: Path = DEFAULT_ROOT,
     *,
     test_fail_fast: bool = False,
+    use_nextest: bool | None = None,
 ) -> list[Step]:
     changed = sorted(set(changed))
     steps: list[Step] = []
@@ -181,7 +203,11 @@ def plan_steps(
     workspace_wide = any(path in WORKSPACE_MANIFESTS for path in changed) or any(
         path.endswith(".rs") and not path.startswith("crates/") for path in changed
     )
-    test_extra = [] if test_fail_fast else ["--no-fail-fast"]
+    nextest = has_nextest() if use_nextest is None else use_nextest
+    test_prefix, test_extra = _test_runner_command(
+        use_nextest=nextest,
+        test_fail_fast=test_fail_fast,
+    )
 
     if rust_changed:
         steps.append(
@@ -210,7 +236,7 @@ def plan_steps(
         steps.append(
             Step(
                 "cargo test",
-                ["cargo", "test", "--workspace", "--all-features", *test_extra],
+                [*test_prefix, "--workspace", "--all-features", *test_extra],
             )
         )
     elif crates:
@@ -235,7 +261,15 @@ def plan_steps(
         steps.append(
             Step(
                 "cargo test",
-                ["cargo", "test", *packages, "--all-features", *test_extra],
+                [*test_prefix, *packages, "--all-features", *test_extra],
+            )
+        )
+
+    if nextest and (workspace_wide or "loom-embed" in crates):
+        steps.append(
+            Step(
+                "cargo doctest",
+                ["cargo", "test", "-p", "loom-embed", "--doc", "--all-features"],
             )
         )
 
@@ -251,6 +285,7 @@ def plan_steps(
                     "test",
                     "-p",
                     "loom-protocol",
+                    "--all-features",
                     "--test",
                     "integration",
                     "schema::",
@@ -299,9 +334,17 @@ def plan_steps(
     return steps
 
 
-def full_plan(*, test_fail_fast: bool = False) -> list[Step]:
+def full_plan(
+    *,
+    test_fail_fast: bool = False,
+    use_nextest: bool | None = None,
+) -> list[Step]:
     """The exact commands run by .github/workflows/checks.yml."""
-    test_extra = [] if test_fail_fast else ["--no-fail-fast"]
+    nextest = has_nextest() if use_nextest is None else use_nextest
+    test_prefix, test_extra = _test_runner_command(
+        use_nextest=nextest,
+        test_fail_fast=test_fail_fast,
+    )
     return [
         Step("cargo fmt", ["cargo", "fmt", "--all", "--", "--check"]),
         Step(
@@ -324,6 +367,7 @@ def full_plan(*, test_fail_fast: bool = False) -> list[Step]:
                 "test",
                 "-p",
                 "loom-protocol",
+                "--all-features",
                 "--test",
                 "integration",
                 "schema::",
@@ -331,7 +375,17 @@ def full_plan(*, test_fail_fast: bool = False) -> list[Step]:
         ),
         Step(
             "cargo test",
-            ["cargo", "test", "--workspace", "--all-features", *test_extra],
+            [*test_prefix, "--workspace", "--all-features", *test_extra],
+        ),
+        *(
+            [
+                Step(
+                    "cargo doctest",
+                    ["cargo", "test", "-p", "loom-embed", "--doc", "--all-features"],
+                )
+            ]
+            if nextest
+            else []
         ),
         *feature_matrix_steps(),
         Step("agent notes", [PYTHON, "tools/verify_agent_notes.py"]),
@@ -383,11 +437,11 @@ def _run_step_monitored(
             sys.stdout.write(line)
             sys.stdout.flush()
             stripped = line.strip()
-            failed_match = FAILED_TEST_RE.match(stripped)
+            failed_match = FAILED_TEST_RE.match(stripped) or NEXTEST_FAILED_TEST_RE.match(stripped)
             if failed_match:
                 failed_tests.append(failed_match.group("name"))
             if hung_test_grace is not None and not hung_test:
-                hung_match = HUNG_TEST_RE.match(stripped)
+                hung_match = HUNG_TEST_RE.match(stripped) or NEXTEST_HUNG_TEST_RE.match(stripped)
                 if hung_match:
                     hung_test.append(hung_match.group("name"))
                     hung_event.set()

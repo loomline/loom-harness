@@ -44,7 +44,18 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = 0
 
+# Optimize proc-macro and build-script crates during dev builds to speed up
+# derive-heavy compilation (serde_derive, schemars, thiserror).
+[profile.dev.build-override]
+opt-level = 2
+
+# CI test profile omits debuginfo to cut link time and target-dir footprint
+# across workspace test binaries.
+[profile.ci-test]
+inherits = "test"
+debug = 0
+
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 4
 strip = "symbols"

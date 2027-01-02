@@ -80,7 +80,9 @@ Do not destroy work outside your own changes.
 ## Commands & CI gates
 
 ```sh
-cargo test --workspace --all-features
+cargo nextest run --workspace --all-features                             # preferred when cargo-nextest is installed (see .config/nextest.toml)
+cargo test -p loom-embed --doc --all-features                            # doctests (nextest does not run doctests)
+cargo test --workspace --all-features                                    # fallback when cargo-nextest is absent
 cargo test -p <crate> [--all-features] [--test integration <module>::]
 cargo run -p loom-coding-agent -- [--workspace DIR]... [--connect CMD]...  # TUI on TTY; --repl / --app-server / -p / ext ...
 cargo run -p loom-evals -- evals/
@@ -104,9 +106,10 @@ python -m unittest discover -s tools/tests -p 'test_*.py'
   workspace clippy (`--all-features`) and full tests (including
   `loom-secondary-host`) for touched crates.
 - **CI gates** (`.github/workflows/checks.yml`): `rust` (fmt, clippy, protocol
-  schema, workspace tests), `feature-matrix` (`loom-runtime` + `loom-embed`
-  across `--no-default-features` / single features / `--all-features`),
-  `platform` (macOS/Windows `loom-app-client` + `loom-tui`), `agent-notes`,
+  schema, nextest `--profile ci --cargo-profile ci-test`, `loom-embed` doctests,
+  `sccache` + `--timings`), `feature-matrix` (parallel `loom-runtime` +
+  `loom-embed` across `--no-default-features` / single features / `--all-features`),
+  `platform` (macOS/Windows `loom-app-client` + `loom-tui` via nextest), `agent-notes`,
   `file-size` (<= 1000 non-comment lines per `.rs` file under
   `crates/*/{src,tests,benches,examples}`; split modules instead of extending
   `tools/file-size-baseline.json`), and `boundaries`.
