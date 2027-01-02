@@ -780,6 +780,22 @@ fn in_flight_task_wake_guards_waker_and_wake_eligibility_until_dropped() {
 
     drop(guard);
     assert!(!host.has_in_flight_task_wakes(child_id));
+    // Still tracked in `background`, so pruning must keep both waker and wake_eligible.
+    host.remove_child_task_waker_if_no_active_tasks(child_id);
+    assert!(
+        host.inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key(child_id),
+        "waker must stay registered while child is tracked in background"
+    );
+    assert!(
+        host.is_background_wake_eligible(child_id),
+        "wake_eligible must stay set while child is tracked in background"
+    );
+
+    host.untrack_background(child_id);
     host.remove_child_task_waker_if_no_active_tasks(child_id);
     assert!(
         !host
@@ -788,10 +804,191 @@ fn in_flight_task_wake_guards_waker_and_wake_eligibility_until_dropped() {
             .lock()
             .unwrap()
             .contains_key(child_id),
-        "waker must be removed once in-flight wake finishes with no pending activity"
+        "waker must be removed once in-flight wake finishes, child is untracked, and no activity remains"
     );
     assert!(
         !host.is_background_wake_eligible(child_id),
         "wake_eligible must be cleared once waker is removed"
     );
+}
+
+#[tokio::test]
+async fn prune_idle_child_task_waker_preserves_tracked_and_running_children() {
+    use loom_core::{Message, ModelEvent, ModelProvider, ModelRequest, ModelStream};
+    use loom_subagent::{ChildSessionMode, ChildSessionSpec};
+    use loom_tasks::{TaskNotifications, TaskRegistry};
+    use std::time::Duration;
+
+    struct HoldingProvider {
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl ModelProvider for HoldingProvider {
+        fn name(&self) -> &str {
+            "openai"
+        }
+
+        fn stream(&self, _request: ModelRequest) -> ModelStream {
+            let entered = self.entered.lock().unwrap().take();
+            let release = self.release.lock().unwrap().take();
+            Box::pin(futures::stream::once(async move {
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                ModelEvent::Message(Message::assistant_text("done"))
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+    let root = store.create().unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let provider: Arc<dyn ModelProvider> = Arc::new(HoldingProvider {
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let context = SubagentContext {
+        workspace: workspace.clone(),
+        store: store.clone(),
+        services: None,
+        provider,
+        provider_name: "openai".to_string(),
+        model: "test-model".to_string(),
+        params: ModelParams::default(),
+        model_info: None,
+        config: test_config(),
+        session_id: root.id.clone(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(&workspace, &root.id),
+        ),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
+        toolkit: Toolkit::new(Vec::new(), Vec::new()),
+        hooks: loom_core::HookRegistry::new(),
+        middlewares: Vec::new(),
+        context_hook: None,
+        provider_resolver: None,
+        notifications: None,
+        budget: None,
+        extension_definitions: Vec::new(),
+        builtin_tool_names: Default::default(),
+        extension_hooks: loom_core::HookRegistry::new(),
+        extension_set: None,
+        scoped_contributions: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
+    };
+    let host = SubagentHost::new(context).unwrap();
+    let backend = Arc::new(crate::tasks::ShellTaskBackend::new(workspace));
+    let notifications = TaskNotifications::new(store);
+    let registry = Arc::new(TaskRegistry::new(backend).with_notifications(notifications));
+    host.set_task_registry(Some(registry));
+
+    // Part 1: tracked child with no running runtime entry.
+    let tracked_id = "tracked-child-no-runtime";
+    host.track_background(tracked_id);
+    host.ensure_child_task_waker(tracked_id);
+    assert!(!host.clear_background_wake_eligible_if_untracked(tracked_id));
+    assert!(host.is_background_wake_eligible(tracked_id));
+    host.prune_idle_child_task_waker(tracked_id);
+    assert!(
+        host.inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key(tracked_id),
+        "prune_idle_child_task_waker must keep waker while child is tracked"
+    );
+    assert!(host.is_background_wake_eligible(tracked_id));
+    host.untrack_background(tracked_id);
+    assert!(host.clear_background_wake_eligible_if_untracked(tracked_id));
+    assert!(!host.is_background_wake_eligible(tracked_id));
+    host.prune_idle_child_task_waker(tracked_id);
+    assert!(
+        !host
+            .inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key(tracked_id),
+        "prune_idle_child_task_waker must drop waker once untracked and idle"
+    );
+
+    // Part 2: Running child even if untracked from background tracker.
+    let mut def = SubagentDefinition::named("running-helper");
+    def.description = "stays running until released".to_string();
+    def.prompt = Some("respond concisely".to_string());
+    let spec = ChildSessionSpec::new(root.id.clone(), ChildSessionMode::Fresh)
+        .with_name("running-helper")
+        .with_definition(def)
+        .with_depth(1);
+    let handle = host
+        .delegate_background(spec, "hold", false, None)
+        .await
+        .unwrap();
+    let child_id = handle.child_session_id;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("child turn should start")
+        .unwrap();
+    assert_eq!(
+        host.runtime().child_status(&child_id).unwrap().state,
+        loom_subagent::ChildState::Running
+    );
+
+    host.untrack_background(&child_id);
+    host.prune_idle_child_task_waker(&child_id);
+    assert!(
+        host.inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key(&child_id),
+        "prune_idle_child_task_waker must keep waker while child state is Running"
+    );
+    assert!(
+        host.is_background_wake_eligible(&child_id),
+        "prune_idle_child_task_waker must keep wake_eligible while child state is Running"
+    );
+
+    host.track_background(&child_id);
+    let _ = release_tx.send(());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if host
+            .runtime()
+            .child_status(&child_id)
+            .is_some_and(|s| s.state == loom_subagent::ChildState::Idle)
+            && host.background_active_count() == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !host
+            .inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key(&child_id),
+        "completed idle child with zero active tasks must have waker removed"
+    );
+    assert!(!host.is_background_wake_eligible(&child_id));
 }

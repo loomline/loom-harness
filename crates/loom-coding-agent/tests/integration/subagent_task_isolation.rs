@@ -616,3 +616,236 @@ async fn child_task_waker_survives_completion_during_in_flight_task_notification
     assert!(!registry.has_pending_activity(&child_id));
     assert_eq!(host.background_active_count(), 0);
 }
+
+struct DualTaskSyncHook {
+    parent_session_id: String,
+    seen: std::sync::atomic::AtomicUsize,
+    barrier: Arc<tokio::sync::Barrier>,
+}
+
+#[async_trait::async_trait]
+impl loom_core::Hook for DualTaskSyncHook {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &loom_core::HookEvent,
+    ) -> Result<(), loom_core::LoomError> {
+        if let loom_core::HookEvent::TaskEnded {
+            session_id: Some(sid),
+            ..
+        } = event
+            && sid != &self.parent_session_id
+            && self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.barrier.wait()).await;
+        }
+        Ok(())
+    }
+}
+
+struct DualWakeChildProvider {
+    phase: Arc<std::sync::atomic::AtomicUsize>,
+    t12_sentinel: std::path::PathBuf,
+    t3_sentinel: std::path::PathBuf,
+    saw_t3_notification: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ModelProvider for DualWakeChildProvider {
+    fn name(&self) -> &str {
+        "openai"
+    }
+
+    fn stream(&self, request: ModelRequest) -> ModelStream {
+        let phase = self.phase.load(std::sync::atomic::Ordering::SeqCst);
+        let events = match phase {
+            0 => {
+                self.phase.store(1, std::sync::atomic::Ordering::SeqCst);
+                let wait_cmd = |label: &str| {
+                    format!(
+                        "while [ ! -f '{}' ]; do sleep 0.01; done; echo {label}",
+                        self.t12_sentinel.display()
+                    )
+                };
+                assistant_calls(vec![
+                    (
+                        "c-t1",
+                        "bash",
+                        json!({
+                            "command": wait_cmd("t1-done"),
+                            "run_in_background": true,
+                            "yield_ms": 0
+                        }),
+                    ),
+                    (
+                        "c-t2",
+                        "bash",
+                        json!({
+                            "command": wait_cmd("t2-done"),
+                            "run_in_background": true,
+                            "yield_ms": 0
+                        }),
+                    ),
+                ])
+            }
+            1 => {
+                self.phase.store(2, std::sync::atomic::Ordering::SeqCst);
+                assistant_text("waiting for t1 and t2")
+            }
+            2 => {
+                self.phase.store(3, std::sync::atomic::Ordering::SeqCst);
+                let cmd = format!(
+                    "while [ ! -f '{}' ]; do sleep 0.01; done; echo t3-wake-payload",
+                    self.t3_sentinel.display()
+                );
+                assistant_calls(vec![(
+                    "c-t3",
+                    "bash",
+                    json!({
+                        "command": cmd,
+                        "run_in_background": true,
+                        "yield_ms": 0
+                    }),
+                )])
+            }
+            3 => {
+                self.phase.store(4, std::sync::atomic::Ordering::SeqCst);
+                assistant_text("waiting for t3")
+            }
+            _ => {
+                let saw_t3 = request.messages.iter().any(|msg| {
+                    msg.content.iter().any(|block| {
+                        matches!(
+                            block,
+                            loom_core::ContentBlock::Text { text }
+                                if text.contains("t3-wake-payload")
+                        )
+                    })
+                });
+                if saw_t3 {
+                    self.saw_t3_notification
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    assistant_text("finished after t3 wake")
+                } else {
+                    assistant_text("acknowledged follow-up")
+                }
+            }
+        };
+        Box::pin(futures::stream::iter(events))
+    }
+}
+
+#[tokio::test]
+async fn dual_concurrent_task_completions_preserve_waker_for_next_background_task() {
+    let (_dir, ws) = workspace();
+    let t12_sentinel = ws.join("t12.go");
+    let t3_sentinel = ws.join("t3.go");
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let saw_t3_notification = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = Arc::new(DualWakeChildProvider {
+        phase: Arc::clone(&phase),
+        t12_sentinel: t12_sentinel.clone(),
+        t3_sentinel: t3_sentinel.clone(),
+        saw_t3_notification: Arc::clone(&saw_t3_notification),
+    });
+    let session = CodingSession::builder(&ws)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
+    let registry = session.task_registry();
+    registry.add_hook(Arc::new(DualTaskSyncHook {
+        parent_session_id: session.session_id().to_string(),
+        seen: std::sync::atomic::AtomicUsize::new(0),
+        barrier: Arc::new(tokio::sync::Barrier::new(2)),
+    }));
+
+    let host = session.subagent_host();
+    let def = host.resolve_definition("general-purpose").unwrap();
+    let handle = host
+        .delegate_background(
+            ChildSessionSpec::new(session.session_id().to_string(), ChildSessionMode::Fresh)
+                .with_definition(def),
+            "spawn t1 and t2",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let child_id = handle.child_session_id;
+
+    // Wait for child to go Idle with T1 and T2 running.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if phase.load(std::sync::atomic::Ordering::SeqCst) == 2
+            && host
+                .runtime()
+                .child_status(&child_id)
+                .is_some_and(|s| s.state == loom_subagent::ChildState::Idle)
+            && registry.active_count(&child_id) == 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(registry.active_count(&child_id), 2);
+    assert_eq!(
+        host.runtime().child_status(&child_id).unwrap().state,
+        loom_subagent::ChildState::Idle
+    );
+
+    // Release T1 and T2 together; DualTaskSyncHook aligns their completions.
+    std::fs::write(&t12_sentinel, b"go").unwrap();
+
+    // Wait for Turn 2 to spawn T3 and settle back to Idle.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if phase.load(std::sync::atomic::Ordering::SeqCst) >= 4
+            && host
+                .runtime()
+                .child_status(&child_id)
+                .is_some_and(|s| s.state == loom_subagent::ChildState::Idle)
+            && registry.active_count(&child_id) == 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(phase.load(std::sync::atomic::Ordering::SeqCst) >= 4);
+    assert_eq!(registry.active_count(&child_id), 1);
+
+    // Release T3: its completion must still wake Turn 3 and deliver its output.
+    std::fs::write(&t3_sentinel, b"go").unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut woke_t3 = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(loaded) = session.store().load(&child_id)
+            && loaded.entries.iter().any(|entry| {
+                matches!(
+                    &entry.kind,
+                    EntryKind::Message { message }
+                        if message.content.iter().any(|block| matches!(
+                            block,
+                            loom_core::ContentBlock::Text { text }
+                                if text == "finished after t3 wake"
+                        ))
+                )
+            })
+            && host
+                .runtime()
+                .child_status(&child_id)
+                .is_some_and(|s| s.state == loom_subagent::ChildState::Idle)
+        {
+            woke_t3 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        woke_t3,
+        "T3 completion must wake Turn 3 after concurrent T1/T2 waker completions"
+    );
+    assert!(saw_t3_notification.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!registry.has_pending_activity(&child_id));
+    assert_eq!(host.background_active_count(), 0);
+}
