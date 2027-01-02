@@ -23,6 +23,7 @@ use loom_resources::{
 use loom_runtime::PackageValidator;
 use loom_runtime::apply_persisted_model;
 use loom_runtime::catalog::EnvKeys;
+use loom_runtime::services::DEFAULT_SESSIONS_SUBDIR;
 #[cfg(feature = "mcp")]
 use loom_runtime::{McpConfig, McpConnectPolicy, McpSettings};
 use loom_runtime::{
@@ -30,7 +31,9 @@ use loom_runtime::{
     SessionEventSink, SessionOptions, SessionPaths, SessionServices, SkillsRuntimeConfig,
     TokenCounter, options_api_key_store, try_build_catalog_with_base,
 };
-use loom_session::{SessionStore, Summarizer};
+use loom_session::{
+    AsyncFileSessionStore, DEFAULT_WRITER_QUEUE_CAPACITY, SessionStore, Summarizer,
+};
 
 use crate::session::EmbeddedSession;
 #[cfg(feature = "app-server")]
@@ -55,6 +58,37 @@ impl ResourceLoader for EmptyResourceLoader {
     fn load(&self, _layout: &WorkspaceLayout, _project_trusted: bool) -> ResourceSet {
         ResourceSet::default()
     }
+}
+
+/// Persistence mode for the default file-backed session store constructed by
+/// [`EmbeddingBuilder`] when no custom [`SessionStore`] is injected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SessionPersistenceMode {
+    /// Use synchronous [`loom_session::FileSessionStore`] commits on the
+    /// calling thread.
+    #[default]
+    Sync,
+    /// Use [`AsyncFileSessionStore`] with a bounded background writer queue of
+    /// `queue_capacity.max(1)` commands.
+    Async { queue_capacity: usize },
+}
+
+impl SessionPersistenceMode {
+    /// Async file persistence using [`DEFAULT_WRITER_QUEUE_CAPACITY`].
+    pub const fn async_default() -> Self {
+        Self::Async {
+            queue_capacity: DEFAULT_WRITER_QUEUE_CAPACITY,
+        }
+    }
+}
+
+pub(crate) struct ResolvedBuilder {
+    pub(crate) paths: SessionPaths,
+    pub(crate) config: RuntimeConfig,
+    pub(crate) resolved: ResolvedModel,
+    pub(crate) options: SessionOptions,
+    pub(crate) hooks: RuntimeHooks,
+    pub(crate) owned_async_store: Option<AsyncFileSessionStore>,
 }
 
 /// Session extension host selection for directly built and served sessions.
@@ -147,6 +181,7 @@ pub struct EmbeddingBuilder {
     pub(crate) in_memory: bool,
     config: Option<RuntimeConfig>,
     pub(crate) options: SessionOptions,
+    pub(crate) session_persistence: SessionPersistenceMode,
     pub(crate) provider: Option<Arc<dyn ModelProvider>>,
     extension_host: Option<ExtensionHostOption>,
     #[cfg(feature = "extensions")]
@@ -202,6 +237,7 @@ impl EmbeddingBuilder {
             in_memory: false,
             config: None,
             options: SessionOptions::new(),
+            session_persistence: SessionPersistenceMode::Sync,
             provider: None,
             extension_host: None,
             #[cfg(feature = "extensions")]
@@ -321,6 +357,39 @@ impl EmbeddingBuilder {
     pub fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
         self.options = self.options.with_session_store(store);
         self
+    }
+
+    /// Configures persistence for the default file-backed session store used
+    /// when no explicit [`SessionStore`] is injected via
+    /// [`Self::with_session_store`] or `options.session_store`.
+    pub fn with_session_persistence(mut self, mode: SessionPersistenceMode) -> Self {
+        self.session_persistence = mode;
+        self
+    }
+
+    /// Enables or disables [`AsyncFileSessionStore`] with
+    /// [`DEFAULT_WRITER_QUEUE_CAPACITY`] for the default file-backed store.
+    /// An explicit [`Self::with_session_store`] always takes precedence.
+    pub fn with_async_session_store(mut self, enabled: bool) -> Self {
+        self.session_persistence = if enabled {
+            SessionPersistenceMode::async_default()
+        } else {
+            SessionPersistenceMode::Sync
+        };
+        self
+    }
+
+    /// Enables [`AsyncFileSessionStore`] with an explicit bounded queue
+    /// capacity for the default file-backed store.
+    pub fn with_async_file_session_store_capacity(mut self, queue_capacity: usize) -> Self {
+        self.session_persistence = SessionPersistenceMode::Async { queue_capacity };
+        self
+    }
+
+    /// Returns the configured persistence mode for the default file-backed
+    /// session store.
+    pub fn session_persistence(&self) -> SessionPersistenceMode {
+        self.session_persistence
     }
 
     pub fn with_blob_store(mut self, store: Arc<dyn BlobStore>) -> Self {
@@ -871,21 +940,34 @@ impl EmbeddingBuilder {
     #[cfg(not(feature = "app-server"))]
     pub(crate) fn install_broker(&self, _session: &mut RuntimeSession) {}
 
+    pub(crate) fn resolve_session_store(
+        &self,
+        paths: &SessionPaths,
+        options: &mut SessionOptions,
+    ) -> Option<AsyncFileSessionStore> {
+        if options.session_store.is_some() || self.in_memory {
+            return None;
+        }
+        match self.session_persistence {
+            SessionPersistenceMode::Sync => None,
+            SessionPersistenceMode::Async { queue_capacity } => {
+                let async_store = AsyncFileSessionStore::with_capacity(
+                    paths.sessions_dir(DEFAULT_SESSIONS_SUBDIR),
+                    queue_capacity,
+                );
+                options.session_store = Some(Arc::new(async_store.clone()));
+                Some(async_store)
+            }
+        }
+    }
+
     pub(crate) fn resolve_for_builder(
         &self,
         session_id: Option<&str>,
-    ) -> Result<
-        (
-            SessionPaths,
-            RuntimeConfig,
-            ResolvedModel,
-            SessionOptions,
-            RuntimeHooks,
-        ),
-        LoomError,
-    > {
+    ) -> Result<ResolvedBuilder, LoomError> {
         let paths = self.session_paths()?;
-        let options = self.session_options();
+        let mut options = self.session_options();
+        let owned_async_store = self.resolve_session_store(&paths, &mut options);
         let mut config = self.effective_config();
         let base = self.base_catalog(&options);
         let catalog = try_build_catalog_with_base(&config, base)?;
@@ -928,12 +1010,26 @@ impl EmbeddingBuilder {
         let resolved = services.model_resolver().resolve(&resolve_req)?;
         config.model = Some(resolved.model.clone());
         config.provider = Some(resolved.provider.clone());
-        Ok((paths, config, resolved, options, hooks))
+        Ok(ResolvedBuilder {
+            paths,
+            config,
+            resolved,
+            options,
+            hooks,
+            owned_async_store,
+        })
     }
 
     /// Creates a new session with all configured injectables.
     pub fn build_session(&self) -> Result<EmbeddedSession, LoomError> {
-        let (paths, config, resolved, mut options, mut hooks) = self.resolve_for_builder(None)?;
+        let ResolvedBuilder {
+            paths,
+            config,
+            resolved,
+            mut options,
+            mut hooks,
+            owned_async_store,
+        } = self.resolve_for_builder(None)?;
         crate::execution_contributor::ensure_no_async_contributors(&self.contributors, &hooks)?;
         self.apply_sync_overrides(&mut options, &mut hooks);
         let mut session = RuntimeSession::new(
@@ -945,13 +1041,19 @@ impl EmbeddingBuilder {
             hooks,
         )?;
         self.install_broker(&mut session);
-        Ok(EmbeddedSession::new(session))
+        Ok(EmbeddedSession::new(session).with_owned_async_store(owned_async_store))
     }
 
     /// Resumes an existing session with all configured injectables.
     pub fn resume_session(&self, session_id: &str) -> Result<EmbeddedSession, LoomError> {
-        let (paths, config, resolved, mut options, mut hooks) =
-            self.resolve_for_builder(Some(session_id))?;
+        let ResolvedBuilder {
+            paths,
+            config,
+            resolved,
+            mut options,
+            mut hooks,
+            owned_async_store,
+        } = self.resolve_for_builder(Some(session_id))?;
         crate::execution_contributor::ensure_no_async_contributors(&self.contributors, &hooks)?;
         self.apply_sync_overrides(&mut options, &mut hooks);
         let mut session = RuntimeSession::resume(
@@ -964,7 +1066,7 @@ impl EmbeddingBuilder {
             hooks,
         )?;
         self.install_broker(&mut session);
-        Ok(EmbeddedSession::new(session))
+        Ok(EmbeddedSession::new(session).with_owned_async_store(owned_async_store))
     }
 }
 

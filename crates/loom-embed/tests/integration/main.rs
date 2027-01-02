@@ -21,5 +21,6 @@ mod multi_client_reconnect;
 #[cfg(all(feature = "scripting", feature = "extensions"))]
 mod multi_runtime_composite;
 mod provider_factory;
+mod session_persistence;
 mod settled;
 mod virtual_backends;

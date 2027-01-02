@@ -15,7 +15,7 @@ use loom_runtime::{
     RuntimeSession, RuntimeSessionBackend, SessionServices, apply_persisted_model,
     model_list_summaries, try_build_catalog_with_base,
 };
-use loom_session::FileSessionStore;
+use loom_session::{AsyncFileSessionStore, FileSessionStore, SessionStore};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::builder::EmbeddingBuilder;
@@ -27,13 +27,25 @@ impl EmbeddingBuilder {
     /// control handle, and provider override. Fails closed when no state dir
     /// name was supplied on workspace-backed builders.
     pub fn session_factory(&self) -> Result<BackendFactory, LoomError> {
+        self.session_factory_with_store(None)
+    }
+
+    fn session_factory_with_store(
+        &self,
+        shared_store: Option<Arc<dyn SessionStore>>,
+    ) -> Result<BackendFactory, LoomError> {
         crate::execution_contributor::ensure_no_async_contributors(
             &self.contributors,
             &self.hooks,
         )?;
         let paths = self.session_paths()?;
         let config = self.effective_config();
-        let options = self.session_options();
+        let mut options = self.session_options();
+        if let Some(store) = shared_store {
+            options.session_store = Some(store);
+        } else {
+            let _ = self.resolve_session_store(&paths, &mut options);
+        }
         let hooks = self.hooks.clone();
         let hooks_factory = self.hooks_factory.clone();
         let provider = self.provider.clone();
@@ -148,9 +160,21 @@ impl EmbeddingBuilder {
     /// and [`crate::ExecutionContributor`] attach/rollback per session and
     /// async shutdown hooks on session close.
     pub fn session_factory_async(&self) -> Result<AsyncBackendFactory, LoomError> {
+        self.session_factory_async_with_store(None)
+    }
+
+    fn session_factory_async_with_store(
+        &self,
+        shared_store: Option<Arc<dyn SessionStore>>,
+    ) -> Result<AsyncBackendFactory, LoomError> {
         let paths = self.session_paths()?;
         let config = self.effective_config();
-        let options = self.session_options();
+        let mut options = self.session_options();
+        if let Some(store) = shared_store {
+            options.session_store = Some(store);
+        } else {
+            let _ = self.resolve_session_store(&paths, &mut options);
+        }
         let hooks = self.hooks.clone();
         let hooks_factory = self.hooks_factory.clone();
         let provider = self.provider.clone();
@@ -281,9 +305,27 @@ impl EmbeddingBuilder {
     /// Builds the `(ServerConfig, AsyncBackendFactory)` pair for serving
     /// app-server connections with async session and execution contributors.
     pub fn build_app_server_async(&self) -> Result<(ServerConfig, AsyncBackendFactory), LoomError> {
-        let config = self.try_server_config()?;
-        let factory = self.session_factory_async()?;
+        let (config, factory, _async_store) = self.build_app_server_parts_async()?;
         Ok((config, factory))
+    }
+
+    fn build_app_server_parts_async(
+        &self,
+    ) -> Result<
+        (
+            ServerConfig,
+            AsyncBackendFactory,
+            Option<AsyncFileSessionStore>,
+        ),
+        LoomError,
+    > {
+        let paths = self.session_paths()?;
+        let mut options = self.session_options();
+        let owned_async_store = self.resolve_session_store(&paths, &mut options);
+        let shared_store = options.session_store.clone();
+        let config = self.try_server_config_with_store(shared_store.clone())?;
+        let factory = self.session_factory_async_with_store(shared_store)?;
+        Ok((config, factory, owned_async_store))
     }
 
     pub(crate) fn resolve_workspace_info(&self) -> WorkspaceInfo {
@@ -322,6 +364,7 @@ impl EmbeddingBuilder {
     fn build_server_config(
         &self,
         models: loom_app_server::server::ModelListSource,
+        shared_store: Option<Arc<dyn SessionStore>>,
     ) -> Result<ServerConfig, LoomError> {
         let paths = self.session_paths()?;
         let layout = paths.layout();
@@ -331,11 +374,18 @@ impl EmbeddingBuilder {
             .clone()
             .unwrap_or_else(|| Arc::new(FileBlobStore::for_layout(&layout)));
         let mut config = ServerConfig::new(blob_store);
-        let store = self.options.session_store.clone().unwrap_or_else(|| {
-            Arc::new(FileSessionStore::new(
-                paths.sessions_dir(DEFAULT_SESSIONS_SUBDIR),
-            ))
-        });
+        let store = match shared_store.or_else(|| self.options.session_store.clone()) {
+            Some(store) => store,
+            None => {
+                let mut options = self.options.clone();
+                let _ = self.resolve_session_store(&paths, &mut options);
+                options.session_store.unwrap_or_else(|| {
+                    Arc::new(FileSessionStore::new(
+                        paths.sessions_dir(DEFAULT_SESSIONS_SUBDIR),
+                    ))
+                })
+            }
+        };
         let runtime_config = self.effective_config();
         let capabilities = match &self.server_capabilities {
             Some(caps) => caps.clone(),
@@ -409,16 +459,23 @@ impl EmbeddingBuilder {
             Vec::new()
         };
         let models: loom_app_server::server::ModelListSource = Arc::new(move || summaries.clone());
-        self.build_server_config(models)
+        self.build_server_config(models, None)
     }
 
     /// Like [`Self::server_config`] but surfaces catalog build errors eagerly.
     pub fn try_server_config(&self) -> Result<ServerConfig, LoomError> {
+        self.try_server_config_with_store(None)
+    }
+
+    fn try_server_config_with_store(
+        &self,
+        shared_store: Option<Arc<dyn SessionStore>>,
+    ) -> Result<ServerConfig, LoomError> {
         let config = self.effective_config();
         let catalog = self.effective_catalog(&config)?;
         let summaries = model_list_summaries(&catalog);
         let models: loom_app_server::server::ModelListSource = Arc::new(move || summaries.clone());
-        self.build_server_config(models)
+        self.build_server_config(models, shared_store)
     }
 
     /// Serves the app-server protocol over any async byte stream using this
@@ -428,9 +485,14 @@ impl EmbeddingBuilder {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let config = self.try_server_config()?;
-        let factory = self.session_factory()?;
-        serve(reader, writer, config, factory).await
+        let paths = self.session_paths()?;
+        let mut options = self.session_options();
+        let owned_async_store = self.resolve_session_store(&paths, &mut options);
+        let shared_store = options.session_store.clone();
+        let config = self.try_server_config_with_store(shared_store.clone())?;
+        let factory = self.session_factory_with_store(shared_store)?;
+        let result = serve(reader, writer, config, factory).await;
+        finish_async_store(owned_async_store, result).await
     }
 
     /// Serves the app-server protocol over any async byte stream using this
@@ -441,7 +503,26 @@ impl EmbeddingBuilder {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let (config, factory) = self.build_app_server_async()?;
-        serve_async(reader, writer, config, factory).await
+        let (config, factory, owned_async_store) = self.build_app_server_parts_async()?;
+        let result = serve_async(reader, writer, config, factory).await;
+        finish_async_store(owned_async_store, result).await
     }
+}
+
+async fn finish_async_store(
+    store: Option<AsyncFileSessionStore>,
+    result: Result<(), LoomError>,
+) -> Result<(), LoomError> {
+    if let Some(store) = store
+        && let Err(error) = store.shutdown().await
+    {
+        tracing::warn!(
+            error = %error,
+            "failed to flush async session store during app-server shutdown"
+        );
+        if result.is_ok() {
+            return Err(error);
+        }
+    }
+    result
 }

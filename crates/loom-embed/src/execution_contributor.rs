@@ -426,7 +426,14 @@ impl EmbeddingBuilder {
     /// session contributors in order and rolling back in reverse order on any
     /// error.
     pub async fn build_session_async(&self) -> Result<EmbeddedSession, LoomError> {
-        let (paths, config, resolved, mut options, mut hooks) = self.resolve_for_builder(None)?;
+        let crate::builder::ResolvedBuilder {
+            paths,
+            config,
+            resolved,
+            mut options,
+            mut hooks,
+            owned_async_store,
+        } = self.resolve_for_builder(None)?;
         self.apply_async_contributors(&mut options, &mut hooks);
         let mut session = loom_runtime::RuntimeSession::new_async(
             paths,
@@ -438,7 +445,7 @@ impl EmbeddingBuilder {
         )
         .await?;
         self.install_broker(&mut session);
-        Ok(EmbeddedSession::new(session))
+        Ok(EmbeddedSession::new(session).with_owned_async_store(owned_async_store))
     }
 
     /// Resumes an existing session asynchronously, attaching all execution and
@@ -448,8 +455,14 @@ impl EmbeddingBuilder {
         &self,
         session_id: &str,
     ) -> Result<EmbeddedSession, LoomError> {
-        let (paths, config, resolved, mut options, mut hooks) =
-            self.resolve_for_builder(Some(session_id))?;
+        let crate::builder::ResolvedBuilder {
+            paths,
+            config,
+            resolved,
+            mut options,
+            mut hooks,
+            owned_async_store,
+        } = self.resolve_for_builder(Some(session_id))?;
         self.apply_async_contributors(&mut options, &mut hooks);
         let mut session = loom_runtime::RuntimeSession::resume_async(
             paths,
@@ -462,6 +475,6 @@ impl EmbeddingBuilder {
         )
         .await?;
         self.install_broker(&mut session);
-        Ok(EmbeddedSession::new(session))
+        Ok(EmbeddedSession::new(session).with_owned_async_store(owned_async_store))
     }
 }

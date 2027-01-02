@@ -13,7 +13,7 @@ use loom_tui::{RunOptions, SessionTarget, TuiError};
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
-use crate::frontend::app_server::app_server_components_with_contributors;
+use crate::frontend::app_server::{build_app_server_parts_with_contributors, finish_async_store};
 use crate::frontend::connections::{
     LocalWorkspace, TuiLaunch, open_connections, resolve_tui_settings,
 };
@@ -64,12 +64,14 @@ pub async fn connect_in_process_with_options(
     config: Config,
     options: SessionOptions,
 ) -> Result<(AppClient, EventStream, JoinHandle<Result<(), LoomError>>), LoomError> {
-    let (server_config, factory) =
-        app_server_components_with_contributors(workspace, config, options);
+    let (server_config, factory, owned_async_store) =
+        build_app_server_parts_with_contributors(workspace, config, options);
     let (server_io, client_io) = tokio::io::duplex(DUPLEX_BYTES);
     let (server_read, server_write) = tokio::io::split(server_io);
     let server = tokio::spawn(async move {
-        loom_app_server::serve_async(server_read, server_write, server_config, factory).await
+        let result =
+            loom_app_server::serve_async(server_read, server_write, server_config, factory).await;
+        finish_async_store(owned_async_store, result).await
     });
     match loom_app_client::connect_stream(client_io, tui_client_config()).await {
         Ok((client, events)) => Ok((client, events, server)),

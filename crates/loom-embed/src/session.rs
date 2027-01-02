@@ -12,7 +12,7 @@ use loom_resources::{
     ResourceSet, ResourceSnapshot, ResourceSnapshotHandle, SkillLoadCache, SkillsMetadataRender,
 };
 use loom_runtime::{Clock, ResourceReloadReport, RuntimeConfig, RuntimeSession, SessionServices};
-use loom_session::SessionStore;
+use loom_session::{AsyncFileSessionStore, SessionStore};
 
 /// Upper bound on wake continuation turns driven from one `run_turn` call so
 /// misbehaving extensions cannot spin indefinitely inside a single host turn.
@@ -60,11 +60,20 @@ impl<'a> TurnRequest<'a> {
 /// A live session built by an [`crate::EmbeddingBuilder`].
 pub struct EmbeddedSession {
     session: RuntimeSession,
+    owned_async_store: Option<AsyncFileSessionStore>,
 }
 
 impl EmbeddedSession {
     pub fn new(session: RuntimeSession) -> Self {
-        Self { session }
+        Self {
+            session,
+            owned_async_store: None,
+        }
+    }
+
+    pub(crate) fn with_owned_async_store(mut self, store: Option<AsyncFileSessionStore>) -> Self {
+        self.owned_async_store = store;
+        self
     }
 
     pub fn session(&self) -> &RuntimeSession {
@@ -183,14 +192,30 @@ impl EmbeddedSession {
     /// `Drop`.
     pub async fn shutdown_async(&self) {
         self.session.shutdown_async().await;
+        if let Some(store) = &self.owned_async_store
+            && let Err(error) = store.flush().await
+        {
+            tracing::warn!(
+                error = %error,
+                "failed to flush async session store during shutdown_async"
+            );
+        }
     }
 
     /// Gracefully shuts down this session: awaits async and sync shutdown
-    /// hooks once, then shuts down core runtime resources without double-firing
-    /// hooks on `Drop`.
+    /// hooks once, shuts down core runtime resources without double-firing
+    /// hooks on `Drop`, and drains any builder-owned [`AsyncFileSessionStore`].
     pub async fn close(mut self) {
         self.session.shutdown_async().await;
         self.session.shutdown();
+        if let Some(store) = self.owned_async_store.take()
+            && let Err(error) = store.shutdown().await
+        {
+            tracing::warn!(
+                error = %error,
+                "failed to flush async session store during session close"
+            );
+        }
     }
 
     pub fn model(&self) -> &str {

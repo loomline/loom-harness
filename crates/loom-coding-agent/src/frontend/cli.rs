@@ -11,7 +11,9 @@ use loom_core::{
 
 use crate::config::{self, Config};
 use crate::frontend::agents_cli;
-use crate::frontend::app_server::run_app_server_with_options;
+use crate::frontend::app_server::{
+    attach_default_async_store, finish_async_store, run_app_server_with_options,
+};
 use crate::frontend::cli_args::{CONNECT_NEEDS_TUI, MULTIPLE_WORKSPACES_NEED_TUI};
 use crate::frontend::connections::{LocalWorkspace, TuiLaunch, resolve_tui_settings};
 use crate::frontend::ext_cli;
@@ -232,6 +234,8 @@ pub async fn run_with(args: Vec<String>, options: SessionOptions) -> i32 {
         Ok(resolved) => resolved,
         Err(error) => return fail(error),
     };
+    let mut options = options;
+    let owned_async_store = attach_default_async_store(&mut options, &workspace);
     let mut builder = CodingSession::builder(&workspace)
         .config(config)
         .options(options);
@@ -246,10 +250,14 @@ pub async fn run_with(args: Vec<String>, options: SessionOptions) -> i32 {
     let session = Box::pin(builder.build_async()).await;
     let session = match session {
         Ok(session) => session,
-        Err(error) => return fail_loom(error),
+        Err(error) => {
+            let _ = finish_async_store(owned_async_store, Ok(())).await;
+            return fail_loom(error);
+        }
     };
 
-    match repl::run_repl(session).await {
+    let repl_result = repl::run_repl(session).await;
+    match finish_async_store(owned_async_store, repl_result).await {
         Ok(()) => 0,
         Err(error) => fail(error),
     }
@@ -378,6 +386,8 @@ async fn run_print(
     if let Some(mode) = &parsed.permission_mode {
         config.permission_mode = Some(mode.clone());
     }
+    let mut options = options;
+    let owned_async_store = attach_default_async_store(&mut options, &workspace);
     let slash_command = headless::parse_slash_command(&prompt);
     let catalog = crate::session::services::catalog_for_options(&config, &options);
     let env_store = crate::session::services::options_api_key_store(&options);
@@ -397,7 +407,10 @@ async fn run_print(
                 Err(_) => {
                     match config::resolve_model_with_env(&Config::default(), &catalog, &|_| None) {
                         Ok(resolved) => resolved,
-                        Err(error) => return fail(error),
+                        Err(error) => {
+                            let _ = finish_async_store(owned_async_store, Ok(())).await;
+                            return fail(error);
+                        }
                     }
                 }
             };
@@ -442,7 +455,10 @@ async fn run_print(
     };
     let mut session = match session {
         Ok(session) => session,
-        Err(error) => return fail_loom(error),
+        Err(error) => {
+            let _ = finish_async_store(owned_async_store, Ok(())).await;
+            return fail_loom(error);
+        }
     };
     let outcome = match headless::run_headless(
         &mut session,
@@ -455,10 +471,16 @@ async fn run_print(
         Ok(outcome) => outcome,
         Err(error) => {
             session.shutdown_async().await;
+            drop(session);
+            let _ = finish_async_store(owned_async_store, Ok(())).await;
             return fail_loom(error);
         }
     };
     session.shutdown_async().await;
+    drop(session);
+    if let Err(error) = finish_async_store(owned_async_store, Ok(())).await {
+        return fail_loom(error);
+    }
     if outcome.end_reason == AgentEndReason::Completed {
         0
     } else {

@@ -20,6 +20,7 @@ mod app_server_subsessions;
 mod app_server_usage;
 mod app_server_user_messages;
 mod ask_user;
+mod async_session_store;
 mod attachments;
 mod backend_methods;
 mod background_tasks;

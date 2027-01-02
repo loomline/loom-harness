@@ -35,7 +35,7 @@ pub mod ui_bridge;
 
 #[cfg(feature = "app-server")]
 pub use builder::ServerConfigHook;
-pub use builder::{Embedding, EmbeddingBuilder, ExtensionHostOption};
+pub use builder::{Embedding, EmbeddingBuilder, ExtensionHostOption, SessionPersistenceMode};
 pub use execution_contributor::{ExecutionAttachContext, ExecutionBackends, ExecutionContributor};
 pub use session::{EmbeddedSession, TurnRequest};
 #[cfg(feature = "app-server")]
@@ -118,7 +118,10 @@ pub use loom_runtime::{
 pub use loom_runtime::{McpConfig, McpConnectPolicy, McpSettings};
 #[cfg(all(feature = "extensions", feature = "collab"))]
 pub use loom_runtime::{RuntimeBoardService, RuntimeMilestoneArtifactsService};
-pub use loom_session::{SessionStore, Summarizer};
+pub use loom_session::{
+    AsyncFileSessionStore, DEFAULT_WRITER_QUEUE_CAPACITY, FileSessionStore, SessionStore,
+    Summarizer,
+};
 #[cfg(feature = "tasks")]
 pub use loom_tasks::{
     LaunchAuthorityDescriptor, RunningTask, TASK_INPUT_TOOL_NAME, TASK_LIST_TOOL_NAME,
