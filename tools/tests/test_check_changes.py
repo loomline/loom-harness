@@ -242,11 +242,13 @@ class RunnerTests(unittest.TestCase):
         rc = checks.run_steps(steps, ROOT, fail_fast=True, hung_test_grace=0.1)
         self.assertEqual(rc, 1)
 
-    def test_run_steps_reports_nextest_failed_test_names(self):
+    def test_run_steps_reports_nextest_failed_and_timeout_test_names(self):
         script = (
             "import sys\n"
             "print('        FAIL [   0.142s] (50/51) loom-core::integration my_test', flush=True)\n"
+            "print('        FAIL [   0.142s] (50/51) loom-core::integration my_test', flush=True)\n"
             "print('        FAIL [   0.250s] loom-core::integration other_test', flush=True)\n"
+            "print('     TIMEOUT [  60.000s] (─────────) loom-core::integration hung_test', flush=True)\n"
             "sys.exit(100)\n"
         )
         steps = [checks.Step("cargo test", [sys.executable, "-c", script])]
@@ -255,21 +257,33 @@ class RunnerTests(unittest.TestCase):
             rc = checks.run_steps(steps, ROOT, fail_fast=True, hung_test_grace=0.1)
         self.assertEqual(rc, 1)
         err = stderr.getvalue()
-        self.assertIn("  - loom-core::integration my_test", err)
+        self.assertEqual(err.count("  - loom-core::integration my_test"), 1)
         self.assertIn("  - loom-core::integration other_test", err)
+        self.assertIn("  - loom-core::integration hung_test", err)
 
-    def test_run_steps_aborts_on_nextest_slow_warning(self):
+    def test_run_steps_does_not_abort_nextest_on_slow_warning(self):
         script = (
             "import time\n"
             "print('        SLOW [> 30.000s] (1/2) loom-core::integration slow_demo', flush=True)\n"
-            "time.sleep(30)\n"
+            "time.sleep(0.2)\n"
+            "print('        PASS [  30.200s] (1/2) loom-core::integration slow_demo', flush=True)\n"
+        )
+        step = checks.Step("cargo test", [sys.executable, "-c", script])
+        with mock.patch("check_changes._is_nextest_step", return_value=True):
+            rc = checks.run_steps([step], ROOT, fail_fast=True, hung_test_grace=0.05)
+        self.assertEqual(rc, 0)
+
+    def test_run_steps_clears_cargo_hung_warning_when_test_finishes(self):
+        script = (
+            "import time\n"
+            "print('test slow_ok has been running for over 60 seconds', flush=True)\n"
+            "time.sleep(0.05)\n"
+            "print('test slow_ok ... ok', flush=True)\n"
+            "time.sleep(0.2)\n"
         )
         steps = [checks.Step("cargo test", [sys.executable, "-c", script])]
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            rc = checks.run_steps(steps, ROOT, fail_fast=True, hung_test_grace=0.1)
-        self.assertEqual(rc, 1)
-        self.assertIn("hung test `loom-core::integration slow_demo`", stderr.getvalue())
+        rc = checks.run_steps(steps, ROOT, fail_fast=True, hung_test_grace=0.15)
+        self.assertEqual(rc, 0)
 
     def test_run_steps_aborts_on_step_timeout(self):
         script = "import time; time.sleep(30)"

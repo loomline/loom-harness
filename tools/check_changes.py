@@ -49,12 +49,10 @@ FEATURE_MATRIX_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 PACKAGE_NAME_RE = re.compile(r'^\s*name\s*=\s*"(?P<name>[^"]+)"')
 HUNG_TEST_RE = re.compile(r"^test\s+(?P<name>\S+)\s+has been running for over \d+ seconds")
-NEXTEST_HUNG_TEST_RE = re.compile(
-    r"^SLOW\s+\[>\s*[\d.]+s\]\s+(?:\(\d+/\d+\)\s+)?(?P<name>.+?)\s*$"
-)
+CARGO_TEST_DONE_RE = re.compile(r"^test\s+(?P<name>\S+)\s+\.\.\.\s+(?:ok|FAILED|ignored)\b")
 FAILED_TEST_RE = re.compile(r"^test\s+(?P<name>\S+)\s+\.\.\.\s+FAILED\b")
 NEXTEST_FAILED_TEST_RE = re.compile(
-    r"^FAIL\s+\[[^\]]+\]\s+(?:\(\d+/\d+\)\s+)?(?P<name>.+?)\s*$"
+    r"^(?:FAIL|TIMEOUT|LEAK-FAIL)\s+\[[^\]]+\]\s+(?:\([^)]+\)\s+)?(?P<name>.+?)\s*$"
 )
 DEFAULT_HUNG_TEST_GRACE_SECS = 10.0
 
@@ -409,6 +407,10 @@ def _terminate_process(proc: subprocess.Popen[str]) -> None:
         proc.wait()
 
 
+def _is_nextest_step(step: Step) -> bool:
+    return step.command[:2] == ["cargo", "nextest"]
+
+
 def _run_step_monitored(
     step: Step,
     root: Path,
@@ -416,7 +418,12 @@ def _run_step_monitored(
     step_timeout: float | None,
     hung_test_grace: float | None,
 ) -> tuple[int, str | None, list[str]]:
-    """Run one step, streaming output and aborting on step timeout or hung tests."""
+    """Run one step, streaming output and aborting on step timeout or hung tests.
+
+    ``cargo nextest`` enforces per-test timeouts natively via ``.config/nextest.toml``
+    (``slow-timeout``) without killing sibling tests, so the whole-process hung-test
+    watchdog only applies to fallback ``cargo test`` invocations.
+    """
     proc = subprocess.Popen(
         step.command,
         cwd=root,
@@ -426,9 +433,11 @@ def _run_step_monitored(
         bufsize=1,
     )
     failed_tests: list[str] = []
+    seen_failed: set[str] = set()
     abort_reason: list[str] = []
-    hung_test: list[str] = []
-    hung_event = threading.Event()
+    watch_cargo_hung = hung_test_grace is not None and not _is_nextest_step(step)
+    hung_lock = threading.Lock()
+    hung_tests: dict[str, float] = {}
     done_event = threading.Event()
 
     def reader() -> None:
@@ -439,30 +448,44 @@ def _run_step_monitored(
             stripped = line.strip()
             failed_match = FAILED_TEST_RE.match(stripped) or NEXTEST_FAILED_TEST_RE.match(stripped)
             if failed_match:
-                failed_tests.append(failed_match.group("name"))
-            if hung_test_grace is not None and not hung_test:
-                hung_match = HUNG_TEST_RE.match(stripped) or NEXTEST_HUNG_TEST_RE.match(stripped)
+                name = failed_match.group("name")
+                if name not in seen_failed:
+                    seen_failed.add(name)
+                    failed_tests.append(name)
+            if watch_cargo_hung:
+                done_match = CARGO_TEST_DONE_RE.match(stripped)
+                if done_match:
+                    with hung_lock:
+                        hung_tests.pop(done_match.group("name"), None)
+                hung_match = HUNG_TEST_RE.match(stripped)
                 if hung_match:
-                    hung_test.append(hung_match.group("name"))
-                    hung_event.set()
+                    assert hung_test_grace is not None
+                    with hung_lock:
+                        hung_tests.setdefault(
+                            hung_match.group("name"),
+                            time.monotonic() + hung_test_grace,
+                        )
         done_event.set()
 
     reader_thread = threading.Thread(target=reader, daemon=True)
     reader_thread.start()
 
     start = time.monotonic()
-    hung_deadline: float | None = None
     while proc.poll() is None:
         now = time.monotonic()
         if step_timeout is not None and now - start >= step_timeout:
             abort_reason.append(f"timed out after {step_timeout:g}s")
             _terminate_process(proc)
             break
-        if hung_test_grace is not None and hung_event.is_set():
-            if hung_deadline is None:
-                hung_deadline = now + hung_test_grace
-            elif now >= hung_deadline:
-                abort_reason.append(f"hung test `{hung_test[0]}`")
+        if watch_cargo_hung:
+            expired_name: str | None = None
+            with hung_lock:
+                for name, deadline in hung_tests.items():
+                    if now >= deadline:
+                        expired_name = name
+                        break
+            if expired_name is not None:
+                abort_reason.append(f"hung test `{expired_name}`")
                 _terminate_process(proc)
                 break
         time.sleep(0.05)
@@ -488,8 +511,9 @@ def run_steps(
     failed_tests: list[str] = []
     for step in steps:
         print(f"── {step.name}: {' '.join(step.command)}", flush=True)
-        monitor_hung = hung_test_grace if step.name == "cargo test" else None
-        if step_timeout is not None or monitor_hung is not None:
+        monitor_step = step.name == "cargo test"
+        monitor_hung = hung_test_grace if monitor_step else None
+        if step_timeout is not None or monitor_step:
             returncode, reason, step_failed_tests = _run_step_monitored(
                 step,
                 root,
