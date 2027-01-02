@@ -159,12 +159,11 @@ impl RuntimeState {
     /// backend steer queue (consumed, claimed, or discarded). Returns `true`
     /// if any entry was removed.
     pub(crate) fn reconcile_queued_steers(&mut self) -> bool {
-        if self.active.is_none() {
+        if !self.is_turn_running() {
             return self.clear_tracked_steers();
         }
         let Some(live_ids) = self
-            .active
-            .as_ref()
+            .active_turn()
             .and_then(|active| active.steer.as_ref())
             .and_then(|steer| steer.queued_steer_ids())
         else {
@@ -284,7 +283,7 @@ impl RuntimeState {
                 .take(pos)
                 .filter(|entry| entry.pre_attach && entry.item.behavior == StreamingBehavior::Steer)
                 .count();
-            let removed_from_active = self.active.as_mut().and_then(|active| {
+            let removed_from_active = self.active_turn_mut().and_then(|active| {
                 (pre_attach_index < active.pending_steers.len())
                     .then(|| active.pending_steers.remove(pre_attach_index))
             });
@@ -302,8 +301,7 @@ impl RuntimeState {
             return (None, changed);
         };
         let removed_from_backend = self
-            .active
-            .as_ref()
+            .active_turn()
             .and_then(|active| active.steer.as_ref())
             .is_some_and(|steer| steer.remove_steer(&steer_id));
         if removed_from_backend {

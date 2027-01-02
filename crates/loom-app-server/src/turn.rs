@@ -170,7 +170,7 @@ pub async fn activate_turn_locked(
         index,
         pause_rx,
     );
-    if let Some(active) = state.active.as_mut()
+    if let Some(active) = state.active_turn_mut()
         && active.turn_id == turn_id
     {
         active.pause = Some(pause_tx);
@@ -195,7 +195,7 @@ pub(crate) fn activate_suspension_resume_locked(
     let active = ActiveTurnState::new(turn_id.clone(), true);
     let cancel = active.cancel.clone();
     let index = active.index.clone();
-    state.active = Some(active);
+    state.set_active_turn(active);
     let (pause_tx, pause_rx) = mpsc::unbounded_channel();
     let handle = spawn_turn_task(
         runtime.clone(),
@@ -209,7 +209,7 @@ pub(crate) fn activate_suspension_resume_locked(
         index,
         pause_rx,
     );
-    if let Some(active) = state.active.as_mut()
+    if let Some(active) = state.active_turn_mut()
         && active.turn_id == turn_id
     {
         active.pause = Some(pause_tx);
@@ -244,7 +244,7 @@ pub(crate) async fn promote_follow_up_locked(
     let active = ActiveTurnState::new(queued.turn_id.clone(), queued.wake);
     let next_cancel = active.cancel.clone();
     let next_index = active.index.clone();
-    state.active = Some(active);
+    state.replace_active_turn(active);
     activate_turn_locked(
         runtime,
         state,
@@ -318,7 +318,7 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
         let entry_backed = input.entry_backed;
         let queue_only = input.queue_only;
         let input = input.input;
-        if state.compacting {
+        if state.is_non_turn_op_running() {
             state.follow_ups.push_back(QueuedTurn {
                 turn_id: Uuid::new_v4().simple().to_string(),
                 input,
@@ -331,13 +331,12 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
             None
         } else {
             state
-                .active
-                .as_ref()
+                .active_turn()
                 .filter(|active| active.accepting_steer && active.steer.is_some())
                 .map(|active| active.turn_id.clone())
         };
         if let Some(turn_id) = steer_turn {
-            let accepted = if let Some(active) = state.active.as_mut()
+            let accepted = if let Some(active) = state.active_turn_mut()
                 && active.turn_id == turn_id
                 && let Some(steer) = active.steer.as_ref()
             {
@@ -354,7 +353,7 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
                 continue;
             }
         }
-        if state.active.is_some() {
+        if state.is_turn_running() {
             state.follow_ups.push_back(QueuedTurn {
                 turn_id: Uuid::new_v4().simple().to_string(),
                 input,
@@ -367,7 +366,7 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
         let active = ActiveTurnState::new(turn_id.clone(), true);
         let cancel = active.cancel.clone();
         let index = active.index.clone();
-        state.active = Some(active);
+        state.set_active_turn(active);
         activate_turn_locked(
             runtime,
             &mut state,
@@ -435,7 +434,7 @@ async fn run_turn_task(
     {
         let mut state = shared.state.lock().await;
         let mut bound_steer_ids = Vec::new();
-        if let Some(active) = state.active.as_mut()
+        if let Some(active) = state.active_turn_mut()
             && active.turn_id == turn_id
         {
             let ActiveTurnState {
@@ -583,10 +582,9 @@ async fn run_turn_task(
         let mut state = shared.state.lock().await;
         let mut residual_steers: Vec<AgentInput> = Vec::new();
         let is_current = state
-            .active
-            .as_ref()
+            .active_turn()
             .is_some_and(|active| active.turn_id == turn_id);
-        if is_current && let Some(active) = state.active.as_mut() {
+        if is_current && let Some(active) = state.active_turn_mut() {
             active.accepting_steer = false;
             if let Some(steer) = active.steer.as_ref() {
                 steer.close();
@@ -599,7 +597,7 @@ async fn run_turn_task(
             remove_matching_pending_user_message(&mut state.pending_user_messages, input);
         }
         if shared.is_deleted() || shared.is_deleting() || shared.is_killed() {
-            state.active = None;
+            let _ = state.take_active_turn();
             state.follow_ups.clear();
             if state.clear_tracked_follow_ups() | state.clear_tracked_steers() {
                 shared.emit_queued_inputs_locked(&mut state).await;
@@ -609,7 +607,7 @@ async fn run_turn_task(
                 shared.emit_queued_inputs_locked(&mut state).await;
             }
             if is_current && !promote_follow_up_locked(&runtime, &mut state).await {
-                state.active = None;
+                let _ = state.take_active_turn();
             }
         }
         shared.sync_user_input_pending(&state);
@@ -622,7 +620,7 @@ async fn run_turn_task(
     {
         let mut state = shared.state.lock().await;
         let mut residual_steers: Vec<AgentInput> = Vec::new();
-        if let Some(active) = state.active.as_mut()
+        if let Some(active) = state.active_turn_mut()
             && active.turn_id == turn_id
         {
             active.accepting_steer = false;
@@ -718,7 +716,7 @@ async fn run_turn_task(
         )
         .await;
         if shared.is_deleted() || shared.is_deleting() || shared.is_killed() {
-            state.active = None;
+            let _ = state.take_active_turn();
             state.follow_ups.clear();
             if state.clear_tracked_follow_ups() | state.clear_tracked_steers() {
                 shared.emit_queued_inputs_locked(&mut state).await;
@@ -745,16 +743,15 @@ async fn run_turn_task(
                     Ok(AgentEndReason::Completed | AgentEndReason::MaxTurns)
                 );
             let is_current = state
-                .active
-                .as_ref()
+                .active_turn()
                 .is_some_and(|active| active.turn_id == turn_id);
             if is_current {
                 if should_promote_follow_ups {
                     if !promote_follow_up_locked(&runtime, &mut state).await {
-                        state.active = None;
+                        let _ = state.take_active_turn();
                     }
                 } else {
-                    state.active = None;
+                    let _ = state.take_active_turn();
                     state.follow_ups.clear();
                     if state.clear_tracked_follow_ups() | state.clear_tracked_steers() {
                         shared.emit_queued_inputs_locked(&mut state).await;
@@ -771,10 +768,7 @@ async fn run_turn_task(
     if !shared.is_closed() {
         let idle = {
             let state = shared.state.lock().await;
-            state.active.is_none()
-                && state.follow_ups.is_empty()
-                && !state.compacting
-                && backend.is_session_idle()
+            state.is_idle() && state.follow_ups.is_empty() && backend.is_session_idle()
         };
         if idle {
             backend.notify_settled(settled_reason, settled_error).await;
@@ -840,7 +834,7 @@ async fn emit_translated(
         // Clear steer acceptance before emitting the terminal events; outbound
         // backpressure may keep the task (and active slot) alive afterwards.
         let mut state = shared.state.lock().await;
-        if let Some(active) = state.active.as_mut()
+        if let Some(active) = state.active_turn_mut()
             && active.turn_id == turn_id
         {
             active.accepting_steer = false;

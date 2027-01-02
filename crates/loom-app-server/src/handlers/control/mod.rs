@@ -84,28 +84,18 @@ pub(super) fn map_backend_error(error: loom_core::LoomError) -> RpcError {
     map_loom_error(error, error_codes::INTERNAL_ERROR)
 }
 
-/// Refuses control mutations while a turn is running or manual compaction is
-/// in progress so backend state never changes mid-turn or mid-compaction.
+/// Refuses control mutations while any exclusive operation holds the runtime
+/// so backend state never changes mid-turn, mid-compaction, mid-command, or
+/// mid-branch operation.
 pub(in crate::handlers) async fn ensure_idle(
     runtime: &Arc<SessionRuntime>,
     message: &str,
 ) -> Result<(), RpcError> {
     let state = runtime.shared.state.lock().await;
-    if state.active.is_some()
-        || state.compacting
-        || state.command_cancel.is_some()
-        || state.branch_op_cancel.is_some()
-    {
-        return Err(RpcError::invalid_state(message));
-    }
-    Ok(())
+    state.ensure_idle(message)
 }
 
-pub(super) struct BranchOpCancelGuard {
-    shared: Arc<crate::runtime::RuntimeShared>,
-    pub(super) token: loom_core::CancellationToken,
-    cleared: bool,
-}
+pub(super) struct BranchOpCancelGuard(crate::runtime::ExclusiveOpGuard);
 
 impl BranchOpCancelGuard {
     pub(super) async fn begin(
@@ -113,68 +103,22 @@ impl BranchOpCancelGuard {
         busy_message: &str,
     ) -> Result<Self, RpcError> {
         let token = loom_core::CancellationToken::new();
-        let mut state = runtime.shared.state.lock().await;
-        if runtime.shared.is_deleting() || runtime.shared.is_deleted() {
-            return Err(RpcError::session_not_found(&runtime.shared.session_id));
-        }
-        if state.active.is_some()
-            || state.compacting
-            || state.command_cancel.is_some()
-            || state.branch_op_cancel.is_some()
-        {
-            return Err(RpcError::invalid_state(busy_message));
-        }
-        state.branch_op_cancel = Some(token.clone());
-        Ok(Self {
-            shared: Arc::clone(&runtime.shared),
+        let guard = crate::runtime::ExclusiveOpGuard::begin(
+            runtime,
+            crate::runtime::ExclusiveOpKind::BranchOp,
             token,
-            cleared: false,
-        })
+            busy_message,
+        )
+        .await?;
+        Ok(Self(guard))
     }
 
-    pub(super) async fn clear(mut self) {
-        self.cleared = true;
-        let mut state = self.shared.state.lock().await;
-        if state
-            .branch_op_cancel
-            .as_ref()
-            .is_some_and(|existing| existing.same_token(&self.token))
-        {
-            state.branch_op_cancel = None;
-        }
+    pub(super) fn token(&self) -> &loom_core::CancellationToken {
+        &self.0.token
     }
-}
 
-impl Drop for BranchOpCancelGuard {
-    fn drop(&mut self) {
-        if self.cleared {
-            return;
-        }
-        self.cleared = true;
-        if let Ok(mut state) = self.shared.state.try_lock() {
-            if state
-                .branch_op_cancel
-                .as_ref()
-                .is_some_and(|existing| existing.same_token(&self.token))
-            {
-                state.branch_op_cancel = None;
-            }
-            return;
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let shared = Arc::clone(&self.shared);
-            let token = self.token.clone();
-            handle.spawn(async move {
-                let mut state = shared.state.lock().await;
-                if state
-                    .branch_op_cancel
-                    .as_ref()
-                    .is_some_and(|existing| existing.same_token(&token))
-                {
-                    state.branch_op_cancel = None;
-                }
-            });
-        }
+    pub(super) async fn clear(self) {
+        self.0.clear().await;
     }
 }
 
@@ -389,7 +333,7 @@ pub(in crate::handlers) async fn session_list(
         let status = if runtime.shared.is_killed() {
             loom_protocol::SessionStatus::Killed
         } else {
-            let is_running = runtime.shared.state.lock().await.active.is_some();
+            let is_running = runtime.shared.state.lock().await.is_turn_running();
             if is_running {
                 loom_protocol::SessionStatus::Running
             } else if runtime.shared.pause_reason().is_some() {
@@ -543,18 +487,53 @@ pub(in crate::handlers) async fn session_set_name(
 ) -> Result<Value, RpcError> {
     let params: SessionSetNameParams = parse_params(request)?;
     let name = normalize_session_name(&params.name)?;
-    if let Some(key) = params.client_request_id.as_deref()
-        && let Some(cached) =
-            state
-                .ownership
-                .get_idempotent(methods::SESSION_SET_NAME, &params.session_id, key)
-    {
-        return Ok(cached);
+    // Claim the server-wide idempotency slot up front so concurrent
+    // cold-to-cold, live-to-live, and cold-to-live retries with the same
+    // `client_request_id` coalesce cleanly behind one leader execution.
+    loop {
+        let mut idem_guard = None;
+        if let Some(key) = params.client_request_id.clone() {
+            match state.ownership.claim_idempotent(
+                methods::SESSION_SET_NAME,
+                &params.session_id,
+                key,
+            ) {
+                crate::ownership::ServerIdempotencyClaim::Cached(cached) => return Ok(cached),
+                crate::ownership::ServerIdempotencyClaim::Wait(rx) => {
+                    match crate::ownership::wait_server_idempotent(rx).await {
+                        Some(result) => return result,
+                        None => continue,
+                    }
+                }
+                crate::ownership::ServerIdempotencyClaim::Leader(guard) => {
+                    idem_guard = Some(guard);
+                }
+            }
+        }
+        let result = session_set_name_claimed(state, &params, &name, idem_guard).await;
+        return result;
     }
+}
+
+async fn session_set_name_claimed(
+    state: &Arc<ConnectionState>,
+    params: &SessionSetNameParams,
+    name: &str,
+    idem_guard: Option<crate::ownership_idempotency::ServerIdempotencyGuard>,
+) -> Result<Value, RpcError> {
+    let finish_err = |guard: Option<crate::ownership_idempotency::ServerIdempotencyGuard>,
+                      err: RpcError| {
+        if let Some(guard) = guard {
+            guard.complete_err(err.clone());
+        }
+        Err(err)
+    };
     if let Some(runtime) = get_registered(state, &params.session_id).await {
-        ensure_mutable(&runtime)?;
+        if let Err(err) = ensure_mutable(&runtime) {
+            return finish_err(idem_guard, err);
+        }
         if runtime.shared.is_deleting() {
-            return Err(RpcError::session_not_found(&params.session_id));
+            return finish_err(idem_guard, RpcError::session_not_found(&params.session_id));
         }
         if let Some(key) = params.client_request_id.as_deref() {
             let runtime_state = runtime.shared.state.lock().await;
@@ -562,95 +541,115 @@ pub(in crate::handlers) async fn session_set_name(
                 .idempotency
                 .get(methods::SESSION_SET_NAME, key)
             {
+                if let Some(guard) = idem_guard {
+                    guard.complete_ok(cached.clone());
+                }
                 return Ok(cached);
             }
         }
-        crate::ownership::check_expected_revision(
+        if let Err(err) = crate::ownership::check_expected_revision(
             runtime.shared.store.as_ref(),
             &params.session_id,
             params.expected_revision,
-        )?;
-        ensure_idle(&runtime, "cannot rename session while a turn is running").await?;
+        ) {
+            return finish_err(idem_guard, err);
+        }
+        if let Err(err) =
+            ensure_idle(&runtime, "cannot rename session while a turn is running").await
+        {
+            return finish_err(idem_guard, err);
+        }
         let backend = runtime.backend.lock().await;
-        ensure_mutable_locked(&runtime, backend.as_ref())?;
+        if let Err(err) = ensure_mutable_locked(&runtime, backend.as_ref()) {
+            return finish_err(idem_guard, err);
+        }
         if runtime.shared.is_deleting() {
-            return Err(RpcError::session_not_found(&params.session_id));
+            return finish_err(idem_guard, RpcError::session_not_found(&params.session_id));
         }
         if let Some(key) = params.client_request_id.as_deref() {
-            if let Some(cached) =
-                state
-                    .ownership
-                    .get_idempotent(methods::SESSION_SET_NAME, &params.session_id, key)
-            {
-                return Ok(cached);
-            }
             let runtime_state = runtime.shared.state.lock().await;
             if let Some(cached) = runtime_state
                 .idempotency
                 .get(methods::SESSION_SET_NAME, key)
             {
+                if let Some(guard) = idem_guard {
+                    guard.complete_ok(cached.clone());
+                }
                 return Ok(cached);
             }
         }
-        ensure_idle(&runtime, "cannot rename session while a turn is running").await?;
-        commit_session_name(
+        if let Err(err) =
+            ensure_idle(&runtime, "cannot rename session while a turn is running").await
+        {
+            return finish_err(idem_guard, err);
+        }
+        if let Err(err) = commit_session_name(
             runtime.shared.store.as_ref(),
             &params.session_id,
-            &name,
+            name,
             params.expected_revision,
-        )?;
+        ) {
+            return finish_err(idem_guard, err);
+        }
         drop(backend);
-        let value = to_value(SessionSetNameResult {
+        let value = match to_value(SessionSetNameResult {
             session_id: params.session_id.clone(),
-            name: name.clone(),
-        })?;
+            name: name.to_string(),
+        }) {
+            Ok(value) => value,
+            Err(err) => return finish_err(idem_guard, err),
+        };
         let mut runtime_state = runtime.shared.state.lock().await;
         let mut info = runtime_state.info.clone();
-        info.name = Some(name);
+        info.name = Some(name.to_string());
         runtime
             .shared
             .update_info_locked(&mut runtime_state, info)
             .await;
-        if let Some(key) = params.client_request_id {
+        if let Some(key) = params.client_request_id.clone() {
             runtime_state
                 .idempotency
-                .insert(methods::SESSION_SET_NAME, key.clone(), value.clone());
-            state.ownership.insert_idempotent(
-                methods::SESSION_SET_NAME,
-                &params.session_id,
-                key,
-                value.clone(),
-            );
+                .insert(methods::SESSION_SET_NAME, key, value.clone());
+        }
+        if let Some(guard) = idem_guard {
+            guard.complete_ok(value.clone());
         }
         return Ok(value);
     }
     if state.ownership.is_deleting(&params.session_id).await {
-        return Err(RpcError::session_not_found(&params.session_id));
+        return finish_err(idem_guard, RpcError::session_not_found(&params.session_id));
     }
-    ensure_cold_mutable(state, &params.session_id).await?;
-    let store = resolve_store_for(state, &params.session_id).await?;
-    crate::ownership::check_expected_revision(
+    if let Err(err) = ensure_cold_mutable(state, &params.session_id).await {
+        return finish_err(idem_guard, err);
+    }
+    let store = match resolve_store_for(state, &params.session_id).await {
+        Ok(store) => store,
+        Err(err) => return finish_err(idem_guard, err),
+    };
+    if let Err(err) = crate::ownership::check_expected_revision(
         store.as_ref(),
         &params.session_id,
         params.expected_revision,
-    )?;
-    commit_session_name(
+    ) {
+        return finish_err(idem_guard, err);
+    }
+    if let Err(err) = commit_session_name(
         store.as_ref(),
         &params.session_id,
-        &name,
-        params.expected_revision,
-    )?;
-    let value = to_value(SessionSetNameResult {
-        session_id: params.session_id.clone(),
         name,
-    })?;
-    if let Some(key) = params.client_request_id {
-        state.ownership.insert_idempotent(
-            methods::SESSION_SET_NAME,
-            &params.session_id,
-            key,
-            value.clone(),
-        );
+        params.expected_revision,
+    ) {
+        return finish_err(idem_guard, err);
+    }
+    let value = match to_value(SessionSetNameResult {
+        session_id: params.session_id.clone(),
+        name: name.to_string(),
+    }) {
+        Ok(value) => value,
+        Err(err) => return finish_err(idem_guard, err),
+    };
+    if let Some(guard) = idem_guard {
+        guard.complete_ok(value.clone());
     }
     Ok(value)
 }
@@ -724,22 +723,10 @@ pub(in crate::handlers) async fn session_delete(
                     let mut runtime_state = runtime.shared.state.lock().await;
                     runtime.shared.mark_deleting();
                     runtime_state.follow_ups.clear();
-                    if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
-                        compact_cancel.cancel();
-                    }
-                    if let Some(command_cancel) = runtime_state.command_cancel.as_ref() {
-                        command_cancel.cancel();
-                    }
-                    if let Some(branch_op_cancel) = runtime_state.branch_op_cancel.as_ref() {
-                        branch_op_cancel.cancel();
-                    }
-                    let task = match runtime_state.active.take() {
-                        Some(active) => {
-                            active.cancel.cancel();
-                            active.task
-                        }
-                        None => None,
-                    };
+                    runtime_state.cancel_exclusive_op();
+                    let task = runtime_state
+                        .take_active_turn()
+                        .and_then(|active| active.task);
                     runtime.shared.sync_user_input_pending(&runtime_state);
                     task
                 }

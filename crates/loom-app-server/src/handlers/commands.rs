@@ -258,71 +258,13 @@ pub(super) async fn command_run(
     }
     ensure_idle(&runtime, "cannot run a command while a turn is running").await?;
     let cancel = state.outbound_close_token().child_token();
-    struct CommandCancelGuard {
-        shared: Arc<crate::runtime::RuntimeShared>,
-        token: loom_core::CancellationToken,
-        cleared: bool,
-    }
-    impl CommandCancelGuard {
-        async fn clear(&mut self) {
-            if self.cleared {
-                return;
-            }
-            self.cleared = true;
-            let mut runtime_state = self.shared.state.lock().await;
-            if runtime_state
-                .command_cancel
-                .as_ref()
-                .is_some_and(|existing| existing.same_token(&self.token))
-            {
-                runtime_state.command_cancel = None;
-            }
-        }
-    }
-    impl Drop for CommandCancelGuard {
-        fn drop(&mut self) {
-            if self.cleared {
-                return;
-            }
-            self.cleared = true;
-            if let Ok(mut runtime_state) = self.shared.state.try_lock() {
-                if runtime_state
-                    .command_cancel
-                    .as_ref()
-                    .is_some_and(|existing| existing.same_token(&self.token))
-                {
-                    runtime_state.command_cancel = None;
-                }
-                return;
-            }
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let shared = Arc::clone(&self.shared);
-                let token = self.token.clone();
-                handle.spawn(async move {
-                    let mut runtime_state = shared.state.lock().await;
-                    if runtime_state
-                        .command_cancel
-                        .as_ref()
-                        .is_some_and(|existing| existing.same_token(&token))
-                    {
-                        runtime_state.command_cancel = None;
-                    }
-                });
-            }
-        }
-    }
-    {
-        let mut runtime_state = runtime.shared.state.lock().await;
-        if runtime.shared.is_deleting() || runtime.shared.is_deleted() {
-            return Err(RpcError::session_not_found(&params.session_id));
-        }
-        runtime_state.command_cancel = Some(cancel.clone());
-    }
-    let mut cancel_guard = CommandCancelGuard {
-        shared: Arc::clone(&runtime.shared),
-        token: cancel.clone(),
-        cleared: false,
-    };
+    let cancel_guard = crate::runtime::ExclusiveOpGuard::begin(
+        &runtime,
+        crate::runtime::ExclusiveOpKind::Command,
+        cancel.clone(),
+        "cannot run a command while a turn is running",
+    )
+    .await?;
     let run_result = backend_run_command(
         backend.as_mut(),
         &session_id,

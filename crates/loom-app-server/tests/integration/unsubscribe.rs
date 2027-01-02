@@ -1,12 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::common::extension_ui::{ExtensionUiCommand, ExtensionUiOutcome};
+use crate::common::extension_ui::ExtensionUiCommand;
 use crate::common::{
     RunBehavior, TestClient, TestEnv, assert_no_pending_events, assistant_with_usage,
     create_session, prompt_params, spawn_server,
 };
-use loom_core::{AgentEndReason, AgentEvent, ErrorKind};
+use loom_core::{AgentEndReason, AgentEvent};
 use loom_protocol::{SessionEvent, UiDocument, UiNode};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -302,7 +302,7 @@ async fn unsubscribe_rejects_active_compaction_until_it_finishes() {
 }
 
 #[tokio::test]
-async fn unsubscribe_closes_pending_extension_ui_and_fails_waiter() {
+async fn unsubscribe_rejects_active_ui_command_until_resolved() {
     let env = TestEnv::new(vec![]);
     env.push_extension_ui(ExtensionUiCommand::Submit {
         document: UiDocument {
@@ -340,36 +340,16 @@ async fn unsubscribe_closes_pending_extension_ui_and_fails_waiter() {
         .expect("request id")
         .to_string();
 
-    let result = client
-        .call("session/unsubscribe", json!({"session_id": session_id}))
+    let busy_error = client
+        .call_err("session/unsubscribe", json!({"session_id": session_id}))
         .await;
-    assert_eq!(
-        result,
-        json!({"session_id": session_id, "unsubscribed": true})
+    assert_eq!(busy_error["code"], -32003);
+    assert!(
+        busy_error["message"]
+            .as_str()
+            .unwrap()
+            .contains("while a command is running")
     );
-
-    let close = next_notification(&mut client, "extension/ui/close").await;
-    assert_eq!(close["params"]["request_id"], request_id);
-    assert_eq!(close["params"]["reason"], "unsubscribed");
-
-    let command_error = client
-        .wait_response(command_id)
-        .await
-        .expect_err("closing pending UI must fail the waiting command");
-    assert_eq!(command_error["code"], -32004);
-    assert_eq!(command_error["data"]["kind"], "cancelled");
-    assert_eq!(command_error["data"]["details"]["reason"], "unsubscribed");
-
-    let outcomes = env.extension_ui_outcomes();
-    assert_eq!(outcomes.len(), 1);
-    assert!(matches!(
-        &outcomes[0],
-        ExtensionUiOutcome::Error {
-            kind: ErrorKind::Cancelled,
-            details: Some(details),
-            ..
-        } if details["reason"] == "unsubscribed"
-    ));
 
     let resolved = client
         .call(
@@ -383,6 +363,15 @@ async fn unsubscribe_closes_pending_extension_ui_and_fails_waiter() {
         .await;
     assert_eq!(
         resolved,
-        json!({"request_id": request_id, "resolved": false})
+        json!({"request_id": request_id, "resolved": true})
+    );
+
+    let _command_outcome = client.wait_response(command_id).await;
+    let result = client
+        .call("session/unsubscribe", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(
+        result,
+        json!({"session_id": session_id, "unsubscribed": true})
     );
 }

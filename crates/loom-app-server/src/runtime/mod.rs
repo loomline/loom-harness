@@ -43,9 +43,9 @@ pub use state::{
     reconcile_pending_user_messages,
 };
 pub(crate) use state::{
-    BoundedIdSet, apply_context_info, latest_session_model, latest_session_model_identity,
-    latest_session_name, latest_user_message_preview, merge_runtime_info_identity, messages_match,
-    projected_store_state,
+    BoundedIdSet, ExclusiveOpGuard, ExclusiveOpKind, apply_context_info, latest_session_model,
+    latest_session_model_identity, latest_session_name, latest_user_message_preview,
+    merge_runtime_info_identity, messages_match, projected_store_state,
 };
 use state::{event_context, trim_journal};
 
@@ -183,11 +183,23 @@ pub struct RuntimeShared {
     pending_ui_prompt_ids: std::sync::Mutex<BTreeSet<String>>,
 }
 
+/// Whether a [`SessionRuntime`] owns its `RuntimeShared` lifecycle or wraps a
+/// parent-hosted child broker handle.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeOwnership {
+    #[default]
+    Standalone,
+    /// Shares `ownership.child_shared` with a live parent session; teardown
+    /// only detaches and shuts down this wrapper's own UI, tasks, and backend.
+    ParentHostedChild,
+}
+
 pub struct SessionRuntime {
     pub(crate) shared: Arc<RuntimeShared>,
     pub(crate) backend: AsyncMutex<Box<dyn SessionBackend>>,
     pub(crate) extension_ui: Option<Arc<ExtensionUiShared>>,
     pub(crate) extensions_enabled: bool,
+    pub(crate) ownership: RuntimeOwnership,
     /// Set when `session/unsubscribe` removes this wrapper runtime (including
     /// when `shared` is a parent-hosted child `RuntimeShared` that stays live).
     pub(crate) detached: AtomicBool,
@@ -205,6 +217,36 @@ impl SessionRuntime {
     /// True once this wrapper runtime has been detached and is shutting down.
     pub fn is_detached(&self) -> bool {
         self.detached.load(Ordering::SeqCst)
+    }
+
+    /// True when this runtime wraps a parent-hosted child `RuntimeShared`,
+    /// checked against both the construction tag and the live `child_shared`
+    /// registry via `Arc::ptr_eq`.
+    pub(crate) fn shares_parent_hosted_child(&self) -> bool {
+        self.ownership == RuntimeOwnership::ParentHostedChild
+            || self
+                .shared
+                .ownership
+                .is_parent_hosted_child_shared(&self.shared)
+    }
+
+    /// Marks this wrapper detached; only marks `shared` unsubscribed for
+    /// standalone runtimes so parent-hosted children stay live.
+    pub(crate) fn mark_detached_for_teardown(&self) -> bool {
+        let is_child = self.shares_parent_hosted_child();
+        self.mark_detached();
+        if !is_child {
+            self.shared.mark_unsubscribed();
+        }
+        is_child
+    }
+
+    /// Drains and aborts wrapper-owned background listener tasks.
+    pub(crate) fn take_background_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        self.background_tasks
+            .lock()
+            .map(|mut tasks| std::mem::take(&mut *tasks))
+            .unwrap_or_default()
     }
 }
 
@@ -348,7 +390,7 @@ impl RuntimeShared {
                 model,
                 provider: None,
                 usage,
-                active: None,
+                exclusive_op: None,
                 follow_ups: VecDeque::new(),
                 queued_inputs: VecDeque::new(),
                 next_queued_input_seq: 1,
@@ -359,10 +401,6 @@ impl RuntimeShared {
                 interaction_deadlines: HashMap::new(),
                 idempotency: IdempotencyCache::default(),
                 active_work: (0, 0),
-                compacting: false,
-                compact_cancel: None,
-                command_cancel: None,
-                branch_op_cancel: None,
                 commands: None,
                 resource_diagnostics: None,
                 extensions: None,
@@ -424,8 +462,7 @@ impl RuntimeShared {
     pub fn sync_user_input_pending(&self, state: &RuntimeState) {
         let pending = !state.follow_ups.is_empty()
             || state
-                .active
-                .as_ref()
+                .active_turn()
                 .is_some_and(|active| !active.pending_steers.is_empty());
         self.user_input_pending.store(pending, Ordering::SeqCst);
     }
@@ -543,7 +580,7 @@ impl RuntimeShared {
         let (execution, frame) = match authoritative_corr {
             Some(pair) => pair,
             None => {
-                let active_turn_id = state.active.as_ref().map(|active| active.turn_id.as_str());
+                let active_turn_id = state.active_turn().map(|active| active.turn_id.as_str());
                 event_correlation(&self.session_id, active_turn_id, &event)
             }
         };

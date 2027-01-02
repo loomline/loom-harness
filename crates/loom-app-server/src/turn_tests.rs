@@ -111,6 +111,7 @@ async fn wake_steer_emits_single_user_message_end_through_run_turn_task() {
         })),
         extension_ui: None,
         extensions_enabled: false,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
@@ -118,7 +119,7 @@ async fn wake_steer_emits_single_user_message_end_through_run_turn_task() {
         let mut state = shared.state.lock().await;
         let mut active = ActiveTurnState::new("turn-1".to_string(), false);
         active.steer = Some(Box::new(RecordingSteer(steered.clone())));
-        state.active = Some(active);
+        state.set_active_turn(active);
     }
 
     handle_wake_signal(&runtime).await;

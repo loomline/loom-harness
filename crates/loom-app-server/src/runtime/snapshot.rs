@@ -52,10 +52,7 @@ impl SessionRuntime {
     pub async fn pause_active_turn(&self) -> Option<TurnPauseGuard> {
         let sender = {
             let state = self.shared.state.lock().await;
-            state
-                .active
-                .as_ref()
-                .and_then(|active| active.pause.clone())
+            state.active_turn().and_then(|active| active.pause.clone())
         }?;
         let (ack_tx, ack_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
@@ -255,7 +252,7 @@ impl SessionRuntime {
         let subsessions = self.shared.child_subsession_descriptors();
         let status = if is_killed {
             SessionStatus::Killed
-        } else if state.active.is_some() {
+        } else if state.is_turn_running() {
             SessionStatus::Running
         } else if pause_reason.is_some() {
             SessionStatus::Paused
@@ -285,7 +282,7 @@ impl SessionRuntime {
             resumable,
             subsession,
             subsessions,
-            active_turn: state.active.as_ref().map(|active| ActiveTurn {
+            active_turn: state.active_turn().map(|active| ActiveTurn {
                 turn_id: active.turn_id.clone(),
                 index: active.index.load(Ordering::SeqCst),
             }),
@@ -493,8 +490,7 @@ pub(crate) async fn emit_extension_content_updates_locked(
         return;
     }
     let turn_id = state
-        .active
-        .as_ref()
+        .active_turn()
         .map(|active| active.turn_id.clone())
         .unwrap_or_default();
     for (message_id, mut message) in updates {

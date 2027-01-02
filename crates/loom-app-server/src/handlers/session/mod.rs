@@ -77,6 +77,7 @@ async fn create_runtime_with_shared(
     mut backend: Box<dyn SessionBackend>,
     shared: Arc<RuntimeShared>,
     load_stale: bool,
+    ownership: crate::runtime::RuntimeOwnership,
 ) -> Result<Arc<SessionRuntime>, loom_core::LoomError> {
     let session_id = backend.session_id();
     let store: Arc<dyn SessionStore> = backend.store();
@@ -268,6 +269,7 @@ async fn create_runtime_with_shared(
         backend: AsyncMutex::new(backend),
         extension_ui,
         extensions_enabled,
+        ownership,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
@@ -410,20 +412,25 @@ pub(in crate::handlers) async fn load_or_get_with_cwd(
         .get_child_shared(&actual_session_id)
         .await
         .filter(|child| !child.is_deleted() && !child.is_deleting() && !child.is_unsubscribed());
-    let (shared, load_stale) = match existing_child_shared {
-        Some(child_shared) => (child_shared, false),
+    let (shared, load_stale, ownership) = match existing_child_shared {
+        Some(child_shared) => (
+            child_shared,
+            false,
+            crate::runtime::RuntimeOwnership::ParentHostedChild,
+        ),
         None => match build_runtime_shared(state, backend.as_ref()) {
-            Ok(shared) => (shared, true),
+            Ok(shared) => (shared, true, crate::runtime::RuntimeOwnership::Standalone),
             Err(error) => {
                 backend.shutdown().await;
                 return Err(map_session_error(error));
             }
         },
     };
-    let runtime = match create_runtime_with_shared(state, backend, shared, load_stale).await {
-        Ok(runtime) => runtime,
-        Err(error) => return Err(map_session_error(error)),
-    };
+    let runtime =
+        match create_runtime_with_shared(state, backend, shared, load_stale, ownership).await {
+            Ok(runtime) => runtime,
+            Err(error) => return Err(map_session_error(error)),
+        };
     let actual_id = runtime.shared.session_id.clone();
     sessions.insert(actual_id.clone(), runtime.clone());
     if let Some(ttl) = state.config.idle_runtime_ttl
@@ -456,7 +463,15 @@ pub(super) async fn create(
             return Err(map_session_error(error));
         }
     };
-    let runtime = match create_runtime_with_shared(state, backend, shared, false).await {
+    let runtime = match create_runtime_with_shared(
+        state,
+        backend,
+        shared,
+        false,
+        crate::runtime::RuntimeOwnership::Standalone,
+    )
+    .await
+    {
         Ok(runtime) => runtime,
         Err(error) => return Err(map_session_error(error)),
     };
@@ -723,15 +738,9 @@ pub(super) async fn resolve_interaction(
                         &params.session_id,
                     ));
                 }
-                if runtime_state.active.is_some()
-                    || runtime_state.compacting
-                    || runtime_state.branch_op_cancel.is_some()
-                    || runtime_state.command_cancel.is_some()
-                {
-                    return Err(RpcError::invalid_state(
-                        "cannot resume suspension while a turn, compaction, command, or branch operation is running",
-                    ));
-                }
+                runtime_state.ensure_idle(
+                    "cannot resume suspension while a turn, compaction, command, or branch operation is running",
+                )?;
                 crate::turn::activate_suspension_resume_locked(
                     &runtime,
                     &mut runtime_state,

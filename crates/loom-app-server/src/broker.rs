@@ -144,7 +144,7 @@ impl PermissionBroker for ProtocolPermissionBroker {
             }
             let invocation_id = if !request.execution.invocation_id.is_empty() {
                 request.execution.invocation_id.clone()
-            } else if let Some(active) = state.active.as_ref() {
+            } else if let Some(active) = state.active_turn() {
                 active.turn_id.clone()
             } else {
                 format!("inv-{interaction_id}")
@@ -287,8 +287,7 @@ impl ProtocolPermissionBroker {
         {
             let mut state = self.shared.state.lock().await;
             let invocation_id = state
-                .active
-                .as_ref()
+                .active_turn()
                 .map(|active| active.turn_id.clone())
                 .unwrap_or_else(|| format!("inv-{interaction_id}"));
             let operation_id = format!("user-input-{interaction_id}");

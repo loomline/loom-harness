@@ -83,6 +83,7 @@ async fn active_steerable_turn_receives_wake_input_as_steer() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
@@ -91,7 +92,7 @@ async fn active_steerable_turn_receives_wake_input_as_steer() {
         let mut state = shared.state.lock().await;
         let mut active = ActiveTurnState::new("turn-1".to_string(), false);
         active.steer = Some(Box::new(RecordingSteer(steers.clone())));
-        state.active = Some(active);
+        state.set_active_turn(active);
     }
 
     handle_wake_signal(&runtime).await;
@@ -105,10 +106,7 @@ async fn active_steerable_turn_receives_wake_input_as_steer() {
     );
     let state = shared.state.lock().await;
     assert!(state.pending_user_messages.is_empty());
-    assert_eq!(
-        state.active.as_ref().expect("active turn").turn_id,
-        "turn-1"
-    );
+    assert_eq!(state.active_turn().expect("active turn").turn_id, "turn-1");
     assert!(state.follow_ups.is_empty());
 }
 
@@ -149,6 +147,7 @@ async fn entry_backed_wake_steer_skips_synthetic_user_message() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
@@ -157,7 +156,7 @@ async fn entry_backed_wake_steer_skips_synthetic_user_message() {
         let mut state = shared.state.lock().await;
         let mut active = ActiveTurnState::new("turn-1".to_string(), false);
         active.steer = Some(Box::new(RecordingSteer(steers.clone())));
-        state.active = Some(active);
+        state.set_active_turn(active);
     }
 
     handle_wake_signal(&runtime).await;
@@ -206,6 +205,7 @@ async fn unreserved_wake_input_is_not_promoted() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
@@ -214,7 +214,7 @@ async fn unreserved_wake_input_is_not_promoted() {
         let mut state = shared.state.lock().await;
         let mut active = ActiveTurnState::new("turn-1".to_string(), false);
         active.steer = Some(Box::new(RecordingSteer(steers.clone())));
-        state.active = Some(active);
+        state.set_active_turn(active);
     }
 
     handle_wake_signal(&runtime).await;

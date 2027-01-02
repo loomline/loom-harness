@@ -462,6 +462,7 @@ async fn session_switch_leaf_rejects_deleting_and_deleted_sessions() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
@@ -548,6 +549,7 @@ async fn session_fork_and_switch_leaf_reject_revision_bump_under_backend_lock() 
         })),
         extension_ui: None,
         extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });

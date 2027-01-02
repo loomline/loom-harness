@@ -104,6 +104,7 @@ async fn resolve_interaction_routes_authoritatively_by_session_id() {
                     })),
                     extension_ui: None,
                     extensions_enabled: true,
+                    ownership: crate::runtime::RuntimeOwnership::Standalone,
                     detached: std::sync::atomic::AtomicBool::new(false),
                     background_tasks: StdMutex::new(Vec::new()),
                 }),
@@ -241,6 +242,7 @@ async fn compact_rejected_as_killed_clears_follow_ups_without_starting_wake_turn
         })),
         extension_ui: None,
         extensions_enabled: false,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
@@ -262,7 +264,7 @@ async fn compact_rejected_as_killed_clears_follow_ups_without_starting_wake_turn
     });
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
-            if shared.state.lock().await.compacting {
+            if shared.state.lock().await.is_compacting() {
                 break;
             }
             tokio::task::yield_now().await;
@@ -300,7 +302,7 @@ async fn compact_rejected_as_killed_clears_follow_ups_without_starting_wake_turn
     tokio::task::yield_now().await;
     let runtime_state = shared.state.lock().await;
     assert!(
-        runtime_state.active.is_none(),
+        runtime_state.active_turn().is_none(),
         "killed compact must not activate a wake follow-up turn"
     );
     assert!(
@@ -381,6 +383,7 @@ async fn error_turn_clears_queued_follow_up_without_starting_second_turn() {
         })),
         extension_ui: None,
         extensions_enabled: false,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
@@ -390,7 +393,7 @@ async fn error_turn_clears_queued_follow_up_without_starting_second_turn() {
     let index = active.index.clone();
     let task = {
         let mut state = shared.state.lock().await;
-        state.active = Some(active);
+        state.set_active_turn(active);
         crate::turn::activate_turn_locked(
             &runtime,
             &mut state,
@@ -404,7 +407,9 @@ async fn error_turn_clears_queued_follow_up_without_starting_second_turn() {
             },
         )
         .await;
-        state.active.as_mut().and_then(|active| active.task.take())
+        state
+            .active_turn_mut()
+            .and_then(|active| active.task.take())
     }
     .expect("turn task spawned");
 
@@ -430,7 +435,7 @@ async fn error_turn_clears_queued_follow_up_without_starting_second_turn() {
 
     assert_eq!(turn_runs.load(Ordering::SeqCst), 1);
     let state = shared.state.lock().await;
-    assert!(state.active.is_none());
+    assert!(state.active_turn().is_none());
     assert!(state.follow_ups.is_empty());
     assert!(!shared.user_input_pending.load(Ordering::SeqCst));
 }
@@ -508,6 +513,7 @@ async fn compact_forwards_instructions_and_emits_tokens_and_summary() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
@@ -571,6 +577,7 @@ async fn session_continue_rejects_compacting_branch_op_and_closed_sessions() {
         })),
         extension_ui: None,
         extensions_enabled: false,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
@@ -579,19 +586,25 @@ async fn session_continue_rejects_compacting_branch_op_and_closed_sessions() {
         "session_id": session.id
     }));
 
-    shared.state.lock().await.compacting = true;
+    shared.state.lock().await.set_non_turn_op_for_test(
+        crate::runtime::ExclusiveOpKind::Compaction,
+        CancellationToken::new(),
+    );
     let err = super::session::continue_work(&state, &request)
         .await
         .expect_err("continue during compaction must fail");
     assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
-    shared.state.lock().await.compacting = false;
+    shared.state.lock().await.clear_exclusive_op_for_test();
 
-    shared.state.lock().await.branch_op_cancel = Some(CancellationToken::new());
+    shared.state.lock().await.set_non_turn_op_for_test(
+        crate::runtime::ExclusiveOpKind::BranchOp,
+        CancellationToken::new(),
+    );
     let err = super::session::continue_work(&state, &request)
         .await
         .expect_err("continue during branch operation must fail");
     assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
-    shared.state.lock().await.branch_op_cancel = None;
+    shared.state.lock().await.clear_exclusive_op_for_test();
 
     shared.mark_unsubscribed();
     let err = super::session::continue_work(&state, &request)
@@ -620,6 +633,7 @@ async fn session_continue_rejects_compacting_branch_op_and_closed_sessions() {
                 })),
                 extension_ui: None,
                 extensions_enabled: false,
+                ownership: crate::runtime::RuntimeOwnership::Standalone,
                 detached: std::sync::atomic::AtomicBool::new(false),
                 background_tasks: StdMutex::new(Vec::new()),
             }),
@@ -653,6 +667,7 @@ async fn session_continue_rejects_compacting_branch_op_and_closed_sessions() {
                 })),
                 extension_ui: None,
                 extensions_enabled: false,
+                ownership: crate::runtime::RuntimeOwnership::Standalone,
                 detached: std::sync::atomic::AtomicBool::new(false),
                 background_tasks: StdMutex::new(Vec::new()),
             }),

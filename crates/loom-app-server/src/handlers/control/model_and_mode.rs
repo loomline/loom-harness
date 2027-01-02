@@ -45,7 +45,7 @@ pub(in crate::handlers) async fn session_set_model(
     let (is_running, is_paused) = {
         let state = runtime.shared.state.lock().await;
         (
-            state.active.is_some(),
+            state.is_turn_running(),
             runtime.shared.pause_reason().is_some(),
         )
     };
@@ -475,6 +475,7 @@ mod tests {
             })),
             extension_ui: None,
             extensions_enabled: true,
+            ownership: crate::runtime::RuntimeOwnership::Standalone,
             detached: std::sync::atomic::AtomicBool::new(false),
             background_tasks: std::sync::Mutex::new(Vec::new()),
         });
@@ -486,7 +487,10 @@ mod tests {
         // Mark the runtime as busy (compacting/active turn) and hold the backend
         // lock to simulate an active turn on a generic backend with no lock-free
         // permission_mode_switch_handle().
-        runtime.shared.state.lock().await.compacting = true;
+        runtime.shared.state.lock().await.set_non_turn_op_for_test(
+            crate::runtime::ExclusiveOpKind::Compaction,
+            loom_core::CancellationToken::new(),
+        );
         let _held = runtime.backend.lock().await;
         let res = tokio::time::timeout(
             std::time::Duration::from_millis(200),
@@ -602,6 +606,7 @@ mod tests {
             })),
             extension_ui: None,
             extensions_enabled: true,
+            ownership: crate::runtime::RuntimeOwnership::Standalone,
             detached: std::sync::atomic::AtomicBool::new(false),
             background_tasks: std::sync::Mutex::new(Vec::new()),
         });

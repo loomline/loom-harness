@@ -329,7 +329,7 @@ pub(in crate::handlers) async fn session_switch_leaf(
     )?;
     let busy = "cannot switch leaf while a turn, compaction, or branch operation is running";
     let guard = BranchOpCancelGuard::begin(&runtime, busy).await?;
-    let cancel = guard.token.clone();
+    let cancel = guard.token().clone();
     let result = async {
         let mut backend = runtime.backend.lock().await;
         ensure_mutable_locked(&runtime, backend.as_ref())?;
@@ -414,7 +414,7 @@ pub(in crate::handlers) async fn session_fork(
     )?;
     let busy = "cannot fork while a turn, compaction, or branch operation is running";
     let guard = BranchOpCancelGuard::begin(&runtime, busy).await?;
-    let cancel = guard.token.clone();
+    let cancel = guard.token().clone();
     let result = async {
         let mut backend = runtime.backend.lock().await;
         ensure_mutable_locked(&runtime, backend.as_ref())?;

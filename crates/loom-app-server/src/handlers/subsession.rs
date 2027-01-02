@@ -129,7 +129,7 @@ pub(super) async fn enrich_cold_snapshot(state: &Arc<ConnectionState>, snapshot:
         let pause_reason = runtime.shared.pause_reason();
         let subsession = runtime.shared.subsession_descriptor();
         let subsessions = runtime.shared.child_subsession_descriptors();
-        let active = runtime.shared.state.lock().await.active.is_some();
+        let active = runtime.shared.state.lock().await.is_turn_running();
         snapshot.pause_reason = pause_reason;
         snapshot.subsession = subsession;
         snapshot.subsessions = subsessions;
@@ -358,6 +358,7 @@ mod tests {
                     })),
                     extension_ui: None,
                     extensions_enabled: true,
+                    ownership: crate::runtime::RuntimeOwnership::Standalone,
                     detached: std::sync::atomic::AtomicBool::new(false),
                     background_tasks: StdMutex::new(Vec::new()),
                 }),

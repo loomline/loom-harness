@@ -143,6 +143,7 @@ async fn session_list_maps_live_subsession_state_for_resumable() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
@@ -200,18 +201,146 @@ async fn branch_op_cancel_guard_rejects_while_command_running() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: std::sync::Mutex::new(Vec::new()),
     });
-    runtime.shared.state.lock().await.command_cancel = Some(loom_core::CancellationToken::new());
+    runtime.shared.state.lock().await.set_non_turn_op_for_test(
+        crate::runtime::ExclusiveOpKind::Command,
+        loom_core::CancellationToken::new(),
+    );
     let err = match super::BranchOpCancelGuard::begin(&runtime, "busy").await {
         Ok(_) => panic!("BranchOpCancelGuard::begin must reject while command is running"),
         Err(err) => err,
     };
     assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
-    runtime.shared.state.lock().await.command_cancel = None;
+    runtime
+        .shared
+        .state
+        .lock()
+        .await
+        .clear_exclusive_op_for_test();
     let guard = super::BranchOpCancelGuard::begin(&runtime, "busy")
         .await
         .expect("succeeds once command completes");
     guard.clear().await;
+}
+
+#[tokio::test]
+async fn concurrent_session_set_name_retries_coalesce_on_cold_and_live_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let cold_id = store.create().unwrap().id;
+    let live_id = store.create().unwrap().id;
+    let (outbound, _rx) = tokio::sync::mpsc::channel(16);
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))))
+        .with_store(store.clone());
+    let factory: crate::backend::BackendFactory =
+        Arc::new(|_| Err(LoomError::new(ErrorKind::Internal, "unused")));
+    let state = Arc::new(ConnectionState::new(config, factory, outbound.clone()));
+
+    // Cold path: concurrent retries with the same client_request_id and
+    // expected_revision must coalesce without stale_revision or duplicates.
+    let cold_rev = store.load(&cold_id).unwrap().commit_seq.as_u64();
+    let mut cold_tasks = Vec::new();
+    for i in 0..8 {
+        let s = state.clone();
+        let sid = cold_id.clone();
+        cold_tasks.push(tokio::spawn(async move {
+            super::session_set_name(
+                &s,
+                &Request::new(i, methods::SESSION_SET_NAME).with_params(json!({
+                    "session_id": sid,
+                    "name": "Cold Title",
+                    "expected_revision": cold_rev,
+                    "client_request_id": "cold-req-1"
+                })),
+            )
+            .await
+        }));
+    }
+    for task in cold_tasks {
+        let val = task
+            .await
+            .unwrap()
+            .expect("cold retry must coalesce cleanly");
+        assert_eq!(val["name"], "Cold Title");
+    }
+    let cold_session = store.load(&cold_id).unwrap();
+    let cold_name_entries = cold_session
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.kind, EntryKind::SessionMetadata { key, .. } if key == "name"))
+        .count();
+    assert_eq!(
+        cold_name_entries, 1,
+        "cold retries must commit exactly one name entry"
+    );
+
+    // Live path: hold the backend lock while launching concurrent retries with
+    // the same client_request_id and expected_revision.
+    let runtime = Arc::new(SessionRuntime {
+        shared: Arc::new(RuntimeShared::new(
+            live_id.clone(),
+            store.clone(),
+            outbound,
+            8,
+        )),
+        backend: tokio::sync::Mutex::new(Box::new(ParentBackend {
+            session_id: live_id.clone(),
+            store: store.clone(),
+            children: Vec::new(),
+        })),
+        extension_ui: None,
+        extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
+        detached: std::sync::atomic::AtomicBool::new(false),
+        background_tasks: std::sync::Mutex::new(Vec::new()),
+    });
+    state
+        .ownership
+        .insert(live_id.clone(), runtime.clone())
+        .await;
+    let live_rev = store.load(&live_id).unwrap().commit_seq.as_u64();
+    let backend_guard = runtime.backend.lock().await;
+    let mut live_tasks = Vec::new();
+    for i in 0..8 {
+        let s = state.clone();
+        let sid = live_id.clone();
+        live_tasks.push(tokio::spawn(async move {
+            super::session_set_name(
+                &s,
+                &Request::new(100 + i, methods::SESSION_SET_NAME).with_params(json!({
+                    "session_id": sid,
+                    "name": "Live Title",
+                    "expected_revision": live_rev,
+                    "client_request_id": "live-req-1"
+                })),
+            )
+            .await
+        }));
+    }
+    tokio::task::yield_now().await;
+    drop(backend_guard);
+    for task in live_tasks {
+        let val = task
+            .await
+            .unwrap()
+            .expect("live retry must coalesce cleanly");
+        assert_eq!(val["name"], "Live Title");
+    }
+    let live_session = store.load(&live_id).unwrap();
+    let live_name_entries = live_session
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.kind, EntryKind::SessionMetadata { key, .. } if key == "name"))
+        .count();
+    assert_eq!(
+        live_name_entries, 1,
+        "live retries must commit exactly one name entry"
+    );
+    assert_eq!(
+        runtime.shared.state.lock().await.info.name.as_deref(),
+        Some("Live Title")
+    );
 }

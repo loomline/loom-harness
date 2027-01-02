@@ -143,6 +143,7 @@ async fn setup_guard_state() -> (
         })),
         extension_ui: None,
         extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
@@ -376,6 +377,7 @@ async fn cached_commands_and_extensions_survive_transient_list_errors() {
         })),
         extension_ui: None,
         extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
         detached: std::sync::atomic::AtomicBool::new(false),
         background_tasks: StdMutex::new(Vec::new()),
     });
@@ -432,4 +434,248 @@ async fn cached_commands_and_extensions_survive_transient_list_errors() {
         cached_ext.1[0].name, "cached-ext",
         "cached extensions must survive transient list_extensions error"
     );
+}
+
+#[tokio::test]
+async fn active_command_blocks_unsubscribe_prompt_and_continue_while_cancel_succeeds() {
+    struct BlockingCommandBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        broker: Option<Arc<dyn PermissionBroker>>,
+        entered: Arc<tokio::sync::Notify>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl CommandFacet for BlockingCommandBackend {
+        async fn run_command_cancellable(
+            &mut self,
+            _session_id: &str,
+            _name: &str,
+            _arguments: &str,
+            cancel: CancellationToken,
+        ) -> Result<CommandRunResult, LoomError> {
+            self.entered.notify_one();
+            let broker = self.broker.clone().expect("broker attached");
+            let req = loom_core::PermissionRequest::new(
+                "cmd-call-1",
+                "cmd_action",
+                json!({ "arg": "v" }),
+                loom_core::PermissionMode::new("ask"),
+                false,
+            );
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    self.cancelled.store(true, Ordering::SeqCst);
+                    Err(LoomError::cancel())
+                }
+                decision = broker.request_approval(&req) => {
+                    if matches!(decision, loom_core::PermissionDecision::Allow) {
+                        Ok(CommandRunResult::display("done"))
+                    } else {
+                        self.cancelled.store(true, Ordering::SeqCst);
+                        Err(LoomError::cancel())
+                    }
+                }
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SessionBackend for BlockingCommandBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, broker: Option<Arc<dyn PermissionBroker>>) {
+            self.broker = broker;
+        }
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn command_facet(&self) -> Option<&dyn CommandFacet> {
+            Some(self)
+        }
+        fn command_facet_mut(&mut self) -> Option<&mut dyn CommandFacet> {
+            Some(self)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal_dir = dir.path().join("journals");
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session_id = store.create().unwrap().id;
+    let (outbound, mut rx) = tokio::sync::mpsc::channel(16);
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))))
+        .with_store(store.clone())
+        .with_journal_dir(&journal_dir);
+    let factory: crate::backend::BackendFactory = Arc::new(|_req: BackendRequest| {
+        Err(LoomError::new(loom_core::ErrorKind::Internal, "unused"))
+    });
+    let state = Arc::new(ConnectionState::new(config, factory, outbound.clone()));
+    let shared = Arc::new(
+        RuntimeShared::with_ownership_and_journal(
+            session_id.clone(),
+            store.clone(),
+            state.ownership.clone(),
+            16,
+            None,
+            Some(&journal_dir),
+            None,
+        )
+        .expect("shared with journal"),
+    );
+    let broker: Arc<dyn PermissionBroker> =
+        Arc::new(crate::broker::ProtocolPermissionBroker::new(shared.clone()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runtime = Arc::new(SessionRuntime {
+        shared: shared.clone(),
+        backend: AsyncMutex::new(Box::new(BlockingCommandBackend {
+            session_id: session_id.clone(),
+            store,
+            broker: Some(broker),
+            entered: entered.clone(),
+            cancelled: cancelled.clone(),
+        })),
+        extension_ui: None,
+        extensions_enabled: true,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
+        detached: std::sync::atomic::AtomicBool::new(false),
+        background_tasks: StdMutex::new(Vec::new()),
+    });
+    state
+        .ownership
+        .insert(session_id.clone(), runtime.clone())
+        .await;
+    state.ensure_subscribed(&session_id).await;
+
+    let cmd_state = state.clone();
+    let cmd_sid = session_id.clone();
+    let cmd_task = tokio::spawn(async move {
+        command_run(
+            &cmd_state,
+            &Request::new(1, methods::COMMAND_RUN).with_params(json!({
+                "session_id": cmd_sid,
+                "name": "slow"
+            })),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("command entered backend");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while shared.pending_ui_prompt_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("command blocked on pending approval");
+
+    // Simulate a queued follow-up present alongside the running command to
+    // verify session/cancel still targets the running Command.
+    runtime
+        .shared
+        .state
+        .lock()
+        .await
+        .follow_ups
+        .push_back(crate::runtime::QueuedTurn {
+            turn_id: "queued-1".to_string(),
+            input: AgentInput::text("later"),
+            wake: false,
+            entry_backed: false,
+        });
+
+    let unsub_err = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        crate::handlers::session::unsubscribe(
+            &state,
+            &Request::new(2, methods::SESSION_UNSUBSCRIBE)
+                .with_params(json!({ "session_id": session_id })),
+        ),
+    )
+    .await
+    .expect("unsubscribe must not deadlock")
+    .expect_err("unsubscribe must reject while command is running");
+    assert_eq!(unsub_err.code, error_codes::INVALID_STATE);
+    assert!(!runtime.is_detached());
+    assert!(!runtime.shared.is_unsubscribed());
+
+    let continue_err = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        crate::handlers::session::continue_work(
+            &state,
+            &Request::new(3, methods::SESSION_CONTINUE)
+                .with_params(json!({ "session_id": session_id })),
+        ),
+    )
+    .await
+    .expect("continue must not deadlock")
+    .expect_err("continue must reject while command is running");
+    assert_eq!(continue_err.code, error_codes::INVALID_STATE);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        crate::handlers::session::prompt(
+            &state,
+            &Request::new(4, methods::SESSION_PROMPT).with_params(json!({
+                "session_id": session_id,
+                "content": [{ "type": "text", "text": "hi" }],
+                "streaming_behavior": "follow_up"
+            })),
+            loom_protocol::jsonrpc::RequestId::Number(4),
+        ),
+    )
+    .await
+    .expect("prompt must not deadlock");
+    // Drain any prior notifications (e.g. InteractionPending from the approval)
+    // and assert the prompt response itself is INVALID_STATE.
+    let prompt_error_code = loop {
+        match rx.recv().await.expect("prompt error response") {
+            crate::server::Outbound::Response(loom_protocol::jsonrpc::Response::Error {
+                error,
+                ..
+            }) => break error.code,
+            crate::server::Outbound::Response(other) => {
+                panic!("expected error response, got {other:?}");
+            }
+            crate::server::Outbound::Notification(_) => continue,
+        }
+    };
+    assert_eq!(prompt_error_code, error_codes::INVALID_STATE);
+
+    let cancel_val = crate::handlers::session::cancel(
+        &state,
+        &Request::new(5, methods::SESSION_CANCEL).with_params(json!({ "session_id": session_id })),
+    )
+    .await
+    .expect("session/cancel succeeds while command runs");
+    assert_eq!(cancel_val["status"], "cancelling");
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), cmd_task)
+        .await
+        .expect("command finishes after cancel")
+        .unwrap()
+        .expect_err("cancelled command returns error");
+    assert!(cancelled.load(Ordering::SeqCst));
+    assert!(runtime.shared.state.lock().await.is_idle());
 }

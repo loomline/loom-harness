@@ -431,17 +431,8 @@ async fn try_prompt(
                 }
             }
         }
-        if runtime_state.compacting {
-            return Err(RpcError::invalid_state(
-                "cannot prompt while compaction is in progress",
-            ));
-        }
-        if runtime_state.branch_op_cancel.is_some() {
-            return Err(RpcError::invalid_state(
-                "cannot prompt while switching leaf or forking",
-            ));
-        }
-        if runtime_state.active.is_none() {
+        runtime_state.ensure_can_prompt()?;
+        if !runtime_state.is_turn_running() {
             if let Some((parent_runtime, control)) = subsession_control.as_ref()
                 && control.is_subsession_running(&params.session_id)
             {
@@ -479,12 +470,12 @@ async fn try_prompt(
         &params.session_id,
         params.expected_revision,
     )?;
-    if runtime_state.active.is_none() {
+    if !runtime_state.is_turn_running() {
         let turn_id = Uuid::new_v4().simple().to_string();
         let active = ActiveTurnState::new(turn_id.clone(), false);
         let cancel = active.cancel.clone();
         let index = active.index.clone();
-        runtime_state.active = Some(active);
+        runtime_state.set_active_turn(active);
         shared.sync_user_input_pending(&runtime_state);
         let value = serde_json::to_value(SessionPromptResult {
             turn_id: Some(turn_id.clone()),
@@ -512,19 +503,19 @@ async fn try_prompt(
         .await;
     } else if params.streaming_behavior == StreamingBehavior::Steer
         && runtime_state
-            .active
-            .as_ref()
+            .active_turn()
             .is_some_and(|active| active.accepting_steer)
     {
         let turn_id = runtime_state
-            .active
-            .as_ref()
+            .active_turn()
             .expect("active turn checked")
             .turn_id
             .clone();
         let created_at_ms = crate::runtime::now_unix_ms();
         let (accepted, pre_attach, backend_steer_id) = {
-            let active = runtime_state.active.as_mut().expect("active turn checked");
+            let active = runtime_state
+                .active_turn_mut()
+                .expect("active turn checked");
             match active.steer.as_ref() {
                 Some(steer) => {
                     let (ok, steer_id) = steer.steer_with_id(input.clone());
@@ -666,20 +657,9 @@ pub(in crate::handlers) async fn cancel(
                     child_state.follow_ups.clear();
                     queue_changed |= child_state.clear_tracked_follow_ups();
                 }
-                if let Some(active) = child_state.active.as_mut() {
-                    active.accepting_steer = false;
-                    active.pending_steers.clear();
-                    active.cancel.cancel();
-                    queue_changed |= child_state.clear_tracked_steers();
-                    status = CancelStatus::Cancelling;
-                } else if let Some(compact_cancel) = child_state.compact_cancel.as_ref() {
-                    compact_cancel.cancel();
-                    status = CancelStatus::Cancelling;
-                } else if let Some(branch_op_cancel) = child_state.branch_op_cancel.as_ref() {
-                    branch_op_cancel.cancel();
-                    status = CancelStatus::Cancelling;
-                } else if let Some(command_cancel) = child_state.command_cancel.as_ref() {
-                    command_cancel.cancel();
+                let (cancelled, steers_cleared) = child_state.cancel_exclusive_op();
+                queue_changed |= steers_cleared;
+                if cancelled {
                     status = CancelStatus::Cancelling;
                 }
                 child_runtime.shared.sync_user_input_pending(&child_state);
@@ -720,24 +700,9 @@ pub(in crate::handlers) async fn cancel(
             runtime_state.follow_ups.clear();
             queue_changed |= runtime_state.clear_tracked_follow_ups();
         }
-        let cancelled = if let Some(active) = runtime_state.active.as_mut() {
-            active.accepting_steer = false;
-            active.pending_steers.clear();
-            active.cancel.cancel();
-            queue_changed |= runtime_state.clear_tracked_steers();
-            Some(CancelStatus::Cancelling)
-        } else if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
-            compact_cancel.cancel();
-            Some(CancelStatus::Cancelling)
-        } else if let Some(branch_op_cancel) = runtime_state.branch_op_cancel.as_ref() {
-            branch_op_cancel.cancel();
-            Some(CancelStatus::Cancelling)
-        } else if let Some(command_cancel) = runtime_state.command_cancel.as_ref() {
-            command_cancel.cancel();
-            Some(CancelStatus::Cancelling)
-        } else {
-            None
-        };
+        let (was_cancelled, steers_cleared) = runtime_state.cancel_exclusive_op();
+        queue_changed |= steers_cleared;
+        let cancelled = was_cancelled.then_some(CancelStatus::Cancelling);
         runtime.shared.sync_user_input_pending(&runtime_state);
         if queue_changed {
             runtime
@@ -774,7 +739,7 @@ pub(in crate::handlers) async fn compact(
     super::super::subsession::ensure_mutable(&runtime)?;
     let shared = runtime.shared.clone();
     let cancel = CancellationToken::new();
-    {
+    let mut cancel_guard = {
         let mut runtime_state = shared.state.lock().await;
         if let Some(key) = params.client_request_id.as_deref()
             && let Some(cached) = runtime_state.idempotency.get(methods::SESSION_COMPACT, key)
@@ -789,75 +754,24 @@ pub(in crate::handlers) async fn compact(
         if shared.is_deleted() || shared.is_deleting() || shared.is_unsubscribed() {
             return Err(RpcError::session_not_found(&params.session_id));
         }
-        if runtime_state.active.is_some() {
-            return Err(RpcError::invalid_state(
-                "cannot compact while a turn is running",
-            ));
-        }
-        if runtime_state.compacting {
-            return Err(RpcError::invalid_state("compaction already in progress"));
-        }
-        if runtime_state.command_cancel.is_some() {
-            return Err(RpcError::invalid_state(
-                "cannot compact while a command is running",
-            ));
-        }
-        if runtime_state.branch_op_cancel.is_some() {
-            return Err(RpcError::invalid_state(
-                "cannot compact while switching leaf or forking",
-            ));
-        }
-        runtime_state.compacting = true;
-        runtime_state.compact_cancel = Some(cancel.clone());
-    }
-    struct CompactCancelGuard {
-        shared: Arc<crate::runtime::RuntimeShared>,
-        token: CancellationToken,
-        cleared: bool,
-    }
-    impl CompactCancelGuard {
-        fn disarm(&mut self) {
-            self.cleared = true;
-        }
-    }
-    impl Drop for CompactCancelGuard {
-        fn drop(&mut self) {
-            if self.cleared {
-                return;
+        let busy_message = match runtime_state.exclusive_op_kind() {
+            Some(crate::runtime::ExclusiveOpKind::Turn) => "cannot compact while a turn is running",
+            Some(crate::runtime::ExclusiveOpKind::Compaction) => "compaction already in progress",
+            Some(crate::runtime::ExclusiveOpKind::Command) => {
+                "cannot compact while a command is running"
             }
-            self.cleared = true;
-            if let Ok(mut runtime_state) = self.shared.state.try_lock() {
-                if runtime_state
-                    .compact_cancel
-                    .as_ref()
-                    .is_some_and(|existing| existing.same_token(&self.token))
-                {
-                    runtime_state.compacting = false;
-                    runtime_state.compact_cancel = None;
-                }
-                return;
+            Some(crate::runtime::ExclusiveOpKind::BranchOp) => {
+                "cannot compact while switching leaf or forking"
             }
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let shared = Arc::clone(&self.shared);
-                let token = self.token.clone();
-                handle.spawn(async move {
-                    let mut runtime_state = shared.state.lock().await;
-                    if runtime_state
-                        .compact_cancel
-                        .as_ref()
-                        .is_some_and(|existing| existing.same_token(&token))
-                    {
-                        runtime_state.compacting = false;
-                        runtime_state.compact_cancel = None;
-                    }
-                });
-            }
-        }
-    }
-    let mut cancel_guard = CompactCancelGuard {
-        shared: Arc::clone(&shared),
-        token: cancel.clone(),
-        cleared: false,
+            None => "session is busy",
+        };
+        crate::runtime::ExclusiveOpGuard::from_locked(
+            Arc::clone(&shared),
+            &mut runtime_state,
+            crate::runtime::ExclusiveOpKind::Compaction,
+            cancel.clone(),
+            busy_message,
+        )?
     };
     let outcome: Result<CompactStatus, RpcError> = async {
         let mut backend = runtime.backend.lock().await;
@@ -926,14 +840,7 @@ pub(in crate::handlers) async fn compact(
     .await;
     {
         let mut runtime_state = shared.state.lock().await;
-        if runtime_state
-            .compact_cancel
-            .as_ref()
-            .is_some_and(|existing| existing.same_token(&cancel))
-        {
-            runtime_state.compacting = false;
-            runtime_state.compact_cancel = None;
-        }
+        runtime_state.clear_non_turn_op_if_token(&cancel);
         cancel_guard.disarm();
         // Wake inputs arriving during compaction were queued as follow-ups;
         // start the first one now that the backend is idle again unless the
@@ -944,7 +851,7 @@ pub(in crate::handlers) async fn compact(
                 shared.emit_queued_inputs_locked(&mut runtime_state).await;
             }
         } else if !shared.is_closed()
-            && runtime_state.active.is_none()
+            && runtime_state.is_idle()
             && !runtime_state.follow_ups.is_empty()
         {
             crate::turn::promote_follow_up_locked(&runtime, &mut runtime_state).await;

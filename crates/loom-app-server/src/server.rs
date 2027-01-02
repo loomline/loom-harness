@@ -805,17 +805,7 @@ async fn shutdown(state: &Arc<ConnectionState>) {
                 SessionDetachPolicy::Immediate => {
                     state.ownership.cancel_detach_timer(&session_id);
                     if let Some(runtime) = sessions.remove(&session_id) {
-                        let is_parent_hosted_child = state
-                            .ownership
-                            .get_child_shared(&session_id)
-                            .await
-                            .is_some_and(|child_shared| {
-                                Arc::ptr_eq(&child_shared, &runtime.shared)
-                            });
-                        runtime.mark_detached();
-                        if !is_parent_hosted_child {
-                            runtime.shared.mark_unsubscribed();
-                        }
+                        runtime.mark_detached_for_teardown();
                         runtimes.push(runtime);
                     }
                 }

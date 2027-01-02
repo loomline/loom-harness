@@ -186,7 +186,7 @@ pub(crate) async fn wait_server_idempotent(
 /// Bounded server-level FIFO cache for idempotent replies keyed by
 /// `(method, session_id, client_request_id)`.
 ///
-/// Covers RPCs that run without a live runtime (`session/delete` and cold
+/// Covers RPCs that may run without a live runtime (`session/delete` and
 /// `session/set_name`).
 #[derive(Clone)]
 pub(crate) struct ServerIdempotencyCache {

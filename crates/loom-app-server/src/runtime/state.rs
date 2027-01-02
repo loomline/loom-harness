@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
 use loom_core::{AgentInput, CancellationToken, LoomError, Message, PermissionDecision};
+use loom_protocol::jsonrpc::RpcError;
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo};
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use loom_protocol::{
@@ -369,7 +370,9 @@ pub struct RuntimeState {
     pub model: Option<String>,
     pub provider: Option<String>,
     pub usage: Option<SessionUsageSummary>,
-    pub active: Option<ActiveTurnState>,
+    /// Single authoritative slot for the mutually exclusive operation holding
+    /// this session runtime (`Turn`, `Compaction`, `BranchOp`, or `Command`).
+    pub(super) exclusive_op: Option<SessionExclusiveOp>,
     pub follow_ups: VecDeque<QueuedTurn>,
     pub(crate) queued_inputs: VecDeque<super::input_queue::TrackedQueuedInput>,
     pub(crate) next_queued_input_seq: u64,
@@ -387,13 +390,6 @@ pub struct RuntimeState {
     pub interaction_deadlines: HashMap<String, Instant>,
     pub idempotency: IdempotencyCache,
     pub active_work: (usize, usize),
-    pub compacting: bool,
-    /// Cancellation token for the in-flight manual compaction, if any.
-    pub compact_cancel: Option<CancellationToken>,
-    /// Cancellation token for the in-flight `command/run`, if any.
-    pub command_cancel: Option<CancellationToken>,
-    /// Cancellation token for an in-flight `session/fork` or `session/switch_leaf`.
-    pub branch_op_cancel: Option<CancellationToken>,
     pub commands: Option<Vec<CommandInfo>>,
     pub resource_diagnostics: Option<Vec<ResourceDiagnosticInfo>>,
     pub extensions: Option<(u64, Vec<ExtensionInfo>)>,
@@ -412,6 +408,311 @@ pub struct RuntimeState {
     pub themes: Vec<loom_protocol::results::ThemeDescriptor>,
     /// Current runtime diagnostics advertised by the backend.
     pub diagnostics: Vec<loom_protocol::DiagnosticEntry>,
+}
+
+/// Discriminant for [`SessionExclusiveOp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExclusiveOpKind {
+    Turn,
+    Compaction,
+    BranchOp,
+    Command,
+}
+
+/// Mutually exclusive operation currently holding a session runtime.
+pub(crate) enum SessionExclusiveOp {
+    Turn(ActiveTurnState),
+    Compaction { cancel: CancellationToken },
+    BranchOp { cancel: CancellationToken },
+    Command { cancel: CancellationToken },
+}
+
+impl SessionExclusiveOp {
+    pub(crate) fn kind(&self) -> ExclusiveOpKind {
+        match self {
+            Self::Turn(_) => ExclusiveOpKind::Turn,
+            Self::Compaction { .. } => ExclusiveOpKind::Compaction,
+            Self::BranchOp { .. } => ExclusiveOpKind::BranchOp,
+            Self::Command { .. } => ExclusiveOpKind::Command,
+        }
+    }
+
+    pub(crate) fn busy_phrase(&self) -> &'static str {
+        match self {
+            Self::Turn(_) => "while a turn is running",
+            Self::Compaction { .. } => "while compaction is in progress",
+            Self::BranchOp { .. } => "while switching leaf or forking",
+            Self::Command { .. } => "while a command is running",
+        }
+    }
+
+    fn non_turn(kind: ExclusiveOpKind, cancel: CancellationToken) -> Self {
+        match kind {
+            ExclusiveOpKind::Turn => {
+                unreachable!("turns are installed through set_active_turn, not ExclusiveOpGuard")
+            }
+            ExclusiveOpKind::Compaction => Self::Compaction { cancel },
+            ExclusiveOpKind::BranchOp => Self::BranchOp { cancel },
+            ExclusiveOpKind::Command => Self::Command { cancel },
+        }
+    }
+}
+
+impl RuntimeState {
+    pub(crate) fn exclusive_op_kind(&self) -> Option<ExclusiveOpKind> {
+        self.exclusive_op.as_ref().map(SessionExclusiveOp::kind)
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        self.exclusive_op.is_none()
+    }
+
+    pub(crate) fn is_turn_running(&self) -> bool {
+        matches!(self.exclusive_op, Some(SessionExclusiveOp::Turn(_)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_compacting(&self) -> bool {
+        matches!(
+            self.exclusive_op,
+            Some(SessionExclusiveOp::Compaction { .. })
+        )
+    }
+
+    pub(crate) fn is_non_turn_op_running(&self) -> bool {
+        matches!(
+            self.exclusive_op,
+            Some(
+                SessionExclusiveOp::Compaction { .. }
+                    | SessionExclusiveOp::BranchOp { .. }
+                    | SessionExclusiveOp::Command { .. }
+            )
+        )
+    }
+
+    pub fn active_turn(&self) -> Option<&ActiveTurnState> {
+        match self.exclusive_op.as_ref() {
+            Some(SessionExclusiveOp::Turn(active)) => Some(active),
+            _ => None,
+        }
+    }
+
+    pub fn active_turn_mut(&mut self) -> Option<&mut ActiveTurnState> {
+        match self.exclusive_op.as_mut() {
+            Some(SessionExclusiveOp::Turn(active)) => Some(active),
+            _ => None,
+        }
+    }
+
+    pub fn set_active_turn(&mut self, active: ActiveTurnState) {
+        debug_assert!(
+            self.exclusive_op.is_none(),
+            "attempted to start a turn while {:?} is active",
+            self.exclusive_op_kind()
+        );
+        self.exclusive_op = Some(SessionExclusiveOp::Turn(active));
+    }
+
+    /// Replaces the currently active turn slot with a promoted follow-up turn.
+    /// Never overwrites a non-turn exclusive operation (`Compaction`, `BranchOp`,
+    /// or `Command`).
+    pub fn replace_active_turn(&mut self, active: ActiveTurnState) {
+        debug_assert!(
+            !self.is_non_turn_op_running(),
+            "attempted to promote a turn while {:?} is active",
+            self.exclusive_op_kind()
+        );
+        self.exclusive_op = Some(SessionExclusiveOp::Turn(active));
+    }
+
+    pub fn take_active_turn(&mut self) -> Option<ActiveTurnState> {
+        if self.is_turn_running() {
+            match self.exclusive_op.take() {
+                Some(SessionExclusiveOp::Turn(active)) => Some(active),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_cancel_token(&self) -> Option<CancellationToken> {
+        self.exclusive_op.as_ref().map(|op| match op {
+            SessionExclusiveOp::Turn(active) => active.cancel.clone(),
+            SessionExclusiveOp::Compaction { cancel }
+            | SessionExclusiveOp::BranchOp { cancel }
+            | SessionExclusiveOp::Command { cancel } => cancel.clone(),
+        })
+    }
+
+    pub(crate) fn ensure_idle(&self, message: &str) -> Result<(), RpcError> {
+        if self.exclusive_op.is_some() {
+            return Err(RpcError::invalid_state(message));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_idle_for(&self, action: &str) -> Result<(), RpcError> {
+        if let Some(op) = &self.exclusive_op {
+            return Err(RpcError::invalid_state(format!(
+                "cannot {action} {}",
+                op.busy_phrase()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Prompts may queue steering/follow-up input during a running turn, but
+    /// must be rejected while any non-turn exclusive operation holds the runtime.
+    pub(crate) fn ensure_can_prompt(&self) -> Result<(), RpcError> {
+        match &self.exclusive_op {
+            None | Some(SessionExclusiveOp::Turn(_)) => Ok(()),
+            Some(op) => Err(RpcError::invalid_state(format!(
+                "cannot prompt {}",
+                op.busy_phrase()
+            ))),
+        }
+    }
+
+    /// Cancels whichever exclusive operation is active and returns whether one
+    /// was running. For turns, closes steering and drops queued pre-attach steers.
+    pub(crate) fn cancel_exclusive_op(&mut self) -> (bool, bool) {
+        match self.exclusive_op.as_mut() {
+            Some(SessionExclusiveOp::Turn(active)) => {
+                active.accepting_steer = false;
+                active.pending_steers.clear();
+                active.cancel.cancel();
+                (true, self.clear_tracked_steers())
+            }
+            Some(
+                SessionExclusiveOp::Compaction { cancel }
+                | SessionExclusiveOp::BranchOp { cancel }
+                | SessionExclusiveOp::Command { cancel },
+            ) => {
+                cancel.cancel();
+                (true, false)
+            }
+            None => (false, false),
+        }
+    }
+
+    pub(crate) fn begin_non_turn_op(
+        &mut self,
+        kind: ExclusiveOpKind,
+        cancel: CancellationToken,
+        busy_message: &str,
+    ) -> Result<(), RpcError> {
+        self.ensure_idle(busy_message)?;
+        self.exclusive_op = Some(SessionExclusiveOp::non_turn(kind, cancel));
+        Ok(())
+    }
+
+    pub(crate) fn clear_non_turn_op_if_token(&mut self, token: &CancellationToken) -> bool {
+        let matches = matches!(
+            self.exclusive_op.as_ref(),
+            Some(
+                SessionExclusiveOp::Compaction { cancel }
+                    | SessionExclusiveOp::BranchOp { cancel }
+                    | SessionExclusiveOp::Command { cancel }
+            ) if cancel.same_token(token)
+        );
+        if matches {
+            self.exclusive_op = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_non_turn_op_for_test(
+        &mut self,
+        kind: ExclusiveOpKind,
+        cancel: CancellationToken,
+    ) {
+        self.exclusive_op = Some(SessionExclusiveOp::non_turn(kind, cancel));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_exclusive_op_for_test(&mut self) {
+        self.exclusive_op = None;
+    }
+}
+
+/// RAII owner of a non-turn [`SessionExclusiveOp`] (`Compaction`, `BranchOp`,
+/// or `Command`). Clears the slot only if the stored token still matches this
+/// guard's token, including on task abort or panic unwind.
+pub(crate) struct ExclusiveOpGuard {
+    shared: Arc<super::RuntimeShared>,
+    pub(crate) token: CancellationToken,
+    cleared: bool,
+}
+
+impl ExclusiveOpGuard {
+    pub(crate) async fn begin(
+        runtime: &Arc<super::SessionRuntime>,
+        kind: ExclusiveOpKind,
+        token: CancellationToken,
+        busy_message: &str,
+    ) -> Result<Self, RpcError> {
+        let mut state = runtime.shared.state.lock().await;
+        if runtime.shared.is_deleting() || runtime.shared.is_deleted() {
+            return Err(RpcError::session_not_found(&runtime.shared.session_id));
+        }
+        state.begin_non_turn_op(kind, token.clone(), busy_message)?;
+        Ok(Self {
+            shared: Arc::clone(&runtime.shared),
+            token,
+            cleared: false,
+        })
+    }
+
+    pub(crate) fn from_locked(
+        shared: Arc<super::RuntimeShared>,
+        state: &mut RuntimeState,
+        kind: ExclusiveOpKind,
+        token: CancellationToken,
+        busy_message: &str,
+    ) -> Result<Self, RpcError> {
+        state.begin_non_turn_op(kind, token.clone(), busy_message)?;
+        Ok(Self {
+            shared,
+            token,
+            cleared: false,
+        })
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.cleared = true;
+    }
+
+    pub(crate) async fn clear(mut self) {
+        self.cleared = true;
+        let mut state = self.shared.state.lock().await;
+        state.clear_non_turn_op_if_token(&self.token);
+    }
+}
+
+impl Drop for ExclusiveOpGuard {
+    fn drop(&mut self) {
+        if self.cleared {
+            return;
+        }
+        self.cleared = true;
+        if let Ok(mut state) = self.shared.state.try_lock() {
+            state.clear_non_turn_op_if_token(&self.token);
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let shared = Arc::clone(&self.shared);
+            let token = self.token.clone();
+            handle.spawn(async move {
+                let mut state = shared.state.lock().await;
+                state.clear_non_turn_op_if_token(&token);
+            });
+        }
+    }
 }
 
 /// Request for the turn task to drain pending events and pause polling the

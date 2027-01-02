@@ -354,39 +354,16 @@ pub(in crate::handlers) async fn unsubscribe(
                 unsubscribed: false,
             });
         };
-        let is_parent_hosted_child = state
-            .ownership
-            .get_child_shared(&params.session_id)
-            .await
-            .is_some_and(|child_shared| Arc::ptr_eq(&child_shared, &runtime.shared));
-        {
+        let is_parent_hosted_child = {
             let mut runtime_state = runtime.shared.state.lock().await;
-            if runtime_state.active.is_some() {
-                return Err(RpcError::invalid_state(
-                    "cannot unsubscribe while a turn is running; cancel it or keep the session registered first",
-                ));
-            }
-            if runtime_state.compacting {
-                return Err(RpcError::invalid_state(
-                    "cannot unsubscribe while compaction is in progress",
-                ));
-            }
-            if runtime_state.branch_op_cancel.is_some() {
-                return Err(RpcError::invalid_state(
-                    "cannot unsubscribe while switching leaf or forking",
-                ));
-            }
+            runtime_state.ensure_idle_for("unsubscribe")?;
             runtime_state.follow_ups.clear();
             runtime_state.clear_tracked_follow_ups();
             runtime.shared.sync_user_input_pending(&runtime_state);
-            runtime.mark_detached();
-            // Keep parent-hosted `child_shared` live so closing a standalone
-            // child tab does not break the parent broker's approvals/events.
-            if !is_parent_hosted_child {
-                runtime.shared.mark_unsubscribed();
-            }
+            let is_parent_hosted_child = runtime.mark_detached_for_teardown();
             sessions.remove(&params.session_id);
-        }
+            is_parent_hosted_child
+        };
         state.subscriptions.lock().await.remove(&params.session_id);
         state
             .ownership
@@ -415,6 +392,10 @@ pub(in crate::handlers) async fn unsubscribe(
     }
     if !is_parent_hosted_child {
         runtime.shared.close_journal();
+    }
+    for task in runtime.take_background_tasks() {
+        task.abort();
+        let _ = task.await;
     }
     {
         let mut backend = runtime.backend.lock().await;
@@ -448,14 +429,7 @@ pub(in crate::handlers) async fn continue_work(
         {
             return Ok(cached);
         }
-        if runtime_state.active.is_some()
-            || runtime_state.compacting
-            || runtime_state.branch_op_cancel.is_some()
-        {
-            return Err(RpcError::invalid_state(
-                "cannot continue while an invocation, compaction, or branch operation is already active",
-            ));
-        }
+        runtime_state.ensure_idle_for("continue")?;
     }
     state.ensure_subscribed(&params.session_id).await;
     // Acquire the backend lock before state to preserve lock ordering and
@@ -479,14 +453,7 @@ pub(in crate::handlers) async fn continue_work(
         &params.session_id,
         params.expected_revision,
     )?;
-    if runtime_state.active.is_some()
-        || runtime_state.compacting
-        || runtime_state.branch_op_cancel.is_some()
-    {
-        return Err(RpcError::invalid_state(
-            "cannot continue while an invocation, compaction, or branch operation is already active",
-        ));
-    }
+    runtime_state.ensure_idle_for("continue")?;
     let pause_reason = shared.pause_reason();
     let subsession = shared.subsession_descriptor();
     let status = if pause_reason.is_some() {
@@ -520,7 +487,7 @@ pub(in crate::handlers) async fn continue_work(
     let active = ActiveTurnState::new(invocation_id.clone(), false);
     let cancel = active.cancel.clone();
     let index = active.index.clone();
-    runtime_state.active = Some(active);
+    runtime_state.set_active_turn(active);
     shared.set_pause_reason(None);
     shared.sync_user_input_pending(&runtime_state);
     drop(backend);

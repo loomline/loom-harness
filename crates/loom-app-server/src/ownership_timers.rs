@@ -154,30 +154,35 @@ impl SessionTimers {
     }
 }
 
-/// Cancels active work, closes pending approvals and extension UI, closes the
-/// durable journal, and aborts background listener tasks for `runtimes`.
+/// Tears down `runtimes` according to each runtime's ownership:
+/// - `Standalone`: cancels active exclusive ops and queued follow-ups, closes
+///   extension UI and pending approvals, awaits/aborts turn and background
+///   tasks, marks `shared` deleted, closes the journal, and shuts down the backend.
+/// - `ParentHostedChild`: preserves the live parent-hosted `RuntimeShared`
+///   untouched (never calls `mark_unsubscribed`, `mark_deleted`,
+///   `resolve_all_pending`, or `close_journal`) and shuts down only the wrapper's
+///   own `extension_ui`, `background_tasks`, and `backend`.
 pub(crate) async fn teardown_runtimes(runtimes: Vec<Arc<SessionRuntime>>) {
+    // Capture ownership once per runtime so concurrent removal from
+    // `child_shared` cannot downgrade a wrapper teardown into a destructive one.
+    let targets: Vec<(Arc<SessionRuntime>, bool)> = runtimes
+        .into_iter()
+        .map(|runtime| {
+            let is_parent_hosted_child = runtime.mark_detached_for_teardown();
+            (runtime, is_parent_hosted_child)
+        })
+        .collect();
     let mut tasks = Vec::new();
-    for runtime in &runtimes {
-        {
+    for (runtime, is_parent_hosted_child) in &targets {
+        if !*is_parent_hosted_child {
             let mut runtime_state = runtime.shared.state.lock().await;
             runtime_state.follow_ups.clear();
             runtime_state.clear_tracked_follow_ups();
-            if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
-                compact_cancel.cancel();
-            }
-            if let Some(command_cancel) = runtime_state.command_cancel.as_ref() {
-                command_cancel.cancel();
-            }
-            if let Some(branch_op_cancel) = runtime_state.branch_op_cancel.as_ref() {
-                branch_op_cancel.cancel();
-            }
-            if let Some(active) = runtime_state.active.as_mut() {
-                active.cancel.cancel();
-                active.accepting_steer = false;
-                if let Some(task) = active.task.take() {
-                    tasks.push(task);
-                }
+            runtime_state.cancel_exclusive_op();
+            if let Some(active) = runtime_state.active_turn_mut()
+                && let Some(task) = active.task.take()
+            {
+                tasks.push(task);
             }
             runtime.shared.sync_user_input_pending(&runtime_state);
         }
@@ -185,7 +190,9 @@ pub(crate) async fn teardown_runtimes(runtimes: Vec<Arc<SessionRuntime>>) {
             ui.close_session(&runtime.shared.session_id, "connection_closed")
                 .await;
         }
-        let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
+        if !*is_parent_hosted_child {
+            let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
+        }
     }
     for mut task in tasks {
         if tokio::time::timeout(Duration::from_secs(1), &mut task)
@@ -197,18 +204,18 @@ pub(crate) async fn teardown_runtimes(runtimes: Vec<Arc<SessionRuntime>>) {
         }
     }
     let mut background = Vec::new();
-    for runtime in &runtimes {
-        runtime.shared.mark_deleted();
-        runtime.shared.close_journal();
-        if let Ok(mut bg) = runtime.background_tasks.lock() {
-            background.append(&mut bg);
+    for (runtime, is_parent_hosted_child) in &targets {
+        if !*is_parent_hosted_child {
+            runtime.shared.mark_deleted();
+            runtime.shared.close_journal();
         }
+        background.extend(runtime.take_background_tasks());
     }
     for task in background {
         task.abort();
         let _ = task.await;
     }
-    for runtime in runtimes {
+    for (runtime, _) in targets {
         let mut backend = runtime.backend.lock().await;
         backend.shutdown().await;
     }
@@ -240,11 +247,7 @@ fn spawn_reclaim_task(
                     ownership.schedule_idle_reclaim_if_unowned_and_not_grace(&session_id, duration);
                     return;
                 };
-                if rt_state.active.is_some()
-                    || rt_state.compacting
-                    || rt_state.command_cancel.is_some()
-                    || rt_state.branch_op_cancel.is_some()
-                {
+                if !rt_state.is_idle() {
                     drop(rt_state);
                     ownership.schedule_idle_reclaim_if_unowned_and_not_grace(&session_id, duration);
                     return;
@@ -252,14 +255,14 @@ fn spawn_reclaim_task(
                 if ownership.subscriber_count(&session_id) > 0 {
                     return;
                 }
-                candidate.shared.mark_unsubscribed();
+                candidate.mark_detached_for_teardown();
                 drop(rt_state);
             } else {
                 let rt_state = candidate.shared.state.lock().await;
                 if ownership.subscriber_count(&session_id) > 0 {
                     return;
                 }
-                candidate.shared.mark_unsubscribed();
+                candidate.mark_detached_for_teardown();
                 drop(rt_state);
             }
             owners.remove(&session_id)

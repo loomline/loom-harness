@@ -673,20 +673,28 @@ async fn compact_abort_clears_state_and_rejects_while_command_running() {
     let runtime = load_or_get(&conn, &session_id).await.expect("load");
     conn.ensure_subscribed(&session_id).await;
 
-    // Fix #40: compact rejects while a command is running.
+    // compact rejects while a command is running.
     {
         let mut rt_state = runtime.shared.state.lock().await;
-        rt_state.command_cancel = Some(CancellationToken::new());
+        rt_state.set_non_turn_op_for_test(
+            crate::runtime::ExclusiveOpKind::Command,
+            CancellationToken::new(),
+        );
     }
     let req = Request::new(1, methods::SESSION_COMPACT)
         .with_params(serde_json::json!({ "session_id": session_id }));
     let err = compact(&conn, &req).await.unwrap_err();
     assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
     {
-        runtime.shared.state.lock().await.command_cancel = None;
+        runtime
+            .shared
+            .state
+            .lock()
+            .await
+            .clear_exclusive_op_for_test();
     }
 
-    // Fix #39: aborting compact mid-flight clears compacting and compact_cancel.
+    // aborting compact mid-flight clears the exclusive op slot.
     let conn_abort = conn.clone();
     let req_abort = req.clone();
     let task = tokio::spawn(async move { compact(&conn_abort, &req_abort).await });
@@ -695,15 +703,15 @@ async fn compact_abort_clears_state_and_rejects_while_command_running() {
         .expect("compact must enter backend");
     {
         let rt_state = runtime.shared.state.lock().await;
-        assert!(rt_state.compacting);
-        assert!(rt_state.compact_cancel.is_some());
+        assert!(rt_state.is_compacting());
+        assert!(rt_state.active_cancel_token().is_some());
     }
     task.abort();
     let _ = task.await;
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let rt_state = runtime.shared.state.lock().await;
-            if !rt_state.compacting && rt_state.compact_cancel.is_none() {
+            if rt_state.is_idle() {
                 break;
             }
             drop(rt_state);
@@ -711,7 +719,7 @@ async fn compact_abort_clears_state_and_rejects_while_command_running() {
         }
     })
     .await
-    .expect("CompactCancelGuard must clear compacting and compact_cancel on abort");
+    .expect("ExclusiveOpGuard must clear compaction slot on abort");
 
     // Subsequent compact runs cleanly instead of wedging in "already in progress".
     release.notify_one();
@@ -780,21 +788,37 @@ async fn resolve_interaction_durable_suspension_enforces_busy_and_lifecycle_guar
         "resolution": { "type": "approved" }
     }));
 
-    // Busy: branch_op_cancel.
+    // Busy: BranchOp.
     {
-        runtime.shared.state.lock().await.branch_op_cancel = Some(CancellationToken::new());
+        runtime.shared.state.lock().await.set_non_turn_op_for_test(
+            crate::runtime::ExclusiveOpKind::BranchOp,
+            CancellationToken::new(),
+        );
     }
     let err = resolve_interaction(&conn, &req).await.unwrap_err();
     assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
-    runtime.shared.state.lock().await.branch_op_cancel = None;
+    runtime
+        .shared
+        .state
+        .lock()
+        .await
+        .clear_exclusive_op_for_test();
 
-    // Busy: command_cancel.
+    // Busy: Command.
     {
-        runtime.shared.state.lock().await.command_cancel = Some(CancellationToken::new());
+        runtime.shared.state.lock().await.set_non_turn_op_for_test(
+            crate::runtime::ExclusiveOpKind::Command,
+            CancellationToken::new(),
+        );
     }
     let err = resolve_interaction(&conn, &req).await.unwrap_err();
     assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
-    runtime.shared.state.lock().await.command_cancel = None;
+    runtime
+        .shared
+        .state
+        .lock()
+        .await
+        .clear_exclusive_op_for_test();
 
     // Non-interactive child (hold backend lock so sync_from_backend preserves
     // the test-injected descriptor/killed state on runtime.shared, exercising

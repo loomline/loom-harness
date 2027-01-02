@@ -321,6 +321,16 @@ impl SessionOwnershipRegistry {
             .cloned()
     }
 
+    /// True when `shared` is currently registered as a parent-hosted child
+    /// broker handle in `child_shared`.
+    pub(crate) fn is_parent_hosted_child_shared(&self, shared: &Arc<RuntimeShared>) -> bool {
+        self.child_shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&shared.session_id)
+            .is_some_and(|child_shared| Arc::ptr_eq(child_shared, shared))
+    }
+
     /// Returns all registered child `RuntimeShared` handles owned by `parent_session_id`.
     pub fn child_shareds_for_parent(&self, parent_session_id: &str) -> Vec<Arc<RuntimeShared>> {
         self.child_shared
