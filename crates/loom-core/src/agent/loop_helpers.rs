@@ -14,6 +14,7 @@ use crate::guard::guard_sync;
 use crate::hooks::HookRegistry;
 use crate::message::Message;
 use crate::run::SteerHandle;
+use crate::timing::TurnTiming;
 use crate::tool::{Tool, ToolDefinition, ToolSpec};
 use crate::toolkit::Toolkit;
 
@@ -39,6 +40,8 @@ pub(super) struct RunState {
     pub(super) turn_open: bool,
     pub(super) open_turn: usize,
     pub(super) turn_end_hook_attempted: bool,
+    pub(super) turn_timing: TurnTiming,
+    pub(super) turn_timing_pending: bool,
 }
 
 impl RunState {
@@ -51,6 +54,8 @@ impl RunState {
             turn_open: false,
             open_turn: 0,
             turn_end_hook_attempted: false,
+            turn_timing: TurnTiming::default(),
+            turn_timing_pending: false,
         }
     }
 }

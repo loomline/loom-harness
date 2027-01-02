@@ -28,6 +28,7 @@ pub mod provider;
 pub mod retry;
 pub mod run;
 pub mod streaming_json;
+pub mod timing;
 pub mod tool;
 mod tool_batch;
 mod tool_batch_types;
@@ -123,6 +124,7 @@ pub use provider::{
 pub use retry::{RetryConfig, RetryMiddleware, backoff_delay, retry_with_backoff};
 pub use run::{RunHandle, SteerHandle};
 pub use streaming_json::{StreamingJsonParser, parse_partial_json};
+pub use timing::{TIMING_TARGET, TurnTiming};
 pub use tool::{
     ConfirmationPrompt, CredentialPrompt, ExecutionMode, ResultCompactability, SuspensionOptions,
     Tool, ToolAnnotations, ToolContext, ToolDefinition, ToolExposure, ToolOrigin, ToolScope,

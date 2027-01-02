@@ -60,6 +60,11 @@ pub(crate) enum ToolBatchEvent {
         blocks: Vec<ContentBlock>,
         end_invocation: bool,
     },
+    /// Critical-path durations captured for the completed or aborted batch.
+    Timing {
+        preflight_ms: u64,
+        tool_exec_ms: u64,
+    },
     /// One or more calls requested suspension. `blocks` holds completed
     /// siblings' results in source order.
     Suspended {

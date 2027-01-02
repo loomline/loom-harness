@@ -10,7 +10,9 @@ use tracing::Instrument;
 use crate::assistant::PartialAssistant;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, LoomError};
-use crate::event::{AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, ModelEvent};
+use crate::event::{
+    AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, MessageDelta, ModelEvent,
+};
 use crate::execution::{
     AgentEventEnvelope, EffectCommitPort, ExecutionFrame, ExecutionRef, InvocationContext,
     ReadonlyContext,
@@ -28,6 +30,7 @@ use crate::projector::{
 use crate::prompt::SystemPrompt;
 use crate::provider::ModelProvider;
 use crate::run::SteerHandle;
+use crate::timing::StreamTimer;
 use crate::tool::{ToolDefinition, ToolSpec};
 
 use super::AgentConfig;
@@ -269,6 +272,7 @@ pub(super) fn run_model_attempts<'a>(
                 attempt = request.attempt.attempt,
                 error = tracing::field::Empty,
             );
+            let mut stream_timer = StreamTimer::start();
             let mut model_stream = match start_model_stream(StartModelStreamArgs {
                 provider,
                 middlewares,
@@ -283,6 +287,8 @@ pub(super) fn run_model_attempts<'a>(
             {
                 StartStreamOutcome::Stream(stream) => stream,
                 StartStreamOutcome::Error(error) => {
+                    let (ttft_ms, stream_ms) = stream_timer.finish();
+                    state.turn_timing.record_stream(ttft_ms, stream_ms);
                     record_model_error(&model_span, &error);
                     yield ModelAttemptEvent::Envelope(Box::new(envelope(
                         inv_ref,
@@ -293,6 +299,8 @@ pub(super) fn run_model_attempts<'a>(
                     return;
                 }
                 StartStreamOutcome::Cancelled => {
+                    let (ttft_ms, stream_ms) = stream_timer.finish();
+                    state.turn_timing.record_stream(ttft_ms, stream_ms);
                     yield ModelAttemptEvent::End(AgentEndReason::Cancelled);
                     return;
                 }
@@ -317,10 +325,14 @@ pub(super) fn run_model_attempts<'a>(
                 .await
                 {
                     NextEvent::Cancelled => {
+                        let (ttft_ms, stream_ms) = stream_timer.finish();
+                        state.turn_timing.record_stream(ttft_ms, stream_ms);
                         yield ModelAttemptEvent::End(AgentEndReason::Cancelled);
                         return;
                     }
                     NextEvent::Panicked(error) => {
+                        let (ttft_ms, stream_ms) = stream_timer.finish();
+                        state.turn_timing.record_stream(ttft_ms, stream_ms);
                         record_model_error(&model_span, &error);
                         yield ModelAttemptEvent::Envelope(Box::new(envelope(
                             inv_ref,
@@ -331,6 +343,8 @@ pub(super) fn run_model_attempts<'a>(
                         return;
                     }
                     NextEvent::Ended => {
+                        let (ttft_ms, stream_ms) = stream_timer.finish();
+                        state.turn_timing.record_stream(ttft_ms, stream_ms);
                         if context_replaced_for_reprojection && !saw_assistant_content {
                             if cancel.is_cancelled() {
                                 yield ModelAttemptEvent::End(AgentEndReason::Cancelled);
@@ -369,6 +383,9 @@ pub(super) fn run_model_attempts<'a>(
                     }
                     NextEvent::Event(event) => match event {
                         ModelEvent::Message(mut msg) => {
+                            stream_timer.mark_first_token();
+                            let (ttft_ms, stream_ms) = stream_timer.finish();
+                            state.turn_timing.record_stream(ttft_ms, stream_ms);
                             let live_attempt_ctx =
                                 invocation.readonly(live_attempt_frame.clone());
                             if let Some(partial) = state.assistant.as_mut() {
@@ -429,6 +446,8 @@ pub(super) fn run_model_attempts<'a>(
                             return;
                         }
                         ModelEvent::Error(error) => {
+                            let (ttft_ms, stream_ms) = stream_timer.finish();
+                            state.turn_timing.record_stream(ttft_ms, stream_ms);
                             if error.kind == ErrorKind::Cancelled {
                                 yield ModelAttemptEvent::End(AgentEndReason::Cancelled);
                                 return;
@@ -509,6 +528,9 @@ pub(super) fn run_model_attempts<'a>(
                         }
                         other => {
                             if let Some(delta) = other.to_delta() {
+                                if !matches!(delta, MessageDelta::BlockEnd { .. }) {
+                                    stream_timer.mark_first_token();
+                                }
                                 saw_assistant_content = true;
                                 if let Some(partial) = state.assistant.as_mut() {
                                     partial.apply(&delta);

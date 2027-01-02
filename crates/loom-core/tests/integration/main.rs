@@ -58,4 +58,5 @@ mod tool_validate;
 mod toolkit;
 mod toolkit_bm25;
 mod turn_end_hook_once;
+mod turn_timing;
 mod user_tool_message_events;

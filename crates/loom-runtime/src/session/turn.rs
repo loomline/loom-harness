@@ -17,7 +17,9 @@ use crate::execution::{
 
 use super::RuntimeSession;
 use super::steer::SteerHandle;
-use super::turn_finalize::{TurnFinalizeInput, UserMessageCommit, persist_user_message_end};
+use super::turn_finalize::{
+    TurnFinalizeInput, UserMessageCommit, persist_user_message_end, timed_session_io,
+};
 #[cfg(feature = "extensions")]
 use super::turn_helpers::lifecycle_event_for;
 use super::turn_helpers::{
@@ -251,6 +253,7 @@ impl RuntimeSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         self.request_projector.reset_turn_error_counters();
+        let mut session_io_ms: u64 = 0;
         let mut compacted_this_turn = false;
         let mut turn_guard = ActiveTurnGuard::begin(
             self.active_cancel.clone(),
@@ -304,7 +307,7 @@ impl RuntimeSession {
         if matches!(mode, TurnMode::Prompt) {
             self.abandon_pending_suspensions()?;
         }
-        let loaded_session = self.load_session()?;
+        let loaded_session = timed_session_io(&mut session_io_ms, || self.load_session())?;
         let branch_id = self.update_branch_from_snapshot(&loaded_session.branch_id);
         let identity = identity.with_branch(Some(branch_id.clone()));
         let context = loaded_session.project()?;
@@ -369,15 +372,17 @@ impl RuntimeSession {
             client_request_id: client_request_id.clone(),
         };
         if matches!(mode, TurnMode::Wake) || agent_input.is_empty() {
-            raw_store.commit_batch(
-                &session_id,
-                lease.as_ref(),
-                &branch_id,
-                vec![inv_started_entry.clone()],
-                None,
-                None,
-                DurabilityLevel::PowerLoss,
-            )?;
+            timed_session_io(&mut session_io_ms, || {
+                raw_store.commit_batch(
+                    &session_id,
+                    lease.as_ref(),
+                    &branch_id,
+                    vec![inv_started_entry.clone()],
+                    None,
+                    None,
+                    DurabilityLevel::PowerLoss,
+                )
+            })?;
             invocation_started_committed = true;
         }
 
@@ -467,6 +472,7 @@ impl RuntimeSession {
                                         .lifecycle
                                         .background_input_hook
                                         .as_ref(),
+                                    session_io_ms: &mut session_io_ms,
                                     on_event,
                                 },
                             )?;
@@ -502,12 +508,14 @@ impl RuntimeSession {
                                     });
                                 }
                             }
-                            store.append(
-                                &session_id,
-                                EntryKind::Message {
-                                    message: message.clone(),
-                                },
-                            )?;
+                            timed_session_io(&mut session_io_ms, || {
+                                store.append(
+                                    &session_id,
+                                    EntryKind::Message {
+                                        message: message.clone(),
+                                    },
+                                )
+                            })?;
                             // Register pending calls strictly after the
                             // assistant entry commits so an append failure
                             // cannot leave orphan synthetic tool results.
@@ -518,7 +526,9 @@ impl RuntimeSession {
                                     .as_deref()
                                     .filter(|m| !m.trim().is_empty())
                                     .unwrap_or(self.resolved.model.as_str());
-                                record_usage(store.as_ref(), &session_id, &usage, Some(model))?;
+                                timed_session_io(&mut session_io_ms, || {
+                                    record_usage(store.as_ref(), &session_id, &usage, Some(model))
+                                })?;
                             }
                         }
                     }
@@ -527,12 +537,14 @@ impl RuntimeSession {
                         user_phase = UserMessagePhase::HookInjected;
                         if !turn_tool_results.is_empty() {
                             let blocks = std::mem::take(&mut turn_tool_results);
-                            store.append(
-                                &session_id,
-                                EntryKind::Message {
-                                    message: Message::tool_results(blocks),
-                                },
-                            )?;
+                            timed_session_io(&mut session_io_ms, || {
+                                store.append(
+                                    &session_id,
+                                    EntryKind::Message {
+                                        message: Message::tool_results(blocks),
+                                    },
+                                )
+                            })?;
                         }
                         pending_calls.retain(|(id, _)| !result_ids.contains(id));
                         self.loop_guard_state
@@ -543,15 +555,17 @@ impl RuntimeSession {
                     AgentEvent::BoundaryEntries { entries } => {
                         if !entries.is_empty() {
                             let kinds = convert_boundary_entries(entries)?;
-                            raw_store.commit_batch(
-                                &session_id,
-                                lease.as_ref(),
-                                &branch_id,
-                                kinds,
-                                None,
-                                None,
-                                DurabilityLevel::Process,
-                            )?;
+                            timed_session_io(&mut session_io_ms, || {
+                                raw_store.commit_batch(
+                                    &session_id,
+                                    lease.as_ref(),
+                                    &branch_id,
+                                    kinds,
+                                    None,
+                                    None,
+                                    DurabilityLevel::Process,
+                                )
+                            })?;
                         }
                     }
                     AgentEvent::CompactionEnd {
@@ -633,6 +647,7 @@ impl RuntimeSession {
             last_error,
             abort_record,
             compacted_this_turn,
+            session_io_ms,
         };
         if let Err(err) = &loop_result {
             self.finalize_turn_error(err, &mut finalize_input);

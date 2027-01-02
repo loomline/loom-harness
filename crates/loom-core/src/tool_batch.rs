@@ -8,6 +8,8 @@
 //! order; suspended siblings discard their uncommitted overlays and halt
 //! further model calls until resolved.
 
+use std::time::Instant;
+
 use futures::future::Either;
 use futures::{StreamExt, stream::BoxStream};
 use serde_json::Value;
@@ -23,6 +25,7 @@ use crate::execution::{
 use crate::guard::guard_hook;
 use crate::hooks::HookEvent;
 use crate::message::{StopReason, ToolResult};
+use crate::timing::elapsed_ms;
 use crate::tool::ToolUpdateSender;
 use crate::tool_batch_types::{
     BatchEnd, CallTokensGuard, ParallelStep, PreparedCall, PreparedState,
@@ -108,6 +111,8 @@ pub(crate) fn run_tool_batch(
         let mut ended = vec![false; count];
         let mut end = BatchEnd::Completed;
         let mut prepared: Vec<PreparedCall> = Vec::with_capacity(count);
+        let mut preflight_ms: u64 = 0;
+        let mut tool_exec_ms: u64 = 0;
 
         for (index, call) in calls.iter().enumerate() {
             if exec.cancel.is_cancelled() {
@@ -140,7 +145,8 @@ pub(crate) fn run_tool_batch(
                 };
                 break;
             }
-            match preflight_tool_call(
+            let preflight_started = Instant::now();
+            let preflight = preflight_tool_call(
                 &exec,
                 call.id.clone(),
                 call.name.clone(),
@@ -148,8 +154,9 @@ pub(crate) fn run_tool_batch(
                 call.arguments_error.clone(),
                 &op_execs[index],
             )
-            .await
-            {
+            .await;
+            preflight_ms = preflight_ms.saturating_add(elapsed_ms(preflight_started));
+            match preflight {
                 PreflightOutcome::Cancelled => {
                     end = BatchEnd::Cancelled;
                     break;
@@ -244,6 +251,7 @@ pub(crate) fn run_tool_batch(
         }
 
         if matches!(&end, BatchEnd::Completed) {
+            let exec_started = Instant::now();
             let sequential = prepared.iter().any(|item| {
                 matches!(
                     &item.state,
@@ -795,6 +803,7 @@ pub(crate) fn run_tool_batch(
                     )));
                 }
             }
+            tool_exec_ms = elapsed_ms(exec_started);
         }
 
         // Close every started call that has no terminal event yet, synthesizing
@@ -938,6 +947,10 @@ pub(crate) fn run_tool_batch(
                                     blocks.push(tool_result_block(call, result));
                                 }
                             }
+                            yield ToolBatchEvent::Timing {
+                                preflight_ms,
+                                tool_exec_ms,
+                            };
                             yield ToolBatchEvent::Suspended {
                                 blocks,
                                 suspensions: merged.suspensions,
@@ -951,6 +964,10 @@ pub(crate) fn run_tool_batch(
                                 .unwrap_or_else(|| terminal_result(&end, started[index]));
                             blocks.push(tool_result_block(call, &result));
                         }
+                        yield ToolBatchEvent::Timing {
+                            preflight_ms,
+                            tool_exec_ms,
+                        };
                         yield ToolBatchEvent::Done {
                             blocks,
                             end_invocation: merged.end_invocation,
@@ -968,6 +985,10 @@ pub(crate) fn run_tool_batch(
                 .unwrap_or_else(|| terminal_result(&end, started[index]));
             blocks.push(tool_result_block(call, &result));
         }
+        yield ToolBatchEvent::Timing {
+            preflight_ms,
+            tool_exec_ms,
+        };
         match end {
             BatchEnd::Completed => yield ToolBatchEvent::Done {
                 blocks,

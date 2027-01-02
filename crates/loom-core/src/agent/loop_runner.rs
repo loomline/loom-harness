@@ -15,6 +15,7 @@ use crate::hooks::{DEFAULT_MAX_CONTINUATIONS, HookEvent};
 use crate::message::{AgentInput, ContentBlock, Message, StopReason};
 use crate::observability::{SPAN_AGENT_INVOCATION, SPAN_AGENT_STEP};
 use crate::run::{RunControl, SteerHandle};
+use crate::timing::TurnTiming;
 use crate::tool::Tool;
 use crate::tool_batch::{ToolBatchEvent, ToolCallSpec, run_tool_batch};
 use crate::tool_exec::ToolExec;
@@ -151,6 +152,8 @@ pub(super) fn run_agent_loop(
                 break 'run AgentEndReason::MaxTurns;
             }
             turn += 1;
+            state.turn_timing = TurnTiming::default();
+            state.turn_timing_pending = true;
             let step_frame = ExecutionFrame::Step {
                 index: u32::try_from(turn).unwrap_or(u32::MAX),
             };
@@ -337,6 +340,13 @@ pub(super) fn run_agent_loop(
                 let batch_result = loop {
                     match batch.next().await {
                         Some(ToolBatchEvent::Event(env)) => yield *env,
+                        Some(ToolBatchEvent::Timing {
+                            preflight_ms,
+                            tool_exec_ms,
+                        }) => {
+                            state.turn_timing.record_preflight(preflight_ms);
+                            state.turn_timing.record_tool_exec(tool_exec_ms);
+                        }
                         Some(ToolBatchEvent::Done {
                             blocks,
                             end_invocation,
@@ -427,6 +437,12 @@ pub(super) fn run_agent_loop(
                 break 'run AgentEndReason::Error;
             }
             state.turn_open = false;
+            turn_span.in_scope(|| {
+                state
+                    .turn_timing
+                    .emit_turn(turn, &inv_ref.session_id, &inv_ref.invocation_id);
+            });
+            state.turn_timing_pending = false;
             yield envelope(&inv_ref, step_frame.clone(), AgentEvent::TurnEnd { turn });
 
             if cancel.is_cancelled() {
@@ -482,6 +498,13 @@ pub(super) fn run_agent_loop(
         };
 
         steering.close_and_requeue_in_flight();
+        if state.turn_timing_pending {
+            let timing_turn = state.open_turn.max(turn);
+            state
+                .turn_timing
+                .emit_turn(timing_turn, &inv_ref.session_id, &inv_ref.invocation_id);
+            state.turn_timing_pending = false;
+        }
         let open_step_frame = ExecutionFrame::Step {
             index: u32::try_from(state.open_turn).unwrap_or(u32::MAX),
         };

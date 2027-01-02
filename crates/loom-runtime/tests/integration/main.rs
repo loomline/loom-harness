@@ -143,6 +143,7 @@ mod suspension_resume_invariants;
 mod tool_search;
 mod tool_search_bm25;
 mod tools_middleware_permission;
+mod turn_timing;
 #[cfg(all(feature = "app-server", feature = "extensions"))]
 mod ui_bridge_isolation;
 mod unconfigured_provider;
