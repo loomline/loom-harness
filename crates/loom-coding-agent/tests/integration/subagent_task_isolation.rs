@@ -430,3 +430,189 @@ async fn idle_child_keeps_tasks_alive_until_stopped_or_killed() {
         "stopping/killing child must cancel its background tasks"
     );
 }
+
+struct TaskEndedBarrierHook {
+    parent_session_id: String,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[async_trait::async_trait]
+impl loom_core::Hook for TaskEndedBarrierHook {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &loom_core::HookEvent,
+    ) -> Result<(), loom_core::LoomError> {
+        if let loom_core::HookEvent::TaskEnded {
+            session_id: Some(sid),
+            ..
+        } = event
+            && sid != &self.parent_session_id
+        {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let rx = self.release.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct BarrierChildProvider {
+    turn: std::sync::atomic::AtomicUsize,
+    entered_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    saw_task_notification_on_resume: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ModelProvider for BarrierChildProvider {
+    fn name(&self) -> &str {
+        "openai"
+    }
+
+    fn stream(&self, request: ModelRequest) -> ModelStream {
+        let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match turn {
+            0 => Box::pin(futures::stream::iter(assistant_calls(vec![(
+                "c-bg-wake",
+                "bash",
+                json!({
+                    "command": "echo wake-payload",
+                    "run_in_background": true,
+                    "yield_ms": 0
+                }),
+            )]))),
+            1 => {
+                let rx = self.entered_rx.lock().unwrap().take();
+                Box::pin(futures::stream::once(async move {
+                    if let Some(rx) = rx {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), rx)
+                            .await
+                            .expect("child task must enter TaskEnded before turn completes");
+                    }
+                    assistant_text("waiting for task")
+                        .into_iter()
+                        .next()
+                        .unwrap()
+                }))
+            }
+            _ => {
+                let saw = request.messages.iter().any(|msg| {
+                    msg.content.iter().any(|block| {
+                        matches!(
+                            block,
+                            loom_core::ContentBlock::Text { text }
+                                if text.contains("wake-payload")
+                                    || text.contains("task notification")
+                        )
+                    })
+                });
+                if saw {
+                    self.saw_task_notification_on_resume
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Box::pin(futures::stream::iter(assistant_text(
+                    "resumed after task wake",
+                )))
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn child_task_waker_survives_completion_during_in_flight_task_notification() {
+    let (_dir, ws) = workspace();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let saw_notification = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = Arc::new(BarrierChildProvider {
+        turn: std::sync::atomic::AtomicUsize::new(0),
+        entered_rx: Mutex::new(Some(entered_rx)),
+        saw_task_notification_on_resume: Arc::clone(&saw_notification),
+    });
+    let session = CodingSession::builder(&ws)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
+    let registry = session.task_registry();
+    registry.add_hook(Arc::new(TaskEndedBarrierHook {
+        parent_session_id: session.session_id().to_string(),
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    }));
+
+    let host = session.subagent_host();
+    let def = host.resolve_definition("general-purpose").unwrap();
+    let handle = host
+        .delegate_background(
+            ChildSessionSpec::new(session.session_id().to_string(), ChildSessionMode::Fresh)
+                .with_definition(def),
+            "spawn background task and stop turn",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let child_id = handle.child_session_id;
+
+    // Wait until turn 1 has completed (so Completed callback already called
+    // remove_child_task_waker_if_no_active_tasks while TaskEnded is paused).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if host
+            .runtime()
+            .child_status(&child_id)
+            .is_some_and(|s| s.state == loom_subagent::ChildState::Idle)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        host.runtime().child_status(&child_id).unwrap().state,
+        loom_subagent::ChildState::Idle
+    );
+    assert_eq!(registry.active_count(&child_id), 0);
+    assert_eq!(registry.pending_notification_count(&child_id), 1);
+    assert!(registry.has_pending_activity(&child_id));
+
+    release_tx.send(()).unwrap();
+
+    // Child must wake up, receive the task notification, and finish turn 2.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut woke = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(loaded) = session.store().load(&child_id)
+            && loaded.entries.iter().any(|entry| {
+                matches!(
+                    &entry.kind,
+                    EntryKind::Message { message }
+                        if message.content.iter().any(|block| matches!(
+                            block,
+                            loom_core::ContentBlock::Text { text }
+                                if text == "resumed after task wake"
+                        ))
+                )
+            })
+            && host
+                .runtime()
+                .child_status(&child_id)
+                .is_some_and(|s| s.state == loom_subagent::ChildState::Idle)
+        {
+            woke = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        woke,
+        "child task waker was dropped during in-flight notification and wake was lost"
+    );
+    assert!(saw_notification.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!registry.has_pending_activity(&child_id));
+    assert_eq!(host.background_active_count(), 0);
+}

@@ -44,6 +44,7 @@ impl TaskRegistry {
                 authorizer: Mutex::new(None),
                 clock: Arc::new(system_now_ms),
                 tasks: Mutex::new(HashMap::new()),
+                pending_notifications: Mutex::new(HashMap::new()),
             }),
         }
     }

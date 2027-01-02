@@ -266,6 +266,27 @@ impl TaskRegistry {
             .count()
     }
 
+    /// Number of terminal task notifications currently in flight for
+    /// `session_id` (between state transition to terminal and wake queuing).
+    pub fn pending_notification_count(&self, session_id: &str) -> usize {
+        self.inner
+            .pending_notifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether `session_id` still has any active task, in-flight terminal
+    /// notification, or queued wake input. Checks in strict forward causal
+    /// order so transitions between stages cannot transiently appear idle.
+    pub fn has_pending_activity(&self, session_id: &str) -> bool {
+        self.active_count(session_id) > 0
+            || self.pending_notification_count(session_id) > 0
+            || self.pending_wake_count(session_id) > 0
+    }
+
     pub fn total_active_count(&self) -> usize {
         self.inner
             .tasks

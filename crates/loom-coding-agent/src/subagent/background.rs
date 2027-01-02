@@ -157,14 +157,6 @@ impl SubagentHost {
             self.untrack_background(&handle.child_session_id);
             return Err(error);
         }
-        if self
-            .inner
-            .runtime
-            .child_status(&handle.child_session_id)
-            .is_some()
-        {
-            self.track_background(&handle.child_session_id);
-        }
         Ok(handle)
     }
 

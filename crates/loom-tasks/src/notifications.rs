@@ -176,6 +176,24 @@ impl TaskNotifications {
         summary: Option<String>,
         raw_output: &str,
     ) -> Result<Option<ArtifactRef>, LoomError> {
+        self.deliver_with_before_wake(session_id, task_id, kind, state, summary, raw_output, || {})
+            .await
+    }
+
+    /// Same as [`Self::deliver`], invoking `before_wake` after wake queuing and
+    /// waker snapshotting (with all mutexes released) and before invoking waker
+    /// callbacks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn deliver_with_before_wake(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        kind: &str,
+        state: &TaskState,
+        summary: Option<String>,
+        raw_output: &str,
+        before_wake: impl FnOnce(),
+    ) -> Result<Option<ArtifactRef>, LoomError> {
         let blob_store = self
             .inner
             .blob_store
@@ -248,13 +266,17 @@ impl TaskNotifications {
             } else {
                 None
             };
-            // All mutexes are released before calling back into host wakers.
+            // All mutexes are released before releasing the in-flight marker
+            // and calling back into host wakers.
+            before_wake();
             for waker in session_wakers {
                 waker();
             }
             if let Some(waker) = default_waker {
                 waker();
             }
+        } else {
+            before_wake();
         }
         Ok(artifact_ref)
     }

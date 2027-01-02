@@ -489,6 +489,9 @@ impl SubagentHost {
                 host.remove_child_task_waker(&child_id);
                 return;
             }
+            // Keep the waker alive while inputs are drained and dispatched so a
+            // concurrent Completed callback cannot clear wake_eligible mid-wake.
+            let wake_guard = host.begin_in_flight_task_wake(&child_id);
             let inputs = notif.take_wake_inputs(&child_id);
             for wake in inputs {
                 let err = match host
@@ -524,6 +527,7 @@ impl SubagentHost {
                     }
                 }
             }
+            drop(wake_guard);
             host.prune_idle_child_task_waker(&child_id);
         })
     }
@@ -541,7 +545,8 @@ impl SubagentHost {
 
     pub(crate) fn remove_child_task_waker_if_no_active_tasks(&self, child_session_id: &str) {
         if let Some(registry) = self.task_registry()
-            && registry.active_count(child_session_id) == 0
+            && !registry.has_pending_activity(child_session_id)
+            && !self.has_in_flight_task_wakes(child_session_id)
         {
             self.remove_child_task_waker(child_session_id);
         }

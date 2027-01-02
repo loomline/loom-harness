@@ -653,3 +653,74 @@ async fn default_background_setting_controls_delegate_mode() {
     assert!(text.contains("foreground done"), "{text}");
     assert!(!text.contains("status: running (background)"), "{text}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fast_finishing_and_failing_background_children_do_not_leak_active_count() {
+    let (_dir, ws) = workspace();
+    let provider = Arc::new(RoutingProvider::new());
+    let session = CodingSession::builder(&ws)
+        .config(background_config())
+        .provider(provider.clone() as Arc<dyn ModelProvider>)
+        .build()
+        .unwrap();
+    let host = session.subagent_host();
+    let def = host.resolve_definition("worker").unwrap();
+
+    let iterations = 20;
+    let mut child_ids = Vec::with_capacity(iterations);
+    for i in 0..iterations {
+        if i % 2 == 0 {
+            provider.push_text("child-model", "instant done");
+        } else {
+            provider.push("child-model", provider_error("instant fail"));
+        }
+        let handle = host
+            .delegate_background(
+                loom_subagent::ChildSessionSpec::new(
+                    session.session_id().to_string(),
+                    loom_subagent::ChildSessionMode::Fresh,
+                )
+                .with_definition(def.clone()),
+                "finish immediately",
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        child_ids.push(handle.child_session_id);
+    }
+
+    let all_done = wait_until(TIMEOUT, || {
+        let entries = session_entries(&session);
+        let statuses = status_records(&entries);
+        let terminal_count = child_ids
+            .iter()
+            .filter(|id| {
+                statuses.iter().any(|record| {
+                    record["child_session_id"] == id.as_str()
+                        && matches!(record["status"].as_str(), Some("completed" | "failed"))
+                })
+            })
+            .count();
+        terminal_count == iterations
+            && child_ids.iter().all(|id| {
+                host.runtime().child_status(id).is_none_or(|status| {
+                    matches!(
+                        status.state,
+                        loom_subagent::ChildState::Idle | loom_subagent::ChildState::Failed
+                    )
+                })
+            })
+    })
+    .await;
+    assert!(
+        all_done,
+        "all fast background children must reach terminal state"
+    );
+    let settled = wait_until(TIMEOUT, || host.background_active_count() == 0).await;
+    assert!(
+        settled,
+        "fast-finishing/failing background children leaked background_active_count={}",
+        host.background_active_count()
+    );
+}

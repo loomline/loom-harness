@@ -155,9 +155,49 @@ pub(super) struct TaskRegistryInner {
     pub(super) authorizer: Mutex<Option<Arc<dyn TaskControlAuthorizer>>>,
     pub(super) clock: ClockFn,
     pub(super) tasks: Mutex<HashMap<TaskId, Arc<LiveTaskEntry>>>,
+    pub(super) pending_notifications: Mutex<HashMap<String, usize>>,
+}
+
+pub(super) struct PendingNotificationGuard<'a> {
+    pending: &'a Mutex<HashMap<String, usize>>,
+    session_id: String,
+    active: bool,
+}
+
+impl Drop for PendingNotificationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.session_id) {
+            if *count <= 1 {
+                map.remove(&self.session_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 impl TaskRegistryInner {
+    pub(super) fn acquire_pending_notification(
+        &self,
+        session_id: &str,
+    ) -> PendingNotificationGuard<'_> {
+        let mut map = self
+            .pending_notifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *map.entry(session_id.to_string()).or_insert(0) += 1;
+        PendingNotificationGuard {
+            pending: &self.pending_notifications,
+            session_id: session_id.to_string(),
+            active: true,
+        }
+    }
+
     pub(super) fn now_ms(&self) -> u64 {
         (self.clock)()
     }
@@ -199,6 +239,20 @@ impl TaskRegistryInner {
         entry: &Arc<LiveTaskEntry>,
         state: TaskState,
     ) -> bool {
+        // Hold the in-flight notification count before finalize_sync drops
+        // active_count to zero so callers polling has_pending_activity never
+        // observe an idle gap before the wake input is queued.
+        let mut pending_guard = if self.notifications.is_some() {
+            let session_id = entry
+                .record
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_id
+                .clone();
+            Some(self.acquire_pending_notification(&session_id))
+        } else {
+            None
+        };
         let Some(record) = self.finalize_sync(entry, state) else {
             return false;
         };
@@ -218,15 +272,19 @@ impl TaskRegistryInner {
                 .snapshot_text();
             let summary = terminal_summary(&record.state);
             let result = notifications
-                .deliver(
+                .deliver_with_before_wake(
                     &record.session_id,
                     record.id.as_str(),
                     record.kind.as_str(),
                     &record.state,
                     summary,
                     &raw_output,
+                    || {
+                        drop(pending_guard.take());
+                    },
                 )
                 .await;
+            drop(pending_guard);
             match result {
                 Ok(artifact_ref) => {
                     let mut locked = entry.record.lock().unwrap_or_else(|e| e.into_inner());

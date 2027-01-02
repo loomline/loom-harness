@@ -733,3 +733,65 @@ async fn cold_resume_tracks_wake_eligibility_and_drops_idle_child_task_waker() {
         "dropping idle child_task_waker must clear wake_eligible"
     );
 }
+
+#[test]
+fn in_flight_task_wake_guards_waker_and_wake_eligibility_until_dropped() {
+    use loom_tasks::{TaskNotifications, TaskRegistry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (host, _root_id, store) = empty_host(&workspace);
+
+    let backend = Arc::new(crate::tasks::ShellTaskBackend::new(workspace));
+    let notifications = TaskNotifications::new(store);
+    let registry = Arc::new(TaskRegistry::new(backend).with_notifications(notifications));
+    host.set_task_registry(Some(registry.clone()));
+
+    let child_id = "child-in-flight-wake";
+    host.track_background(child_id);
+    host.ensure_child_task_waker(child_id);
+    assert!(!registry.has_pending_activity(child_id));
+
+    let guard = host.begin_in_flight_task_wake(child_id);
+    assert!(host.has_in_flight_task_wakes(child_id));
+
+    // Concurrent Completed callback must not drop the waker or clear
+    // wake_eligible while the wake closure is between take_wake_inputs and
+    // queue_agent_input_with_outcome.
+    host.remove_child_task_waker_if_no_active_tasks(child_id);
+    assert!(
+        host.inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key(child_id),
+        "waker must stay registered while wake execution is in flight"
+    );
+    assert!(
+        host.is_background_wake_eligible(child_id),
+        "wake_eligible must stay set while wake execution is in flight"
+    );
+
+    // clear_background must not lose active in-flight wake tracking or panic.
+    host.clear_background();
+    host.track_background(child_id);
+    assert!(host.has_in_flight_task_wakes(child_id));
+
+    drop(guard);
+    assert!(!host.has_in_flight_task_wakes(child_id));
+    host.remove_child_task_waker_if_no_active_tasks(child_id);
+    assert!(
+        !host
+            .inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key(child_id),
+        "waker must be removed once in-flight wake finishes with no pending activity"
+    );
+    assert!(
+        !host.is_background_wake_eligible(child_id),
+        "wake_eligible must be cleared once waker is removed"
+    );
+}
