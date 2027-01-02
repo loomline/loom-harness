@@ -330,6 +330,7 @@ pub(crate) fn prepare_coding_host(
             builtin_tool_names: HashSet::new(),
             extension_hooks: loom_core::HookRegistry::new(),
             extension_set: None,
+            scoped_contributions: None,
             mcp_servers_snapshot: None,
             user_mcp_servers: None,
             parent_prompt_sections: None,

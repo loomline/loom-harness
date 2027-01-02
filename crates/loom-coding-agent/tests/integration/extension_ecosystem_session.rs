@@ -730,7 +730,8 @@ loom.register_command{
     let source = loom_ext_host::InMemoryExtensionSource::new(discovery.specs);
     let report = host.load(&source, scope.clone()).await.unwrap();
     assert!(report.load_errors.is_empty(), "{:?}", report.load_errors);
-    let cmd = host
+    let scoped = host.scoped_contributions_guarded(scope.clone());
+    let cmd = scoped
         .contributions()
         .commands()
         .find(|cmd| cmd.spec().name == "probe")

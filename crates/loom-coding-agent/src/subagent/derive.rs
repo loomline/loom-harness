@@ -335,29 +335,20 @@ pub(crate) fn derive_child_context_for_run(
         "root_session_id",
         serde_json::Value::String(root_session_id),
     );
-    let child_scoped = parent
+    let child_scoped = parent.extension_set.as_ref().map(|extension_host| {
+        Arc::new(extension_host.scoped_contributions_guarded(child_scope.clone()))
+    });
+    let parent_extension_tool_names: std::collections::BTreeSet<String> = parent
         .extension_set
         .as_ref()
-        .map(|extension_host| extension_host.scoped_contributions(child_scope.clone()));
-    let child_hook_scoped = parent
-        .extension_set
-        .as_ref()
-        .map(|extension_host| extension_host.scoped_contributions(child_scope.clone()));
-    let parent_extension_tool_names: HashSet<String> = parent
-        .extension_set
-        .as_ref()
-        .map(|extension_host| {
-            extension_host
-                .contributions()
-                .tools()
-                .map(|tool| tool.tool.name().to_string())
-                .collect()
-        })
+        .map(|extension_host| extension_host.metadata().tool_names)
         .unwrap_or_default();
     let child_extension_tools: HashMap<String, (Arc<dyn Tool>, ToolOrigin)> = child_scoped
         .as_ref()
-        .map(|set| {
-            set.tools()
+        .map(|scoped| {
+            scoped
+                .contributions()
+                .tools()
                 .map(|tool| {
                     (
                         tool.tool.name().to_string(),
@@ -588,14 +579,15 @@ pub(crate) fn derive_child_context_for_run(
                 .with_exclude_default_components(definition.exclude_default_components),
         )
     });
-    let (extension_hooks, middlewares) = match &child_hook_scoped {
+    let (extension_hooks, middlewares) = match &child_scoped {
         Some(scoped) => {
             let mut extension_hooks = HookRegistry::new();
-            for hook in scoped.hooks() {
+            for hook in scoped.contributions().hooks() {
                 extension_hooks
                     .add_with_registration(Arc::clone(&hook.hook), hook.registration.clone());
             }
             let middlewares = scoped
+                .contributions()
                 .middlewares()
                 .map(|m| Arc::clone(&m.middleware))
                 .collect();
@@ -641,6 +633,7 @@ pub(crate) fn derive_child_context_for_run(
             extension_definitions: parent.extension_definitions.clone(),
             extension_hooks,
             extension_set: parent.extension_set.clone(),
+            scoped_contributions: child_scoped,
             mcp_servers_snapshot: parent.mcp_servers_snapshot.clone(),
             user_mcp_servers: parent.user_mcp_servers.clone(),
             parent_prompt_sections: parent.parent_prompt_sections.clone(),

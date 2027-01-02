@@ -695,10 +695,15 @@ pub(crate) fn load_session_extensions(
             (Some(controller), Some(host), true)
         };
 
-        let contributions = composite_host.as_ref().map(|host| host.contributions());
+        let scoped_contributions = composite_host
+            .as_ref()
+            .map(|host| host.scoped_contributions_guarded(inputs.scope.clone()));
+        let contributions = scoped_contributions
+            .as_ref()
+            .map(loom_ext_host::ScopedContributions::contributions);
         let effective_grants = composite_host.as_ref().map(|host| host.effective_grants());
         let mut subagents = package_subagents;
-        if let Some(contributions) = contributions.as_ref() {
+        if let Some(contributions) = contributions {
             subagents.extend(loom_subagent::subagent_definitions_from_contributions(
                 contributions,
             ));
@@ -707,7 +712,7 @@ pub(crate) fn load_session_extensions(
             workspace: inputs.workspace,
             config: inputs.config,
             config_dir: inputs.services.config_dir(),
-            contributions: contributions.as_ref(),
+            contributions,
             extension_grants: effective_grants.as_ref(),
             scope: &inputs.scope,
             base: inputs.resources.as_ref().clone(),

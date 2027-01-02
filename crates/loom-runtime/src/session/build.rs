@@ -1000,10 +1000,17 @@ impl RuntimeSession {
         self.apply_transition(super::transition::SessionTransition::AgentRebuilt);
         self.sync_after_rebuild();
         #[cfg(feature = "extensions")]
+        if self.live_scoped_contributions.is_none()
+            && let Some(host) = &self.composite_host
+        {
+            self.live_scoped_contributions =
+                Some(host.scoped_contributions_guarded(self.main_scope()));
+        }
+        #[cfg(feature = "extensions")]
         let committed_contributions = self
-            .composite_host
+            .live_scoped_contributions
             .as_ref()
-            .map(|host| host.contributions());
+            .map(loom_ext_host::ScopedContributions::contributions);
         let committed_rules = self.permission_rules();
         let committed_view = RebuildView {
             workspace: &self.workspace,
@@ -1029,7 +1036,7 @@ impl RuntimeSession {
             #[cfg(feature = "extensions")]
             composite_host: self.composite_host.as_ref(),
             #[cfg(feature = "extensions")]
-            extension_contributions: committed_contributions.as_ref(),
+            extension_contributions: committed_contributions,
             package_subagents: &self.package_subagents,
             candidate_package_subagents: None,
         };

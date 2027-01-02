@@ -137,7 +137,7 @@ async fn extension_catalog_models_merge_into_runtime_session_catalog() {
         report.load_errors
     );
     assert_eq!(
-        host.contributions().providers().count(),
+        host.metadata().providers.len(),
         1,
         "expected registered provider contribution"
     );

@@ -370,14 +370,6 @@ impl CodingHostState {
             .take()
     }
 
-    pub(crate) fn plan_ext_shared(&self) -> Option<crate::builtins::PlanExtShared> {
-        self.inner
-            .plan_ext_shared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-
     pub(crate) fn set_plan_ext_shared(&self, shared: Option<crate::builtins::PlanExtShared>) {
         *self
             .inner
@@ -582,9 +574,12 @@ impl CodingHostState {
                 contributions,
             ));
         } else if let Some(host) = composite_host {
-            definitions.extend(loom_subagent::subagent_definitions_from_contributions(
-                &host.contributions(),
-            ));
+            definitions.extend(
+                host.metadata()
+                    .subagents
+                    .iter()
+                    .filter_map(|value| loom_subagent::decode_subagent_definition(value).ok()),
+            );
         }
         definitions
     }

@@ -83,6 +83,7 @@ enum VmCommand {
         payload: JsonValue,
         scope: AbiExecutionScope,
         call_lease: Option<CallLease>,
+        lease_guards: Vec<Arc<dyn std::any::Any + Send + Sync>>,
         cancel: CancellationToken,
         cancel_flag: Arc<AtomicBool>,
         reply: oneshot::Sender<Result<LuaReply, String>>,
@@ -353,6 +354,7 @@ impl IsolatedVm {
             payload,
             scope,
             call_lease,
+            lease_guards: Vec::new(),
             cancel: cancel.clone(),
             cancel_flag: Arc::clone(&cancel_flag),
             reply: tx,
@@ -370,12 +372,16 @@ impl IsolatedVm {
     /// waiting for completion. Used for notification events (such as
     /// `extension_input_result`) that may be emitted while the actor thread is
     /// blocked inside a synchronous host-service call (`block_on_context`).
+    ///
+    /// Any `lease_guards` attached stay alive inside the mailbox until the
+    /// callback finishes executing or the VM drops queued commands on shutdown.
     pub(crate) fn enqueue_invoke(
         &self,
         callback_key: String,
         payload: JsonValue,
         scope: AbiExecutionScope,
         call_lease: Option<CallLease>,
+        lease_guards: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<(), String> {
         let (tx, _rx) = oneshot::channel();
         self.send(VmCommand::Invoke {
@@ -383,6 +389,7 @@ impl IsolatedVm {
             payload,
             scope,
             call_lease,
+            lease_guards,
             cancel: CancellationToken::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             reply: tx,

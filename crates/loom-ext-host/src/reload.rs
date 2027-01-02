@@ -18,15 +18,16 @@ use std::time::Duration;
 use loom_core::LoomError;
 use loom_ext::abi::{
     AbiExecutionScope, AdapterGeneration, AdapterPreview, ExtensionContributionSet,
-    ExtensionLoadError, ExtensionLoadSpec, HostCapabilities, LifecycleDispatchRequest,
-    LifecycleEvent, LoadGenerationRequest, ScopedContributionsRequest, SessionShutdownReason,
-    SessionStartReason,
+    ExtensionLoadError, ExtensionLoadSpec, ExtensionMetadataView, HostCapabilities,
+    LifecycleDispatchRequest, LifecycleEvent, LoadGenerationRequest, ScopedContributionsRequest,
+    SessionShutdownReason, SessionStartReason,
 };
 use tokio::sync::OwnedMutexGuard;
 use tracing::warn;
 
 use crate::composite::{
-    ActiveGeneration, CompositeExtensionHost, ExtensionSource, ReloadReport, build_extension_infos,
+    ActiveGeneration, CompositeExtensionHost, ExtensionSource, ReloadReport, ScopedContributions,
+    build_extension_infos,
 };
 use crate::hook_guard::{
     validate_contribution_capabilities, wrap_contribution_hooks, wrap_contribution_middlewares,
@@ -124,7 +125,6 @@ pub struct PreparedReload {
     adapters: Vec<Box<dyn AdapterGeneration>>,
     contributions: ExtensionContributionSet,
     effective_grants: BTreeMap<String, GrantedCapabilities>,
-    extension_leases: BTreeMap<String, loom_ext::abi::CallLease>,
     rejected_extension_ids: BTreeSet<String>,
     preview: AdapterPreview,
     load_errors: Vec<ExtensionLoadError>,
@@ -176,9 +176,9 @@ impl PreparedReload {
         self.generation
     }
 
-    /// Candidate extension contributions staged for this reload.
-    pub fn contributions(&self) -> &ExtensionContributionSet {
-        &self.contributions
+    /// Candidate extension metadata staged for this reload (non-executable).
+    pub fn metadata(&self) -> ExtensionMetadataView {
+        self.contributions.metadata_view()
     }
 
     /// Per-extension effective capability grants staged for this reload.
@@ -202,24 +202,16 @@ impl PreparedReload {
         self.candidate_host_capabilities.as_ref()
     }
 
-    /// Scoped candidate contributions bound to `scope`.
-    pub fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
-        let mut leases = BTreeMap::new();
-        for ext_id in self.effective_grants.keys() {
-            let claims = loom_ext::abi::CallLeaseClaims {
-                extension_id: ext_id.clone(),
-                generation: self.generation,
-                session_id: scope.session_id.clone(),
-                invocation_id: format!("prepared_scoped:{}:{ext_id}", self.generation),
-                operation_id: Some("prepared_scoped_contributions".to_string()),
-                scope: scope.clone(),
-            };
-            let lease =
-                self.router
-                    .leases()
-                    .mint(claims, None, loom_core::CancellationToken::new());
-            leases.insert(ext_id.clone(), lease);
-        }
+    /// Scoped candidate contributions bound to `scope` with RAII lease guards
+    /// that revoke automatically when the returned [`ScopedContributions`] drops.
+    pub fn scoped_contributions_guarded(&self, scope: AbiExecutionScope) -> ScopedContributions {
+        let (guards, leases) = crate::composite::mint_guarded_leases_with_router(
+            &self.router,
+            self.generation,
+            self.effective_grants.keys(),
+            &scope,
+            "prepared_scoped_contributions",
+        );
         let mut combined = ExtensionContributionSet::new();
         for adapter in &self.adapters {
             combined.merge(adapter.scoped_contributions(
@@ -231,7 +223,10 @@ impl PreparedReload {
             &self.effective_grants,
             &self.rejected_extension_ids,
         );
-        combined
+        ScopedContributions {
+            contributions: combined,
+            _guards: guards,
+        }
     }
 }
 
@@ -506,9 +501,29 @@ impl CompositeExtensionHost {
         let mut retained_adapters = Vec::with_capacity(all_adapters.len());
         let mut rejected_adapters = Vec::new();
         for (adapter, ext_ids) in all_adapters.into_iter().zip(adapter_extension_ids) {
-            if !ext_ids.is_empty() && ext_ids.iter().all(|id| !effective_grants.contains_key(id)) {
+            let rejected_ids: BTreeSet<String> = ext_ids
+                .into_iter()
+                .filter(|id| !effective_grants.contains_key(id))
+                .collect();
+            let remaining_any = adapter
+                .contributions()
+                .entries
+                .iter()
+                .any(|entry| effective_grants.contains_key(&entry.extension_id));
+            if !remaining_any && !rejected_ids.is_empty() {
                 rejected_adapters.push(adapter);
             } else {
+                if !rejected_ids.is_empty()
+                    && let Err(err) = adapter
+                        .evict_extensions(&rejected_ids, self.shutdown_grace)
+                        .await
+                {
+                    warn!(
+                        generation = next_generation,
+                        error = %err.message,
+                        "evicting rejected extensions from mixed adapter failed"
+                    );
+                }
                 retained_adapters.push(adapter);
             }
         }
@@ -527,37 +542,6 @@ impl CompositeExtensionHost {
         let reload_guard = staging.reload_guard.take();
         let new_adapters = std::mem::take(&mut staging.adapters);
 
-        // Mint generation-scoped leases onto staged contributions BEFORE
-        // returning `PreparedReload` so hosts building tools/hooks/middlewares
-        // from `prepared.contributions()` during atomic reload carry valid
-        // leases (automatically revoked on abort/drop/reload/shutdown).
-        let extension_leases = self.mint_generation_leases(
-            next_generation,
-            effective_grants.keys(),
-            scope,
-            "generation",
-        );
-        for adapter in &new_adapters {
-            adapter.set_generation_leases(&extension_leases);
-        }
-        if !new_adapters.is_empty() && !extension_leases.is_empty() {
-            let mut leased_contributions = ExtensionContributionSet::new();
-            for adapter in &new_adapters {
-                leased_contributions.merge(
-                    adapter.scoped_contributions(
-                        ScopedContributionsRequest::new(scope.clone())
-                            .with_leases(extension_leases.clone()),
-                    ),
-                );
-            }
-            finalize_accepted_contributions(
-                &mut leased_contributions,
-                &effective_grants,
-                &rejected_extension_ids,
-            );
-            new_contributions = leased_contributions;
-        }
-
         Ok(PreparedReload {
             reload_guard,
             generation: next_generation,
@@ -567,7 +551,6 @@ impl CompositeExtensionHost {
             adapters: new_adapters,
             contributions: new_contributions,
             effective_grants,
-            extension_leases,
             rejected_extension_ids,
             preview: candidate_preview,
             load_errors: new_errors,
@@ -660,7 +643,6 @@ impl CompositeExtensionHost {
 
         let adapters = std::mem::take(&mut prepared.adapters);
         let effective_grants = std::mem::take(&mut prepared.effective_grants);
-        let extension_leases = std::mem::take(&mut prepared.extension_leases);
         let rejected_extension_ids = std::mem::take(&mut prepared.rejected_extension_ids);
         let contributions = std::mem::take(&mut prepared.contributions);
         let load_errors = std::mem::take(&mut prepared.load_errors);
@@ -672,7 +654,6 @@ impl CompositeExtensionHost {
             rejected_extension_ids,
             load_errors: load_errors.clone(),
             extension_infos,
-            extension_leases,
             fired_once_custom_points: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             rpc_seq: std::sync::atomic::AtomicU64::new(1),
         });
@@ -693,6 +674,9 @@ impl CompositeExtensionHost {
         }
         self.router
             .sync_generation(next_generation, committed_grants);
+        if outgoing.generation > 0 {
+            self.router.leases().revoke_generation(outgoing.generation);
+        }
         *self.active.write().expect("composite active lock poisoned") = new_active.clone();
         prepared.armed = false;
 

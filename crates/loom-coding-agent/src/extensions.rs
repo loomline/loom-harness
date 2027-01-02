@@ -28,12 +28,18 @@ pub(crate) fn select_provider_lua(
     provider_factory: Arc<ProviderFactory>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     if let Some(host) = extensions.as_ref()
-        && let Some(entry) = host
+        && host.metadata().has_provider(&resolved.provider)
+    {
+        let scoped = host.scoped_contributions_guarded(loom_ext::abi::AbiExecutionScope::root(
+            "provider_select",
+        ));
+        if let Some(entry) = scoped
             .contributions()
             .providers()
             .find(|provider| provider.name == resolved.provider)
-    {
-        return Ok(Arc::clone(&entry.provider));
+        {
+            return Ok(Arc::clone(&entry.provider));
+        }
     }
     config
         .disabled_builtins()

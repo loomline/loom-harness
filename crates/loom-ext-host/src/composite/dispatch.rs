@@ -101,27 +101,8 @@ pub(crate) async fn dispatch_bus_to_generation(
 }
 
 impl CompositeExtensionHost {
-    pub fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
-        let current = self
-            .active
-            .read()
-            .expect("composite active lock poisoned")
-            .clone();
-        let leases = if current.generation > 0 {
-            self.mint_generation_leases(
-                current.generation,
-                current.effective_grants.keys(),
-                &scope,
-                "scoped_contributions",
-            )
-        } else {
-            BTreeMap::new()
-        };
-        build_scoped_contributions(&current, scope, &leases)
-    }
-
-    /// Like [`Self::scoped_contributions`], but binds short-lived call leases
-    /// revoked automatically when the returned [`ScopedContributions`] drops.
+    /// Returns live-scoped contributions paired with RAII call-lease guards
+    /// that revoke automatically when the returned [`ScopedContributions`] drops.
     pub fn scoped_contributions_guarded(&self, scope: AbiExecutionScope) -> ScopedContributions {
         let current = self
             .active
@@ -144,32 +125,6 @@ impl CompositeExtensionHost {
             contributions,
             _guards: guards,
         }
-    }
-
-    pub(crate) fn mint_generation_leases<'a>(
-        &self,
-        generation: u64,
-        extension_ids: impl IntoIterator<Item = &'a String>,
-        scope: &AbiExecutionScope,
-        operation: &str,
-    ) -> BTreeMap<String, CallLease> {
-        let mut leases = BTreeMap::new();
-        for ext_id in extension_ids {
-            let claims = CallLeaseClaims {
-                extension_id: ext_id.clone(),
-                generation,
-                session_id: scope.session_id.clone(),
-                invocation_id: format!("{operation}:{generation}:{ext_id}"),
-                operation_id: Some(operation.to_string()),
-                scope: scope.clone(),
-            };
-            let lease = self
-                .router
-                .leases()
-                .mint(claims, None, CancellationToken::new());
-            leases.insert(ext_id.clone(), lease);
-        }
-        leases
     }
 
     pub(crate) fn mint_guarded_leases<'a>(
@@ -234,6 +189,10 @@ impl CompositeExtensionHost {
             .router
             .leases()
             .mint_guarded(claims, None, cancel.clone());
+        let scoped_leases = Arc::new(BTreeMap::from([(
+            rpc.extension_id.clone(),
+            lease_guard.lease().clone(),
+        )]));
         let call = ServiceCall {
             extension_id: rpc.extension_id.clone(),
             generation,
@@ -244,7 +203,12 @@ impl CompositeExtensionHost {
             params,
             lease: Some(lease_guard.lease().clone()),
         };
-        rpc.handler.invoke(call).await
+        crate::static_lease_wrappers::with_scoped_native_leases(
+            generation,
+            &scoped_leases,
+            rpc.handler.invoke(call),
+        )
+        .await
     }
 
     pub async fn dispatch_lifecycle(
@@ -257,24 +221,28 @@ impl CompositeExtensionHost {
             .read()
             .expect("composite active lock poisoned")
             .clone();
-        // `ExtensionInputResult` is enqueued asynchronously onto scripting VM
-        // mailboxes and may execute after `dispatch_lifecycle` returns, so use
-        // the generation-scoped lease (still revoked on reload/shutdown).
-        let (_guards, leases) = if matches!(event, LifecycleEvent::ExtensionInputResult { .. }) {
-            (Vec::new(), current.extension_leases.clone())
+        // Always mint fresh guarded leases bound to the live `scope`. Wrap them
+        // in a type-erased `Arc` attached to `LifecycleDispatchRequest` so
+        // adapters that enqueue asynchronous callbacks (e.g.
+        // `ExtensionInputResult`, or `AgentSettled` refusal emissions) keep the
+        // lease alive until the queued callback finishes and revoke it on drop.
+        let (guards, leases) = self.mint_guarded_leases(
+            current.generation,
+            current.effective_grants.keys(),
+            &scope,
+            "lifecycle",
+        );
+        let shared_guards: Vec<Arc<dyn std::any::Any + Send + Sync>> = if guards.is_empty() {
+            Vec::new()
         } else {
-            self.mint_guarded_leases(
-                current.generation,
-                current.effective_grants.keys(),
-                &scope,
-                "lifecycle",
-            )
+            vec![Arc::new(guards) as Arc<dyn std::any::Any + Send + Sync>]
         };
         for adapter in &current.adapters {
             if let Err(err) = adapter
                 .dispatch_lifecycle(
                     LifecycleDispatchRequest::new(event.clone(), scope.clone())
-                        .with_leases(leases.clone()),
+                        .with_leases(leases.clone())
+                        .with_lease_guards(shared_guards.clone()),
                 )
                 .await
             {

@@ -50,9 +50,9 @@ async fn coding_builtin_adapter_loads_all_builtins_with_explicit_origin() {
     assert!(report.load_errors.is_empty(), "{:?}", report.load_errors);
     assert_eq!(report.loaded_extension_ids, EXPECTED_BUILTINS);
 
-    let contributions = host.contributions();
-    assert_eq!(contributions.entries.len(), EXPECTED_BUILTINS.len());
-    for entry in &contributions.entries {
+    let metadata = host.metadata();
+    assert_eq!(metadata.entries.len(), EXPECTED_BUILTINS.len());
+    for entry in &metadata.entries {
         assert_eq!(entry.origin, ExtensionOrigin::Builtin);
         assert!(
             !entry.extension_id.starts_with("builtin:"),
@@ -89,7 +89,8 @@ async fn plan_extension_contributes_abi_surface_and_defers_input_when_active() {
     assert!(report.load_errors.is_empty(), "{:?}", report.load_errors);
     assert_eq!(report.loaded_extension_ids, vec!["plan"]);
 
-    let contributions = host.contributions();
+    let scoped = host.scoped_contributions_guarded(scope.clone());
+    let contributions = scoped.contributions();
     let tool_names: BTreeSet<String> = contributions
         .tools()
         .map(|t| t.tool.name().to_string())

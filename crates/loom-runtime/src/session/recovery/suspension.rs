@@ -397,12 +397,9 @@ impl RuntimeSession {
         #[cfg(feature = "extensions")]
         let (active_generation, extension_exists) = match self.composite_host.as_ref() {
             Some(host) => {
-                let exists = extension_id.as_deref().is_none_or(|ext_id| {
-                    host.contributions()
-                        .entries
-                        .iter()
-                        .any(|entry| entry.extension_id == ext_id)
-                });
+                let exists = extension_id
+                    .as_deref()
+                    .is_none_or(|ext_id| host.metadata().has_extension(ext_id));
                 (Some(host.current_generation()), exists)
             }
             None => (None, extension_id.is_none()),

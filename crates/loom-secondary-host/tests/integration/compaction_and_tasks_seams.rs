@@ -507,14 +507,15 @@ async fn composite_host_rejects_non_static_adapter_compaction_without_capability
         "expected central COMPACTION_REGISTER rejection, got {:?}",
         report.load_errors
     );
-    assert!(host.contributions().compaction_handler().is_none());
+    assert!(!host.metadata().has_compaction_handler);
     assert!(
         !host
-            .scoped_contributions(scope.clone())
+            .scoped_contributions_guarded(scope.clone())
+            .contributions()
             .entries
             .iter()
             .any(|entry| entry.extension_id == "bypass-ext"),
-        "scoped_contributions must omit rejected extensions"
+        "scoped_contributions_guarded must omit rejected extensions"
     );
     assert_eq!(shutdown_calls.load(Ordering::SeqCst), 1);
     host.dispatch_lifecycle(

@@ -56,7 +56,7 @@ pub(crate) fn current_scoped_native_lease(
         .flatten()
 }
 
-async fn with_scoped_native_leases<F, T>(generation: u64, leases: &LeaseMap, fut: F) -> T
+pub(crate) async fn with_scoped_native_leases<F, T>(generation: u64, leases: &LeaseMap, fut: F) -> T
 where
     F: std::future::Future<Output = T>,
 {

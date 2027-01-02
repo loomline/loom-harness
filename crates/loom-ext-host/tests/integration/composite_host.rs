@@ -208,7 +208,7 @@ impl NativeExtension for VetoExt {
     }
 
     fn manifest(&self) -> AbiManifest {
-        make_manifest("veto-ext", "native", &["session:read"])
+        make_manifest("veto-ext", "native", &["session:read", "hook:register"])
     }
 
     fn build_contributions(
@@ -326,7 +326,7 @@ async fn composite_host_exposes_infos_errors_scopes_mutations_and_services() {
     let host = CompositeExtensionHost::builder()
         .with_adapter(native.clone())
         .with_adapter(tracker)
-        .with_capability("session:read")
+        .with_capabilities(["session:read", "hook:register"])
         .with_lazy_bus(bus)
         .with_jobs(jobs)
         .with_ui(ui)
@@ -364,7 +364,10 @@ async fn composite_host_exposes_infos_errors_scopes_mutations_and_services() {
 
     let infos = host.extension_infos();
     let veto_info = infos.iter().find(|i| i.id == "veto-ext").unwrap();
-    assert_eq!(veto_info.capabilities, vec!["session:read"]);
+    assert_eq!(
+        veto_info.capabilities,
+        vec!["hook:register", "session:read"]
+    );
     assert!(veto_info.errors.is_empty());
 
     let broken_info = infos.iter().find(|i| i.id == "broken-missing-cap").unwrap();
@@ -387,11 +390,12 @@ async fn composite_host_exposes_infos_errors_scopes_mutations_and_services() {
     assert_eq!(runtime_errors[0].message, "transient runtime issue");
     assert!(host.take_runtime_errors().is_empty());
 
-    // scoped_contributions delegates explicitly per scope to adapters.
+    // scoped_contributions_guarded delegates explicitly per scope to adapters.
     let child = AbiExecutionScope::child(&scope, "child-9");
-    let scoped = host.scoped_contributions(child);
+    let scoped = host.scoped_contributions_guarded(child);
     assert!(
         scoped
+            .contributions()
             .entries
             .iter()
             .any(|e| e.extension_id == "scoped-child-9")

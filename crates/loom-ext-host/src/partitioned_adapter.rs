@@ -129,6 +129,16 @@ impl AdapterGeneration for PartitionedGeneration {
         r1.and(r2)
     }
 
+    async fn evict_extensions(
+        &self,
+        extension_ids: &BTreeSet<String>,
+        grace: Duration,
+    ) -> Result<(), LoomError> {
+        let r1 = self.primary.evict_extensions(extension_ids, grace).await;
+        let r2 = self.secondary.evict_extensions(extension_ids, grace).await;
+        r1.and(r2)
+    }
+
     async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
         let r1 = self.primary.shutdown(grace).await;
         let r2 = self.secondary.shutdown(grace).await;

@@ -185,7 +185,7 @@ impl RuntimeSession {
         #[cfg(feature = "extensions")]
         if let Some(host) = &composite_host {
             let ext_models =
-                crate::catalog::extension_catalog_models_from_contributions(&host.contributions());
+                crate::catalog::extension_catalog_models_from_metadata(&host.metadata());
             if !ext_models.is_empty() {
                 catalog = crate::catalog::try_build_catalog_with_extensions(
                     &config,
@@ -261,6 +261,8 @@ impl RuntimeSession {
             &config,
             #[cfg(feature = "extensions")]
             composite_host.as_ref(),
+            #[cfg(feature = "extensions")]
+            &initial_scope,
             #[cfg(feature = "extensions")]
             extension_spec.as_ref(),
             &mut extension_errors,

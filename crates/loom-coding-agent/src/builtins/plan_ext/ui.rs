@@ -25,6 +25,7 @@ pub(super) async fn persist_plan_state(
     scope: &AbiExecutionScope,
     active: bool,
     plan_path: &std::path::Path,
+    lease: Option<&loom_ext::abi::CallLease>,
 ) {
     // Plan status already renders in the footer descriptor (`sync_footer_descriptor`);
     // duplicating `status` on ExtensionState adds a redundant `"state: plan"` badge.
@@ -36,7 +37,7 @@ pub(super) async fn persist_plan_state(
         },
         "status": Value::Null,
     });
-    let call = ServiceCall::new(
+    let mut call = ServiceCall::new(
         PLAN_EXTENSION_ID,
         generation,
         scope.clone(),
@@ -45,6 +46,7 @@ pub(super) async fn persist_plan_state(
         "set_state",
         params,
     );
+    call.lease = lease.cloned();
     if let Err(err) = router.invoke(call).await {
         tracing::debug!(error = %err, "plan extension failed to persist state");
     }
@@ -97,8 +99,9 @@ pub(super) async fn sync_footer_descriptor(
     generation: u64,
     scope: &AbiExecutionScope,
     active: bool,
+    lease: Option<&loom_ext::abi::CallLease>,
 ) {
-    let call = if active {
+    let mut call = if active {
         let descriptor = UiDescriptor {
             extension: PLAN_EXTENSION_ID.to_string(),
             id: PLAN_FOOTER_DESCRIPTOR_ID.to_string(),
@@ -133,6 +136,7 @@ pub(super) async fn sync_footer_descriptor(
             json!({ "id": PLAN_FOOTER_DESCRIPTOR_ID }),
         )
     };
+    call.lease = lease.cloned();
     let _ = router.invoke(call).await;
 }
 
@@ -174,7 +178,11 @@ pub fn plan_ui_document(plan_path: &std::path::Path, contents: Option<&str>) -> 
     }
 }
 
-async fn try_show_plan_modal(shared: &PlanExtShared, scope: &AbiExecutionScope) -> bool {
+async fn try_show_plan_modal(
+    shared: &PlanExtShared,
+    scope: &AbiExecutionScope,
+    lease: Option<&loom_ext::abi::CallLease>,
+) -> bool {
     let Some((generation, router)) = shared.router() else {
         return false;
     };
@@ -182,7 +190,7 @@ async fn try_show_plan_modal(shared: &PlanExtShared, scope: &AbiExecutionScope) 
         &shared.plan().plan_path(),
         shared.plan().plan_contents().as_deref(),
     );
-    let call = ServiceCall::new(
+    let mut call = ServiceCall::new(
         PLAN_EXTENSION_ID,
         generation,
         scope.clone(),
@@ -191,6 +199,7 @@ async fn try_show_plan_modal(shared: &PlanExtShared, scope: &AbiExecutionScope) 
         "show",
         json!({ "document": document }),
     );
+    call.lease = lease.cloned();
     router.invoke(call).await.is_ok()
 }
 
@@ -248,7 +257,7 @@ impl AbiCommand for PlanAbiCommand {
                 "plan mode disabled".to_string()
             }
             "view" => {
-                let _ = try_show_plan_modal(&self.shared, &ctx.scope).await;
+                let _ = try_show_plan_modal(&self.shared, &ctx.scope, None).await;
                 match self.shared.plan().plan_contents() {
                     Some(contents) => format!(
                         "plan ({}):\n{contents}",
@@ -313,7 +322,9 @@ impl ServiceHandler for PlanRpcHandler {
                         ));
                     }
                 };
-                self.shared.set_active_and_sync(next, &call.scope).await;
+                self.shared
+                    .set_active_and_sync_with_lease(next, &call.scope, call.lease.as_ref())
+                    .await;
                 let plan = self.shared.plan();
                 Ok(json!({
                     "active": plan.is_active(),
@@ -322,7 +333,8 @@ impl ServiceHandler for PlanRpcHandler {
                 }))
             }
             "view" => {
-                let shown = try_show_plan_modal(&self.shared, &call.scope).await;
+                let shown =
+                    try_show_plan_modal(&self.shared, &call.scope, call.lease.as_ref()).await;
                 let plan = self.shared.plan();
                 Ok(json!({
                     "active": plan.is_active(),

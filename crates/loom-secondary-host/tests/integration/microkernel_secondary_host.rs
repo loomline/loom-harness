@@ -613,7 +613,7 @@ async fn non_coding_voice_domain_host_with_custom_mode_service_and_slot() {
     assert_eq!(report.generation, 1);
     assert!(report.load_errors.is_empty(), "{:?}", report.load_errors);
     assert_eq!(
-        composite.contributions().custom_slot(VOICE_TRIGGER_SLOT),
+        composite.metadata().custom_slot(VOICE_TRIGGER_SLOT),
         vec![&json!({ "phrase": "hey loom", "source": "native" })]
     );
 
@@ -815,10 +815,7 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
     assert_eq!(gen1.generation, 1);
     assert!(gen1.load_errors.is_empty(), "{:?}", gen1.load_errors);
     assert_eq!(
-        composite
-            .contributions()
-            .custom_slot(VOICE_TRIGGER_SLOT)
-            .len(),
+        composite.metadata().custom_slot(VOICE_TRIGGER_SLOT).len(),
         2
     );
 

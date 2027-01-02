@@ -277,7 +277,7 @@ async fn session_start_calls_services_on_initial_load_and_reload() {
     );
     // Gen 1's job was cancelled during reload phase 2.
     assert_eq!(jobs.active_job_count("s1"), 1);
-    assert_eq!(host.contributions().custom_slot("voice_commands").len(), 1);
+    assert_eq!(host.metadata().custom_slot("voice_commands").len(), 1);
 }
 
 struct ShutdownPublisher {

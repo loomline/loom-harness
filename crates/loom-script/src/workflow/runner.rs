@@ -280,15 +280,22 @@ impl WorkflowBridge {
             });
         }
 
+        let is_pipeline_only_timeout = match (self.deadline, extra_deadline) {
+            (Some(workflow_at), Some(pipeline_at)) => pipeline_at < workflow_at,
+            (None, Some(_)) => true,
+            _ => false,
+        };
         let executor = Arc::clone(&self.executor);
         let parent_id = self.parent_session_id.clone();
         let depth = self.depth;
-        let call_cancel = self.cancel.clone();
+        let workflow_cancel = self.cancel.clone();
+        let stage_cancel = self.cancel.child_token();
         let timed_out = Arc::clone(&self.timed_out);
         let workflow_timeout_ms = self.workflow_timeout_ms;
 
         let result = self.handle.block_on(async move {
-            let fut = executor.run_parallel(&parent_id, depth, tasks, options, call_cancel.clone());
+            let fut =
+                executor.run_parallel(&parent_id, depth, tasks, options, stage_cancel.clone());
             tokio::pin!(fut);
             if let Some(at) = effective_deadline {
                 let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(at));
@@ -296,12 +303,20 @@ impl WorkflowBridge {
                 tokio::select! {
                     res = &mut fut => res,
                     _ = &mut sleep => {
-                        call_cancel.cancel();
-                        timed_out.store(true, Ordering::Release);
-                        Err(LoomError::new(
-                            ErrorKind::Timeout,
-                            timeout_message(workflow_timeout_ms),
-                        ))
+                        stage_cancel.cancel();
+                        if is_pipeline_only_timeout {
+                            Err(LoomError::new(
+                                ErrorKind::Timeout,
+                                "pipeline timed out".to_string(),
+                            ))
+                        } else {
+                            workflow_cancel.cancel();
+                            timed_out.store(true, Ordering::Release);
+                            Err(LoomError::new(
+                                ErrorKind::Timeout,
+                                timeout_message(workflow_timeout_ms),
+                            ))
+                        }
                     }
                 }
             } else {
@@ -317,7 +332,8 @@ impl WorkflowBridge {
                 Ok(parallel_result)
             }
             Err(err) => {
-                if matches!(err.kind, ErrorKind::Timeout | ErrorKind::Cancelled) {
+                let is_fatal_timeout = err.kind == ErrorKind::Timeout && !is_pipeline_only_timeout;
+                if is_fatal_timeout || err.kind == ErrorKind::Cancelled {
                     *self.fatal_error.borrow_mut() = Some(err.clone());
                 }
                 Err(mlua::Error::RuntimeError(err.message))
@@ -521,15 +537,10 @@ fn create_pipeline_fn(
                 if let Some(at) = pipeline_deadline
                     && Instant::now() >= at
                 {
-                    let err = LoomError::new(
-                        ErrorKind::Timeout,
-                        format!(
-                            "pipeline timed out after {} ms",
-                            pipeline_timeout_ms.unwrap_or(0)
-                        ),
-                    );
-                    *bridge.fatal_error.borrow_mut() = Some(err.clone());
-                    return Err(mlua::Error::RuntimeError(err.message));
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "pipeline timed out after {} ms",
+                        pipeline_timeout_ms.unwrap_or(0)
+                    )));
                 }
                 let entry: LuaValue = stages_table.raw_get(i)?;
                 let resolved_stage = match entry {
@@ -838,4 +849,96 @@ fn parallel_result_to_lua(lua: &Lua, result: &ParallelResult) -> mlua::Result<Lu
     }
     out.set("items", items)?;
     Ok(LuaValue::Table(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use loom_subagent::{PipelineOptions, PipelineResult, PipelineStage, WorkflowItemOutcome};
+
+    struct SlowThenFastExecutor;
+
+    #[async_trait]
+    impl WorkflowExecutor for SlowThenFastExecutor {
+        async fn run_parallel(
+            &self,
+            _parent_session_id: &str,
+            _depth: usize,
+            tasks: Vec<WorkflowTaskSpec>,
+            _options: ParallelOptions,
+            cancel: CancellationToken,
+        ) -> Result<ParallelResult, LoomError> {
+            if tasks.iter().any(|t| t.prompt == "slow") {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    () = cancel.cancelled() => {
+                        return Err(LoomError::new(ErrorKind::Cancelled, "stage cancelled"));
+                    }
+                }
+            }
+            assert!(
+                !cancel.is_cancelled(),
+                "workflow token must stay uncancelled after a caught pipeline timeout"
+            );
+            Ok(ParallelResult {
+                all_succeeded: true,
+                cancelled: false,
+                items: tasks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, task)| WorkflowItemOutcome {
+                        id: task.id,
+                        index,
+                        subagent: task.subagent,
+                        ok: true,
+                        child_session_id: None,
+                        output: Some("recovered".to_string()),
+                        envelope: None,
+                        error: None,
+                    })
+                    .collect(),
+            })
+        }
+
+        async fn run_pipeline(
+            &self,
+            _parent_session_id: &str,
+            _depth: usize,
+            _stages: Vec<PipelineStage>,
+            _options: PipelineOptions,
+            _cancel: CancellationToken,
+        ) -> Result<PipelineResult, LoomError> {
+            unreachable!("LuaWorkflowRunner drives stages via run_parallel")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipeline_timeout_is_catchable_and_preserves_workflow_cancellation_token() {
+        let runner = LuaWorkflowRunner::new();
+        let script = r#"
+local ok, err = pcall(function()
+  return loom.pipeline({
+    { subagent = "worker", prompt = "slow" },
+  }, { timeout_ms = 50 })
+end)
+if ok then
+  error("expected pipeline timeout error")
+end
+local next_res = loom.parallel({
+  { subagent = "worker", prompt = "fast" },
+})
+return { caught = true, recovered = next_res.items[1].output }
+"#;
+        let result = runner
+            .run(
+                Arc::new(SlowThenFastExecutor),
+                WorkflowRunRequest::inline("catch-pipeline-timeout", script, "sess-wf")
+                    .with_timeout_ms(5_000),
+            )
+            .await
+            .expect("workflow should recover after catching pipeline timeout");
+        assert_eq!(result.output["caught"], serde_json::json!(true));
+        assert_eq!(result.output["recovered"], serde_json::json!("recovered"));
+    }
 }

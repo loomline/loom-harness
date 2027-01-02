@@ -683,6 +683,28 @@ impl JobService for ScopedJobService {
 
         {
             let mut entries = self.entries.write().expect("job entries lock poisoned");
+            if let Some(idem_key) = idempotency_key.as_deref() {
+                let in_memory_match = entries
+                    .values()
+                    .find(|entry| {
+                        let branch_matches = match (&entry.record.branch_id, &record.branch_id) {
+                            (Some(existing), Some(wanted)) => existing == wanted,
+                            _ => entry.record.branch == record.branch,
+                        };
+                        let visible = executor.as_ref().is_none_or(|exec| {
+                            exec.is_visible_on_active_branch(scope, &entry.record)
+                        });
+                        entry.record.session_id == scope.session_id
+                            && entry.record.extension_id == extension_id
+                            && entry.record.idempotency_key.as_deref() == Some(idem_key)
+                            && branch_matches
+                            && visible
+                    })
+                    .map(|entry| entry.record.job_id.clone());
+                if let Some(existing_id) = in_memory_match {
+                    return Ok(existing_id);
+                }
+            }
             if entries.contains_key(&key) {
                 return Err(ServiceError::InvalidParams(format!(
                     "job `{job_id}` already exists for extension `{extension_id}` in session `{}`",

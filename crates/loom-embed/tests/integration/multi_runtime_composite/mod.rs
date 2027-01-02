@@ -140,10 +140,7 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
     assert_eq!(gen1.generation, 1);
     assert!(gen1.load_errors.is_empty(), "{:?}", gen1.load_errors);
     assert_eq!(
-        composite
-            .contributions()
-            .custom_slot(VOICE_TRIGGER_SLOT)
-            .len(),
+        composite.metadata().custom_slot(VOICE_TRIGGER_SLOT).len(),
         3,
         "expected custom_slot contributions from native, lua, and rpc"
     );
@@ -304,7 +301,8 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
         .await
         .expect("drain gen 1");
 
-    let lua_bus_cmd = composite
+    let lua_bus_scoped = composite.scoped_contributions_guarded(root_scope.clone());
+    let lua_bus_cmd = lua_bus_scoped
         .contributions()
         .commands()
         .find(|cmd| cmd.spec().name == "lua_bus_state")
@@ -475,4 +473,30 @@ async fn lua_adapter_isolated_tool_and_hook_in_composite_session() {
     assert_eq!(text, "note:ok");
 
     composite.shutdown(scope).await.expect("shutdown");
+}
+
+#[test]
+fn with_composite_host_clears_options_disabled_and_preserves_existing_extension_host_spec() {
+    let composite = Arc::new(CompositeExtensionHost::builder().build());
+    let custom_spec = loom_runtime::ExtensionHostSpec::new().with_default_runtime("custom-rt");
+    let options = loom_runtime::SessionOptions::new()
+        .without_extensions()
+        .with_extension_host_spec(custom_spec);
+    let mut disabled_options = options.clone();
+    disabled_options.extensions_disabled = true;
+
+    let builder = EmbeddingBuilder::in_memory()
+        .with_options(disabled_options)
+        .with_composite_host(composite.clone());
+    let resolved = builder.session_options();
+    assert!(!resolved.extensions_disabled);
+    let spec = resolved
+        .extension_host
+        .expect("existing ExtensionHostSpec must be preserved");
+    assert_eq!(spec.default_runtime.as_deref(), Some("custom-rt"));
+    assert!(spec.preloaded_host.is_some());
+    assert!(Arc::ptr_eq(
+        spec.preloaded_host.as_ref().unwrap(),
+        &composite
+    ));
 }

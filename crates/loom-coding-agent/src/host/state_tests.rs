@@ -65,6 +65,7 @@ fn weak_middlewares_do_not_form_arc_cycle_with_coding_host_state() {
         builtin_tool_names: HashSet::new(),
         extension_hooks: HookRegistry::new(),
         extension_set: None,
+        scoped_contributions: None,
         mcp_servers_snapshot: None,
         user_mcp_servers: None,
         parent_prompt_sections: None,

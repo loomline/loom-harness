@@ -187,8 +187,16 @@ pub fn parse_extension_catalog_model(
 pub fn extension_catalog_models_from_contributions(
     contributions: &loom_ext::abi::ExtensionContributionSet,
 ) -> Vec<ModelInfo> {
+    extension_catalog_models_from_metadata(&contributions.metadata_view())
+}
+
+/// Extract all valid `catalog_models` entries from a non-executable
+/// [`loom_ext::abi::ExtensionMetadataView`].
+pub fn extension_catalog_models_from_metadata(
+    metadata: &loom_ext::abi::ExtensionMetadataView,
+) -> Vec<ModelInfo> {
     let mut models = Vec::new();
-    for provider in contributions.providers() {
+    for provider in &metadata.providers {
         for raw in &provider.catalog_models {
             match parse_extension_catalog_model(&provider.name, raw) {
                 Ok(info) => models.push(info),

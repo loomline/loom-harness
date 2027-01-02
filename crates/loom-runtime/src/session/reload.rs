@@ -90,6 +90,7 @@ impl RuntimeSession {
         #[cfg(feature = "extensions")] composite_host: Option<
             &Arc<loom_ext_host::CompositeExtensionHost>,
         >,
+        #[cfg(feature = "extensions")] scope: &loom_ext::abi::AbiExecutionScope,
         #[cfg(feature = "extensions")] extension_spec: Option<
             &crate::extensions::ExtensionHostSpec,
         >,
@@ -100,8 +101,9 @@ impl RuntimeSession {
             let disable = extension_spec.is_some_and(|spec| spec.disable_extension_mcp_servers);
             match composite_host {
                 Some(host) => {
+                    let scoped = host.scoped_contributions_guarded(scope.clone());
                     let collected = crate::mcp::extensions::collect_extension_mcp_servers(
-                        &host.contributions(),
+                        scoped.contributions(),
                         Some(&host.effective_grants()),
                         config.trust_project,
                         disable,
@@ -326,17 +328,23 @@ impl RuntimeSession {
         policy: Option<&Arc<dyn super::seams::ExtensionLoadPolicy>>,
     ) -> Result<Option<PreparedSessionCommit>, LoomError> {
         let reloaded = prepared.is_some();
-        let live_contributions;
+        let scoped_contributions;
         let live_grants;
         let (candidate_contributions, candidate_grants): (
             &ExtensionContributionSet,
             &BTreeMap<String, GrantedCapabilities>,
         ) = match prepared {
-            Some(staged) => (staged.contributions(), staged.effective_grants()),
+            Some(staged) => {
+                scoped_contributions = staged.scoped_contributions_guarded(self.main_scope());
+                (
+                    scoped_contributions.contributions(),
+                    staged.effective_grants(),
+                )
+            }
             None => {
-                live_contributions = host.contributions();
+                scoped_contributions = host.scoped_contributions_guarded(self.main_scope());
                 live_grants = host.effective_grants();
-                (&live_contributions, &live_grants)
+                (scoped_contributions.contributions(), &live_grants)
             }
         };
 
@@ -440,8 +448,8 @@ impl RuntimeSession {
             resources_changed.then(|| self.build_next_resource_snapshot(Arc::new(merged)));
         let prepared_agent = self.prepare_agent_rebuild(AgentRebuildOverrides {
             candidate_snapshot,
-            candidate_contributions: Some(candidate_contributions),
-            candidate_effective_grants: Some(candidate_grants),
+            candidate_contributions: reloaded.then_some(candidate_contributions),
+            candidate_effective_grants: reloaded.then_some(candidate_grants),
             candidate_catalog: Some(&candidate_catalog),
             candidate_resolved: Some(&candidate_resolved),
             candidate_provider: candidate_provider.as_ref(),
@@ -491,9 +499,10 @@ impl RuntimeSession {
                 .unwrap_or_default();
             let previous_generation = host.current_generation();
             let previous_ext_providers: Vec<String> = host
-                .contributions()
-                .providers()
-                .map(|provider| provider.name.clone())
+                .metadata()
+                .providers
+                .into_iter()
+                .map(|provider| provider.name)
                 .collect();
 
             let inputs = self.session_reload_inputs(&extra_capabilities)?;
@@ -502,7 +511,7 @@ impl RuntimeSession {
 
             let extensions_enabled = self.config.extensions_host_enabled();
             if !extensions_enabled {
-                let has_loaded = !host.contributions().entries.is_empty();
+                let has_loaded = !host.metadata().is_empty();
                 if has_loaded {
                     let scope = self.main_scope();
                     let source = StaticExtensionSource::new(Vec::new());
@@ -632,8 +641,8 @@ impl RuntimeSession {
                 self.provider = provider;
             }
             if let Some(policy) = &policy {
-                let committed = host.contributions();
-                policy.on_committed(Some(&committed));
+                let committed = host.scoped_contributions_guarded(self.main_scope());
+                policy.on_committed(Some(committed.contributions()));
             }
             self.commit_agent_rebuild(commit.prepared_agent);
             #[cfg(feature = "mcp")]

@@ -433,25 +433,54 @@ impl CodingSession {
         let store = self.host.session().store();
         let plan = self.host.state().plan_ref();
         plan.set_active(active);
-        if let Some(shared) = self.host.state().plan_ext_shared() {
+        if let Some(composite) = self.host.session().composite_host().cloned()
+            && composite
+                .metadata()
+                .find_rpc_method("ext/plan/toggle")
+                .is_some()
+        {
             let scope = self.host.session().main_scope();
+            let params = serde_json::json!({ "active": active });
+            let cancel = loom_core::CancellationToken::new();
             match tokio::runtime::Handle::try_current() {
                 Ok(handle)
                     if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
                 {
-                    tokio::task::block_in_place(|| {
-                        handle.block_on(shared.persist_and_sync_ui(active, &scope));
+                    let res = tokio::task::block_in_place(|| {
+                        handle.block_on(composite.invoke_extension_rpc(
+                            "ext/plan/toggle",
+                            params,
+                            scope,
+                            cancel,
+                        ))
                     });
+                    if let Err(err) = res {
+                        tracing::debug!(error = %err, "ext/plan/toggle RPC failed during set_plan_mode");
+                        crate::host::persist_plan_state_to_store(store.as_ref(), &session_id, plan);
+                    }
                 }
                 Ok(handle) => {
                     crate::host::persist_plan_state_to_store(store.as_ref(), &session_id, plan);
-                    let shared_clone = shared.clone();
                     handle.spawn(async move {
-                        shared_clone.persist_and_sync_ui(active, &scope).await;
+                        if let Err(err) = composite
+                            .invoke_extension_rpc("ext/plan/toggle", params, scope, cancel)
+                            .await
+                        {
+                            tracing::debug!(error = %err, "ext/plan/toggle RPC failed during set_plan_mode");
+                        }
                     });
                 }
                 Err(_) => {
-                    futures::executor::block_on(shared.persist_and_sync_ui(active, &scope));
+                    let res = futures::executor::block_on(composite.invoke_extension_rpc(
+                        "ext/plan/toggle",
+                        params,
+                        scope,
+                        cancel,
+                    ));
+                    if let Err(err) = res {
+                        tracing::debug!(error = %err, "ext/plan/toggle RPC failed during set_plan_mode");
+                        crate::host::persist_plan_state_to_store(store.as_ref(), &session_id, plan);
+                    }
                 }
             }
         } else {

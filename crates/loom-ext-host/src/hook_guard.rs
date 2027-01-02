@@ -470,6 +470,36 @@ pub fn validate_contribution_capabilities(
             format!("hook registration requires capability `{HOOK_REGISTER}`"),
         ));
     }
+    if !contribution.session_mutations.is_empty() {
+        if !support_matrix.supports_session_mutations {
+            return Err(ExtensionLoadError::new(
+                extension_id,
+                runtime_kind,
+                format!("session mutations are not supported by runtime `{runtime_kind}`"),
+            ));
+        }
+        if !grants.contains(HOOK_REGISTER) {
+            return Err(ExtensionLoadError::new(
+                extension_id,
+                runtime_kind,
+                format!("session mutation registration requires capability `{HOOK_REGISTER}`"),
+            ));
+        }
+    }
+    if !contribution.resource_discovery_hooks.is_empty() && !grants.contains(HOOK_REGISTER) {
+        return Err(ExtensionLoadError::new(
+            extension_id,
+            runtime_kind,
+            format!("resource discovery hook registration requires capability `{HOOK_REGISTER}`"),
+        ));
+    }
+    if !contribution.rpc_methods.is_empty() && !support_matrix.supports_rpc_methods {
+        return Err(ExtensionLoadError::new(
+            extension_id,
+            runtime_kind,
+            format!("RPC method registration is not supported by runtime `{runtime_kind}`"),
+        ));
+    }
     for hook in &contribution.hooks {
         for &point in &hook.points {
             if !support_matrix.supports_hook(point) {

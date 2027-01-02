@@ -5,6 +5,7 @@ mod capability_enforcement;
 mod composite_host;
 mod job_runtime_hygiene;
 mod lease_and_rollback;
+mod metadata_and_leases;
 mod orchestration;
 mod prepared_reload;
 mod reload_safety;

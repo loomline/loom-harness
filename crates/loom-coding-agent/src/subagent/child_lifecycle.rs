@@ -80,7 +80,7 @@ pub(crate) fn build_child_model_catalog(
         return base;
     };
     let ext_models =
-        loom_runtime::extension_catalog_models_from_contributions(&host.contributions());
+        loom_runtime::catalog::extension_catalog_models_from_metadata(&host.metadata());
     if ext_models.is_empty() {
         return base;
     }

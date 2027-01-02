@@ -956,6 +956,12 @@ impl ScopedUiService {
         }
         let had_resource = {
             let store = self.store.read().expect("ui store lock poisoned");
+            if store.active_generation > 0 && store.active_generation != generation {
+                return Err(ServiceError::StaleGeneration {
+                    expected: store.active_generation,
+                    actual: generation,
+                });
+            }
             match store
                 .sessions
                 .get(&scope.session_id)
@@ -967,6 +973,12 @@ impl ScopedUiService {
                         existing.declaration.extension
                     )));
                 }
+                Some(existing) if existing.generation != generation => {
+                    return Err(ServiceError::StaleGeneration {
+                        expected: existing.generation,
+                        actual: generation,
+                    });
+                }
                 Some(_) => true,
                 None => false,
             }
@@ -976,14 +988,26 @@ impl ScopedUiService {
         }
         if had_resource {
             let mut store = self.store.write().expect("ui store lock poisoned");
+            if store.active_generation > 0 && store.active_generation != generation {
+                return Err(ServiceError::StaleGeneration {
+                    expected: store.active_generation,
+                    actual: generation,
+                });
+            }
             if let Some(state) = store.sessions.get_mut(&scope.session_id) {
-                if let Some(existing) = state.resources.get(uri)
-                    && existing.declaration.extension != extension_id
-                {
-                    return Err(ServiceError::OwnershipViolation(format!(
-                        "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
-                        existing.declaration.extension
-                    )));
+                if let Some(existing) = state.resources.get(uri) {
+                    if existing.declaration.extension != extension_id {
+                        return Err(ServiceError::OwnershipViolation(format!(
+                            "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
+                            existing.declaration.extension
+                        )));
+                    }
+                    if existing.generation != generation {
+                        return Err(ServiceError::StaleGeneration {
+                            expected: existing.generation,
+                            actual: generation,
+                        });
+                    }
                 }
                 state.resources.remove(uri);
             }

@@ -91,8 +91,17 @@ pub struct RpcAdapterGeneration {
     generation: u64,
     contributions: ExtensionContributionSet,
     load_errors: Vec<ExtensionLoadError>,
-    extensions: Vec<LoadedRpcExtension>,
+    extensions: std::sync::RwLock<Vec<Arc<LoadedRpcExtension>>>,
     generation_leases: Mutex<BTreeMap<String, CallLease>>,
+}
+
+impl RpcAdapterGeneration {
+    fn snapshot_extensions(&self) -> Vec<Arc<LoadedRpcExtension>> {
+        self.extensions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 #[async_trait]
@@ -128,9 +137,10 @@ impl AdapterGeneration for RpcAdapterGeneration {
             event,
             scope,
             leases,
+            ..
         } = request;
         let mut first_error = None;
-        for ext in &self.extensions {
+        for ext in self.snapshot_extensions() {
             let call_id = format!(
                 "rpc-abi-lifecycle-{}-{}",
                 ext.extension_id,
@@ -171,7 +181,7 @@ impl AdapterGeneration for RpcAdapterGeneration {
     async fn dispatch_bus(&self, request: BusDispatchRequest) -> Result<(), LoomError> {
         let BusDispatchRequest { envelope, leases } = request;
         let mut first_error = None;
-        for ext in &self.extensions {
+        for ext in self.snapshot_extensions() {
             if !matches_bus_topic(&ext.bus_topics, &envelope.topic) {
                 continue;
             }
@@ -221,11 +231,39 @@ impl AdapterGeneration for RpcAdapterGeneration {
         }
     }
 
+    async fn evict_extensions(
+        &self,
+        extension_ids: &BTreeSet<String>,
+        grace: Duration,
+    ) -> Result<(), LoomError> {
+        if extension_ids.is_empty() {
+            return Ok(());
+        }
+        let evicted: Vec<Arc<LoadedRpcExtension>> = {
+            let mut extensions = self.extensions.write().unwrap_or_else(|e| e.into_inner());
+            let mut removed = Vec::new();
+            let mut kept = Vec::with_capacity(extensions.len());
+            for ext in extensions.drain(..) {
+                if extension_ids.contains(&ext.extension_id) {
+                    removed.push(ext);
+                } else {
+                    kept.push(ext);
+                }
+            }
+            *extensions = kept;
+            removed
+        };
+        let futures = evicted.iter().map(|ext| ext.transport.shutdown(grace));
+        let results = futures::future::join_all(futures).await;
+        for result in results {
+            result?;
+        }
+        Ok(())
+    }
+
     async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
-        let futures = self
-            .extensions
-            .iter()
-            .map(|ext| ext.transport.shutdown(grace));
+        let snapshot = self.snapshot_extensions();
+        let futures = snapshot.iter().map(|ext| ext.transport.shutdown(grace));
         let results = futures::future::join_all(futures).await;
         for result in results {
             result?;
@@ -256,7 +294,7 @@ impl RpcAdapterGeneration {
         per_ext_leases: &BTreeMap<String, CallLease>,
     ) -> ExtensionContributionSet {
         let mut set = ExtensionContributionSet::new();
-        for ext in &self.extensions {
+        for ext in self.snapshot_extensions() {
             let lease = per_ext_leases.get(&ext.extension_id).cloned();
             let mut contribution =
                 ExtensionContribution::new(ext.extension_id.clone(), ext.origin.clone());
@@ -800,7 +838,7 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
             generation: request.generation,
             contributions,
             load_errors,
-            extensions,
+            extensions: std::sync::RwLock::new(extensions.into_iter().map(Arc::new).collect()),
             generation_leases: Mutex::new(BTreeMap::new()),
         }))
     }

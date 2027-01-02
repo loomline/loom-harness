@@ -126,6 +126,9 @@ pub struct SubagentContext {
     /// Extension host, if any, for deriving scoped child tools, hooks, and
     /// middlewares.
     pub extension_set: Option<Arc<CompositeExtensionHost>>,
+    /// Guarded scoped extension contributions bound to this child context's
+    /// scope. Dropping the last clone revokes the child's call leases.
+    pub scoped_contributions: Option<Arc<loom_ext_host::ScopedContributions>>,
     /// Configured MCP servers snapshotted at parent session startup for
     /// `OnDemand` inheritance and reference validation.
     pub mcp_servers_snapshot: Option<BTreeMap<String, McpServerConfig>>,

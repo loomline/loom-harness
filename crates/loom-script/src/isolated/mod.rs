@@ -651,7 +651,8 @@ impl RuntimeAdapter for LuaRuntimeAdapter {
                 .load_one(0, spec, host_capabilities, Arc::clone(&router), None, None)
                 .await
             {
-                Ok((contribution, _vm)) => {
+                Ok((contribution, handlers)) => {
+                    handlers.vm.shutdown(Duration::from_millis(50)).await;
                     preview.contributions.push(contribution);
                 }
                 Err(error) => {
@@ -741,4 +742,65 @@ fn read_entry_source(spec: &ExtensionLoadSpec) -> Result<(String, String), Strin
     let script = std::fs::read_to_string(&canonical_entry)
         .map_err(|e| format!("failed to read entry `{}`: {e}", full_path.display()))?;
     Ok((full_path.display().to_string(), script))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preview_shuts_down_temporary_vm_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("main.lua");
+        std::fs::write(
+            &entry,
+            r#"
+loom.register_tool({
+  name = "preview_probe",
+  description = "probe",
+  parameters = { type = "object", properties = {} },
+  execute = function() return "ok" end
+})
+"#,
+        )
+        .unwrap();
+        let mut manifest = loom_ext::abi::AbiManifest::minimal("preview-vm-test", "0.1.0");
+        manifest.runtime = Some("lua".to_string());
+        manifest.api_version = ABI_API_VERSION;
+        manifest.entry = Some("main.lua".to_string());
+        manifest.requires = vec![loom_ext::abi::TOOL_REGISTER.to_string()];
+        let spec = ExtensionLoadSpec {
+            id: "preview-vm-test".to_string(),
+            origin: ExtensionOrigin::extension("preview-vm-test"),
+            manifest,
+            root_dir: Some(dir.path().to_path_buf()),
+            config: JsonValue::Null,
+            consented_capabilities: None,
+        };
+        let adapter = LuaRuntimeAdapter::new();
+        let host_caps = BTreeSet::from([loom_ext::abi::TOOL_REGISTER.to_string()]);
+        let preview = adapter.preview(&[spec], &host_caps).await.unwrap();
+        assert!(preview.load_errors.is_empty(), "{:?}", preview.load_errors);
+        let tool = preview
+            .contributions
+            .tools()
+            .next()
+            .expect("tool registered")
+            .tool
+            .clone();
+        let result = tool
+            .execute(
+                serde_json::json!({}),
+                loom_core::ToolContext::new(
+                    "c1",
+                    "preview_probe",
+                    loom_core::CancellationToken::new(),
+                ),
+            )
+            .await;
+        assert!(
+            result.is_error,
+            "preview VM must already be shut down when preview returns"
+        );
+    }
 }

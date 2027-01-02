@@ -261,9 +261,10 @@ async fn dispatch_custom_point_preserves_live_generation_leases_for_all_native_e
         .await
         .unwrap();
 
-    // Both non-subscribing and subscribing extensions' live generation-scoped
-    // tools must STILL hold their live root generation leases afterward!
-    let live = host.contributions();
+    // Both non-subscribing and subscribing extensions' live scoped tools
+    // must hold valid root leases afterward.
+    let live_scoped = host.scoped_contributions_guarded(root_scope.clone());
+    let live = live_scoped.contributions();
     let nonsub_tool = live
         .tools()
         .find(|t| t.tool.name() == "nonsub_probe")
@@ -332,8 +333,11 @@ async fn concurrent_scoped_contributions_isolate_subagent_and_root_leases() {
     // Materialize subagent first, then root concurrently — previously the
     // second call overwrote `entry.active_lease` so the subagent tool escalated to Root!
     let root_scope = AbiExecutionScope::root("sess-root");
-    let sub_contribs = host.scoped_contributions(AbiExecutionScope::child(&root_scope, "sess-sub"));
-    let root_contribs = host.scoped_contributions(root_scope);
+    let sub_scoped =
+        host.scoped_contributions_guarded(AbiExecutionScope::child(&root_scope, "sess-sub"));
+    let root_scoped = host.scoped_contributions_guarded(root_scope);
+    let sub_contribs = sub_scoped.contributions();
+    let root_contribs = root_scoped.contributions();
 
     let sub_tool = sub_contribs
         .tools()
@@ -616,8 +620,10 @@ async fn scoped_contributions_isolate_leases_for_provider_mutation_discovery_and
     host.load(&source, root_scope.clone()).await.unwrap();
 
     let sub_scope = AbiExecutionScope::child(&root_scope, "sess-sub");
-    let sub_contribs = host.scoped_contributions(sub_scope.clone());
-    let root_contribs = host.scoped_contributions(root_scope.clone());
+    let sub_scoped = host.scoped_contributions_guarded(sub_scope.clone());
+    let root_scoped = host.scoped_contributions_guarded(root_scope.clone());
+    let sub_contribs = sub_scoped.contributions();
+    let root_contribs = root_scoped.contributions();
 
     let mutation = SessionMutation::Switch {
         target_entry_id: "entry-1".to_string(),

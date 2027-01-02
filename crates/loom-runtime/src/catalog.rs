@@ -13,7 +13,8 @@ use loom_providers::{
 };
 
 pub use crate::catalog_ext::{
-    extension_catalog_models_from_contributions, parse_extension_catalog_model,
+    extension_catalog_models_from_contributions, extension_catalog_models_from_metadata,
+    parse_extension_catalog_model,
 };
 use crate::catalog_overlay::catalog_overlay_for_config;
 use crate::config::{

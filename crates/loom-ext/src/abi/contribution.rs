@@ -911,4 +911,11 @@ impl ExtensionContributionSet {
             .flatten()
             .collect()
     }
+
+    /// Projects non-executable static metadata and descriptors from this
+    /// contribution set without exposing live tools, hooks, middlewares,
+    /// commands, providers, RPC handlers, or session mutation handlers.
+    pub fn metadata_view(&self) -> crate::abi::metadata::ExtensionMetadataView {
+        crate::abi::metadata::ExtensionMetadataView::from_contributions(self)
+    }
 }

@@ -837,9 +837,8 @@ impl ExtensionFacet for RuntimeSessionBackend {
         #[cfg(feature = "extensions")]
         if let Some(composite) = self.session.composite_host() {
             let rpc_meta = composite
-                .contributions()
-                .rpc_methods()
-                .find(|entry| entry.qualified_name() == method)
+                .metadata()
+                .find_rpc_method(method)
                 .map(|entry| (entry.extension_id.clone(), composite.current_generation()));
             if let Some((extension_id, generation)) = rpc_meta {
                 self.session.authorize_privileged_action(

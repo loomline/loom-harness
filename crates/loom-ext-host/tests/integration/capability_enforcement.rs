@@ -524,7 +524,8 @@ async fn composite_host_filters_undeclared_middleware_points_across_prepared_and
         .await
         .expect("prepare_reload should accept model-only middleware");
 
-    let staged_mw = prepared
+    let staged_scoped = prepared.scoped_contributions_guarded(scope.clone());
+    let staged_mw = staged_scoped
         .contributions()
         .middlewares()
         .next()
@@ -534,9 +535,11 @@ async fn composite_host_filters_undeclared_middleware_points_across_prepared_and
     assert_eq!(mw.tool_calls.load(Ordering::SeqCst), 0);
     assert_eq!(mw.compaction_calls.load(Ordering::SeqCst), 0);
     assert_eq!(mw.system_prompt_calls.load(Ordering::SeqCst), 0);
+    drop(staged_scoped);
 
-    let prepared_scoped = prepared.scoped_contributions(scope.clone());
+    let prepared_scoped = prepared.scoped_contributions_guarded(scope.clone());
     let prepared_scoped_mw = prepared_scoped
+        .contributions()
         .middlewares()
         .next()
         .expect("prepared scoped middleware present");
@@ -545,6 +548,7 @@ async fn composite_host_filters_undeclared_middleware_points_across_prepared_and
     assert_eq!(mw.tool_calls.load(Ordering::SeqCst), 0);
     assert_eq!(mw.compaction_calls.load(Ordering::SeqCst), 0);
     assert_eq!(mw.system_prompt_calls.load(Ordering::SeqCst), 0);
+    drop(prepared_scoped);
 
     host.commit_reload(prepared)
         .await

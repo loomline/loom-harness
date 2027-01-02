@@ -140,6 +140,7 @@ async fn child_worktree_keeps_extension_tools_when_every_builtin_is_overridden()
         builtin_tool_names,
         extension_hooks: loom_core::HookRegistry::new(),
         extension_set: None,
+        scoped_contributions: None,
         mcp_servers_snapshot: None,
         user_mcp_servers: None,
         parent_prompt_sections: None,
@@ -284,6 +285,7 @@ fn child_derivation_uses_custom_provider_factory_from_services() {
         builtin_tool_names: HashSet::new(),
         extension_hooks: HookRegistry::new(),
         extension_set: None,
+        scoped_contributions: None,
         mcp_servers_snapshot: None,
         user_mcp_servers: None,
         parent_prompt_sections: None,
@@ -343,6 +345,7 @@ fn subagent_context_reads_live_resource_snapshot_updates() {
         builtin_tool_names: HashSet::new(),
         extension_hooks: HookRegistry::new(),
         extension_set: None,
+        scoped_contributions: None,
         mcp_servers_snapshot: None,
         user_mcp_servers: None,
         parent_prompt_sections: None,
@@ -446,6 +449,7 @@ async fn child_derivation_preserves_extension_provided_skill_tool_override() {
         builtin_tool_names,
         extension_hooks: HookRegistry::new(),
         extension_set: None,
+        scoped_contributions: None,
         mcp_servers_snapshot: None,
         user_mcp_servers: None,
         parent_prompt_sections: None,
@@ -550,6 +554,7 @@ fn inline_pinned_provenance_does_not_inherit_live_registry_origin_path() {
         builtin_tool_names: HashSet::new(),
         extension_hooks: HookRegistry::new(),
         extension_set: None,
+        scoped_contributions: None,
         mcp_servers_snapshot: None,
         user_mcp_servers: None,
         parent_prompt_sections: None,
@@ -719,6 +724,7 @@ async fn prepare_child_handle_scope_retries_blob_grant_persistence_after_transie
         builtin_tool_names: HashSet::new(),
         extension_hooks: HookRegistry::new(),
         extension_set: None,
+        scoped_contributions: None,
         mcp_servers_snapshot: None,
         user_mcp_servers: None,
         parent_prompt_sections: None,
@@ -739,5 +745,136 @@ async fn prepare_child_handle_scope_retries_blob_grant_persistence_after_transie
     assert!(
         resumed_policy.is_allowed(&loom_artifacts::ContextHandleRef::Blob(artifact1.id)),
         "transient append failure must not permanently suppress blob_grant persistence"
+    );
+}
+
+#[tokio::test]
+async fn derived_child_context_holds_single_scoped_lease_and_revokes_on_drop() {
+    use loom_ext::abi::{
+        ABI_API_VERSION, AbiManifest, ExtensionContribution, ExtensionOrigin, HostServiceRouter,
+        TOOL_REGISTER,
+    };
+    use loom_ext_host::{
+        CompositeExtensionHost, InMemoryExtensionSource, NativeExtension, StaticRustAdapter,
+    };
+
+    struct LeaseProbeExt;
+
+    #[async_trait::async_trait]
+    impl NativeExtension for LeaseProbeExt {
+        fn id(&self) -> &str {
+            "child-lease-ext"
+        }
+
+        fn origin(&self) -> ExtensionOrigin {
+            ExtensionOrigin::extension("child-lease-ext")
+        }
+
+        fn manifest(&self) -> AbiManifest {
+            let mut manifest = AbiManifest::minimal("child-lease-ext", "0.1.0");
+            manifest.runtime = Some("native".to_string());
+            manifest.api_version = ABI_API_VERSION;
+            manifest.requires = vec![TOOL_REGISTER.to_string()];
+            manifest
+        }
+
+        fn build_contributions(
+            &self,
+            _router: Arc<dyn HostServiceRouter>,
+        ) -> Result<ExtensionContribution, LoomError> {
+            Ok(ExtensionContribution::new("child-lease-ext", self.origin()))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let adapter = Arc::new(StaticRustAdapter::new().with_extension(Arc::new(LeaseProbeExt)));
+    let ext_host = Arc::new(
+        CompositeExtensionHost::builder()
+            .with_adapter(adapter.clone())
+            .with_capability(TOOL_REGISTER)
+            .build(),
+    );
+    let source = InMemoryExtensionSource::new(adapter.extension_specs());
+    ext_host
+        .load(&source, AbiExecutionScope::root("root-lease"))
+        .await
+        .unwrap();
+    assert_eq!(ext_host.router().leases().len(), 0);
+
+    let store: Arc<dyn loom_session::SessionStore> =
+        Arc::new(loom_testing::MemorySessionStore::new());
+    let root_session = store.create().unwrap();
+    let child_session = store.create().unwrap();
+    let parent = SubagentContext {
+        workspace: ws.clone(),
+        services: None,
+        store,
+        provider: Arc::new(ScriptedProvider::new(vec![])),
+        provider_name: "test".to_string(),
+        model: "test".to_string(),
+        params: ModelParams::default(),
+        config: crate::config::Config::default(),
+        session_id: root_session.id.clone(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(&ws, &root_session.id),
+        ),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::default(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
+        toolkit: Toolkit::new(Vec::new(), Vec::new()),
+        hooks: HookRegistry::new(),
+        middlewares: Vec::new(),
+        context_hook: None,
+        provider_resolver: None,
+        notifications: None,
+        budget: None,
+        extension_definitions: Vec::new(),
+        model_info: None,
+        builtin_tool_names: HashSet::new(),
+        extension_hooks: HookRegistry::new(),
+        extension_set: Some(Arc::clone(&ext_host)),
+        scoped_contributions: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
+    };
+    let host = SubagentHost::new(parent.clone()).unwrap();
+    let definition = SubagentDefinition::named("worker");
+    let (handle_policy, scoped_blob_store) =
+        prepare_child_handle_scope(&parent, &child_session.id, &ws, None, false);
+    let derived = derive_child_context_for_run(
+        &host,
+        &parent,
+        &child_session.id,
+        &definition,
+        1,
+        ChildDerivationInputs {
+            worktree_path: None,
+            provenance: &DefinitionProvenance::default(),
+            handle_policy: &handle_policy,
+            scoped_blob_store: &scoped_blob_store,
+            child_tools_config: None,
+        },
+    )
+    .unwrap();
+    assert!(derived.context.scoped_contributions.is_some());
+    assert_eq!(
+        ext_host.router().leases().len(),
+        1,
+        "child derivation must mint a single guarded lease (not two)"
+    );
+    drop(derived);
+    assert_eq!(
+        ext_host.router().leases().len(),
+        0,
+        "child lease must be revoked when DerivedChildRun drops"
     );
 }

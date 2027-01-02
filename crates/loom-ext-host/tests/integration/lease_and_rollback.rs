@@ -405,7 +405,7 @@ async fn failed_candidate_reload_preserves_old_generation_and_router_grants() {
     assert_eq!(r1.generation, 1);
     assert_eq!(host.current_generation(), 1);
     assert_eq!(
-        host.contributions().custom_slot("marker"),
+        host.metadata().custom_slot("marker"),
         vec![&json!({ "gen": 1 })]
     );
 
@@ -419,7 +419,7 @@ async fn failed_candidate_reload_preserves_old_generation_and_router_grants() {
     assert_eq!(host.current_generation(), 1);
     assert_eq!(host.router().current_generation(), 1);
     assert_eq!(
-        host.contributions().custom_slot("marker"),
+        host.metadata().custom_slot("marker"),
         vec![&json!({ "gen": 1 })]
     );
     let missing_lease = host
@@ -478,7 +478,7 @@ async fn failed_candidate_reload_preserves_old_generation_and_router_grants() {
     assert_eq!(host.current_generation(), 1);
     assert_eq!(host.router().current_generation(), 1);
     assert_eq!(
-        host.contributions().custom_slot("marker"),
+        host.metadata().custom_slot("marker"),
         vec![&json!({ "gen": 1 })]
     );
 
@@ -492,7 +492,7 @@ async fn failed_candidate_reload_preserves_old_generation_and_router_grants() {
     assert_eq!(r2.generation, 4);
     assert_eq!(host.current_generation(), 4);
     assert_eq!(
-        host.contributions().custom_slot("marker"),
+        host.metadata().custom_slot("marker"),
         vec![&json!({ "gen": 4 })]
     );
 }

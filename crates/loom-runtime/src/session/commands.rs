@@ -419,8 +419,7 @@ impl CommandRegistry {
         // Pass 1, Tier 1: Extension commands (reserved `skill:` prefix is rejected).
         #[cfg(feature = "extensions")]
         if let Some(composite) = &session.composite_host {
-            for command in composite.contributions().commands() {
-                let spec = command.spec();
+            for spec in composite.metadata().commands {
                 if is_reserved_skill_prefix(&spec.name) {
                     diagnostics.push(ResourceDiagnostic {
                         code: ResourceDiagnosticCode::Other,
@@ -437,8 +436,7 @@ impl CommandRegistry {
                     continue;
                 }
                 if claimed.insert(spec.name.to_ascii_lowercase()) {
-                    let has_completions = command.supports_completion() || spec.has_completions;
-                    commands.push(extension_command_info(&spec, has_completions));
+                    commands.push(extension_command_info(&spec, spec.has_completions));
                 }
             }
         }
@@ -762,15 +760,11 @@ impl RuntimeSession {
         let mut commands = Vec::new();
         #[cfg(feature = "extensions")]
         if let Some(composite) = &self.composite_host {
-            for command in composite.contributions().commands() {
-                let spec = command.spec();
+            for spec in composite.metadata().commands {
                 if is_reserved_skill_prefix(&spec.name) {
                     continue;
                 }
-                commands.push(extension_command_info(
-                    &spec,
-                    command.supports_completion() || spec.has_completions,
-                ));
+                commands.push(extension_command_info(&spec, spec.has_completions));
             }
         }
         commands

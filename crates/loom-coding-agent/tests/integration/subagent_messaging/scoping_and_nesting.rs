@@ -131,6 +131,7 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
         builtin_tool_names: Default::default(),
         extension_hooks: loom_core::HookRegistry::new(),
         extension_set: None,
+        scoped_contributions: None,
         mcp_servers_snapshot: None,
         user_mcp_servers: None,
         parent_prompt_sections: None,

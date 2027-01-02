@@ -32,13 +32,21 @@ pub(crate) fn select_provider_with_auth(
     hooks: &RuntimeHooks,
 ) -> Result<ProviderWithAuth, LoomError> {
     #[cfg(feature = "extensions")]
-    let contributions = composite_host.map(|host| host.contributions());
+    let scoped = composite_host.and_then(|host| {
+        host.metadata().has_provider(&resolved.provider).then(|| {
+            host.scoped_contributions_guarded(loom_ext::abi::AbiExecutionScope::root(
+                "provider_select",
+            ))
+        })
+    });
     select_provider_with_contributions_and_auth(
         services,
         config,
         resolved,
         #[cfg(feature = "extensions")]
-        contributions.as_ref(),
+        scoped
+            .as_ref()
+            .map(loom_ext_host::ScopedContributions::contributions),
         hooks,
     )
 }
@@ -155,9 +163,7 @@ impl RuntimeSession {
         let ext_models = self
             .composite_host
             .as_ref()
-            .map(|host| {
-                crate::catalog::extension_catalog_models_from_contributions(&host.contributions())
-            })
+            .map(|host| crate::catalog::extension_catalog_models_from_metadata(&host.metadata()))
             .unwrap_or_default();
         #[cfg(not(feature = "extensions"))]
         let ext_models: Vec<loom_providers::ModelInfo> = Vec::new();

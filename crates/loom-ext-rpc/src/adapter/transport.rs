@@ -557,6 +557,7 @@ impl RpcAsyncTransport {
         let _ = self.inner.send_value(&notify_env).await;
         self.inner.close_writer();
 
+        let already_exited = self.inner.exited.load(Ordering::Acquire);
         let exited_gracefully = self.inner.wait_for_exit(grace).await;
 
         if !exited_gracefully {
@@ -571,9 +572,11 @@ impl RpcAsyncTransport {
                 self.inner.kill_notify.notify_one();
                 let _ = self.inner.wait_for_exit(TASK_JOIN_TIMEOUT).await;
             }
-        } else {
-            // Even when the direct child exited cleanly, terminate any
-            // surviving grandchild in its process group holding inherited FDs.
+        } else if !already_exited {
+            // Even when the direct child exited cleanly during shutdown,
+            // terminate any surviving grandchild holding inherited FDs. Skip
+            // when the child was already reaped earlier so a recycled PID is
+            // never signaled.
             #[cfg(unix)]
             crate::process::kill_process_group(self.inner.pid, libc::SIGKILL);
         }

@@ -152,6 +152,7 @@ impl HostServiceRouter for FixedLeaseNativeRouter {
     }
 }
 
+#[derive(Clone)]
 struct LoadedNativeExtension {
     extension: Arc<dyn NativeExtension>,
     active_lease: Arc<RwLock<Option<CallLease>>>,
@@ -162,13 +163,18 @@ pub struct StaticAdapterGeneration {
     generation: u64,
     contributions: ExtensionContributionSet,
     load_errors: Vec<ExtensionLoadError>,
-    extensions: Vec<LoadedNativeExtension>,
+    extensions: RwLock<Vec<LoadedNativeExtension>>,
+    evicted_ids: RwLock<BTreeSet<String>>,
     router: Arc<dyn HostServiceRouter>,
 }
 
 impl StaticAdapterGeneration {
     fn set_leases(&self, leases: &BTreeMap<String, CallLease>) {
-        for entry in &self.extensions {
+        let extensions = self
+            .extensions
+            .read()
+            .expect("static generation extensions lock poisoned");
+        for entry in extensions.iter() {
             *entry
                 .active_lease
                 .write()
@@ -218,7 +224,18 @@ impl AdapterGeneration for StaticAdapterGeneration {
         &self,
         request: ScopedContributionsRequest,
     ) -> ExtensionContributionSet {
-        wrap_contributions_with_leases(&self.contributions, self.generation, &request.leases)
+        let evicted = self
+            .evicted_ids
+            .read()
+            .expect("static generation evicted_ids lock poisoned");
+        let mut filtered = self.contributions.clone();
+        if !evicted.is_empty() {
+            filtered
+                .entries
+                .retain(|entry| !evicted.contains(&entry.extension_id));
+        }
+        drop(evicted);
+        wrap_contributions_with_leases(&filtered, self.generation, &request.leases)
     }
 
     fn set_generation_leases(&self, leases: &BTreeMap<String, CallLease>) {
@@ -226,7 +243,12 @@ impl AdapterGeneration for StaticAdapterGeneration {
     }
 
     async fn dispatch_lifecycle(&self, request: LifecycleDispatchRequest) -> Result<(), LoomError> {
-        for entry in &self.extensions {
+        let snapshot: Vec<LoadedNativeExtension> = self
+            .extensions
+            .read()
+            .expect("static generation extensions lock poisoned")
+            .clone();
+        for entry in &snapshot {
             let router = self.resolve_router(entry, &request.leases);
             if let Err(err) = entry
                 .extension
@@ -250,7 +272,12 @@ impl AdapterGeneration for StaticAdapterGeneration {
     }
 
     async fn dispatch_bus(&self, request: BusDispatchRequest) -> Result<(), LoomError> {
-        for entry in &self.extensions {
+        let snapshot: Vec<LoadedNativeExtension> = self
+            .extensions
+            .read()
+            .expect("static generation extensions lock poisoned")
+            .clone();
+        for entry in &snapshot {
             let router = self.resolve_router(entry, &request.leases);
             if let Err(err) = entry
                 .extension
@@ -269,8 +296,60 @@ impl AdapterGeneration for StaticAdapterGeneration {
         Ok(())
     }
 
+    async fn evict_extensions(
+        &self,
+        extension_ids: &BTreeSet<String>,
+        grace: Duration,
+    ) -> Result<(), LoomError> {
+        if extension_ids.is_empty() {
+            return Ok(());
+        }
+        let evicted: Vec<LoadedNativeExtension> = {
+            let mut exts = self
+                .extensions
+                .write()
+                .expect("static generation extensions lock poisoned");
+            let mut evicted_ids = self
+                .evicted_ids
+                .write()
+                .expect("static generation evicted_ids lock poisoned");
+            evicted_ids.extend(extension_ids.iter().cloned());
+            let mut removed = Vec::new();
+            let mut kept = Vec::with_capacity(exts.len());
+            for entry in exts.drain(..) {
+                if extension_ids.contains(entry.extension.id()) {
+                    removed.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            *exts = kept;
+            removed
+        };
+        for entry in &evicted {
+            *entry
+                .active_lease
+                .write()
+                .expect("native lease router lock poisoned") = None;
+            if let Err(err) = entry.extension.on_shutdown(grace).await {
+                warn!(
+                    extension = entry.extension.id(),
+                    generation = self.generation,
+                    error = %err.message,
+                    "evicted native extension shutdown handler failed"
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
-        for entry in &self.extensions {
+        let snapshot: Vec<LoadedNativeExtension> = self
+            .extensions
+            .read()
+            .expect("static generation extensions lock poisoned")
+            .clone();
+        for entry in &snapshot {
             if let Err(err) = entry.extension.on_shutdown(grace).await {
                 warn!(
                     extension = entry.extension.id(),
@@ -520,7 +599,8 @@ impl RuntimeAdapter for StaticRustAdapter {
             generation: request.generation,
             contributions,
             load_errors,
-            extensions: loaded,
+            extensions: RwLock::new(loaded),
+            evicted_ids: RwLock::new(BTreeSet::new()),
             router: request.router,
         }))
     }

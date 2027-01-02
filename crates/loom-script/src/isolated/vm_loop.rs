@@ -67,6 +67,31 @@ struct InvokeRequest {
     resume: Option<loom_core::ToolResumeContext>,
 }
 
+const MAX_REENTRANT_DEPTH: usize = 16;
+
+struct ReentrantDepthGuard {
+    depth: Rc<Cell<usize>>,
+}
+
+impl ReentrantDepthGuard {
+    fn enter(depth: &Rc<Cell<usize>>) -> Option<Self> {
+        let current = depth.get();
+        if current >= MAX_REENTRANT_DEPTH {
+            return None;
+        }
+        depth.set(current + 1);
+        Some(Self {
+            depth: Rc::clone(depth),
+        })
+    }
+}
+
+impl Drop for ReentrantDepthGuard {
+    fn drop(&mut self) {
+        self.depth.set(self.depth.get().saturating_sub(1));
+    }
+}
+
 /// Returns true for commands that may safely execute re-entrantly while the VM
 /// thread is parked inside `router_pump` (which is only entered by re-entrant
 /// router bridges such as nested `ctx.execute_tool`).
@@ -76,6 +101,8 @@ fn is_reentrant_safe(command: &VmCommand) -> bool {
         VmCommand::Invoke { callback_key, .. } => {
             callback_key.starts_with("lifecycle:extension_input_result:")
                 || callback_key.starts_with("hook:")
+                || callback_key.starts_with("mw:")
+                || callback_key.starts_with("custom_point:")
         }
         VmCommand::ExecuteScript { .. }
         | VmCommand::Command { .. }
@@ -116,10 +143,12 @@ fn dispatch_vm_command(command: VmCommand, ctx: &VmLoopCtx<'_>) -> bool {
             payload,
             scope,
             call_lease,
+            lease_guards,
             cancel,
             cancel_flag,
             reply,
         } => {
+            let _lease_guards = lease_guards;
             let res = invoke_on_vm(
                 ctx,
                 InvokeRequest {
@@ -141,6 +170,7 @@ fn dispatch_vm_command(command: VmCommand, ctx: &VmLoopCtx<'_>) -> bool {
                 },
             );
             let _ = reply.send(res);
+            drop(_lease_guards);
         }
         VmCommand::Tool {
             callback_key,
@@ -271,6 +301,7 @@ pub(super) async fn run_vm_loop(params: VmLoopParams) {
     let state = Rc::new(RefCell::new(initial_state));
     let shared_rx = Rc::new(RefCell::new(receiver));
     let deferred: Rc<RefCell<VecDeque<VmCommand>>> = Rc::new(RefCell::new(VecDeque::new()));
+    let reentrant_depth: Rc<Cell<usize>> = Rc::new(Cell::new(0));
     {
         let pump_lua = lua.clone();
         let pump_state = Rc::clone(&state);
@@ -280,6 +311,7 @@ pub(super) async fn run_vm_loop(params: VmLoopParams) {
         let pump_shutdown = Arc::clone(&shutdown);
         let pump_rx = Rc::clone(&shared_rx);
         let pump_deferred = Rc::clone(&deferred);
+        let pump_depth = Rc::clone(&reentrant_depth);
         let pump_handle = bridge_handle;
         state.borrow_mut().router_pump = Some(Rc::new(
             move |what, call, router, remaining, timeout, cancel_for_timeout| {
@@ -339,6 +371,18 @@ pub(super) async fn run_vm_loop(params: VmLoopParams) {
                             pump_deferred.borrow_mut().push_back(cmd);
                             continue;
                         }
+                        let Some(_depth_guard) = ReentrantDepthGuard::enter(&pump_depth) else {
+                            let err_msg = format!(
+                                "{what}: maximum re-entrant callback depth ({MAX_REENTRANT_DEPTH}) exceeded"
+                            );
+                            if let VmCommand::Invoke { reply, .. } = cmd {
+                                let _ = reply.send(Err(err_msg.clone()));
+                            } else if let VmCommand::Tool { reply, .. } = cmd {
+                                let _ = reply.send(Err(err_msg.clone()));
+                            }
+                            cancel_for_timeout.cancel();
+                            break Err(mlua::Error::RuntimeError(err_msg));
+                        };
                         let pump_ctx = VmLoopCtx {
                             lua: &pump_lua,
                             state: &pump_state,
@@ -747,6 +791,136 @@ loom.register_tool({
             .unwrap();
         assert!(load_res.error.is_none(), "{:?}", load_res.error);
         assert_eq!(load_res.registrations.len(), 1);
+        vm.shutdown(Duration::from_millis(200)).await;
+    }
+
+    #[test]
+    fn reentrant_safe_allows_middleware_and_custom_point_callbacks() {
+        let make_invoke = |key: &str| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            VmCommand::Invoke {
+                callback_key: key.to_string(),
+                payload: serde_json::json!({}),
+                scope: AbiExecutionScope::root("s"),
+                call_lease: None,
+                lease_guards: Vec::new(),
+                cancel: CancellationToken::new(),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                reply: tx,
+            }
+        };
+        assert!(is_reentrant_safe(&make_invoke("mw:model_call:1")));
+        assert!(is_reentrant_safe(&make_invoke("custom_point:lint:1")));
+        assert!(is_reentrant_safe(&make_invoke("hook:before_tool_call:1")));
+        assert!(is_reentrant_safe(&make_invoke(
+            "lifecycle:extension_input_result:1"
+        )));
+    }
+
+    #[test]
+    fn reentrant_depth_guard_enforces_maximum_depth() {
+        let depth = Rc::new(Cell::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_REENTRANT_DEPTH {
+            guards
+                .push(ReentrantDepthGuard::enter(&depth).expect("within maximum reentrant depth"));
+        }
+        assert!(ReentrantDepthGuard::enter(&depth).is_none());
+        drop(guards.pop());
+        assert!(ReentrantDepthGuard::enter(&depth).is_some());
+    }
+
+    #[tokio::test]
+    async fn enqueue_invoke_retains_lease_guard_until_callback_completes() {
+        struct DropTracker {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let router = Arc::new(GateRouter {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: AtomicUsize::new(0),
+        });
+        let grant = CapabilityGrant::from_requirements(
+            [loom_ext::abi::EVENT_SUBSCRIBE],
+            &loom_ext::abi::HostCapabilities::new()
+                .with_capabilities([loom_ext::abi::EVENT_SUBSCRIBE]),
+        )
+        .unwrap();
+        let vm = super::super::IsolatedVm::spawn(
+            IsolatedVmConfig {
+                extension_id: "guard-test".to_string(),
+                generation: 1,
+                root_dir: None,
+                config: JsonValue::Null,
+                grant,
+                model_catalog: None,
+                callback_timeout: Duration::from_secs(10),
+            },
+            router,
+            Some(tokio::runtime::Handle::current()),
+        )
+        .unwrap();
+        let loaded = vm
+            .execute_script(
+                "init.lua".to_string(),
+                r#"
+loom.on("extension_input_result", function(_ev, ctx)
+  ctx.invoke("gate", "hold", {})
+end)
+"#
+                .to_string(),
+                AbiExecutionScope::root("s1"),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(loaded.error.is_none(), "{:?}", loaded.error);
+        let callback_key = match &loaded.registrations[0] {
+            crate::isolated::lua_api::IsolatedRegistration::Lifecycle { callback_key, .. } => {
+                callback_key.clone()
+            }
+            other => panic!("unexpected registration: {other:?}"),
+        };
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard: Arc<dyn std::any::Any + Send + Sync> = Arc::new(DropTracker {
+            dropped: Arc::clone(&dropped),
+        });
+        vm.enqueue_invoke(
+            callback_key,
+            serde_json::json!({ "request_id": "r1" }),
+            AbiExecutionScope::root("s1"),
+            None,
+            vec![guard],
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("callback entered router");
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "lease guard must stay alive until the queued callback finishes"
+        );
+
+        release.notify_one();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dropped.load(Ordering::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "lease guard must drop once the queued callback completes"
+        );
         vm.shutdown(Duration::from_millis(200)).await;
     }
 }

@@ -602,8 +602,11 @@ impl EmbeddingBuilder {
     #[cfg(feature = "extensions")]
     pub fn with_composite_host(mut self, host: Arc<loom_ext_host::CompositeExtensionHost>) -> Self {
         self.composite_host = Some(host);
-        if matches!(self.extension_host, Some(ExtensionHostOption::Disabled)) {
-            self.extension_host = Some(ExtensionHostOption::Default);
+        if self.extensions_disabled() {
+            // Clear to `None` (not `Some(Default)`) so `session_options()`
+            // preserves any `options.extension_host` spec already attached.
+            self.extension_host = None;
+            self.options.extensions_disabled = false;
         }
         self
     }
@@ -819,6 +822,8 @@ impl EmbeddingBuilder {
         let ext_option = self.extension_host_option();
         #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
         let mut features = options.extension_features.clone();
+        #[cfg(feature = "extensions")]
+        let had_explicit_spec = options.extension_host.is_some();
         options = match &ext_option {
             ExtensionHostOption::Default => {
                 #[cfg(feature = "extensions")]
@@ -866,7 +871,15 @@ impl EmbeddingBuilder {
         if !self.extensions_disabled()
             && let Some(composite) = &self.composite_host
         {
-            options = options.with_composite_host(composite.clone());
+            options.extensions_disabled = false;
+            let preserve_spec =
+                had_explicit_spec || matches!(ext_option, ExtensionHostOption::Custom(_));
+            if preserve_spec && let Some(mut spec) = options.extension_host.take() {
+                spec.preloaded_host = Some(composite.clone());
+                options.extension_host = Some(spec);
+            } else {
+                options = options.with_composite_host(composite.clone());
+            }
         }
         if !features.is_empty() {
             options = options.with_extension_features(features);

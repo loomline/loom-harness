@@ -370,3 +370,60 @@ async fn spawn_rejects_empty_command_and_missing_binary() {
         assert!(generation.contributions().is_empty());
     }
 }
+
+#[tokio::test]
+async fn evict_extensions_removes_entry_and_shuts_down_child_transport() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_a_path = dir.path().join("evict-a.pid");
+    let pid_b_path = dir.path().join("evict-b.pid");
+    let pid_a_arg = pid_a_path.to_string_lossy().into_owned();
+    let pid_b_arg = pid_b_path.to_string_lossy().into_owned();
+
+    let adapter = RpcRuntimeAdapter::new();
+    let spec_a = v2_spec("fixture-keep", STANDARD_CAPS, &["--pid-file", &pid_a_arg]);
+    let spec_b = v2_spec("fixture-evict", STANDARD_CAPS, &["--pid-file", &pid_b_arg]);
+    let generation = adapter
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec_a, spec_b],
+            caps(STANDARD_CAPS),
+            Arc::new(NoopRouter),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
+    );
+
+    let pid_a = read_pid(&pid_a_path).await.expect("pid a recorded");
+    let pid_b = read_pid(&pid_b_path).await.expect("pid b recorded");
+    assert!(process_alive(pid_a));
+    assert!(process_alive(pid_b));
+
+    let evicted = std::collections::BTreeSet::from(["fixture-evict".to_string()]);
+    generation
+        .evict_extensions(&evicted, Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(2), || !process_alive(pid_b)).await,
+        "evicted RPC child process must exit"
+    );
+    assert!(process_alive(pid_a), "retained RPC child must stay alive");
+
+    let scoped = generation.scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(
+        AbiExecutionScope::root("sess-evict"),
+    ));
+    let ids: Vec<&str> = scoped
+        .entries
+        .iter()
+        .map(|entry| entry.extension_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["fixture-keep"]);
+
+    generation.shutdown(DEFAULT_SHUTDOWN_GRACE).await.unwrap();
+    assert!(wait_until(Duration::from_secs(2), || !process_alive(pid_a)).await);
+}

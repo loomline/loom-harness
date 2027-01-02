@@ -253,7 +253,8 @@ async fn data_plane_capabilities_are_enforced_across_hook_points() {
             "expected missing `{required_cap}` error for {point:?}, got {:?}",
             report.load_errors
         );
-        assert!(host.contributions().hooks().next().is_none());
+        let scoped = host.scoped_contributions_guarded(AbiExecutionScope::root("s-dp"));
+        assert!(scoped.contributions().hooks().next().is_none());
     }
 }
 
@@ -684,8 +685,8 @@ async fn mcp_server_contribution_requires_mcp_register_capability() {
         "{:?}",
         report.load_errors
     );
-    let contributions = host.contributions();
-    let entries: Vec<_> = contributions.mcp_servers().collect();
+    let metadata = host.metadata();
+    let entries: Vec<_> = metadata.mcp_servers().collect();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, "mcp-allowed");
     assert_eq!(entries[0].2.name, "srv");

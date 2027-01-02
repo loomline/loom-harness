@@ -401,7 +401,7 @@ async fn failed_candidate_reload_keeps_old_generation_active() {
         .await
         .expect("initial load succeeds");
     assert_eq!(host.current_generation(), r1.generation);
-    assert_eq!(host.contributions().tools().count(), 0);
+    assert_eq!(host.metadata().tools.len(), 0);
     assert_eq!(host.current_generation(), 1);
 
     adapter.fail_load.store(true, Ordering::SeqCst);
@@ -750,7 +750,8 @@ async fn secondary_host_enforces_hook_points_data_plane_caps_and_single_load_rel
     }));
 
     // `turn-only` loaded and wrapped in FilteredPointHook so undeclared `before_tool_call` is a no-op.
-    let contrib = host
+    let turn_only_scoped = host.scoped_contributions_guarded(AbiExecutionScope::root("s-turn"));
+    let contrib = turn_only_scoped
         .contributions()
         .hooks()
         .next()

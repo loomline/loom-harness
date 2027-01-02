@@ -382,7 +382,7 @@ impl ScopedContributionsRequest {
 }
 
 /// Parameter object for [`AdapterGeneration::dispatch_lifecycle`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LifecycleDispatchRequest {
     pub event: LifecycleEvent,
     pub scope: AbiExecutionScope,
@@ -391,6 +391,22 @@ pub struct LifecycleDispatchRequest {
     /// When non-empty, only leases present in this map are applied (extensions
     /// omitted from the map receive no lease).
     pub leases: BTreeMap<String, CallLease>,
+    /// Type-erased RAII lease guards kept alive by adapters that enqueue
+    /// asynchronous callbacks (such as `ExtensionInputResult`) so leases stay
+    /// valid until the queued callback finishes and are revoked immediately on
+    /// completion or shutdown.
+    pub lease_guards: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for LifecycleDispatchRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LifecycleDispatchRequest")
+            .field("event", &self.event)
+            .field("scope", &self.scope)
+            .field("leases", &self.leases)
+            .field("lease_guards_len", &self.lease_guards.len())
+            .finish()
+    }
 }
 
 impl LifecycleDispatchRequest {
@@ -399,11 +415,20 @@ impl LifecycleDispatchRequest {
             event,
             scope,
             leases: BTreeMap::new(),
+            lease_guards: Vec::new(),
         }
     }
 
     pub fn with_leases(mut self, leases: BTreeMap<String, CallLease>) -> Self {
         self.leases = leases;
+        self
+    }
+
+    pub fn with_lease_guards(
+        mut self,
+        lease_guards: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
+        self.lease_guards = lease_guards;
         self
     }
 }
@@ -507,6 +532,17 @@ pub trait AdapterGeneration: Send + Sync {
     async fn dispatch_lifecycle(&self, request: LifecycleDispatchRequest) -> Result<(), LoomError>;
 
     async fn dispatch_bus(&self, request: BusDispatchRequest) -> Result<(), LoomError>;
+
+    /// Evicts specific rejected extensions from a multi-extension adapter
+    /// generation so they can no longer receive lifecycle, bus, or scoped
+    /// contribution dispatches, shutting down any dedicated runtimes they own.
+    async fn evict_extensions(
+        &self,
+        _extension_ids: &BTreeSet<String>,
+        _grace: Duration,
+    ) -> Result<(), LoomError> {
+        Ok(())
+    }
 
     async fn shutdown(&self, grace: Duration) -> Result<(), LoomError>;
 }

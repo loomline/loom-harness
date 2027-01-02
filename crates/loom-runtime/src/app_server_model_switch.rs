@@ -53,9 +53,7 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
         let ext_models = self
             .composite_host
             .as_ref()
-            .map(|host| {
-                crate::catalog::extension_catalog_models_from_contributions(&host.contributions())
-            })
+            .map(|host| crate::catalog::extension_catalog_models_from_metadata(&host.metadata()))
             .unwrap_or_default();
         #[cfg(not(feature = "extensions"))]
         let ext_models: Vec<loom_providers::ModelInfo> = Vec::new();

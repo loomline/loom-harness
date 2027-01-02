@@ -21,6 +21,7 @@ pub mod capability;
 pub mod contribution;
 pub mod custom_points;
 pub mod manifest;
+pub mod metadata;
 pub mod origin;
 pub mod policy;
 pub mod runtime_types;
@@ -70,6 +71,10 @@ pub use manifest::{
     ABI_API_VERSION, AbiManifest, ApiVersionRange, DependencySpec, HOST_VERSION, HostCompatibility,
     PackageMetadata, parse_abi_manifest_toml, topological_abi_extension_order, validate_config,
     validate_config_schema,
+};
+pub use metadata::{
+    ExtensionEntryMetadata, ExtensionMetadataView, ProviderMetadata, RpcMethodMetadata,
+    ToolMetadata,
 };
 pub use origin::{ExtensionId, ExtensionOrigin};
 pub use policy::{

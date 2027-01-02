@@ -149,12 +149,25 @@ impl PlanExtShared {
     /// descriptor via `SERVICE_UI`, serialized so concurrent toggles cannot
     /// interleave out of order.
     pub async fn set_active_and_sync(&self, active: bool, scope: &AbiExecutionScope) {
+        self.set_active_and_sync_with_lease(active, scope, None)
+            .await;
+    }
+
+    /// Like [`Self::set_active_and_sync`], propagating an explicit caller
+    /// [`loom_ext::abi::CallLease`] onto nested host service calls.
+    pub async fn set_active_and_sync_with_lease(
+        &self,
+        active: bool,
+        scope: &AbiExecutionScope,
+        lease: Option<&loom_ext::abi::CallLease>,
+    ) {
         let _guard = self.sync_lock.lock().await;
         self.plan.set_active(active);
         if !scope.session_id.is_empty() {
             self.set_session_id(scope.session_id.clone());
         }
-        self.persist_and_sync_ui_unlocked(active, scope).await;
+        self.persist_and_sync_ui_unlocked(active, scope, lease)
+            .await;
     }
 
     /// Persist `active` to `SERVICE_SESSION_LOG` and sync the footer descriptor
@@ -162,10 +175,15 @@ impl PlanExtShared {
     /// on `sync_lock` so rapid `set_plan_mode` calls cannot interleave.
     pub async fn persist_and_sync_ui(&self, active: bool, scope: &AbiExecutionScope) {
         let _guard = self.sync_lock.lock().await;
-        self.persist_and_sync_ui_unlocked(active, scope).await;
+        self.persist_and_sync_ui_unlocked(active, scope, None).await;
     }
 
-    async fn persist_and_sync_ui_unlocked(&self, active: bool, scope: &AbiExecutionScope) {
+    async fn persist_and_sync_ui_unlocked(
+        &self,
+        active: bool,
+        scope: &AbiExecutionScope,
+        lease: Option<&loom_ext::abi::CallLease>,
+    ) {
         let Some((generation, router)) = self.router() else {
             return;
         };
@@ -183,9 +201,10 @@ impl PlanExtShared {
             &effective_scope,
             active,
             &self.plan.plan_path(),
+            lease,
         )
         .await;
-        ui::sync_footer_descriptor(&router, generation, &effective_scope, active).await;
+        ui::sync_footer_descriptor(&router, generation, &effective_scope, active, lease).await;
     }
 
     /// Restore plan state from `SERVICE_SESSION_LOG` for the active branch.
@@ -217,7 +236,7 @@ impl PlanExtShared {
                 self.plan.set_active(false);
             }
         }
-        ui::sync_footer_descriptor(router, generation, scope, self.plan.is_active()).await;
+        ui::sync_footer_descriptor(router, generation, scope, self.plan.is_active(), None).await;
     }
 }
 
@@ -408,7 +427,11 @@ impl NativeExtension for PlanExtension {
     ) -> Result<(), LoomError> {
         match event {
             LifecycleEvent::SessionStart { session_id, .. } => {
-                self.shared.bind_router(generation, Arc::clone(&router));
+                // Do not cache the short-lived per-dispatch `FixedLeaseNativeRouter`
+                // from `on_lifecycle(SessionStart)` on `self.shared`; callers
+                // invoke `ext/plan/toggle` or scoped commands/tools so nested
+                // host service calls always carry a live guarded lease.
+                self.shared.generation.store(generation, Ordering::SeqCst);
                 let mut effective_scope = scope;
                 if let Some(sid) = session_id
                     && !sid.is_empty()

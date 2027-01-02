@@ -431,7 +431,8 @@ async fn plan_extension_defers_extension_input_while_active() {
         AgentInput::text("wake"),
     );
     let composite = host.session().composite_host().expect("composite host");
-    let contributions = composite.contributions();
+    let scoped = composite.scoped_contributions_guarded(scope.clone());
+    let contributions = scoped.contributions();
     let predicate = contributions
         .input_admission_predicates()
         .next()
@@ -517,7 +518,8 @@ async fn disabling_plan_extension_removes_all_tools_commands_hooks_rpc_and_predi
     );
 
     if let Some(composite) = host.session().composite_host() {
-        let contributions = composite.contributions();
+        let scoped = composite.scoped_contributions_guarded(AbiExecutionScope::root("plan-off"));
+        let contributions = scoped.contributions();
         assert!(
             !contributions
                 .rpc_methods()
@@ -573,7 +575,7 @@ async fn failed_prepare_reload_preserves_active_plan_extension_router() {
         id: "live",
         calls: Mutex::new(Vec::new()),
     });
-    let _live_contrib = ext
+    let live_contrib = ext
         .build_contributions_for(1, live_router.clone())
         .expect("live contributions");
     let scope = AbiExecutionScope::root("sess-reload");
@@ -589,6 +591,13 @@ async fn failed_prepare_reload_preserves_active_plan_extension_router() {
     .await
     .expect("live session start");
 
+    // `on_lifecycle(SessionStart)` must not cache the short-lived per-dispatch
+    // router on `ext.shared()`.
+    assert!(
+        ext.shared().router().is_none(),
+        "short-lived SessionStart router must not be cached on PlanExtShared"
+    );
+
     // Stage a candidate generation 2 router, then abort without calling SessionStart.
     let candidate_router = Arc::new(RecordingRouter {
         id: "candidate",
@@ -598,10 +607,22 @@ async fn failed_prepare_reload_preserves_active_plan_extension_router() {
         .build_contributions_for(2, candidate_router.clone())
         .expect("staged contributions");
 
-    // Live shared handle must still target generation 1 and live_router.
-    let (live_gen, _) = ext.shared().router().expect("live router bound");
-    assert_eq!(live_gen, 1);
-    ext.shared().set_active_and_sync(true, &scope).await;
+    // Live generation-1 RPC handler must still target generation 1 and live_router.
+    let live_toggle = live_contrib
+        .rpc_methods
+        .iter()
+        .find(|rpc| rpc.qualified_name() == "ext/plan/toggle")
+        .expect("live toggle RPC");
+    let call = loom_ext::abi::ServiceCall::new(
+        "plan",
+        1,
+        scope,
+        CancellationToken::new(),
+        "plan",
+        "toggle",
+        json!({ "active": true }),
+    );
+    live_toggle.handler.invoke(call).await.expect("live toggle");
     assert!(
         live_router
             .calls
@@ -614,7 +635,7 @@ async fn failed_prepare_reload_preserves_active_plan_extension_router() {
     );
     assert!(
         candidate_router.calls.lock().unwrap().is_empty(),
-        "aborted candidate router must never be mutated onto live shared handle"
+        "aborted candidate router must never be mutated onto live contributions"
     );
 }
 
@@ -726,7 +747,7 @@ async fn set_plan_mode_survives_resume_without_plan_extension_and_resets_on_new_
     cfg.extensions
         .insert("plan".to_string(), json!({ "enabled": false }));
     let provider: Arc<dyn loom_core::ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
-    let mut session = CodingSession::builder(&workspace)
+    let mut session = loom_coding_agent::session::CodingSession::builder(&workspace)
         .config(cfg.clone())
         .resolved(resolved(&cfg))
         .provider(provider.clone())
@@ -785,4 +806,124 @@ async fn active_plan_state_does_not_duplicate_footer_descriptor_status_badge() {
         plan_state.status, None,
         "plan footer descriptor already renders plan status; ExtensionState status duplicates it"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_plan_mode_persists_state_and_syncs_footer_on_multithread_runtime() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let cfg = test_config();
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session = loom_coding_agent::session::CodingSession::builder(&workspace)
+        .config(cfg.clone())
+        .resolved_explicit(resolved(&cfg))
+        .provider(provider)
+        .build()
+        .unwrap();
+
+    session.set_plan_mode(true);
+    assert!(session.is_plan_mode());
+    let loaded = session.load_session().unwrap();
+    let states = loom_session::extension_states(&loaded).unwrap();
+    let active_state = states
+        .iter()
+        .rev()
+        .find(|s| s.extension == "plan" && s.key == "state")
+        .expect("plan state entry must be persisted via live-lease RPC");
+    assert_eq!(active_state.value["active"], json!(true));
+    let (descriptors, _) = session.ui_descriptor_state();
+    assert!(
+        descriptors
+            .iter()
+            .any(|d| d.extension == "plan" && d.id == PLAN_FOOTER_DESCRIPTOR_ID),
+        "footer descriptor must sync via live-lease RPC on set_plan_mode(true): {descriptors:?}"
+    );
+
+    session.set_plan_mode(false);
+    assert!(!session.is_plan_mode());
+    let loaded_off = session.load_session().unwrap();
+    let states_off = loom_session::extension_states(&loaded_off).unwrap();
+    let off_state = states_off
+        .iter()
+        .rev()
+        .find(|s| s.extension == "plan" && s.key == "state")
+        .expect("plan off state entry must be persisted");
+    assert_eq!(off_state.value["active"], json!(false));
+    let (descriptors_off, _) = session.ui_descriptor_state();
+    assert!(
+        !descriptors_off
+            .iter()
+            .any(|d| d.extension == "plan" && d.id == PLAN_FOOTER_DESCRIPTOR_ID),
+        "footer descriptor must be removed on set_plan_mode(false): {descriptors_off:?}"
+    );
+}
+
+#[tokio::test]
+async fn plan_rpc_toggle_propagates_explicit_caller_lease_to_nested_services() {
+    use loom_coding_agent::builtins::{PlanExtShared, PlanRpcHandler};
+    use loom_coding_agent::permission::PlanModeState;
+    use loom_ext::abi::{CallLease, HostServiceRouter, ServiceCall, ServiceError, ServiceHandler};
+
+    struct RecordingRouter {
+        seen: std::sync::Mutex<Vec<(String, String, Option<String>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HostServiceRouter for RecordingRouter {
+        async fn invoke(&self, call: ServiceCall) -> Result<serde_json::Value, ServiceError> {
+            self.seen.lock().unwrap().push((
+                call.service,
+                call.method,
+                call.lease.map(|l| l.as_str().to_string()),
+            ));
+            Ok(json!({ "ok": true }))
+        }
+
+        fn supports_service(&self, _service: &str) -> bool {
+            true
+        }
+
+        fn service_names(&self) -> Vec<String> {
+            vec!["session_log".to_string(), "ui".to_string()]
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let plan = PlanModeState::new(dir.path(), "sess-rpc-lease");
+    let shared = PlanExtShared::new(plan);
+    let seen_router = Arc::new(RecordingRouter {
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    shared.bind_router(3, seen_router.clone());
+    let handler = PlanRpcHandler::new(shared, "toggle");
+    let scope = AbiExecutionScope::root("sess-rpc-lease");
+    let lease = CallLease::new("rpc-lease-token-123");
+    let call = ServiceCall::new(
+        "plan",
+        3,
+        scope,
+        CancellationToken::new(),
+        "plan",
+        "toggle",
+        json!({ "active": true }),
+    )
+    .with_lease(lease);
+
+    let result = handler.invoke(call).await.expect("toggle succeeds");
+    assert_eq!(result["active"], json!(true));
+    let recorded = seen_router.seen.lock().unwrap().clone();
+    assert_eq!(
+        recorded.len(),
+        2,
+        "expected set_state + set_descriptor: {recorded:?}"
+    );
+    for (_, _, seen_lease) in &recorded {
+        assert_eq!(
+            seen_lease.as_deref(),
+            Some("rpc-lease-token-123"),
+            "nested service call must inherit explicit caller lease: {recorded:?}"
+        );
+    }
 }

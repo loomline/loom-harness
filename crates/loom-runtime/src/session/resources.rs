@@ -235,21 +235,28 @@ impl RuntimeSession {
             &extra_capabilities,
         );
 
+        let scope = self.main_scope();
         #[cfg(feature = "extensions")]
-        let (contributions, extension_grants) = match &self.composite_host {
-            Some(host) => (Some(host.contributions()), Some(host.effective_grants())),
+        let (scoped_contributions, extension_grants) = match &self.composite_host {
+            Some(host) => (
+                Some(host.scoped_contributions_guarded(scope.clone())),
+                Some(host.effective_grants()),
+            ),
             None => (None, None),
         };
+        #[cfg(feature = "extensions")]
+        let contributions = scoped_contributions
+            .as_ref()
+            .map(loom_ext_host::ScopedContributions::contributions);
         #[cfg(not(feature = "extensions"))]
-        let contributions: Option<loom_ext::abi::ExtensionContributionSet> = None;
+        let contributions: Option<&loom_ext::abi::ExtensionContributionSet> = None;
 
-        let scope = self.main_scope();
         #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
         let mut merged = try_merge_session_resources(ResourceMergeInputs {
             workspace: &self.workspace,
             config: &self.config,
             config_dir: self.services.config_dir(),
-            contributions: contributions.as_ref(),
+            contributions,
             #[cfg(feature = "extensions")]
             extension_grants: extension_grants.as_ref(),
             scope: &scope,
@@ -455,5 +462,190 @@ mod tests {
         session
             .reload_resources()
             .expect("idle session must reload cleanly");
+    }
+
+    #[cfg(feature = "extensions")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_resources_binds_live_scoped_lease_for_discovery_hooks() {
+        use async_trait::async_trait;
+        use loom_ext::abi::{
+            ABI_API_VERSION, AbiExecutionScope, AbiManifest, AbiResourceDiscoveryHook,
+            ExtensionContribution, ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, ServiceCall,
+            ServiceError, ServiceHandler,
+        };
+        use loom_ext_host::{
+            CompositeExtensionHost, InMemoryExtensionSource, NativeExtension, StaticRustAdapter,
+        };
+        use serde_json::{Value, json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ProbeService {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ServiceHandler for ProbeService {
+            fn service_name(&self) -> &str {
+                "probe_res"
+            }
+
+            fn required_capability(&self, _method: &str) -> Option<&str> {
+                Some("custom:probe_res")
+            }
+
+            async fn invoke(&self, _call: ServiceCall) -> Result<Value, ServiceError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        struct DiscoveryHook {
+            router: Arc<dyn HostServiceRouter>,
+            ext_id: String,
+            generation: u64,
+        }
+
+        #[async_trait]
+        impl AbiResourceDiscoveryHook for DiscoveryHook {
+            async fn discover(
+                &self,
+                context: Value,
+                scope: &AbiExecutionScope,
+            ) -> Result<Value, loom_core::LoomError> {
+                self.router
+                    .invoke(ServiceCall::new(
+                        &self.ext_id,
+                        self.generation,
+                        scope.clone(),
+                        CancellationToken::new(),
+                        "probe_res",
+                        "ping",
+                        json!({}),
+                    ))
+                    .await
+                    .map_err(|err| {
+                        loom_core::LoomError::new(ErrorKind::Permission, err.to_string())
+                    })?;
+                Ok(context)
+            }
+        }
+
+        struct DiscoveryExt;
+
+        #[async_trait]
+        impl NativeExtension for DiscoveryExt {
+            fn id(&self) -> &str {
+                "disc-ext"
+            }
+
+            fn origin(&self) -> ExtensionOrigin {
+                ExtensionOrigin::extension("disc-ext")
+            }
+
+            fn manifest(&self) -> AbiManifest {
+                let mut m = AbiManifest::minimal("disc-ext", "0.1.0");
+                m.runtime = Some("native".to_string());
+                m.api_version = ABI_API_VERSION;
+                m.requires = vec![HOOK_REGISTER.to_string(), "custom:probe_res".to_string()];
+                m
+            }
+
+            fn build_contributions(
+                &self,
+                router: Arc<dyn HostServiceRouter>,
+            ) -> Result<ExtensionContribution, loom_core::LoomError> {
+                self.build_contributions_for(0, router)
+            }
+
+            fn build_contributions_for(
+                &self,
+                generation: u64,
+                router: Arc<dyn HostServiceRouter>,
+            ) -> Result<ExtensionContribution, loom_core::LoomError> {
+                let mut c = ExtensionContribution::new("disc-ext", self.origin());
+                c.resource_discovery_hooks.push(Arc::new(DiscoveryHook {
+                    router,
+                    ext_id: "disc-ext".to_string(),
+                    generation,
+                }));
+                Ok(c)
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let adapter = Arc::new(StaticRustAdapter::new().with_extension(Arc::new(DiscoveryExt)));
+        let host = Arc::new(
+            CompositeExtensionHost::builder()
+                .with_adapter(adapter.clone())
+                .with_service(Arc::new(ProbeService {
+                    calls: Arc::clone(&calls),
+                }))
+                .with_capabilities([HOOK_REGISTER, "custom:probe_res"])
+                .build(),
+        );
+        let source = InMemoryExtensionSource::new(adapter.extension_specs());
+        host.load(&source, AbiExecutionScope::root("sess-disc"))
+            .await
+            .unwrap();
+
+        let mut config = RuntimeConfig {
+            model: Some("test-model".to_string()),
+            permission_mode: Some("bypass".to_string()),
+            ..RuntimeConfig::default()
+        };
+        config.providers.insert(
+            "openai".to_string(),
+            ProviderSettings {
+                kind: "anthropic".to_string(),
+                base_url: Some("http://localhost:1".to_string()),
+                api_key_env: Some("TEST_KEY".to_string()),
+                models: vec![ProviderModelConfig {
+                    id: "test-model".to_string(),
+                    context_window: Some(32_000),
+                    max_output_tokens: Some(4_000),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let catalog = try_build_catalog_with_base(&config, ModelCatalog::builtin()).unwrap();
+        let resolved = resolve_model(
+            &config,
+            &catalog,
+            &EnvKeys::new("HOST_MODEL", "HOST_PROVIDER", "HOST_BASE_URL"),
+            "test-model",
+            &no_env,
+        )
+        .unwrap();
+        let paths = SessionPaths::new(&workspace, ".host-state").with_config_dir(&config_dir);
+        let options = SessionOptions::new()
+            .with_session_store(Arc::new(MemorySessionStore::new()))
+            .with_blob_store(Arc::new(MemoryBlobStore::new()))
+            .with_api_key_store(Arc::new(MemoryApiKeyStore::new()))
+            .with_composite_host(Arc::clone(&host));
+        let mut session = RuntimeSession::new(
+            paths,
+            config,
+            resolved,
+            Some(Arc::new(ScriptedProvider::new(vec![]))),
+            options,
+            RuntimeHooks::new(),
+        )
+        .unwrap();
+
+        let before = calls.load(Ordering::SeqCst);
+        session
+            .reload_resources()
+            .expect("reload_resources must bind a live scoped lease for discovery hooks");
+        assert!(
+            calls.load(Ordering::SeqCst) > before,
+            "discovery hook must have invoked host service under live lease"
+        );
     }
 }

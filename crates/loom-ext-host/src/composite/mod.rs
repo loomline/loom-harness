@@ -16,8 +16,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::LoomError;
 use loom_ext::abi::{
-    AbiExecutionScope, AdapterGeneration, AdapterPreview, BusService, CallLease,
-    ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, ExtensionRuntimeInfo,
+    AbiExecutionScope, AdapterGeneration, AdapterPreview, BusService, ExtensionContributionSet,
+    ExtensionLoadError, ExtensionLoadSpec, ExtensionMetadataView, ExtensionRuntimeInfo,
     LifecycleDispatchRequest, LifecycleEvent, RuntimeAdapter, SessionMutation,
     SessionShutdownReason, SessionStartReason, check_session_mutation,
 };
@@ -25,7 +25,9 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 pub use builder::CompositeHostBuilder;
-pub(crate) use dispatch::{build_extension_infos, dispatch_bus_to_generation};
+pub(crate) use dispatch::{
+    build_extension_infos, dispatch_bus_to_generation, mint_guarded_leases_with_router,
+};
 
 use crate::participant::{GenerationCommitContext, GenerationParticipant, ParticipantState};
 use crate::reload::GrantedCapabilities;
@@ -123,7 +125,6 @@ pub(crate) struct ActiveGeneration {
     pub(crate) rejected_extension_ids: BTreeSet<String>,
     pub(crate) load_errors: Vec<ExtensionLoadError>,
     pub(crate) extension_infos: Vec<ExtensionRuntimeInfo>,
-    pub(crate) extension_leases: BTreeMap<String, CallLease>,
     pub(crate) fired_once_custom_points: Arc<std::sync::Mutex<BTreeSet<(String, String, usize)>>>,
     pub(crate) rpc_seq: AtomicU64,
 }
@@ -138,7 +139,6 @@ impl ActiveGeneration {
             rejected_extension_ids: BTreeSet::new(),
             load_errors: Vec::new(),
             extension_infos: Vec::new(),
-            extension_leases: BTreeMap::new(),
             fired_once_custom_points: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             rpc_seq: AtomicU64::new(1),
         }
@@ -182,12 +182,13 @@ impl CompositeExtensionHost {
             .generation
     }
 
-    pub fn contributions(&self) -> ExtensionContributionSet {
+    /// Returns a non-executable metadata projection of the active generation.
+    pub fn metadata(&self) -> ExtensionMetadataView {
         self.active
             .read()
             .expect("composite active lock poisoned")
             .contributions
-            .clone()
+            .metadata_view()
     }
 
     /// Returns the effective per-extension capability grants for the active
@@ -247,8 +248,8 @@ impl CompositeExtensionHost {
         mutation: &SessionMutation,
         scope: &AbiExecutionScope,
     ) -> Result<(), LoomError> {
-        let contributions = self.contributions();
-        check_session_mutation(&contributions, mutation, scope).await
+        let scoped = self.scoped_contributions_guarded(scope.clone());
+        check_session_mutation(scoped.contributions(), mutation, scope).await
     }
 
     pub fn host_capabilities(&self) -> BTreeSet<String> {

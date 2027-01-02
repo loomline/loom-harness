@@ -221,21 +221,10 @@ impl CodingHostState {
         let config = self.config();
         let resolved = session.resolved_model().clone();
         let extension_set = session.composite_host().cloned();
-        let (extension_hooks, extension_middlewares) = match &extension_set {
-            Some(host) => {
-                let contributions = host.contributions();
-                let mut hooks = HookRegistry::new();
-                for hook in contributions.hooks() {
-                    hooks.add_with_registration(Arc::clone(&hook.hook), hook.registration.clone());
-                }
-                let middlewares = contributions
-                    .middlewares()
-                    .map(|m| Arc::clone(&m.middleware))
-                    .collect();
-                (hooks, middlewares)
-            }
-            None => (HookRegistry::new(), Vec::new()),
-        };
+        // Child derivation always rebuilds scoped hooks and middlewares from
+        // `extension_set` under the child's own guarded lease, so the root
+        // context never holds stale load-time or leaked extension leases.
+        let (extension_hooks, extension_middlewares) = (HookRegistry::new(), Vec::new());
         let parent_prompt_sections = {
             let definitions: Vec<loom_core::ToolDefinition> = session
                 .tools()
@@ -299,6 +288,7 @@ impl CodingHostState {
             ),
             extension_hooks,
             extension_set,
+            scoped_contributions: None,
             mcp_servers_snapshot: self.mcp_servers_snapshot(),
             user_mcp_servers: self.user_mcp_servers(),
             parent_prompt_sections,
@@ -313,31 +303,11 @@ impl CodingHostState {
     pub(crate) fn subagent_context_from_view(&self, view: &RebuildView<'_>) -> SubagentContext {
         let config = coding_config_from_runtime(&self.config(), view.config);
         let extension_set = view.composite_host.cloned();
-        let owned_live_contributions;
-        let effective_contributions = match view.extension_contributions {
-            Some(contributions) => Some(contributions),
-            None => match &extension_set {
-                Some(host) => {
-                    owned_live_contributions = host.contributions();
-                    Some(&owned_live_contributions)
-                }
-                None => None,
-            },
-        };
-        let (extension_hooks, extension_middlewares) = match effective_contributions {
-            Some(contributions) => {
-                let mut hooks = HookRegistry::new();
-                for hook in contributions.hooks() {
-                    hooks.add_with_registration(Arc::clone(&hook.hook), hook.registration.clone());
-                }
-                let middlewares = contributions
-                    .middlewares()
-                    .map(|m| Arc::clone(&m.middleware))
-                    .collect();
-                (hooks, middlewares)
-            }
-            None => (HookRegistry::new(), Vec::new()),
-        };
+        // Only borrow candidate contributions passed explicitly on `view`; when
+        // `extension_set` is present without explicit candidate contributions,
+        // child derivation rebuilds fresh guarded hooks/middlewares per child.
+        let effective_contributions = view.extension_contributions;
+        let (extension_hooks, extension_middlewares) = (HookRegistry::new(), Vec::new());
         let toolkit = view.toolkit.clone();
         let builtin_tool_names = builtin_tool_names_from_pairs(
             view.tools_with_origins
@@ -415,6 +385,7 @@ impl CodingHostState {
             builtin_tool_names,
             extension_hooks,
             extension_set,
+            scoped_contributions: None,
             mcp_servers_snapshot: self.mcp_servers_snapshot(),
             user_mcp_servers: self.user_mcp_servers(),
             parent_prompt_sections,
