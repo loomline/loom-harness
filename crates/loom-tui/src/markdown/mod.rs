@@ -21,6 +21,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::highlight::StreamingCodeHighlighter;
 use crate::theme::Theme;
 use crate::width::{display_width, sanitize_text, wrap_line};
 
@@ -121,12 +122,19 @@ struct Renderer<'a> {
     lists: Vec<ListState>,
     heading: bool,
     code: Option<CodeBuf>,
+    code_highlighters: Option<&'a mut Vec<StreamingCodeHighlighter>>,
+    code_block_index: usize,
     table: Option<TableState>,
     table_header: bool,
 }
 
 impl<'a> Renderer<'a> {
-    fn new(width: usize, theme: &'a Theme, osc8_links: bool) -> Self {
+    fn new(
+        width: usize,
+        theme: &'a Theme,
+        osc8_links: bool,
+        code_highlighters: Option<&'a mut Vec<StreamingCodeHighlighter>>,
+    ) -> Self {
         Self {
             width,
             theme,
@@ -145,6 +153,8 @@ impl<'a> Renderer<'a> {
             lists: Vec::new(),
             heading: false,
             code: None,
+            code_highlighters,
+            code_block_index: 0,
             table: None,
             table_header: false,
         }
@@ -592,12 +602,26 @@ impl<'a> Renderer<'a> {
             TagEnd::CodeBlock => {
                 if let Some(code) = self.code.take() {
                     self.maybe_sep();
+                    let streaming =
+                        if code.language.as_deref() == Some(mermaid::MERMAID_DIAGRAM_LANG) {
+                            None
+                        } else if let Some(slots) = self.code_highlighters.as_deref_mut() {
+                            let idx = self.code_block_index;
+                            self.code_block_index += 1;
+                            while slots.len() <= idx {
+                                slots.push(StreamingCodeHighlighter::new());
+                            }
+                            Some(&mut slots[idx])
+                        } else {
+                            None
+                        };
                     emit_code_block(
                         &mut self.out,
                         &code,
                         self.quote_depth,
                         self.width,
                         self.theme,
+                        streaming,
                     );
                 }
             }
@@ -656,6 +680,9 @@ impl<'a> Renderer<'a> {
 
     fn finish(mut self) -> Vec<Line<'static>> {
         self.flush_inline();
+        if let Some(slots) = self.code_highlighters {
+            slots.truncate(self.code_block_index);
+        }
         self.out
     }
 }
@@ -680,17 +707,33 @@ pub fn render_markdown_with_osc8(
     theme: &Theme,
     osc8_links: bool,
 ) -> Vec<Line<'static>> {
+    render_markdown_with_code_cache(markdown, width, theme, osc8_links, None)
+}
+
+pub(super) fn render_markdown_with_code_cache(
+    markdown: &str,
+    width: usize,
+    theme: &Theme,
+    osc8_links: bool,
+    code_highlighters: Option<&mut Vec<StreamingCodeHighlighter>>,
+) -> Vec<Line<'static>> {
     if markdown.trim().is_empty() {
+        if let Some(slots) = code_highlighters {
+            slots.clear();
+        }
         return Vec::new();
     }
     // Sanitize once so escape sequences that the parser splits across text
     // events (for example around `[`) are still removed as a whole.
     let cleaned = sanitize_text(markdown);
     if cleaned.trim().is_empty() {
+        if let Some(slots) = code_highlighters {
+            slots.clear();
+        }
         return Vec::new();
     }
     let masked = math::mask_math(&cleaned);
-    let mut renderer = Renderer::new(width, theme, osc8_links);
+    let mut renderer = Renderer::new(width, theme, osc8_links, code_highlighters);
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS

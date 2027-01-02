@@ -10,6 +10,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use crate::frame::{AdaptiveChunkingPolicy, ChunkingGear};
+
 use super::PartKind;
 
 /// Characters released per tick in smooth prose mode.
@@ -88,11 +90,23 @@ pub(crate) struct RevealBuffer {
     active_item: Option<(String, usize)>,
     in_fence: bool,
     line_start: LineStartState,
+    epoch: Option<Instant>,
+    policy: AdaptiveChunkingPolicy,
 }
 
 impl RevealBuffer {
     pub(super) fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    fn queued_line_count(&self) -> usize {
+        self.items
+            .iter()
+            .map(|item| {
+                item.text.bytes().filter(|&b| b == b'\n').count()
+                    + usize::from(!item.text.ends_with('\n'))
+            })
+            .sum()
     }
 
     /// Earliest instant when queued chunks hit the catch-up age deadline.
@@ -108,6 +122,8 @@ impl RevealBuffer {
         self.active_item = None;
         self.in_fence = false;
         self.line_start = LineStartState::default();
+        self.epoch = None;
+        self.policy.reset();
     }
 
     pub(super) fn push(&mut self, message_id: &str, index: usize, kind: PartKind, text: &str) {
@@ -154,12 +170,36 @@ impl RevealBuffer {
     /// Advance the queue for one animation tick.
     pub(super) fn drain_tick(&mut self, now: Instant) -> Vec<RevealChunk> {
         let Some(front) = self.items.front() else {
+            if self.policy.gear() == ChunkingGear::CatchUp {
+                let epoch = *self.epoch.get_or_insert(now);
+                let _ =
+                    self.policy
+                        .evaluate(0, Duration::ZERO, now.saturating_duration_since(epoch));
+            }
             return Vec::new();
         };
-        let aged_out = now.saturating_duration_since(front.enqueued_at) >= CATCH_UP_AGE;
-        if self.total_chars >= CATCH_UP_CHARS || aged_out {
+        let oldest_age = now.saturating_duration_since(front.enqueued_at);
+        let epoch = *self.epoch.get_or_insert(front.enqueued_at);
+        let plan = self.policy.evaluate(
+            self.queued_line_count(),
+            oldest_age,
+            now.saturating_duration_since(epoch),
+        );
+        if self.total_chars >= CATCH_UP_CHARS || oldest_age >= CATCH_UP_AGE || plan.flush_all {
             return self.drain_all();
         }
+        let mut out = Vec::new();
+        for _ in 0..plan.drain_count.max(1) {
+            let Some(chunk) = self.drain_one() else {
+                break;
+            };
+            out.push(chunk);
+        }
+        out
+    }
+
+    fn drain_one(&mut self) -> Option<RevealChunk> {
+        let front = self.items.front()?;
         let front_key = (front.message_id.clone(), front.index);
         if self.active_item.as_ref() != Some(&front_key) {
             self.active_item = Some(front_key);
@@ -170,10 +210,7 @@ impl RevealBuffer {
         let take_bytes = if item.kind == PartKind::Text
             && should_hold_line(&self.line_start, &item.text, self.in_fence)
         {
-            match item.text.find('\n') {
-                Some(pos) => pos + 1,
-                None => return Vec::new(),
-            }
+            item.text.find('\n')? + 1
         } else {
             let mut take = smooth_prefix_bytes(&item.text, SMOOTH_CHARS_PER_TICK);
             if item.kind == PartKind::Text
@@ -184,7 +221,7 @@ impl RevealBuffer {
             take
         };
         if take_bytes == 0 {
-            return Vec::new();
+            return None;
         }
         let chunk_text = item.text[..take_bytes].to_string();
         item.text.drain(..take_bytes);
@@ -199,12 +236,12 @@ impl RevealBuffer {
         if item.text.is_empty() {
             self.items.pop_front();
         }
-        vec![RevealChunk {
+        Some(RevealChunk {
             message_id,
             index,
             kind,
             text: chunk_text,
-        }]
+        })
     }
 }
 
@@ -440,5 +477,32 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].message_id, "m2");
         assert!(!buf.in_fence);
+    }
+
+    #[test]
+    fn adaptive_reveal_enters_catch_up_batch_drain_and_flushes_severe_backlog() {
+        let mut buf = RevealBuffer::default();
+        // 10 short lines stays below CATCH_UP_CHARS (240) but crosses CATCH_UP_ENTER_DEPTH (8).
+        let burst = (0..10).map(|i| format!("l{i}\n")).collect::<String>();
+        assert!(burst.len() < CATCH_UP_CHARS);
+        buf.push("m1", 0, PartKind::Text, &burst);
+        let now = Instant::now();
+        let batch = buf.drain_tick(now);
+        assert!(
+            batch.len() > 1,
+            "expected multi-chunk catch-up batch, got {}",
+            batch.len()
+        );
+        assert_eq!(buf.policy.gear(), ChunkingGear::CatchUp);
+
+        // 64+ short lines stays below CATCH_UP_CHARS? Use 64 single-char lines ("a\n" = 128 bytes).
+        let mut severe = RevealBuffer::default();
+        let lines = "a\n".repeat(64);
+        assert!(lines.len() < CATCH_UP_CHARS);
+        severe.push("m1", 0, PartKind::Text, &lines);
+        let flushed = severe.drain_tick(Instant::now());
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].text, lines);
+        assert!(severe.is_empty());
     }
 }

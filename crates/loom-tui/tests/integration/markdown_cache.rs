@@ -198,3 +198,28 @@ fn empty_stream_and_whitespace_match() {
         render_markdown("word", 20, &theme)
     );
 }
+
+#[test]
+fn streaming_open_code_fence_matches_full_render_across_deltas() {
+    let theme = Theme::dark();
+    let mut cache = MarkdownCache::new();
+    let doc = "Intro.\n\n```rust\n/* multi\n   line */\npub fn demo(x: usize) -> usize {\n    let s = \"ok\";\n    x + 1\n}\n```\n\nDone.";
+    let mut prefix = String::new();
+    for ch in doc.chars() {
+        prefix.push(ch);
+        assert_eq!(
+            cache.render_streaming(&prefix, false, 48, &theme),
+            render_markdown(
+                loom_tui::markdown::trim_partial_closing_fences(&prefix),
+                48,
+                &theme
+            ),
+            "mismatch at len {}",
+            prefix.len()
+        );
+    }
+    assert_eq!(
+        cache.render_streaming(doc, true, 48, &theme),
+        render_markdown(doc, 48, &theme)
+    );
+}

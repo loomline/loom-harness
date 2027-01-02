@@ -2,10 +2,12 @@
 
 use ratatui::text::Line;
 
+use crate::highlight::StreamingCodeHighlighter;
 use crate::theme::Theme;
 
 use super::math;
 use super::render_markdown;
+use super::render_markdown_with_code_cache;
 
 fn is_list_marker(content: &str) -> bool {
     let bytes = content.as_bytes();
@@ -250,6 +252,7 @@ pub struct MarkdownCache {
     source: String,
     committed_len: usize,
     committed_lines: Vec<Line<'static>>,
+    code_highlighters: Vec<StreamingCodeHighlighter>,
     rendered: Vec<Line<'static>>,
 }
 
@@ -262,6 +265,7 @@ impl MarkdownCache {
             source: String::new(),
             committed_len: 0,
             committed_lines: Vec::new(),
+            code_highlighters: Vec::new(),
             rendered: Vec::new(),
         }
     }
@@ -272,6 +276,7 @@ impl MarkdownCache {
         self.source.clear();
         self.committed_len = 0;
         self.committed_lines.clear();
+        self.code_highlighters.clear();
         self.rendered.clear();
     }
 
@@ -290,6 +295,7 @@ impl MarkdownCache {
         if boundary < self.committed_len {
             self.committed_len = 0;
             self.committed_lines.clear();
+            self.code_highlighters.clear();
         }
         if boundary > self.committed_len {
             let segment = &markdown[self.committed_len..boundary];
@@ -301,13 +307,20 @@ impl MarkdownCache {
                 self.committed_lines.extend(segment_lines);
             }
             self.committed_len = boundary;
+            self.code_highlighters.clear();
         }
         let tail = if self.committed_len <= markdown.len() {
             &markdown[self.committed_len..]
         } else {
             markdown
         };
-        let tail_lines = render_markdown(tail, width, theme);
+        let tail_lines = render_markdown_with_code_cache(
+            tail,
+            width,
+            theme,
+            false,
+            Some(&mut self.code_highlighters),
+        );
         let mut result = self.committed_lines.clone();
         if !tail_lines.is_empty() {
             if !result.is_empty() {

@@ -15,7 +15,7 @@ diffy.workspace = true
 futures.workspace = true
 image.workspace = true
 pulldown-cmark = "0.13"
-ratatui = "0.30"
+ratatui = { version = "0.30", features = ["layout-cache"] }
 serde.workspace = true
 serde_json.workspace = true
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }

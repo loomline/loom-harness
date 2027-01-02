@@ -4,7 +4,7 @@ use pulldown_cmark::Alignment;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::highlight::highlight_code;
+use crate::highlight::{StreamingCodeHighlighter, highlight_code};
 use crate::theme::Theme;
 use crate::width::{display_width, wrap_line};
 
@@ -45,6 +45,7 @@ pub(super) fn emit_code_block(
     quote_depth: usize,
     width: usize,
     theme: &Theme,
+    streaming: Option<&mut StreamingCodeHighlighter>,
 ) {
     let raw = code.text.strip_suffix('\n').unwrap_or(&code.text);
     let quote = QUOTE_MARKER.repeat(quote_depth);
@@ -53,6 +54,13 @@ pub(super) fn emit_code_block(
         for line in raw.split('\n') {
             let styled = vec![Span::styled(line.to_string(), theme.base)];
             out.extend(emit_prefixed(styled, &quote, &quote, prefix_style, width));
+        }
+        return;
+    }
+    if let Some(highlighter) = streaming {
+        let highlighted = highlighter.highlight(raw, code.language.as_deref(), theme);
+        for line in highlighted {
+            emit_code_line(out, line.clone(), &quote, width, theme);
         }
         return;
     }

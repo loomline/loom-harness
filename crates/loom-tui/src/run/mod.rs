@@ -63,7 +63,7 @@ pub use reconnect::{ReconnectBackoff, ReconnectFuture, Reconnector};
 use shell::{ConnectionRuntime, Shell, Tab, build_state_from_opened};
 use shell_loop::run_shell_loop;
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const FRAME_INTERVAL: Duration = crate::frame::MIN_FRAME_INTERVAL;
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 

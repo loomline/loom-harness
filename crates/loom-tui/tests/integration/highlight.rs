@@ -1,5 +1,5 @@
 use crate::common::{assert_no_control, line_text};
-use loom_tui::{Theme, highlight_code};
+use loom_tui::{ColorDepth, StreamingCodeHighlighter, Theme, highlight_code};
 use ratatui::style::Modifier;
 
 fn span_colors(lines: &[ratatui::text::Line<'static>]) -> Vec<Option<ratatui::style::Color>> {
@@ -153,4 +153,155 @@ fn highlighted_style_keeps_syntect_font_modifiers() {
     for line in &lines {
         assert_eq!(line.style.bg, theme.code_block.bg);
     }
+}
+
+#[test]
+fn streaming_highlighter_matches_full_block_across_languages() {
+    let theme = Theme::dark();
+    let samples: &[(Option<&str>, &str)] = &[
+        (
+            Some("rust"),
+            "/* block\n   comment */\npub fn add(a: i32, b: i32) -> i32 {\n    let s = \"hello\nworld\";\n    a + b\n}",
+        ),
+        (
+            Some("python"),
+            "def greet(name):\n    \"\"\"doc\n    line\"\"\"\n    return f\"hi {name}\"\n",
+        ),
+        (
+            Some("json"),
+            "{\n  \"name\": \"loom\",\n  \"items\": [1, 2, true, null]\n}",
+        ),
+        (Some("unknown-lang"), "plain line 1\nplain line 2\nline 3"),
+        (None, "alpha\n\tbeta\n\ngamma"),
+    ];
+
+    for (language, source) in samples {
+        let mut inc = StreamingCodeHighlighter::new();
+        let mut prefix = String::new();
+        for ch in source.chars() {
+            prefix.push(ch);
+            let actual = inc.highlight(&prefix, *language, &theme);
+            let expected = highlight_code(&prefix, *language, &theme);
+            assert_eq!(
+                actual, expected,
+                "mismatch for language={language:?} prefix={prefix:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn streaming_highlighter_invalidates_on_theme_color_depth_and_language_changes() {
+    let code = "fn main() {\n    return 1;\n}";
+    let mut inc = StreamingCodeHighlighter::new();
+
+    let dark = Theme::dark();
+    assert_eq!(
+        inc.highlight(code, Some("rust"), &dark),
+        highlight_code(code, Some("rust"), &dark)
+    );
+
+    let light = Theme::light();
+    assert_eq!(
+        inc.highlight(code, Some("rust"), &light),
+        highlight_code(code, Some("rust"), &light)
+    );
+    assert_ne!(
+        highlight_code(code, Some("rust"), &dark),
+        highlight_code(code, Some("rust"), &light)
+    );
+
+    let c256 = dark.adapt_for_color_depth(ColorDepth::Ansi256);
+    assert_eq!(
+        inc.highlight(code, Some("rust"), &c256),
+        highlight_code(code, Some("rust"), &c256)
+    );
+
+    let none = Theme::plain();
+    assert_eq!(
+        inc.highlight(code, Some("rust"), &none),
+        highlight_code(code, Some("rust"), &none)
+    );
+
+    let py = "def main():\n    return 1";
+    assert_eq!(
+        inc.highlight(py, Some("python"), &dark),
+        highlight_code(py, Some("python"), &dark)
+    );
+}
+
+#[test]
+fn streaming_highlighter_degrades_to_plain_when_limits_crossed_mid_stream() {
+    let theme = Theme::dark();
+
+    // Crossing MAX_LINE_BYTES mid-stream degrades previously highlighted lines too.
+    let mut inc = StreamingCodeHighlighter::new();
+    let mut buf = String::from("fn main() {\n");
+    assert_eq!(
+        inc.highlight(&buf, Some("rust"), &theme),
+        highlight_code(&buf, Some("rust"), &theme)
+    );
+    buf.push_str(&"x".repeat(4097));
+    let degraded = inc.highlight(&buf, Some("rust"), &theme);
+    assert_eq!(degraded, highlight_code(&buf, Some("rust"), &theme));
+    assert!(degraded.iter().all(|line| line.spans.len() == 1));
+    assert!(degraded.iter().all(|line| line.style == theme.code_block));
+
+    // Crossing MAX_CODE_LINES mid-stream degrades safely. Use plain syntax
+    // (no regex backtracking) so 9,999 pre-limit lines stay fast in debug builds.
+    let mut inc_lines = StreamingCodeHighlighter::new();
+    let mut many = "\n".repeat(9_999);
+    let _ = inc_lines.highlight(&many, None, &theme);
+    many.push_str("a\nb");
+    let degraded_lines = inc_lines.highlight(&many, None, &theme);
+    assert_eq!(degraded_lines.len(), 10_001);
+    assert!(degraded_lines.iter().all(|line| line.spans.len() == 1));
+    assert!(
+        degraded_lines
+            .iter()
+            .all(|line| line.style == theme.code_block)
+    );
+
+    // Crossing MAX_CODE_BYTES mid-stream degrades safely.
+    let mut inc_bytes = StreamingCodeHighlighter::new();
+    let chunk = format!("{}\n", "a".repeat(2000));
+    let mut large = String::new();
+    for _ in 0..261 {
+        large.push_str(&chunk);
+    }
+    assert!(large.len() <= 512 * 1024);
+    let _ = inc_bytes.highlight(&large, None, &theme);
+    large.push_str(&format!("{}\n{}", "b".repeat(2000), "c".repeat(2000)));
+    assert!(large.len() > 512 * 1024);
+    let degraded_bytes = inc_bytes.highlight(&large, None, &theme);
+    assert!(degraded_bytes.iter().all(|line| line.spans.len() == 1));
+    assert!(
+        degraded_bytes
+            .iter()
+            .all(|line| line.style == theme.code_block)
+    );
+}
+
+#[test]
+fn streaming_highlighter_matches_with_escape_sequences_and_non_append_edits() {
+    let theme = Theme::dark();
+    let mut inc = StreamingCodeHighlighter::new();
+
+    let first = "fn a() {\n\x1b]0;title";
+    assert_eq!(
+        inc.highlight(first, Some("rust"), &theme),
+        highlight_code(first, Some("rust"), &theme)
+    );
+    let second = "fn a() {\n\x1b]0;title\x07\n    let x = 1;\n}";
+    assert_eq!(
+        inc.highlight(second, Some("rust"), &theme),
+        highlight_code(second, Some("rust"), &theme)
+    );
+
+    // Non-append replacement resets cleanly.
+    let replaced = "let y = 2;";
+    assert_eq!(
+        inc.highlight(replaced, Some("rust"), &theme),
+        highlight_code(replaced, Some("rust"), &theme)
+    );
 }

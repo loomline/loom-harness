@@ -75,8 +75,10 @@ pub use external_editor::{
 pub use file_search::{
     FILE_SEARCH_DEBOUNCE_TICKS, FileSearchState, FileToken, detect_file_token, mention_text,
 };
-pub use frame::FrameCoalescer;
-pub use highlight::highlight_code;
+pub use frame::{
+    AdaptiveChunkingPolicy, ChunkDrainPlan, ChunkingGear, FrameCoalescer, MIN_FRAME_INTERVAL,
+};
+pub use highlight::{StreamingCodeHighlighter, highlight_code};
 pub use input::{KeyAction, KeyStroke, TermInput, TermKey, convert_event, default_action};
 pub use input_prefix::{InputPrefixSpec, match_input_prefix};
 pub use keymap::{

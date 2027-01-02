@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, ThemeSet};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::highlighting::{FontStyle, HighlightIterator, HighlightState, Highlighter, ThemeSet};
+use syntect::parsing::{ParseState, SyntaxReference, SyntaxSet};
 
 use crate::term::ColorDepth;
 use crate::theme::{Theme, adapt_color};
@@ -224,6 +224,338 @@ impl LineHighlighter {
     }
 }
 
+/// Key invalidating cached incremental syntax highlighting state whenever
+/// language, theme polarity, color depth, or code-block surface style changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HighlightKey {
+    language: Option<String>,
+    is_light: bool,
+    color_depth: ColorDepth,
+    code_block_style: Style,
+}
+
+impl HighlightKey {
+    fn new(language: Option<&str>, theme: &Theme) -> Self {
+        Self {
+            language: language.map(str::to_string),
+            is_light: theme.is_light(),
+            color_depth: theme.color_depth,
+            code_block_style: theme.code_block,
+        }
+    }
+}
+
+/// Persisted syntect parser and highlighter state after all committed
+/// `\n`-terminated lines. Stored as `(ParseState, HighlightState)` directly
+/// because `HighlightLines` is not `Clone`, allowing a trailing incomplete line
+/// to be highlighted against a cloned checkpoint without mutating committed
+/// state.
+struct IncrementalSyntect {
+    syntaxes: &'static SyntaxSet,
+    theme_ref: &'static syntect::highlighting::Theme,
+    parse_state: ParseState,
+    highlight_state: HighlightState,
+}
+
+impl IncrementalSyntect {
+    fn new(language: Option<&str>, theme: &Theme) -> Option<Self> {
+        let syntaxes = syntax_set();
+        let syntax = find_syntax(syntaxes, language);
+        let themes = theme_set();
+        let theme_ref = pick_syntect_theme(themes, theme)?;
+        Some(Self {
+            syntaxes,
+            theme_ref,
+            parse_state: ParseState::new(syntax),
+            highlight_state: HighlightState::new(&Highlighter::new(theme_ref), Default::default()),
+        })
+    }
+
+    fn highlight_with_state(
+        syntaxes: &'static SyntaxSet,
+        theme_ref: &'static syntect::highlighting::Theme,
+        parse_state: &mut ParseState,
+        highlight_state: &mut HighlightState,
+        line: &str,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let source = format!("{line}\n");
+        let highlighter = Highlighter::new(theme_ref);
+        let Ok(ops) = parse_state.parse_line(&source, syntaxes) else {
+            return plain_line(line, theme);
+        };
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (style, text) in
+            HighlightIterator::new(highlight_state, &ops[..], &source, &highlighter)
+        {
+            let text = text.trim_end_matches('\n');
+            push_span(&mut spans, text, merge_style(style, theme));
+        }
+        if spans.is_empty() {
+            spans.push(Span::styled(String::new(), theme.code_block));
+        }
+        Line::from(spans).style(theme.code_block)
+    }
+
+    fn commit_line(&mut self, line: &str, theme: &Theme) -> Line<'static> {
+        Self::highlight_with_state(
+            self.syntaxes,
+            self.theme_ref,
+            &mut self.parse_state,
+            &mut self.highlight_state,
+            line,
+            theme,
+        )
+    }
+
+    fn preview_line(&self, line: &str, theme: &Theme) -> Line<'static> {
+        let mut parse_state = self.parse_state.clone();
+        let mut highlight_state = self.highlight_state.clone();
+        Self::highlight_with_state(
+            self.syntaxes,
+            self.theme_ref,
+            &mut parse_state,
+            &mut highlight_state,
+            line,
+            theme,
+        )
+    }
+}
+
+/// Append-only syntax highlighter that persists syntect state across
+/// completed `\n`-terminated lines inside a streaming code fence.
+///
+/// Newly appended lines are highlighted in `O(new_lines)` instead of
+/// re-parsing the entire block on every delta. Any change to `language`,
+/// theme polarity, `color_depth`, or `theme.code_block`, or any non-append
+/// edit, resets the cached state. Crossing [`MAX_CODE_BYTES`],
+/// [`MAX_CODE_LINES`], or [`MAX_LINE_BYTES`] mid-stream degrades cleanly to
+/// plain styled lines matching [`highlight_code`].
+pub struct StreamingCodeHighlighter {
+    key: Option<HighlightKey>,
+    syntect: Option<IncrementalSyntect>,
+    last_raw: String,
+    committed_raw_len: usize,
+    committed_cleaned_len: usize,
+    committed_line_count: usize,
+    lines: Vec<Line<'static>>,
+    fallback_plain: bool,
+    raw_has_esc: bool,
+}
+
+impl std::fmt::Debug for StreamingCodeHighlighter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingCodeHighlighter")
+            .field("key", &self.key)
+            .field("committed_raw_len", &self.committed_raw_len)
+            .field("committed_cleaned_len", &self.committed_cleaned_len)
+            .field("committed_line_count", &self.committed_line_count)
+            .field("fallback_plain", &self.fallback_plain)
+            .field("raw_has_esc", &self.raw_has_esc)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for StreamingCodeHighlighter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingCodeHighlighter {
+    /// Create an empty incremental highlighter.
+    pub fn new() -> Self {
+        Self {
+            key: None,
+            syntect: None,
+            last_raw: String::new(),
+            committed_raw_len: 0,
+            committed_cleaned_len: 0,
+            committed_line_count: 0,
+            lines: Vec::new(),
+            fallback_plain: false,
+            raw_has_esc: false,
+        }
+    }
+
+    /// Clear all cached state, including the invalidation key.
+    pub fn reset(&mut self) {
+        self.key = None;
+        self.reset_stream();
+    }
+
+    fn reset_stream(&mut self) {
+        self.syntect = None;
+        self.last_raw.clear();
+        self.committed_raw_len = 0;
+        self.committed_cleaned_len = 0;
+        self.committed_line_count = 0;
+        self.lines.clear();
+        self.fallback_plain = false;
+        self.raw_has_esc = false;
+    }
+
+    fn switch_to_plain(&mut self, code: &str, theme: &Theme) {
+        self.syntect = None;
+        self.fallback_plain = true;
+        self.lines.clear();
+        self.committed_raw_len = 0;
+        self.committed_cleaned_len = 0;
+        self.committed_line_count = 0;
+
+        if let Some(last_nl) = code.rfind('\n') {
+            let complete_raw = &code[..=last_nl];
+            let cleaned_complete = sanitize_text(complete_raw);
+            let body = cleaned_complete
+                .strip_suffix('\n')
+                .unwrap_or(&cleaned_complete);
+            for line in body.split('\n') {
+                self.lines.push(plain_line(line, theme));
+            }
+            self.committed_raw_len = last_nl + 1;
+            self.committed_cleaned_len = cleaned_complete.len();
+            self.committed_line_count = self.lines.len();
+        }
+        let trailing_cleaned = sanitize_text(&code[self.committed_raw_len..]);
+        self.lines.push(plain_line(&trailing_cleaned, theme));
+        self.last_raw.clear();
+        self.last_raw.push_str(code);
+    }
+
+    /// Highlight `code` incrementally, returning a slice matching
+    /// [`highlight_code`] line-for-line and span-for-span.
+    pub fn highlight(
+        &mut self,
+        code: &str,
+        language: Option<&str>,
+        theme: &Theme,
+    ) -> &[Line<'static>] {
+        let key = HighlightKey::new(language, theme);
+        if self.key.as_ref() != Some(&key) {
+            self.reset_stream();
+            self.key = Some(key);
+        } else if code == self.last_raw {
+            return &self.lines;
+        } else if !code.starts_with(&self.last_raw) {
+            self.reset_stream();
+        }
+
+        // Escape sequences can span across chunks and swallow newlines in
+        // `sanitize_text`; delegate dirty inputs to full-block highlighting to
+        // preserve exact parity.
+        let appended_raw = &code[self.last_raw.len()..];
+        if self.raw_has_esc || appended_raw.contains('\u{1b}') {
+            self.raw_has_esc = true;
+            self.syntect = None;
+            self.lines = highlight_code(code, language, theme);
+            self.committed_raw_len = 0;
+            self.committed_cleaned_len = 0;
+            self.committed_line_count = 0;
+            self.last_raw.clear();
+            self.last_raw.push_str(code);
+            return &self.lines;
+        }
+
+        if code.len() > MAX_CODE_BYTES {
+            if !self.fallback_plain {
+                self.switch_to_plain(code, theme);
+                return &self.lines;
+            }
+        } else if !self.fallback_plain && self.syntect.is_none() {
+            self.syntect = IncrementalSyntect::new(language, theme);
+            if self.syntect.is_none() {
+                self.switch_to_plain(code, theme);
+                return &self.lines;
+            }
+        }
+
+        let new_raw = &code[self.committed_raw_len..];
+        let (complete_raw, trailing_raw, new_committed_raw_end) = match new_raw.rfind('\n') {
+            Some(last_nl) => (
+                Some(&new_raw[..=last_nl]),
+                &new_raw[last_nl + 1..],
+                self.committed_raw_len + last_nl + 1,
+            ),
+            None => (None, new_raw, self.committed_raw_len),
+        };
+
+        let cleaned_complete = complete_raw.map(sanitize_text);
+        let cleaned_trailing = sanitize_text(trailing_raw);
+
+        if !self.fallback_plain {
+            let added_cleaned_len =
+                cleaned_complete.as_ref().map_or(0, String::len) + cleaned_trailing.len();
+            let total_cleaned_len = self.committed_cleaned_len.saturating_add(added_cleaned_len);
+            let complete_line_count = cleaned_complete.as_ref().map_or(0, |s| {
+                let body = s.strip_suffix('\n').unwrap_or(s);
+                body.split('\n').count()
+            });
+            let total_line_count = self
+                .committed_line_count
+                .saturating_add(complete_line_count)
+                .saturating_add(1);
+            let complete_line_too_long = cleaned_complete.as_ref().is_some_and(|s| {
+                let body = s.strip_suffix('\n').unwrap_or(s);
+                body.split('\n').any(|line| line.len() > MAX_LINE_BYTES)
+            });
+            let trailing_too_long = cleaned_trailing.len() > MAX_LINE_BYTES;
+
+            if total_cleaned_len > MAX_CODE_BYTES
+                || total_line_count > MAX_CODE_LINES
+                || complete_line_too_long
+                || trailing_too_long
+            {
+                self.switch_to_plain(code, theme);
+                return &self.lines;
+            }
+        }
+
+        self.lines.truncate(self.committed_line_count);
+        if let Some(cleaned_complete) = cleaned_complete {
+            let body = cleaned_complete
+                .strip_suffix('\n')
+                .unwrap_or(&cleaned_complete);
+            if self.fallback_plain {
+                for line in body.split('\n') {
+                    self.lines.push(plain_line(line, theme));
+                }
+            } else if let Some(syntect) = self.syntect.as_mut() {
+                for line in body.split('\n') {
+                    self.lines.push(syntect.commit_line(line, theme));
+                }
+            }
+            self.committed_raw_len = new_committed_raw_end;
+            self.committed_cleaned_len = self
+                .committed_cleaned_len
+                .saturating_add(cleaned_complete.len());
+            self.committed_line_count = self.lines.len();
+        }
+
+        let tail_line = if self.fallback_plain {
+            plain_line(&cleaned_trailing, theme)
+        } else if let Some(syntect) = self.syntect.as_ref() {
+            syntect.preview_line(&cleaned_trailing, theme)
+        } else {
+            plain_line(&cleaned_trailing, theme)
+        };
+        self.lines.push(tail_line);
+
+        self.last_raw.clear();
+        self.last_raw.push_str(code);
+        &self.lines
+    }
+
+    #[cfg(test)]
+    fn committed_line_count(&self) -> usize {
+        self.committed_line_count
+    }
+
+    #[cfg(test)]
+    fn is_plain_fallback(&self) -> bool {
+        self.fallback_plain
+    }
+}
+
 /// Highlight source code with one output line per source line.
 ///
 /// `language` accepts a syntax token or file extension case-insensitively;
@@ -346,5 +678,47 @@ mod tests {
                 Some(Color::Rgb(_, _, _) | Color::Indexed(_))
             ))
         );
+    }
+
+    #[test]
+    fn streaming_highlighter_commits_completed_lines_and_tracks_fallback() {
+        let theme = Theme::dark();
+        let mut inc = StreamingCodeHighlighter::new();
+        let _ = inc.highlight("fn main() {", Some("rust"), &theme);
+        assert_eq!(inc.committed_line_count(), 0);
+        assert!(!inc.is_plain_fallback());
+
+        let _ = inc.highlight("fn main() {\n    let x = 1;", Some("rust"), &theme);
+        assert_eq!(inc.committed_line_count(), 1);
+        assert!(!inc.is_plain_fallback());
+
+        let _ = inc.highlight(
+            "fn main() {\n    let x = 1;\n    x\n}",
+            Some("rust"),
+            &theme,
+        );
+        assert_eq!(inc.committed_line_count(), 3);
+        assert!(!inc.is_plain_fallback());
+
+        // Appending a line over MAX_LINE_BYTES flips sticky fallback.
+        let mut huge = "fn main() {\n".to_string();
+        huge.push_str(&"z".repeat(MAX_LINE_BYTES + 1));
+        let lines = inc.highlight(&huge, Some("rust"), &theme).to_vec();
+        assert!(inc.is_plain_fallback());
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.spans.len() == 1));
+    }
+
+    #[test]
+    fn streaming_highlighter_tab_expansion_crossing_max_code_bytes_degrades() {
+        let theme = Theme::dark();
+        let mut inc = StreamingCodeHighlighter::new();
+        // Raw bytes stay below MAX_CODE_BYTES (512 KiB), while tab-expanded
+        // cleaned bytes exceed it (200_000 tabs -> 800_000 spaces).
+        let raw = "\t".repeat(200_000);
+        assert!(raw.len() < MAX_CODE_BYTES);
+        let lines = inc.highlight(&raw, Some("rust"), &theme).to_vec();
+        assert!(inc.is_plain_fallback());
+        assert_eq!(lines, highlight_code(&raw, Some("rust"), &theme));
     }
 }
