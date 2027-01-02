@@ -40,7 +40,7 @@ impl FileSessionStore {
         self.root.join(format!("{id}.jsonl"))
     }
 
-    fn write_append_buffer(
+    pub(super) fn write_append_buffer(
         path: &Path,
         buffer: &str,
         durability: DurabilityLevel,
@@ -139,7 +139,10 @@ impl FileSessionStore {
         parse_committed_contents(id, &contents).map(|(session, _)| session)
     }
 
-    fn load_for_mutation(&self, id: &str) -> Result<(Session, String, usize, bool), LoomError> {
+    pub(super) fn load_for_mutation(
+        &self,
+        id: &str,
+    ) -> Result<(Session, String, usize, bool), LoomError> {
         let path = self.session_path(id);
         let (contents, recovered) = read_session_contents(id, &path)?;
         let (session, valid_bytes) = parse_committed_contents(id, &contents)?;

@@ -1,5 +1,6 @@
 //! Canonical session store trait, summaries, and file-backed implementation.
 
+mod async_file;
 mod file;
 mod lock;
 mod parse;
@@ -11,6 +12,7 @@ use crate::entry::{EntryId, EntryKind, SessionEntry};
 use crate::erasure::{EntryErasureRequest, EntryErasureResult};
 use crate::session::Session;
 
+pub use async_file::{AsyncFileSessionStore, DEFAULT_WRITER_QUEUE_CAPACITY};
 pub use file::FileSessionStore;
 
 #[derive(Debug, Clone, PartialEq)]

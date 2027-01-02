@@ -87,7 +87,10 @@ pub use session::{
     is_task_notification_message, project_messages, subagent_notification_message,
     task_notification_message,
 };
-pub use store::{FileSessionStore, SessionStore, SessionSummary, validate_session_id};
+pub use store::{
+    AsyncFileSessionStore, DEFAULT_WRITER_QUEUE_CAPACITY, FileSessionStore, SessionStore,
+    SessionSummary, validate_session_id,
+};
 pub use tree::{SessionTree, SessionTreeNode, session_tree};
 pub use usage::{
     CACHE_MISS_DIAGNOSTIC_THRESHOLD_TOKENS, CACHE_MISS_NOISE_FLOOR_TOKENS, CacheMissTracker,

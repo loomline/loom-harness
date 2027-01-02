@@ -1,5 +1,6 @@
 //! Consolidated integration test binary for `loom-session`.
 
+mod async_file_store;
 mod branch_summary;
 mod cancellation;
 mod commit_conformance;
