@@ -783,6 +783,7 @@ mod tests {
             session_id: "session-2".to_string(),
             snapshot: Box::new(snap),
             capabilities: ServerCapabilities::default(),
+            read_only: false,
             commands: Vec::new(),
             command_diagnostics: Vec::new(),
             models: Vec::new(),

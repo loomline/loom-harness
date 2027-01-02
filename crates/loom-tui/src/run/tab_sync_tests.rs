@@ -115,6 +115,7 @@ fn opened(session_id: &str, seq: u64) -> RpcOutcome {
         command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: Default::default(),
+        read_only: false,
     }))
 }
 

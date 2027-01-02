@@ -8,7 +8,7 @@ use loom_app_client::{
     ModelSummary, PermissionModeDescriptor, PermissionModeRisk, SessionListEntry,
 };
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::editor::Composer;
 use crate::input::KeyStroke;
 
@@ -46,7 +46,7 @@ fn selected_session(
 
 pub(super) struct SessionPickerKey {
     pub key: KeyStroke,
-    pub action: Option<Action>,
+    pub action: Option<ModalAction>,
     pub width: usize,
 }
 
@@ -61,8 +61,8 @@ pub(super) fn session_picker_key(
     let SessionPickerKey { key, action, width } = input;
     let picker_action = match mode {
         PickerMode::Browse => match action {
-            Some(Action::ModalCancel) => PickerAction::Close,
-            Some(Action::ModalConfirm) => {
+            Some(ModalAction::Cancel) => PickerAction::Close,
+            Some(ModalAction::Confirm) => {
                 let filtered = visible_sessions(entries, filter);
                 match filtered.get(*selected) {
                     None => PickerAction::Stay,
@@ -74,37 +74,37 @@ pub(super) fn session_picker_key(
                     }),
                 }
             }
-            Some(Action::ModalNewline) => match selected_session(entries, filter, *selected) {
+            Some(ModalAction::Newline) => match selected_session(entries, filter, *selected) {
                 None => PickerAction::Stay,
                 Some(entry) => PickerAction::CloseWith(Effect::OpenSessionInNewTab {
                     target: SessionTarget::Resume(entry.session_id),
                 }),
             },
-            Some(Action::ModalUp) => {
+            Some(ModalAction::Up) => {
                 let len = visible_sessions(entries, filter).len();
                 *selected = move_selection(*selected, -1, len);
                 PickerAction::Stay
             }
-            Some(Action::ModalDown) => {
+            Some(ModalAction::Down) => {
                 let len = visible_sessions(entries, filter).len();
                 *selected = move_selection(*selected, 1, len);
                 PickerAction::Stay
             }
-            Some(Action::ModalPageUp) => {
+            Some(ModalAction::PageUp) => {
                 let len = visible_sessions(entries, filter).len();
                 *selected = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), len);
                 PickerAction::Stay
             }
-            Some(Action::ModalPageDown) => {
+            Some(ModalAction::PageDown) => {
                 let len = visible_sessions(entries, filter).len();
                 *selected = move_selection(*selected, MODAL_SCROLL_PAGE as isize, len);
                 PickerAction::Stay
             }
-            Some(Action::ModalTop) => {
+            Some(ModalAction::Top) => {
                 *selected = 0;
                 PickerAction::Stay
             }
-            Some(Action::ModalBottom) => {
+            Some(ModalAction::Bottom) => {
                 let len = visible_sessions(entries, filter).len();
                 *selected = len.saturating_sub(1);
                 PickerAction::Stay
@@ -165,8 +165,8 @@ pub(super) fn session_picker_key(
             }
         },
         PickerMode::Rename { session_id, name } => match action {
-            Some(Action::ModalCancel) => PickerAction::Mode(PickerMode::Browse),
-            Some(Action::ModalConfirm) => {
+            Some(ModalAction::Cancel) => PickerAction::Mode(PickerMode::Browse),
+            Some(ModalAction::Confirm) => {
                 let trimmed = name.expanded_text().trim().to_string();
                 if trimmed.is_empty() {
                     PickerAction::Stay
@@ -180,7 +180,7 @@ pub(super) fn session_picker_key(
                     )
                 }
             }
-            Some(Action::ModalUp | Action::ModalDown) => PickerAction::Stay,
+            Some(ModalAction::Up | ModalAction::Down) => PickerAction::Stay,
             _ => {
                 handle_single_line_key(name, key, width);
                 PickerAction::Stay
@@ -192,9 +192,9 @@ pub(super) fn session_picker_key(
             } else {
                 None
             };
-            let confirm = action == Some(Action::ModalConfirm)
+            let confirm = action == Some(ModalAction::Confirm)
                 || matches!(letter, Some(ch) if ch.eq_ignore_ascii_case(&'y'));
-            let cancel = action == Some(Action::ModalCancel)
+            let cancel = action == Some(ModalAction::Cancel)
                 || matches!(letter, Some(ch) if ch.eq_ignore_ascii_case(&'n'));
             if confirm {
                 PickerAction::ModeWith(
@@ -229,12 +229,12 @@ pub(super) fn model_picker_key(
     selected: &mut usize,
     filter: &mut Composer,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
-        Some(Action::ModalConfirm) => {
+        Some(ModalAction::Cancel) => ModalKeyOutcome::Close,
+        Some(ModalAction::Confirm) => {
             let filtered = filter_models(models, &filter.expanded_text());
             match filtered.get(*selected) {
                 Some(model) => ModalKeyOutcome::CloseWith(Effect::SetModel {
@@ -244,31 +244,31 @@ pub(super) fn model_picker_key(
                 None => ModalKeyOutcome::None,
             }
         }
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Up) => {
             let len = filter_models(models, &filter.expanded_text()).len();
             *selected = move_selection(*selected, -1, len);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             let len = filter_models(models, &filter.expanded_text()).len();
             *selected = move_selection(*selected, 1, len);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageUp) => {
+        Some(ModalAction::PageUp) => {
             let len = filter_models(models, &filter.expanded_text()).len();
             *selected = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), len);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageDown) => {
+        Some(ModalAction::PageDown) => {
             let len = filter_models(models, &filter.expanded_text()).len();
             *selected = move_selection(*selected, MODAL_SCROLL_PAGE as isize, len);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalTop) => {
+        Some(ModalAction::Top) => {
             *selected = 0;
             ModalKeyOutcome::None
         }
-        Some(Action::ModalBottom) => {
+        Some(ModalAction::Bottom) => {
             let len = filter_models(models, &filter.expanded_text()).len();
             *selected = len.saturating_sub(1);
             ModalKeyOutcome::None
@@ -286,35 +286,35 @@ pub(super) fn model_picker_key(
 pub(super) fn thinking_picker_key(
     options: &[String],
     selected: &mut usize,
-    action: Option<Action>,
+    action: Option<ModalAction>,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Cancel) => ModalKeyOutcome::Close,
+        Some(ModalAction::Up) => {
             *selected = move_selection(*selected, -1, options.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             *selected = move_selection(*selected, 1, options.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageUp) => {
+        Some(ModalAction::PageUp) => {
             *selected = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), options.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageDown) => {
+        Some(ModalAction::PageDown) => {
             *selected = move_selection(*selected, MODAL_SCROLL_PAGE as isize, options.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalTop) => {
+        Some(ModalAction::Top) => {
             *selected = 0;
             ModalKeyOutcome::None
         }
-        Some(Action::ModalBottom) => {
+        Some(ModalAction::Bottom) => {
             *selected = options.len().saturating_sub(1);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalConfirm) => match options.get(*selected) {
+        Some(ModalAction::Confirm) => match options.get(*selected) {
             Some(level) => ModalKeyOutcome::CloseWith(Effect::SetThinking(level.clone())),
             None => ModalKeyOutcome::None,
         },
@@ -329,15 +329,15 @@ pub(super) fn permission_mode_key(
     selected: &mut usize,
     confirming: &mut Option<usize>,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
 ) -> ModalKeyOutcome {
     if let Some(target_idx) = *confirming {
         match action {
-            Some(Action::ModalCancel) => {
+            Some(ModalAction::Cancel) => {
                 *confirming = None;
                 return ModalKeyOutcome::None;
             }
-            Some(Action::ModalConfirm) => {
+            Some(ModalAction::Confirm) => {
                 return match modes.get(target_idx) {
                     Some(mode) => ModalKeyOutcome::CloseWith(Effect::SetPermissionMode {
                         mode: mode.clone(),
@@ -408,32 +408,32 @@ pub(super) fn permission_mode_key(
     }
 
     match action {
-        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Cancel) => ModalKeyOutcome::Close,
+        Some(ModalAction::Up) => {
             *selected = move_selection(*selected, -1, modes.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             *selected = move_selection(*selected, 1, modes.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageUp) => {
+        Some(ModalAction::PageUp) => {
             *selected = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), modes.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageDown) => {
+        Some(ModalAction::PageDown) => {
             *selected = move_selection(*selected, MODAL_SCROLL_PAGE as isize, modes.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalTop) => {
+        Some(ModalAction::Top) => {
             *selected = 0;
             ModalKeyOutcome::None
         }
-        Some(Action::ModalBottom) => {
+        Some(ModalAction::Bottom) => {
             *selected = modes.len().saturating_sub(1);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalConfirm) => activate(*selected, confirming),
+        Some(ModalAction::Confirm) => activate(*selected, confirming),
         _ => ModalKeyOutcome::None,
     }
 }
@@ -441,35 +441,35 @@ pub(super) fn permission_mode_key(
 pub(super) fn fork_picker_key(
     choices: &[ForkChoice],
     selected: &mut usize,
-    action: Option<Action>,
+    action: Option<ModalAction>,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Cancel) => ModalKeyOutcome::Close,
+        Some(ModalAction::Up) => {
             *selected = move_selection(*selected, -1, choices.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             *selected = move_selection(*selected, 1, choices.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageUp) => {
+        Some(ModalAction::PageUp) => {
             *selected = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), choices.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageDown) => {
+        Some(ModalAction::PageDown) => {
             *selected = move_selection(*selected, MODAL_SCROLL_PAGE as isize, choices.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalTop) => {
+        Some(ModalAction::Top) => {
             *selected = 0;
             ModalKeyOutcome::None
         }
-        Some(Action::ModalBottom) => {
+        Some(ModalAction::Bottom) => {
             *selected = choices.len().saturating_sub(1);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalConfirm) => match choices.get(*selected) {
+        Some(ModalAction::Confirm) => match choices.get(*selected) {
             Some(choice) => ModalKeyOutcome::CloseWith(Effect::Fork(choice.entry_id.clone())),
             None => ModalKeyOutcome::Close,
         },
@@ -480,32 +480,32 @@ pub(super) fn fork_picker_key(
 pub(super) fn scroll_view_key(
     lines: usize,
     scroll: &mut usize,
-    action: Option<Action>,
+    action: Option<ModalAction>,
 ) -> ModalKeyOutcome {
     let max = lines.saturating_sub(1);
     match action {
-        Some(Action::ModalCancel | Action::ModalConfirm) => ModalKeyOutcome::Close,
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Cancel | ModalAction::Confirm) => ModalKeyOutcome::Close,
+        Some(ModalAction::Up) => {
             *scroll = scroll.saturating_sub(1).min(max);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             *scroll = scroll.saturating_add(1).min(max);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageUp) => {
+        Some(ModalAction::PageUp) => {
             *scroll = scroll.saturating_sub(MODAL_SCROLL_PAGE).min(max);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageDown) => {
+        Some(ModalAction::PageDown) => {
             *scroll = scroll.saturating_add(MODAL_SCROLL_PAGE).min(max);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalTop) => {
+        Some(ModalAction::Top) => {
             *scroll = 0;
             ModalKeyOutcome::None
         }
-        Some(Action::ModalBottom) => {
+        Some(ModalAction::Bottom) => {
             *scroll = max;
             ModalKeyOutcome::None
         }
@@ -516,19 +516,19 @@ pub(super) fn scroll_view_key(
 pub(super) fn close_tab_key(
     selected: &mut CloseTabChoice,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
-        Some(Action::ModalPrev | Action::ModalUp) => {
+        Some(ModalAction::Cancel) => ModalKeyOutcome::Close,
+        Some(ModalAction::Prev | ModalAction::Up) => {
             *selected = selected.prev();
             ModalKeyOutcome::None
         }
-        Some(Action::ModalNext | Action::ModalDown) => {
+        Some(ModalAction::Next | ModalAction::Down) => {
             *selected = selected.next();
             ModalKeyOutcome::None
         }
-        Some(Action::ModalConfirm) => {
+        Some(ModalAction::Confirm) => {
             ModalKeyOutcome::CloseWith(Effect::CloseTab { choice: *selected })
         }
         _ => {
@@ -580,7 +580,7 @@ mod tests {
             &mut selected,
             &mut filter,
             key,
-            Some(Action::ModalPageDown),
+            Some(ModalAction::PageDown),
             40,
         );
         assert_eq!(selected, MODAL_SCROLL_PAGE);
@@ -589,7 +589,7 @@ mod tests {
             &mut selected,
             &mut filter,
             key,
-            Some(Action::ModalBottom),
+            Some(ModalAction::Bottom),
             40,
         );
         assert_eq!(selected, 24);
@@ -598,7 +598,7 @@ mod tests {
             &mut selected,
             &mut filter,
             key,
-            Some(Action::ModalPageUp),
+            Some(ModalAction::PageUp),
             40,
         );
         assert_eq!(selected, 24 - MODAL_SCROLL_PAGE);
@@ -607,20 +607,20 @@ mod tests {
             &mut selected,
             &mut filter,
             key,
-            Some(Action::ModalTop),
+            Some(ModalAction::Top),
             40,
         );
         assert_eq!(selected, 0);
 
         let options: Vec<String> = (0..20).map(|i| format!("opt-{i}")).collect();
         selected = 0;
-        thinking_picker_key(&options, &mut selected, Some(Action::ModalPageDown));
+        thinking_picker_key(&options, &mut selected, Some(ModalAction::PageDown));
         assert_eq!(selected, MODAL_SCROLL_PAGE);
-        thinking_picker_key(&options, &mut selected, Some(Action::ModalBottom));
+        thinking_picker_key(&options, &mut selected, Some(ModalAction::Bottom));
         assert_eq!(selected, 19);
-        thinking_picker_key(&options, &mut selected, Some(Action::ModalPageUp));
+        thinking_picker_key(&options, &mut selected, Some(ModalAction::PageUp));
         assert_eq!(selected, 19 - MODAL_SCROLL_PAGE);
-        thinking_picker_key(&options, &mut selected, Some(Action::ModalTop));
+        thinking_picker_key(&options, &mut selected, Some(ModalAction::Top));
         assert_eq!(selected, 0);
 
         selected = 0;
@@ -632,7 +632,7 @@ mod tests {
             &mut selected,
             &mut confirming,
             key,
-            Some(Action::ModalPageDown),
+            Some(ModalAction::PageDown),
         );
         assert_eq!(selected, MODAL_SCROLL_PAGE);
         permission_mode_key(
@@ -642,7 +642,7 @@ mod tests {
             &mut selected,
             &mut confirming,
             key,
-            Some(Action::ModalBottom),
+            Some(ModalAction::Bottom),
         );
         assert_eq!(selected, 19);
         permission_mode_key(
@@ -652,7 +652,7 @@ mod tests {
             &mut selected,
             &mut confirming,
             key,
-            Some(Action::ModalPageUp),
+            Some(ModalAction::PageUp),
         );
         assert_eq!(selected, 19 - MODAL_SCROLL_PAGE);
         permission_mode_key(
@@ -662,7 +662,7 @@ mod tests {
             &mut selected,
             &mut confirming,
             key,
-            Some(Action::ModalTop),
+            Some(ModalAction::Top),
         );
         assert_eq!(selected, 0);
     }

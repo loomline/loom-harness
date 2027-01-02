@@ -5,6 +5,33 @@ use super::{ChangeTarget, InsertEntry, LastChange, Operator, RegisterContent, Vi
 use crate::editor::{Atom, Editor};
 use crate::width::sanitize_text;
 
+/// Maximum expanded byte size produced by a single Vim paste operation.
+const MAX_PASTE_EXPANDED_BYTES: usize = 1024 * 1024;
+/// Maximum expanded atom count produced by a single Vim paste operation.
+const MAX_PASTE_EXPANDED_ATOMS: usize = 100_000;
+
+fn bounded_paste_copies(
+    unit_bytes: usize,
+    unit_atoms: usize,
+    sep_bytes: usize,
+    sep_atoms: usize,
+    requested: usize,
+) -> usize {
+    let requested = requested.clamp(1, super::MAX_VIM_COUNT);
+    if unit_bytes > MAX_PASTE_EXPANDED_BYTES || unit_atoms > MAX_PASTE_EXPANDED_ATOMS {
+        return 1;
+    }
+    let step_bytes = unit_bytes.saturating_add(sep_bytes);
+    let max_by_bytes = (MAX_PASTE_EXPANDED_BYTES - unit_bytes)
+        .checked_div(step_bytes)
+        .map_or(requested, |extra| 1 + extra);
+    let step_atoms = unit_atoms.saturating_add(sep_atoms);
+    let max_by_atoms = (MAX_PASTE_EXPANDED_ATOMS - unit_atoms)
+        .checked_div(step_atoms)
+        .map_or(requested, |extra| 1 + extra);
+    requested.min(max_by_bytes).min(max_by_atoms).max(1)
+}
+
 fn has_rich_atoms(atoms: &[Atom]) -> bool {
     atoms
         .iter()
@@ -155,16 +182,30 @@ impl VimState {
             self.reset_pending();
             return false;
         };
-        let count = count.max(1);
+        let count = count.clamp(1, super::MAX_VIM_COUNT);
         if content.text.is_empty() && !content.linewise {
             self.reset_pending();
             return false;
         }
         let rich = has_rich_atoms(&content.atoms);
+        let unit_bytes = content.text.len();
+        let unit_atoms = if rich {
+            content.atoms.len()
+        } else {
+            content.text.chars().count()
+        };
+        let (sep_bytes, sep_atoms) = if content.linewise { (1, 1) } else { (0, 0) };
+        let count = bounded_paste_copies(unit_bytes, unit_atoms, sep_bytes, sep_atoms, count);
         let mut edited = false;
         if content.linewise {
             if rich {
-                let mut repeated = Vec::new();
+                let cap = content
+                    .atoms
+                    .len()
+                    .saturating_mul(count)
+                    .saturating_add(count)
+                    .min(MAX_PASTE_EXPANDED_ATOMS);
+                let mut repeated = Vec::with_capacity(cap);
                 for index in 0..count {
                     if index > 0 {
                         repeated.push(Atom::Text("\n".to_string()));
@@ -254,7 +295,12 @@ impl VimState {
                 }
             }
         } else if rich {
-            let mut repeated = Vec::with_capacity(content.atoms.len().saturating_mul(count));
+            let cap = content
+                .atoms
+                .len()
+                .saturating_mul(count)
+                .min(MAX_PASTE_EXPANDED_ATOMS);
+            let mut repeated = Vec::with_capacity(cap);
             for _ in 0..count {
                 repeated.extend(content.atoms.iter().cloned());
             }

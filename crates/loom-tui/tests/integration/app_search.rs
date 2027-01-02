@@ -373,6 +373,7 @@ fn search_clears_on_session_switch_and_reload_and_ignores_old_outcomes() {
         command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
+        read_only: false,
     })));
     assert!(!state.search.is_active());
     assert_eq!(state.search.query(), "");

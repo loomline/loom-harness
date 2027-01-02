@@ -5,7 +5,7 @@ use loom_app_client::{
     TaskStopResult,
 };
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::editor::Composer;
 use crate::input::KeyStroke;
 
@@ -184,16 +184,16 @@ pub(crate) fn tasks_tab_key(
     state: &mut TasksTabState,
     session_id: &str,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> ModalKeyOutcome {
     if let Some(composer) = state.stdin_input.as_mut() {
         match action {
-            Some(Action::ModalCancel) => {
+            Some(ModalAction::Cancel) => {
                 state.stdin_input = None;
                 return ModalKeyOutcome::None;
             }
-            Some(Action::ModalConfirm) => {
+            Some(ModalAction::Confirm) => {
                 let text = composer.expanded_text();
                 state.stdin_input = None;
                 let Some(task) = state.selected_task() else {
@@ -226,8 +226,8 @@ pub(crate) fn tasks_tab_key(
     }
 
     match action {
-        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Cancel) => ModalKeyOutcome::Close,
+        Some(ModalAction::Up) => {
             if state.tasks.is_empty() {
                 return ModalKeyOutcome::None;
             }
@@ -239,7 +239,7 @@ pub(crate) fn tasks_tab_key(
             }
             ModalKeyOutcome::None
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             if state.tasks.is_empty() {
                 return ModalKeyOutcome::None;
             }
@@ -251,9 +251,9 @@ pub(crate) fn tasks_tab_key(
             }
             ModalKeyOutcome::None
         }
-        Some(Action::ModalConfirm) => task_read_output_effect(state, session_id)
+        Some(ModalAction::Confirm) => task_read_output_effect(state, session_id)
             .map_or(ModalKeyOutcome::None, ModalKeyOutcome::Effect),
-        Some(Action::ModalPageUp) => {
+        Some(ModalAction::PageUp) => {
             let max = state.output.lines().count().saturating_sub(1);
             state.output_scroll = state
                 .output_scroll
@@ -261,15 +261,15 @@ pub(crate) fn tasks_tab_key(
                 .min(max);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageDown) => {
+        Some(ModalAction::PageDown) => {
             state.output_scroll = state.output_scroll.saturating_sub(MODAL_SCROLL_PAGE);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalTop) => {
+        Some(ModalAction::Top) => {
             state.output_scroll = state.output.lines().count().saturating_sub(1);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalBottom) => {
+        Some(ModalAction::Bottom) => {
             state.output_scroll = 0;
             ModalKeyOutcome::None
         }

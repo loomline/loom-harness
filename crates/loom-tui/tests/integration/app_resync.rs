@@ -309,6 +309,7 @@ fn open_resync_and_reload_classify_snapshot_with_item_renderers() {
         command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
+        read_only: false,
     })));
     assert!(
         matches!(

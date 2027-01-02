@@ -196,6 +196,7 @@ fn tasks_seed_across_all_snapshot_paths_and_sort_running_first() {
         command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: caps_with_tasks(true),
+        read_only: false,
     })));
     assert_eq!(state.tasks[0].id, "t-open-run");
     assert_eq!(state.tasks[1].id, "t-open-done");

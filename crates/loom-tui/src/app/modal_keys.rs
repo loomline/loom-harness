@@ -5,7 +5,7 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::{GrantScope, InteractionResolution, PendingInteraction};
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::editor::Composer;
 use crate::input::KeyStroke;
 
@@ -111,7 +111,7 @@ impl Modal {
     pub(crate) fn handle_key(
         &mut self,
         key: KeyStroke,
-        action: Option<Action>,
+        action: Option<ModalAction>,
         width: usize,
         approval_recorder: bool,
     ) -> ModalKeyOutcome {
@@ -121,7 +121,7 @@ impl Modal {
     pub(crate) fn handle_key_at(
         &mut self,
         key: KeyStroke,
-        action: Option<Action>,
+        action: Option<ModalAction>,
         width: usize,
         approval_recorder: bool,
         now: Instant,
@@ -388,7 +388,7 @@ struct ApprovalKeyState<'a> {
 fn approval_key(
     state: ApprovalKeyState<'_>,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
     now: Instant,
 ) -> ModalKeyOutcome {
@@ -409,11 +409,11 @@ fn approval_key(
 
     if let Some(composer) = feedback.as_mut() {
         match action {
-            Some(Action::ModalCancel) => {
+            Some(ModalAction::Cancel) => {
                 *feedback = None;
                 return ModalKeyOutcome::None;
             }
-            Some(Action::ModalConfirm) => {
+            Some(ModalAction::Confirm) => {
                 let text = composer.expanded_text();
                 let trimmed = text.trim();
                 let reason = if trimmed.is_empty() {
@@ -427,9 +427,6 @@ fn approval_key(
                         reason: Some(reason),
                     },
                 );
-            }
-            Some(Action::Cancel | Action::Submit | Action::FollowUp) => {
-                return ModalKeyOutcome::None;
             }
             Some(_) | None => {}
         }
@@ -449,7 +446,7 @@ fn approval_key(
         .len()
         .saturating_sub(1);
     match action {
-        Some(Action::ModalPrev) => {
+        Some(ModalAction::Prev) => {
             if use_scopes {
                 *selected_scope = (*selected_scope + scope_choice_count - 1) % scope_choice_count;
             } else {
@@ -460,7 +457,7 @@ fn approval_key(
             }
             return ModalKeyOutcome::None;
         }
-        Some(Action::ModalNext) => {
+        Some(ModalAction::Next) => {
             if use_scopes {
                 *selected_scope = (*selected_scope + 1) % scope_choice_count;
             } else {
@@ -471,31 +468,31 @@ fn approval_key(
             }
             return ModalKeyOutcome::None;
         }
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Up) => {
             *scroll = scroll.saturating_sub(1).min(max_scroll);
             return ModalKeyOutcome::None;
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             *scroll = scroll.saturating_add(1).min(max_scroll);
             return ModalKeyOutcome::None;
         }
-        Some(Action::ModalPageUp) => {
+        Some(ModalAction::PageUp) => {
             *scroll = scroll.saturating_sub(MODAL_SCROLL_PAGE).min(max_scroll);
             return ModalKeyOutcome::None;
         }
-        Some(Action::ModalPageDown) => {
+        Some(ModalAction::PageDown) => {
             *scroll = scroll.saturating_add(MODAL_SCROLL_PAGE).min(max_scroll);
             return ModalKeyOutcome::None;
         }
-        Some(Action::ModalTop) => {
+        Some(ModalAction::Top) => {
             *scroll = 0;
             return ModalKeyOutcome::None;
         }
-        Some(Action::ModalBottom) => {
+        Some(ModalAction::Bottom) => {
             *scroll = max_scroll;
             return ModalKeyOutcome::None;
         }
-        Some(Action::ModalCancel) => {
+        Some(ModalAction::Cancel) => {
             return close_resolved(
                 interaction,
                 InteractionResolution::Denied {
@@ -503,7 +500,7 @@ fn approval_key(
                 },
             );
         }
-        Some(Action::ModalConfirm) => {
+        Some(ModalAction::Confirm) => {
             if guard_active {
                 return ModalKeyOutcome::None;
             }

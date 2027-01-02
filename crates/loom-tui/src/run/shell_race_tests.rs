@@ -173,6 +173,7 @@ async fn resubscribe_for_superseded_session_clears_tab_flags_and_drains_buffered
             command_diagnostics: Vec::new(),
             models: Vec::new(),
             capabilities: Default::default(),
+            read_only: false,
         })),
     );
     // An event for sess-b arrives while tab.resubscribing is still true.
@@ -269,6 +270,7 @@ async fn extension_ui_update_and_close_apply_after_switch_completes() {
             command_diagnostics: Vec::new(),
             models: Vec::new(),
             capabilities: Default::default(),
+            read_only: false,
         })),
     );
 
@@ -454,6 +456,9 @@ async fn pending_open_extension_ui_show_then_close_does_not_resurrect_modal() {
             super::pending_open::PendingOpenNotification::ExtensionUiUpdate(params) => {
                 let _ = state.handle_client_event(ClientEvent::ExtensionUiUpdate(params));
             }
+            super::pending_open::PendingOpenNotification::ExtensionUiClose(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiClose(params));
+            }
         }
     }
     assert!(
@@ -485,6 +490,9 @@ async fn pending_open_extension_ui_show_then_update_replays_updated_document() {
             super::pending_open::PendingOpenNotification::ExtensionUiUpdate(params) => {
                 let _ = state.handle_client_event(ClientEvent::ExtensionUiUpdate(params));
             }
+            super::pending_open::PendingOpenNotification::ExtensionUiClose(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiClose(params));
+            }
         }
     }
     match state.modals.top() {
@@ -498,4 +506,97 @@ async fn pending_open_extension_ui_show_then_update_replays_updated_document() {
         }
         other => panic!("expected updated ExtensionUi modal, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn pending_open_snapshot_seeded_extension_ui_applies_update_and_close() {
+    let (client, _events, _peer) = connect_client().await;
+    let mut shell = Shell::new(vec![runtime("conn-a", client)], Vec::new());
+
+    // Update arriving with no buffered Show must still be retained and merged in place.
+    shell.register_pending_open("conn-a", "sess-snap");
+    let _ = shell.handle_connection_event("conn-a", update_ui("req-snap", "First Update"));
+    let _ = shell.handle_connection_event("conn-a", update_ui("req-snap", "Second Update"));
+    let buffered = shell.take_pending_open("conn-a", "sess-snap");
+    assert_eq!(buffered.len(), 1);
+
+    let mut snap = snapshot("sess-snap", 1, 1);
+    snap.pending_extension_ui
+        .push(loom_app_client::ExtensionUiShowParams {
+            session_id: "sess-snap".to_string(),
+            request_id: "req-snap".to_string(),
+            extension: "ext-a".to_string(),
+            generation: 1,
+            document: ui_doc("Initial"),
+        });
+    let mut state = AppState::from_snapshot(&snap);
+    for notification in buffered {
+        match notification {
+            super::pending_open::PendingOpenNotification::Session(params) => {
+                let _ = state.handle_session_event(&params);
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiShow(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiShow(params));
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiUpdate(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiUpdate(params));
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiClose(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiClose(params));
+            }
+        }
+    }
+    match state.modals.top() {
+        Some(crate::app::Modal::ExtensionUi {
+            request_id,
+            document,
+            ..
+        }) => {
+            assert_eq!(request_id, "req-snap");
+            assert_eq!(document.title.as_deref(), Some("Second Update"));
+        }
+        other => panic!("expected updated ExtensionUi modal, got {other:?}"),
+    }
+
+    // Close arriving with no buffered Show prunes buffered Update and replays Close.
+    shell.register_pending_open("conn-a", "sess-snap-close");
+    let _ = shell.handle_connection_event("conn-a", update_ui("req-snap-2", "Interim"));
+    let _ = shell.handle_connection_event("conn-a", close_ui("req-snap-2"));
+    let buffered_close = shell.take_pending_open("conn-a", "sess-snap-close");
+    assert_eq!(buffered_close.len(), 1);
+    assert!(matches!(
+        buffered_close[0],
+        super::pending_open::PendingOpenNotification::ExtensionUiClose(_)
+    ));
+
+    let mut snap2 = snapshot("sess-snap-close", 1, 1);
+    snap2
+        .pending_extension_ui
+        .push(loom_app_client::ExtensionUiShowParams {
+            session_id: "sess-snap-close".to_string(),
+            request_id: "req-snap-2".to_string(),
+            extension: "ext-a".to_string(),
+            generation: 1,
+            document: ui_doc("Initial"),
+        });
+    let mut state2 = AppState::from_snapshot(&snap2);
+    assert!(state2.modals.has_extension_ui("req-snap-2"));
+    for notification in buffered_close {
+        match notification {
+            super::pending_open::PendingOpenNotification::Session(params) => {
+                let _ = state2.handle_session_event(&params);
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiShow(params) => {
+                let _ = state2.handle_client_event(ClientEvent::ExtensionUiShow(params));
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiUpdate(params) => {
+                let _ = state2.handle_client_event(ClientEvent::ExtensionUiUpdate(params));
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiClose(params) => {
+                let _ = state2.handle_client_event(ClientEvent::ExtensionUiClose(params));
+            }
+        }
+    }
+    assert!(!state2.modals.has_extension_ui("req-snap-2"));
+    assert!(state2.pending_extension_ui.is_empty());
 }

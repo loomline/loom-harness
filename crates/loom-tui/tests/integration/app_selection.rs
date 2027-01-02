@@ -460,6 +460,7 @@ fn snapshot_replacement_and_session_switch_clear_selection() {
         command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
+        read_only: false,
     })));
     assert!(state.selection.is_empty());
     assert!(!state.select_mode.is_active());

@@ -54,6 +54,7 @@ fn snapshot_paths_and_live_event_seed_queued_inputs() {
         command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
+        read_only: false,
     })));
     assert_eq!(state.queued_inputs[0].id, "q-2");
 

@@ -314,3 +314,23 @@ fn reflow_returning_false_does_not_consume_pending_frame_draw() {
     }
     assert!(!coalescer.take_due(Duration::from_millis(10)));
 }
+
+#[test]
+fn inline_reflow_clears_and_suppresses_deadline_in_fullscreen_mode() {
+    let mut reflow = InlineReflowState::default();
+    reflow.note_resize(80, Duration::from_millis(0), true);
+    reflow.note_resize(100, Duration::from_millis(10), true);
+    assert!(reflow_deadline_for_mode(TerminalMode::Inline, &reflow).is_some());
+    assert_eq!(
+        reflow_deadline_for_mode(TerminalMode::Fullscreen, &reflow),
+        None
+    );
+
+    reflow.clear();
+    assert_eq!(reflow.next_deadline(), None);
+    assert_eq!(
+        reflow_deadline_for_mode(TerminalMode::Inline, &reflow),
+        None
+    );
+    assert!(!reflow.take_ready(Duration::from_secs(10), false));
+}

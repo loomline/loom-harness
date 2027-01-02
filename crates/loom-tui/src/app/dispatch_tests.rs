@@ -623,3 +623,69 @@ fn read_only_blocks_agent_strip_cancel_and_model_or_thinking_picker_confirm() {
         "read_only tab must refuse ThinkingPicker confirm, got {think_effects:?}"
     );
 }
+
+#[test]
+fn session_picker_blocks_rename_and_delete_on_read_only_tab() {
+    use loom_app_client::SessionListEntry;
+
+    let mut state = test_state(Vec::new());
+    state.read_only = true;
+    state
+        .modals
+        .push(super::super::modals::Modal::SessionPicker {
+            entries: vec![SessionListEntry {
+                session_id: "s-other".to_string(),
+                name: Some("old".to_string()),
+                leaf: None,
+                entry_count: 2,
+                message_count: 1,
+                updated_at: None,
+                model: None,
+                last_user_message: None,
+                status: None,
+                resumable: false,
+                relationship: None,
+                subsession: None,
+            }],
+            loading: false,
+            load_id: 1,
+            filter: crate::editor::Composer::new(),
+            selected: 0,
+            mode: super::super::modals::PickerMode::Browse,
+            current_session: Some("s1".to_string()),
+        });
+
+    // Trigger rename: 'r', type 'x', Enter.
+    let _ = state.handle_key(KeyStroke::char('r'));
+    let _ = state.handle_key(KeyStroke::char('x'));
+    let rename_effects = state.handle_key(KeyStroke::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        rename_effects.is_empty(),
+        "read_only tab must block session rename, got {rename_effects:?}"
+    );
+    assert!(
+        state
+            .status_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("read-only")),
+        "expected read-only rejection hint for rename, got {:?}",
+        state.status_hint
+    );
+
+    // Trigger delete: 'd', 'y'.
+    state.status_hint = None;
+    let _ = state.handle_key(KeyStroke::char('d'));
+    let delete_effects = state.handle_key(KeyStroke::char('y'));
+    assert!(
+        delete_effects.is_empty(),
+        "read_only tab must block session delete, got {delete_effects:?}"
+    );
+    assert!(
+        state
+            .status_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("read-only")),
+        "expected read-only rejection hint for delete, got {:?}",
+        state.status_hint
+    );
+}

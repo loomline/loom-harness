@@ -102,7 +102,8 @@ fn enable_input_modes(
         execute!(stdout, EnableFocusChange)?;
         FOCUS_REPORTING_ENABLED.store(true, Ordering::SeqCst);
     }
-    if should_enable_mouse(mode, profile) {
+    let mouse_enabled = should_enable_mouse(mode, profile);
+    if mouse_enabled {
         #[cfg(not(windows))]
         stdout.write_all(MOUSE_CAPTURE_ENABLE)?;
         #[cfg(windows)]
@@ -496,6 +497,17 @@ impl TerminalSession {
                 self.inline.reset_anchor();
                 return Err(error);
             }
+            #[cfg(windows)]
+            if mouse_enabled
+                && let Err(error) =
+                    execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)
+            {
+                let cleanup = build_main_to_alt_cleanup_bytes(false, kitty_wanted, kitty_main);
+                let _ = self.emit_bytes(&cleanup);
+                self.last_welcome_image = None;
+                self.inline.reset_anchor();
+                return Err(error.into());
+            }
             if mouse_enabled {
                 MOUSE_REPORTING_ENABLED.store(true, Ordering::SeqCst);
             }
@@ -510,6 +522,19 @@ impl TerminalSession {
             let kitty_alt = KITTY_ALT_ENABLED.load(Ordering::SeqCst);
             let bytes =
                 build_alt_to_main_bytes(delete_image, mouse_enabled, kitty_alt, kitty_wanted);
+            #[cfg(windows)]
+            {
+                if mouse_enabled {
+                    execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
+                }
+                if let Err(error) = self.emit_bytes(&bytes) {
+                    if mouse_enabled {
+                        let _ = execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
+                    }
+                    return Err(error);
+                }
+            }
+            #[cfg(not(windows))]
             self.emit_bytes(&bytes)?;
             MOUSE_REPORTING_ENABLED.store(false, Ordering::SeqCst);
             KITTY_ALT_ENABLED.store(false, Ordering::SeqCst);
@@ -619,6 +644,20 @@ impl TerminalSession {
                 let kitty_alt = KITTY_ALT_ENABLED.load(Ordering::SeqCst);
                 let bytes =
                     build_alt_to_main_bytes(delete_image, mouse_enabled, kitty_alt, kitty_wanted);
+                #[cfg(windows)]
+                {
+                    if mouse_enabled {
+                        execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
+                    }
+                    if let Err(error) = self.emit_bytes(&bytes) {
+                        if mouse_enabled {
+                            let _ =
+                                execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
+                        }
+                        return Err(error);
+                    }
+                }
+                #[cfg(not(windows))]
                 self.emit_bytes(&bytes)?;
                 MOUSE_REPORTING_ENABLED.store(false, Ordering::SeqCst);
                 KITTY_ALT_ENABLED.store(false, Ordering::SeqCst);
@@ -660,6 +699,17 @@ impl TerminalSession {
                     self.last_welcome_image = None;
                     self.inline.reset_anchor();
                     return Err(error);
+                }
+                #[cfg(windows)]
+                if mouse_enabled
+                    && let Err(error) =
+                        execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)
+                {
+                    let cleanup = build_main_to_alt_cleanup_bytes(false, kitty_wanted, kitty_main);
+                    let _ = self.emit_bytes(&cleanup);
+                    self.last_welcome_image = None;
+                    self.inline.reset_anchor();
+                    return Err(error.into());
                 }
                 if mouse_enabled {
                     MOUSE_REPORTING_ENABLED.store(true, Ordering::SeqCst);

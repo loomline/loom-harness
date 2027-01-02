@@ -3,7 +3,7 @@
 
 use crossterm::event::KeyCode;
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::diff::DiffLayout;
 use crate::editor::Composer;
 use crate::input::KeyStroke;
@@ -461,50 +461,50 @@ pub fn format_setting_value(value: &str) -> String {
 pub(crate) fn settings_modal_key(
     state: &mut SettingsModalState,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> ModalKeyOutcome {
-    if matches!(action, Some(Action::ModalCancel)) || key.code == KeyCode::Esc {
+    if matches!(action, Some(ModalAction::Cancel)) || key.code == KeyCode::Esc {
         return ModalKeyOutcome::Close;
     }
 
     let len = state.filtered_indices().len();
     match (action, key.code) {
-        (Some(Action::ModalUp), _) | (_, KeyCode::Up) => {
+        (Some(ModalAction::Up), _) | (_, KeyCode::Up) => {
             state.selected = move_selection(state.selected, -1, len);
             return ModalKeyOutcome::None;
         }
-        (Some(Action::ModalDown), _) | (_, KeyCode::Down) => {
+        (Some(ModalAction::Down), _) | (_, KeyCode::Down) => {
             state.selected = move_selection(state.selected, 1, len);
             return ModalKeyOutcome::None;
         }
-        (Some(Action::ModalPageUp), _) | (_, KeyCode::PageUp) => {
+        (Some(ModalAction::PageUp), _) | (_, KeyCode::PageUp) => {
             state.selected = move_selection(state.selected, -(MODAL_SCROLL_PAGE as isize), len);
             return ModalKeyOutcome::None;
         }
-        (Some(Action::ModalPageDown), _) | (_, KeyCode::PageDown) => {
+        (Some(ModalAction::PageDown), _) | (_, KeyCode::PageDown) => {
             state.selected = move_selection(state.selected, MODAL_SCROLL_PAGE as isize, len);
             return ModalKeyOutcome::None;
         }
-        (Some(Action::ModalTop), _) | (_, KeyCode::Home) => {
+        (Some(ModalAction::Top), _) | (_, KeyCode::Home) => {
             state.selected = 0;
             return ModalKeyOutcome::None;
         }
-        (Some(Action::ModalBottom), _) | (_, KeyCode::End) => {
+        (Some(ModalAction::Bottom), _) | (_, KeyCode::End) => {
             state.selected = len.saturating_sub(1);
             return ModalKeyOutcome::None;
         }
-        (Some(Action::ModalConfirm), _) | (_, KeyCode::Enter | KeyCode::Char(' '))
+        (Some(ModalAction::Confirm), _) | (_, KeyCode::Enter | KeyCode::Char(' '))
             if !ctrl(key) =>
         {
             state.cycle_selected(true);
             return ModalKeyOutcome::None;
         }
-        (Some(Action::ModalNext), _) | (_, KeyCode::Right) => {
+        (Some(ModalAction::Next), _) | (_, KeyCode::Right) => {
             state.cycle_selected(true);
             return ModalKeyOutcome::None;
         }
-        (Some(Action::ModalPrev), _) | (_, KeyCode::Left) => {
+        (Some(ModalAction::Prev), _) | (_, KeyCode::Left) => {
             state.cycle_selected(false);
             return ModalKeyOutcome::None;
         }
@@ -848,7 +848,7 @@ mod tests {
         let close = settings_modal_key(
             &mut modal,
             KeyStroke::new(KeyCode::Esc, KeyModifiers::NONE),
-            Some(Action::ModalCancel),
+            Some(ModalAction::Cancel),
             60,
         );
         assert!(matches!(close, ModalKeyOutcome::Close));
@@ -864,7 +864,7 @@ mod tests {
             settings_modal_key(
                 modal,
                 KeyStroke::new(KeyCode::Enter, KeyModifiers::NONE),
-                Some(Action::ModalConfirm),
+                Some(ModalAction::Confirm),
                 60,
             );
             // Move to Scrollbar (index 3): auto -> always.
@@ -872,7 +872,7 @@ mod tests {
                 settings_modal_key(
                     modal,
                     KeyStroke::new(KeyCode::Down, KeyModifiers::NONE),
-                    Some(Action::ModalDown),
+                    Some(ModalAction::Down),
                     60,
                 );
             }
@@ -886,14 +886,14 @@ mod tests {
             settings_modal_key(
                 modal,
                 KeyStroke::new(KeyCode::Down, KeyModifiers::NONE),
-                Some(Action::ModalDown),
+                Some(ModalAction::Down),
                 60,
             );
             let before = modal.pending_changes.len();
             settings_modal_key(
                 modal,
                 KeyStroke::new(KeyCode::Enter, KeyModifiers::NONE),
-                Some(Action::ModalConfirm),
+                Some(ModalAction::Confirm),
                 60,
             );
             assert_eq!(modal.pending_changes.len(), before);

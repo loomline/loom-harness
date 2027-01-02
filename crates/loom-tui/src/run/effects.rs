@@ -79,6 +79,7 @@ pub(crate) async fn open_session(
         command_diagnostics,
         models,
         capabilities,
+        read_only,
     })
 }
 

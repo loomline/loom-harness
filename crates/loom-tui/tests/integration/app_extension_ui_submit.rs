@@ -345,6 +345,7 @@ fn late_extension_ui_resolve_error_from_previous_session_does_not_pollute_transc
         command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
+        read_only: false,
     })));
     let before = state.transcript.cells().len();
 

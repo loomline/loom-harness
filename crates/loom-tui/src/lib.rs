@@ -44,7 +44,7 @@ pub mod vim;
 pub mod welcome;
 pub mod width;
 
-pub use action::Action;
+pub use action::{Action, ModalAction};
 pub use app::{
     ARTIFACT_PREVIEW_BYTES, Activity, AppState, ApprovalChoice, ArtifactModalState, AttachmentChip,
     BoardModalMode, BoardModalState, CloseTabChoice, DEFAULT_BOARD_MEMBER_ID,

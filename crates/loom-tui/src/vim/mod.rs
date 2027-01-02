@@ -12,6 +12,8 @@ mod operator;
 mod visual;
 
 #[cfg(test)]
+mod bounds_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
@@ -92,6 +94,18 @@ pub fn validate_vim_escape_sequence(value: &str) -> Result<String, String> {
         );
     }
     Ok(trimmed.to_string())
+}
+
+/// Maximum numeric count accepted by Vim motions, operators, and paste.
+pub(super) const MAX_VIM_COUNT: usize = 10_000;
+
+pub(super) fn push_count_digit(current: Option<usize>, ch: char) -> usize {
+    let digit = ch.to_digit(10).unwrap_or(0) as usize;
+    current
+        .unwrap_or(0)
+        .saturating_mul(10)
+        .saturating_add(digit)
+        .min(MAX_VIM_COUNT)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,10 +534,17 @@ impl VimState {
         self.escape_pending = None;
     }
 
+    fn take_count(&mut self) -> usize {
+        self.count.take().unwrap_or(1).clamp(1, MAX_VIM_COUNT)
+    }
+
     fn total_count(&mut self) -> usize {
-        let motion_count = self.count.take().unwrap_or(1).max(1);
+        let motion_count = self.take_count();
         if self.pending_operator.is_some() {
-            self.operator_count.max(1).saturating_mul(motion_count)
+            self.operator_count
+                .max(1)
+                .saturating_mul(motion_count)
+                .min(MAX_VIM_COUNT)
         } else {
             motion_count
         }
@@ -618,9 +639,7 @@ impl VimState {
             return self.execute_motion_command(editor, Motion::FirstLine, count);
         }
         if ch.is_ascii_digit() && !(ch == '0' && self.count.is_none()) {
-            let digit = ch.to_digit(10).unwrap_or(0) as usize;
-            let current = self.count.unwrap_or(0);
-            self.count = Some(current.saturating_mul(10).saturating_add(digit));
+            self.count = Some(push_count_digit(self.count, ch));
             return false;
         }
         if ch == '"' {
@@ -652,12 +671,12 @@ impl VimState {
                     let register = self.selected_register.take();
                     let explicit = self.count.take();
                     let count = match explicit {
-                        Some(motion_count) => {
-                            motion_count.saturating_mul(self.operator_count).max(1)
-                        }
+                        Some(motion_count) => motion_count
+                            .saturating_mul(self.operator_count)
+                            .clamp(1, MAX_VIM_COUNT),
                         None => {
                             if self.operator_count > 1 {
-                                self.operator_count
+                                self.operator_count.min(MAX_VIM_COUNT)
                             } else {
                                 0
                             }
@@ -730,7 +749,7 @@ impl VimState {
                     'y' => Operator::Yank,
                     _ => unreachable!(),
                 });
-                self.operator_count = self.count.take().unwrap_or(1).max(1);
+                self.operator_count = self.take_count();
                 self.pending_g = false;
                 self.pending_find = None;
                 self.pending_text_prefix = None;

@@ -22,6 +22,7 @@ pub(crate) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line
 
 /// Build the footer line knowing whether the composer top border is visible
 /// (so busy activity status is never duplicated across both rows).
+#[cfg(test)]
 pub(crate) fn footer_line_with_composer(
     state: &AppState,
     width: usize,

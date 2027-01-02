@@ -120,6 +120,7 @@ fn prompt_failure_from_previous_session_does_not_overwrite_new_session() {
         command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
+        read_only: false,
     })));
     type_text(&mut state, "new session draft");
 

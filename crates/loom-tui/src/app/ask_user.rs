@@ -7,7 +7,7 @@ use loom_app_client::{
     InteractionKind, InteractionResolution, PendingInteraction, UserInputQuestion,
 };
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::editor::Composer;
 use crate::input::KeyStroke;
 
@@ -182,7 +182,7 @@ pub(crate) struct AskUserKeyState<'a> {
 pub(crate) fn ask_user_key(
     state: AskUserKeyState<'_>,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> ModalKeyOutcome {
     let AskUserKeyState {
@@ -192,7 +192,7 @@ pub(crate) fn ask_user_key(
         multi_selected,
         wizard,
     } = state;
-    if action == Some(Action::ModalCancel) {
+    if action == Some(ModalAction::Cancel) {
         return close_resolved(
             interaction,
             InteractionResolution::Denied {
@@ -234,7 +234,7 @@ fn single_question_key(
     interaction: &PendingInteraction,
     input: SingleQuestionInput<'_>,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> Option<ModalKeyOutcome> {
     let SingleQuestionInput {
@@ -281,15 +281,15 @@ fn single_question_key(
             return Some(ModalKeyOutcome::None);
         }
         match action {
-            Some(Action::ModalUp) => {
+            Some(ModalAction::Up) => {
                 *selected_option = Some(move_selection(index, -1, row_count));
                 return Some(ModalKeyOutcome::None);
             }
-            Some(Action::ModalDown) => {
+            Some(ModalAction::Down) => {
                 *selected_option = Some(move_selection(index, 1, row_count));
                 return Some(ModalKeyOutcome::None);
             }
-            Some(Action::ModalConfirm) => {
+            Some(ModalAction::Confirm) => {
                 if index == other_index {
                     *selected_option = None;
                     return Some(ModalKeyOutcome::None);
@@ -317,12 +317,12 @@ fn single_question_key(
     }
 
     match action {
-        Some(Action::ModalNewline) => {
+        Some(ModalAction::Newline) => {
             composer.newline();
             *selected_option = None;
             return Some(ModalKeyOutcome::None);
         }
-        Some(Action::ModalConfirm) => {
+        Some(ModalAction::Confirm) => {
             if multi_select {
                 if let Some(answer) = format_multi_select_answer(options, multi_selected, composer)
                 {
@@ -342,7 +342,7 @@ fn single_question_key(
                 InteractionResolution::Answered { answer },
             ));
         }
-        Some(Action::ModalUp)
+        Some(ModalAction::Up)
             if selected_option.is_none()
                 && !options.is_empty()
                 && composer.cursor_position(width.max(1)).0 == 0 =>
@@ -351,16 +351,13 @@ fn single_question_key(
             *selected_option = Some(other_index);
             return Some(ModalKeyOutcome::None);
         }
-        Some(Action::ModalUp | Action::ModalDown)
-        | Some(Action::ModalPrev | Action::ModalNext)
-        | Some(Action::ModalTop | Action::ModalBottom)
-        | Some(Action::ModalPageUp | Action::ModalPageDown) => {
+        Some(ModalAction::Up | ModalAction::Down)
+        | Some(ModalAction::Prev | ModalAction::Next)
+        | Some(ModalAction::Top | ModalAction::Bottom)
+        | Some(ModalAction::PageUp | ModalAction::PageDown) => {
             if composer.handle_edit_key(key, width) {
                 *selected_option = None;
             }
-            return Some(ModalKeyOutcome::None);
-        }
-        Some(Action::Cancel | Action::Submit | Action::FollowUp) => {
             return Some(ModalKeyOutcome::None);
         }
         Some(_) | None => {}
@@ -376,7 +373,7 @@ fn wizard_key(
     questions: &[UserInputQuestion],
     wiz: &mut AskUserWizard,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> ModalKeyOutcome {
     let total = questions.len();
@@ -391,11 +388,11 @@ fn wizard_key(
             .is_some_and(|step| step.selected_option.is_some());
     if is_tab_key || browsing_options {
         match action {
-            Some(Action::ModalPrev) => {
+            Some(ModalAction::Prev) => {
                 wiz.step = wiz.step.saturating_sub(1);
                 return ModalKeyOutcome::None;
             }
-            Some(Action::ModalNext) => {
+            Some(ModalAction::Next) => {
                 wiz.step = (wiz.step + 1).min(total);
                 return ModalKeyOutcome::None;
             }
@@ -404,11 +401,11 @@ fn wizard_key(
     }
 
     if wiz.is_review() {
-        if action == Some(Action::ModalConfirm) {
+        if action == Some(ModalAction::Confirm) {
             let answer = wiz.build_answer_json(questions);
             return close_resolved(interaction, InteractionResolution::Answered { answer });
         }
-        if action == Some(Action::ModalUp) && total > 0 {
+        if action == Some(ModalAction::Up) && total > 0 {
             wiz.step = total - 1;
         }
         return ModalKeyOutcome::None;
@@ -453,15 +450,15 @@ fn wizard_key(
             return ModalKeyOutcome::None;
         }
         match action {
-            Some(Action::ModalUp) => {
+            Some(ModalAction::Up) => {
                 step.selected_option = Some(move_selection(index, -1, row_count));
                 return ModalKeyOutcome::None;
             }
-            Some(Action::ModalDown) => {
+            Some(ModalAction::Down) => {
                 step.selected_option = Some(move_selection(index, 1, row_count));
                 return ModalKeyOutcome::None;
             }
-            Some(Action::ModalConfirm) => {
+            Some(ModalAction::Confirm) => {
                 if index == other_index {
                     step.selected_option = None;
                 } else if !multi_select
@@ -477,12 +474,12 @@ fn wizard_key(
     }
 
     match action {
-        Some(Action::ModalNewline) => {
+        Some(ModalAction::Newline) => {
             step.composer.newline();
             step.selected_option = None;
             return ModalKeyOutcome::None;
         }
-        Some(Action::ModalConfirm) => {
+        Some(ModalAction::Confirm) => {
             let can_advance = if multi_select {
                 !step.multi_selected.is_empty() || !step.composer.expanded_text().trim().is_empty()
             } else {
@@ -493,7 +490,7 @@ fn wizard_key(
             }
             return ModalKeyOutcome::None;
         }
-        Some(Action::ModalUp)
+        Some(ModalAction::Up)
             if step.selected_option.is_none()
                 && !options.is_empty()
                 && step.composer.cursor_position(width.max(1)).0 == 0 =>
@@ -501,16 +498,13 @@ fn wizard_key(
             step.selected_option = Some(other_index);
             return ModalKeyOutcome::None;
         }
-        Some(Action::ModalUp | Action::ModalDown)
-        | Some(Action::ModalPrev | Action::ModalNext)
-        | Some(Action::ModalTop | Action::ModalBottom)
-        | Some(Action::ModalPageUp | Action::ModalPageDown) => {
+        Some(ModalAction::Up | ModalAction::Down)
+        | Some(ModalAction::Prev | ModalAction::Next)
+        | Some(ModalAction::Top | ModalAction::Bottom)
+        | Some(ModalAction::PageUp | ModalAction::PageDown) => {
             if step.composer.handle_edit_key(key, width) {
                 step.selected_option = None;
             }
-            return ModalKeyOutcome::None;
-        }
-        Some(Action::Cancel | Action::Submit | Action::FollowUp) => {
             return ModalKeyOutcome::None;
         }
         Some(_) | None => {}

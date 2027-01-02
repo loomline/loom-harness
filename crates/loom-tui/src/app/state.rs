@@ -155,6 +155,8 @@ pub struct AppState {
     pub tasks: Vec<TaskDescriptor>,
     /// Finished child session ids hidden from the bottom agent strip.
     pub dismissed_subsessions: HashSet<String>,
+    /// True when this tab was explicitly opened via `SessionTarget::ReadOnly`.
+    pub(crate) opened_read_only: bool,
     /// When true, prompt submission is disabled while scrolling, search,
     /// selection/copy, and tab switching stay enabled.
     pub read_only: bool,
@@ -429,6 +431,7 @@ impl AppState {
                 tasks
             },
             dismissed_subsessions: HashSet::new(),
+            opened_read_only: false,
             read_only,
             child_pending_approvals: BTreeMap::new(),
             agent_strip: super::agent_strip::AgentStripState::default(),
@@ -534,6 +537,17 @@ impl AppState {
             let _ = state.apply_extension_ui_show(pending.clone());
         }
         state
+    }
+
+    /// Mark whether this tab was opened via [`super::SessionTarget::ReadOnly`]
+    /// and recompute effective [`Self::read_only`] state.
+    pub(crate) fn set_opened_read_only(&mut self, opened_read_only: bool) {
+        self.opened_read_only = opened_read_only;
+        self.read_only = super::subsessions::compute_read_only(
+            self.status,
+            self.subsession.as_ref(),
+            self.opened_read_only,
+        );
     }
 
     /// True when the server reports one or more active UI prompts waiting for user input.

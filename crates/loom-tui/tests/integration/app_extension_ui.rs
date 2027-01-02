@@ -811,6 +811,7 @@ fn session_switch_cancels_pending_request_with_outgoing_session_id() {
         command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
+        read_only: false,
     })));
     let (session_id, request_id, values) = cancelled(effects);
     assert_eq!(session_id, SESSION);

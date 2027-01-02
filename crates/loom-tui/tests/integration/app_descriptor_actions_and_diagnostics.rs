@@ -346,6 +346,7 @@ fn resource_diagnostics_surface_and_deduplicate_across_open_commands_and_reloads
         command_diagnostics: vec![d1.clone()],
         models: Vec::new(),
         capabilities: test_capabilities(),
+        read_only: false,
     })));
     assert_eq!(render(&mut state).matches("skill a overridden").count(), 0);
     assert_eq!(state.warning_or_error_diagnostic_count(), 1);

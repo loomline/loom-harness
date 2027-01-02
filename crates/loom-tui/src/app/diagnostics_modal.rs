@@ -8,10 +8,10 @@ use loom_app_client::{
     DiagnosticEntry, DiagnosticLevel, DiagnosticSeverity, LoomError, ResourceDiagnosticInfo, UiSlot,
 };
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::input::KeyStroke;
 
-use super::modal_keys::ModalKeyOutcome;
+use super::modal_keys::{ModalKeyOutcome, plain_char};
 use super::modals::Modal;
 use super::state::AppState;
 
@@ -225,46 +225,62 @@ pub(crate) fn diagnostic_from_resource(diag: &ResourceDiagnosticInfo) -> Diagnos
 /// Route keys for `Modal::Diagnostics`.
 pub(crate) fn diagnostics_modal_key(
     state: &mut DiagnosticsModalState,
-    _key: KeyStroke,
-    action: Option<Action>,
+    key: KeyStroke,
+    action: Option<ModalAction>,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::Cancel | Action::ClearOrQuit | Action::PaletteDismiss | Action::Submit) => {
-            ModalKeyOutcome::Close
-        }
-        Some(Action::PalettePrev | Action::HistoryPrev) => {
+        Some(ModalAction::Cancel | ModalAction::Confirm) => ModalKeyOutcome::Close,
+        Some(ModalAction::Up) => {
             if state.selected > 0 {
                 state.selected -= 1;
                 state.detail_scroll = 0;
             }
             ModalKeyOutcome::None
         }
-        Some(Action::PaletteNext | Action::HistoryNext) => {
+        Some(ModalAction::Down) => {
             if state.selected + 1 < state.items.len() {
                 state.selected += 1;
                 state.detail_scroll = 0;
             }
             ModalKeyOutcome::None
         }
-        Some(Action::ScrollUp) => {
+        Some(ModalAction::PageUp) => {
             state.detail_scroll = state.detail_scroll.saturating_sub(4);
             ModalKeyOutcome::None
         }
-        Some(Action::ScrollDown) => {
+        Some(ModalAction::PageDown) => {
             state.detail_scroll = state.detail_scroll.saturating_add(4);
             ModalKeyOutcome::None
         }
-        Some(Action::ScrollTop) => {
+        Some(ModalAction::Top) => {
             state.selected = 0;
             state.detail_scroll = 0;
             ModalKeyOutcome::None
         }
-        Some(Action::ScrollBottom) => {
+        Some(ModalAction::Bottom) => {
             state.selected = state.items.len().saturating_sub(1);
             state.detail_scroll = 0;
             ModalKeyOutcome::None
         }
-        _ => ModalKeyOutcome::None,
+        Some(ModalAction::Newline | ModalAction::Prev | ModalAction::Next) => ModalKeyOutcome::None,
+        None => match plain_char(key) {
+            Some('q') => ModalKeyOutcome::Close,
+            Some('k') => {
+                if state.selected > 0 {
+                    state.selected -= 1;
+                    state.detail_scroll = 0;
+                }
+                ModalKeyOutcome::None
+            }
+            Some('j') => {
+                if state.selected + 1 < state.items.len() {
+                    state.selected += 1;
+                    state.detail_scroll = 0;
+                }
+                ModalKeyOutcome::None
+            }
+            _ => ModalKeyOutcome::None,
+        },
     }
 }
 
@@ -460,5 +476,137 @@ impl AppState {
             }
             (None, _) => "connection lost; reconnecting...".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::Action;
+    use crate::input::TermInput;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use loom_app_client::{SessionInfo, SessionStatus, Snapshot};
+
+    fn state_with_diagnostics() -> AppState {
+        let mut state = AppState::from_snapshot(&Snapshot {
+            session_id: "s-diag".to_string(),
+            log_epoch: 1,
+            seq: 0,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        });
+        for i in 0..3 {
+            state.record_diagnostic(DiagnosticEntry {
+                key: format!("diag-{i}"),
+                source: "Runtime".to_string(),
+                level: DiagnosticLevel::Warning,
+                summary: format!("warning {i}"),
+                detail: Some(
+                    (0..20)
+                        .map(|l| format!("line {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                remediation: None,
+            });
+        }
+        state
+    }
+
+    fn key(code: KeyCode) -> TermInput {
+        TermInput::Key(KeyStroke::new(code, KeyModifiers::NONE))
+    }
+
+    fn diag_modal(state: &AppState) -> &DiagnosticsModalState {
+        match state.modals.top() {
+            Some(Modal::Diagnostics(diag)) => diag,
+            other => panic!("expected Modal::Diagnostics, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn modal_action_rejects_non_modal_actions() {
+        assert_eq!(ModalAction::from_action(&Action::Cancel), None);
+        assert_eq!(ModalAction::from_action(&Action::Submit), None);
+        assert_eq!(ModalAction::from_action(&Action::ScrollUp), None);
+        assert_eq!(
+            ModalAction::from_action(&Action::ModalCancel),
+            Some(ModalAction::Cancel)
+        );
+        assert_eq!(
+            ModalAction::from_action(&Action::ModalConfirm),
+            Some(ModalAction::Confirm)
+        );
+    }
+
+    #[test]
+    fn diagnostics_modal_navigates_and_closes_via_esc_enter_and_q() {
+        let mut state = state_with_diagnostics();
+        let _ = state.submit_command("/diagnostics");
+        assert_eq!(diag_modal(&state).selected, 0);
+
+        // Arrow and vim j/k navigation update selection and reset detail_scroll.
+        state.handle_term(key(KeyCode::PageDown));
+        assert_eq!(diag_modal(&state).detail_scroll, 4);
+        state.handle_term(key(KeyCode::PageUp));
+        assert_eq!(diag_modal(&state).detail_scroll, 0);
+        state.handle_term(key(KeyCode::PageDown));
+        assert_eq!(diag_modal(&state).detail_scroll, 4);
+
+        state.handle_term(key(KeyCode::Down));
+        assert_eq!(diag_modal(&state).selected, 1);
+        assert_eq!(diag_modal(&state).detail_scroll, 0);
+        state.handle_term(key(KeyCode::Char('j')));
+        assert_eq!(diag_modal(&state).selected, 2);
+        state.handle_term(key(KeyCode::Up));
+        assert_eq!(diag_modal(&state).selected, 1);
+        state.handle_term(key(KeyCode::Char('k')));
+        assert_eq!(diag_modal(&state).selected, 0);
+
+        // End/Home jump to last/first item.
+        state.handle_term(key(KeyCode::End));
+        assert_eq!(diag_modal(&state).selected, 2);
+        state.handle_term(key(KeyCode::Home));
+        assert_eq!(diag_modal(&state).selected, 0);
+
+        // Esc closes.
+        state.handle_term(key(KeyCode::Esc));
+        assert!(state.modals.is_empty());
+
+        // Enter closes.
+        let _ = state.submit_command("/diagnostics");
+        assert!(!state.modals.is_empty());
+        state.handle_term(key(KeyCode::Enter));
+        assert!(state.modals.is_empty());
+
+        // Plain 'q' closes.
+        let _ = state.submit_command("/diagnostics");
+        assert!(!state.modals.is_empty());
+        state.handle_term(key(KeyCode::Char('q')));
+        assert!(state.modals.is_empty());
     }
 }

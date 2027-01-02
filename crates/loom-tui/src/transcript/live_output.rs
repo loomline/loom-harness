@@ -279,6 +279,14 @@ impl LiveToolOutput {
                             offset += 1;
                         }
                         ControlPiece::Newline => {
+                            if out.len() + 1 > LIVE_OUTPUT_MAX_BYTES {
+                                let mut bounded =
+                                    transition_to_bounded(out, *pending_start, *overwrite_pending);
+                                bounded.push_delta(&delta[offset..]);
+                                bounded.render_into(out);
+                                self.0 = LiveToolOutputInner::Bounded(Box::new(bounded));
+                                return;
+                            }
                             *overwrite_pending = false;
                             out.push('\n');
                             *pending_start = out.len();
@@ -530,5 +538,26 @@ mod tests {
             .rfind("\x1b[0m")
             .expect("ANSI reset before omission marker");
         assert!(reset_pos < marker_pos);
+    }
+
+    #[test]
+    fn newline_at_max_bytes_transitions_to_bounded_mode() {
+        let mut out = String::new();
+        let line = format!("{}\n", "z".repeat(4095));
+        let mut buf = LiveToolOutput::new();
+        while out.len() + line.len() <= LIVE_OUTPUT_MAX_BYTES {
+            buf.push_delta(&line, &mut out);
+        }
+        let rem = LIVE_OUTPUT_MAX_BYTES - out.len();
+        if rem > 0 {
+            let pad = "p".repeat(rem);
+            buf.push_delta(&pad, &mut out);
+        }
+        assert!(!buf.is_bounded());
+        assert_eq!(out.len(), LIVE_OUTPUT_MAX_BYTES);
+
+        buf.push_delta("\n", &mut out);
+        assert!(buf.is_bounded());
+        assert!(out.len() <= LIVE_OUTPUT_MAX_BYTES);
     }
 }

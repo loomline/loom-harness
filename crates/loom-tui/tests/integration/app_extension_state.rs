@@ -224,6 +224,7 @@ fn reopened_reloaded_and_refreshed_snapshots_replace_extension_states() {
         command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
+        read_only: false,
     })));
     assert_eq!(pairs(&state), vec![("alpha", "k", 1), ("beta", "k", 2)]);
 

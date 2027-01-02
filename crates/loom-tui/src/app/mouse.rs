@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::input::{KeyStroke, MouseAction, MouseButton, MouseInput};
 use crate::selection::{SelectionPoint, word_range};
 
@@ -315,9 +315,9 @@ impl AppState {
 
     fn scroll_modal_wheel(&mut self, up: bool) -> Vec<Effect> {
         let action = if up {
-            Action::ModalUp
+            ModalAction::Up
         } else {
-            Action::ModalDown
+            ModalAction::Down
         };
         let key = KeyStroke::new(
             if up { KeyCode::Up } else { KeyCode::Down },
@@ -336,7 +336,7 @@ impl AppState {
                 break;
             }
             if let DispatchOutcome::Handled(step_effects) =
-                self.dispatch_modal_action(key, Some(action.clone()))
+                self.dispatch_modal_action(key, Some(action))
             {
                 effects.extend(step_effects);
             }

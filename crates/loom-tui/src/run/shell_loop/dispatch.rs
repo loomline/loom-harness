@@ -248,7 +248,7 @@ impl Runner<'_> {
             )
         };
         if read_only {
-            state.read_only = true;
+            state.set_opened_read_only(true);
         }
         state.terminal_mode = self.session.mode();
         let (width, height) = self.session.size()?;
@@ -288,6 +288,11 @@ impl Runner<'_> {
                 crate::run::pending_open::PendingOpenNotification::ExtensionUiUpdate(params) => {
                     replay_effects.extend(self.shell.tabs[new_index].state.handle_client_event(
                         loom_app_client::ClientEvent::ExtensionUiUpdate(params),
+                    ));
+                }
+                crate::run::pending_open::PendingOpenNotification::ExtensionUiClose(params) => {
+                    replay_effects.extend(self.shell.tabs[new_index].state.handle_client_event(
+                        loom_app_client::ClientEvent::ExtensionUiClose(params),
                     ));
                 }
             }
@@ -563,6 +568,9 @@ impl Runner<'_> {
                 .map(|()| session.mode())
                 .map_err(|e| e.to_string())
         });
+        if self.session.mode() == TerminalMode::Fullscreen {
+            self.inline_reflow.clear();
+        }
         self.coalescer.request_immediate(self.start.elapsed());
         Ok(())
     }

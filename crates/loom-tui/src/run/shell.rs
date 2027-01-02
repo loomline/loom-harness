@@ -622,16 +622,17 @@ impl Shell {
             return;
         }
 
-        // Child session events are not addressed to a shell tab. Route them to
-        // the matching read-only side panel on the same connection; never mark
-        // the parent tab unread or touch its session state.
-        if let Some(index) = self.tabs.iter().position(|tab| {
-            tab.connection_id == connection_id && tab.state.side_panel_accepts(&params)
-        }) {
-            if self.tabs[index].state.handle_side_panel_event(&params) {
+        // Child session events are not addressed to a shell tab. Deliver them
+        // to every matching read-only side panel on the same connection without
+        // marking parent tabs unread, then continue so pending switches and
+        // pending-open buffers also receive live events.
+        for tab in &mut self.tabs {
+            if tab.connection_id == connection_id
+                && tab.state.side_panel_accepts(&params)
+                && tab.state.handle_side_panel_event(&params)
+            {
                 result.changed = true;
             }
-            return;
         }
 
         let key = (connection_id.to_string(), params.session_id.clone());
@@ -1010,12 +1011,14 @@ pub(crate) fn build_state_from_opened(
         command_diagnostics,
         models,
         capabilities,
+        read_only,
     } = opened;
     let mut state = AppState::from_snapshot_with_renderers(
         &snapshot,
         options.tool_renderers.clone(),
         options.item_renderers.clone(),
     );
+    state.set_opened_read_only(read_only);
     state.set_capabilities(capabilities);
     if let Some(workspace) = workspace {
         state.set_workspace(workspace);

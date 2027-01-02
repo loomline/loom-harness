@@ -16,6 +16,7 @@ pub(crate) enum PendingOpenNotification {
     Session(Box<SessionEventParams>),
     ExtensionUiShow(ExtensionUiShowParams),
     ExtensionUiUpdate(ExtensionUiUpdateParams),
+    ExtensionUiClose(ExtensionUiCloseParams),
 }
 
 struct PendingOpenEntry {
@@ -82,14 +83,34 @@ impl PendingOpenBuffers {
             if conn != connection_id {
                 continue;
             }
-            let has_show = entry.events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    PendingOpenNotification::ExtensionUiShow(show)
-                        if show.request_id == params.request_id
-                )
-            });
-            if has_show && entry.events.len() < MAX_PENDING_OPEN_EVENTS {
+            if let Some(PendingOpenNotification::ExtensionUiShow(show)) =
+                entry.events.iter_mut().find(|ev| {
+                    matches!(
+                        ev,
+                        PendingOpenNotification::ExtensionUiShow(show)
+                            if show.request_id == params.request_id
+                    )
+                })
+            {
+                show.document = params.document.clone();
+                continue;
+            }
+            // Merge in place when an earlier update for the same request is
+            // already buffered, including for snapshot-seeded prompts where no
+            // Show notification was ever seen.
+            if let Some(PendingOpenNotification::ExtensionUiUpdate(existing)) =
+                entry.events.iter_mut().find(|ev| {
+                    matches!(
+                        ev,
+                        PendingOpenNotification::ExtensionUiUpdate(update)
+                            if update.request_id == params.request_id
+                    )
+                })
+            {
+                existing.document = params.document.clone();
+                continue;
+            }
+            if entry.events.len() < MAX_PENDING_OPEN_EVENTS {
                 entry
                     .events
                     .push(PendingOpenNotification::ExtensionUiUpdate(params.clone()));
@@ -114,8 +135,8 @@ impl PendingOpenBuffers {
                 )
             });
             if has_show {
-                // Prune matching Show/Update/Close entries in place so a closed
-                // modal cannot be resurrected even when the buffer is at capacity.
+                // Prune matching Show/Update entries in place so a closed modal
+                // cannot be resurrected even when the buffer is at capacity.
                 entry.events.retain(|ev| match ev {
                     PendingOpenNotification::ExtensionUiShow(show) => {
                         show.request_id != params.request_id
@@ -123,8 +144,32 @@ impl PendingOpenBuffers {
                     PendingOpenNotification::ExtensionUiUpdate(update) => {
                         update.request_id != params.request_id
                     }
-                    PendingOpenNotification::Session(_) => true,
+                    PendingOpenNotification::Session(_)
+                    | PendingOpenNotification::ExtensionUiClose(_) => true,
                 });
+                continue;
+            }
+            // Snapshot-seeded prompt: no Show is in the buffer, so drop any
+            // superseded Update and record Close for replay after the snapshot
+            // seeds the modal.
+            entry.events.retain(|ev| {
+                !matches!(
+                    ev,
+                    PendingOpenNotification::ExtensionUiUpdate(update)
+                        if update.request_id == params.request_id
+                )
+            });
+            let already_closed = entry.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    PendingOpenNotification::ExtensionUiClose(close)
+                        if close.request_id == params.request_id
+                )
+            });
+            if !already_closed && entry.events.len() < MAX_PENDING_OPEN_EVENTS {
+                entry
+                    .events
+                    .push(PendingOpenNotification::ExtensionUiClose(params.clone()));
             }
         }
     }

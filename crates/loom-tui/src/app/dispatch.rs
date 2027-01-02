@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::action::Action;
+use crate::action::{Action, ModalAction};
 use crate::input::{DEFAULT_LOOKUP_CONTEXTS, KeyStroke};
 use crate::keymap::Context;
 use crate::vim::{InsertPrepare, VimMode};
@@ -85,14 +85,14 @@ impl AppState {
         if self.modals.is_empty() {
             return DispatchOutcome::Declined;
         }
-        let action = self.keymap.resolve(&[Context::Modal], key);
+        let action = self.keymap.resolve_modal(key);
         self.dispatch_modal_action(key, action)
     }
 
     pub(super) fn dispatch_modal_action(
         &mut self,
         key: KeyStroke,
-        action: Option<Action>,
+        action: Option<ModalAction>,
     ) -> DispatchOutcome {
         if let Some(effects) = self.try_quick_switch_approval(key) {
             return DispatchOutcome::Handled(effects);

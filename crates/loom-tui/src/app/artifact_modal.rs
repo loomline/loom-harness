@@ -10,7 +10,7 @@ use loom_app_client::{
     NamedArtifactEntry, methods,
 };
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::input::KeyStroke;
 
 use super::effects::Effect;
@@ -294,11 +294,11 @@ fn list_artifacts_effect(state: &mut ArtifactModalState) -> Effect {
 pub(crate) fn artifact_modal_key(
     state: &mut ArtifactModalState,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Cancel) => ModalKeyOutcome::Close,
+        Some(ModalAction::Up) => {
             if state.artifacts.is_empty() {
                 return ModalKeyOutcome::None;
             }
@@ -310,7 +310,7 @@ pub(crate) fn artifact_modal_key(
             }
             ModalKeyOutcome::None
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             if state.artifacts.is_empty() {
                 return ModalKeyOutcome::None;
             }
@@ -322,14 +322,14 @@ pub(crate) fn artifact_modal_key(
             }
             ModalKeyOutcome::None
         }
-        Some(Action::ModalConfirm) => {
+        Some(ModalAction::Confirm) => {
             preview_effect(state).map_or(ModalKeyOutcome::None, ModalKeyOutcome::Effect)
         }
-        Some(Action::ModalPageUp) => {
+        Some(ModalAction::PageUp) => {
             state.preview_scroll = state.preview_scroll.saturating_sub(MODAL_SCROLL_PAGE);
             ModalKeyOutcome::None
         }
-        Some(Action::ModalPageDown) => {
+        Some(ModalAction::PageDown) => {
             let max = if state.preview_rendered_lines > 0 {
                 state.preview_rendered_lines.saturating_sub(1)
             } else {

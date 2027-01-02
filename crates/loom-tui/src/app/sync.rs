@@ -64,10 +64,11 @@ impl AppState {
         self.tasks = snapshot.tasks.clone();
         super::task_modal::sort_tasks(&mut self.tasks);
         self.dismissed_subsessions.clear();
+        self.opened_read_only = opened.read_only;
         self.read_only = super::subsessions::compute_read_only(
             snapshot.status,
             snapshot.subsession.as_ref(),
-            false,
+            self.opened_read_only,
         );
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
@@ -140,7 +141,7 @@ impl AppState {
         self.read_only = super::subsessions::compute_read_only(
             snapshot.status,
             snapshot.subsession.as_ref(),
-            self.read_only,
+            self.opened_read_only,
         );
         self.set_extension_states(&snapshot.extension_states);
         self.set_ui_descriptors(&snapshot.ui_descriptors, &snapshot.ui_render_descriptors);
@@ -250,10 +251,13 @@ impl AppState {
         if !same_session {
             self.dismissed_subsessions.clear();
         }
+        if !same_session {
+            self.opened_read_only = false;
+        }
         self.read_only = super::subsessions::compute_read_only(
             snapshot.status,
             snapshot.subsession.as_ref(),
-            same_session && self.read_only,
+            self.opened_read_only,
         );
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
@@ -325,10 +329,13 @@ impl AppState {
         self.subsessions = snapshot.subsessions.clone();
         self.tasks = snapshot.tasks.clone();
         super::task_modal::sort_tasks(&mut self.tasks);
+        if !same_session {
+            self.opened_read_only = false;
+        }
         self.read_only = super::subsessions::compute_read_only(
             snapshot.status,
             snapshot.subsession.as_ref(),
-            same_session && self.read_only,
+            self.opened_read_only,
         );
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();

@@ -416,6 +416,7 @@ async fn child_approval_buffers_during_parent_switch_and_applies_on_settle() {
                 command_diagnostics: Vec::new(),
                 models: Vec::new(),
                 capabilities: Default::default(),
+                read_only: false,
             })),
         )
         .expect("applied");

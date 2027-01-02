@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::{ClientError, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult};
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::editor::Composer;
 use crate::input::KeyStroke;
 
@@ -403,7 +403,7 @@ pub(crate) fn tree_picker_key_ext(
     state: TreePickerState<'_>,
     extras: TreeUiExtras<'_>,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> TreeAction {
     let TreeUiExtras {
@@ -414,11 +414,11 @@ pub(crate) fn tree_picker_key_ext(
 
     if let Some((entry_id, composer)) = editing_label.as_mut() {
         match action {
-            Some(Action::ModalCancel) => {
+            Some(ModalAction::Cancel) => {
                 *editing_label = None;
                 return TreeAction::None;
             }
-            Some(Action::ModalConfirm) => {
+            Some(ModalAction::Confirm) => {
                 let target_id = entry_id.clone();
                 let trimmed = composer.expanded_text().trim().to_string();
                 let label = (!trimmed.is_empty()).then_some(trimmed);
@@ -429,12 +429,12 @@ pub(crate) fn tree_picker_key_ext(
                 };
             }
             Some(
-                Action::ModalUp
-                | Action::ModalDown
-                | Action::ModalPageUp
-                | Action::ModalPageDown
-                | Action::ModalTop
-                | Action::ModalBottom,
+                ModalAction::Up
+                | ModalAction::Down
+                | ModalAction::PageUp
+                | ModalAction::PageDown
+                | ModalAction::Top
+                | ModalAction::Bottom,
             ) => return TreeAction::None,
             _ => {
                 if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
@@ -507,13 +507,13 @@ pub(crate) fn tree_picker_key_ext(
             }
             // Fall back to horizontal panning when Left/Right cannot fold/unfold.
             match action {
-                Some(Action::ModalPrev)
+                Some(ModalAction::Prev)
                     if !(row.has_children && row.expanded) && row.parent_row_index.is_none() =>
                 {
                     *h_offset = h_offset.saturating_sub(TREE_PAN_STEP);
                     return TreeAction::None;
                 }
-                Some(Action::ModalNext) if !(row.has_children && !row.expanded) => {
+                Some(ModalAction::Next) if !(row.has_children && !row.expanded) => {
                     *h_offset = h_offset.saturating_add(TREE_PAN_STEP);
                     return TreeAction::None;
                 }
@@ -548,7 +548,7 @@ pub(crate) fn tree_picker_key_ext(
 pub(crate) fn tree_picker_key(
     state: TreePickerState<'_>,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> ModalKeyOutcome {
     let TreePickerState {
@@ -561,23 +561,23 @@ pub(crate) fn tree_picker_key(
     } = state;
     if *searching {
         match action {
-            Some(Action::ModalCancel) => {
+            Some(ModalAction::Cancel) => {
                 filter.set_text("");
                 *searching = false;
                 *selected = 0;
                 return ModalKeyOutcome::None;
             }
-            Some(Action::ModalConfirm) => {
+            Some(ModalAction::Confirm) => {
                 *searching = false;
                 return ModalKeyOutcome::None;
             }
             Some(
-                Action::ModalUp
-                | Action::ModalDown
-                | Action::ModalPageUp
-                | Action::ModalPageDown
-                | Action::ModalTop
-                | Action::ModalBottom,
+                ModalAction::Up
+                | ModalAction::Down
+                | ModalAction::PageUp
+                | ModalAction::PageDown
+                | ModalAction::Top
+                | ModalAction::Bottom,
             ) => {}
             _ => {
                 if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
@@ -590,7 +590,7 @@ pub(crate) fn tree_picker_key(
             }
         }
     }
-    if action == Some(Action::ModalCancel) {
+    if action == Some(ModalAction::Cancel) {
         return ModalKeyOutcome::Close;
     }
     let Some(tree) = tree else {
@@ -623,17 +623,17 @@ pub(crate) fn tree_picker_key(
     let current = (*selected).min(len - 1);
     *selected = current;
     match action {
-        Some(Action::ModalUp) => *selected = move_selection(current, -1, len),
-        Some(Action::ModalDown) => *selected = move_selection(current, 1, len),
-        Some(Action::ModalPageUp) => {
+        Some(ModalAction::Up) => *selected = move_selection(current, -1, len),
+        Some(ModalAction::Down) => *selected = move_selection(current, 1, len),
+        Some(ModalAction::PageUp) => {
             *selected = move_selection(current, -(MODAL_SCROLL_PAGE as isize), len);
         }
-        Some(Action::ModalPageDown) => {
+        Some(ModalAction::PageDown) => {
             *selected = move_selection(current, MODAL_SCROLL_PAGE as isize, len);
         }
-        Some(Action::ModalTop) => *selected = 0,
-        Some(Action::ModalBottom) => *selected = len - 1,
-        Some(Action::ModalPrev) => {
+        Some(ModalAction::Top) => *selected = 0,
+        Some(ModalAction::Bottom) => *selected = len - 1,
+        Some(ModalAction::Prev) => {
             let row = &rows[current];
             if row.has_children && row.expanded {
                 collapsed.insert(tree.nodes[row.node_index].id.clone());
@@ -643,13 +643,13 @@ pub(crate) fn tree_picker_key(
                 *selected = parent_row;
             }
         }
-        Some(Action::ModalNext) => {
+        Some(ModalAction::Next) => {
             let row = &rows[current];
             if row.has_children && !row.expanded {
                 collapsed.remove(&tree.nodes[row.node_index].id);
             }
         }
-        Some(Action::ModalConfirm) => {
+        Some(ModalAction::Confirm) => {
             return switch_selected(tree, &rows[current], false);
         }
         Some(_) => return ModalKeyOutcome::None,
@@ -918,7 +918,7 @@ mod tests {
                 label_supported: true,
             },
             KeyStroke::new(KeyCode::Right, KeyModifiers::NONE),
-            Some(Action::ModalNext),
+            Some(ModalAction::Next),
             40,
         );
         assert!(matches!(out, TreeAction::None));
@@ -984,7 +984,7 @@ mod tests {
                 label_supported: true,
             },
             KeyStroke::new(KeyCode::Enter, KeyModifiers::NONE),
-            Some(Action::ModalConfirm),
+            Some(ModalAction::Confirm),
             40,
         );
         assert!(matches!(

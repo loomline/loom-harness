@@ -135,25 +135,63 @@ pub(super) fn read_only_effect_label(effect: &Effect) -> Option<&'static str> {
     match effect {
         Effect::SwitchLeaf { .. } => Some("switch leaf"),
         Effect::Fork(_) | Effect::ForkWithProfile { .. } => Some("fork"),
+        Effect::Rename { .. } => Some("rename session"),
+        Effect::DeleteSession(_) => Some("delete session"),
         Effect::BoardPost { .. } => Some("board post"),
         Effect::BoardMarkRead { .. } => Some("board mark read"),
         Effect::TaskStop { .. } => Some("stop task"),
         Effect::TaskSendInput { .. } => Some("send task input"),
-        Effect::ContinueSession { .. } => Some("continue session"),
-        Effect::ContinueTarget { .. } => Some("continue session"),
-        Effect::CancelSession { .. } => Some("cancel session"),
+        Effect::ContinueSession { .. } | Effect::ContinueTarget { .. } => Some("continue session"),
+        Effect::CancelSession(_) => Some("cancel session"),
         Effect::Cancel => Some("cancel"),
         Effect::Compact { .. } => Some("compact"),
         Effect::SetPermissionMode { .. } => Some("set permission mode"),
         Effect::SetModel { .. } => Some("set model"),
         Effect::SetThinking(_) => Some("set thinking"),
-        Effect::Prompt { .. } => Some("prompt"),
-        Effect::PromptTarget { .. } => Some("prompt"),
+        Effect::Prompt { .. } | Effect::PromptTarget { .. } => Some("prompt"),
         Effect::DequeueInput { .. } => Some("dequeue input"),
+        Effect::ResolveInteraction { .. } => Some("resolve interaction"),
+        Effect::ExtensionUiResolve { .. } => Some("resolve extension UI"),
         Effect::ReloadExtensions => Some("reload extensions"),
         Effect::ReloadResources => Some("reload resources"),
         Effect::RunCommand { .. } => Some("run command"),
-        _ => None,
+        Effect::AttachFile { .. } => Some("attach file"),
+        Effect::PasteClipboardImage => Some("paste image"),
+        // Allowed read-only inspection, navigation, and terminal lifecycle effects.
+        Effect::OpenSession { .. }
+        | Effect::OpenSessionInNewTab { .. }
+        | Effect::CloseTab { .. }
+        | Effect::ReloadTranscript
+        | Effect::ResyncTranscript
+        | Effect::RefreshSnapshot
+        | Effect::RefreshCommands
+        | Effect::LoadSubagentHistory { .. }
+        | Effect::LoadHistory { .. }
+        | Effect::LoadTree
+        | Effect::LoadSessions { .. }
+        | Effect::LoadSubsessions { .. }
+        | Effect::LoadTriggers { .. }
+        | Effect::CompleteCommand { .. }
+        | Effect::LoadBoards { .. }
+        | Effect::LoadBoardRead { .. }
+        | Effect::LoadArtifacts { .. }
+        | Effect::LoadArtifactPreview { .. }
+        | Effect::JumpPendingApproval(_)
+        | Effect::ToggleSidePanel(_)
+        | Effect::OpenSidePanel(_)
+        | Effect::DismissSubsession(_)
+        | Effect::TaskList { .. }
+        | Effect::TaskReadOutput { .. }
+        | Effect::LoadModels
+        | Effect::ListExtensions
+        | Effect::FileSearch { .. }
+        | Effect::FileSearchCancel { .. }
+        | Effect::SetTerminalMode(_)
+        | Effect::SetTranscriptPager(_)
+        | Effect::CopySelection(_)
+        | Effect::OpenExternalEditor
+        | Effect::Suspend
+        | Effect::Quit => None,
     }
 }
 
@@ -199,5 +237,27 @@ mod tests {
         );
         assert!(read_only_effect_label(&Effect::ReloadExtensions).is_some());
         assert!(read_only_effect_label(&Effect::ReloadResources).is_some());
+        assert_eq!(
+            read_only_effect_label(&Effect::Rename {
+                session_id: "s1".to_string(),
+                name: "renamed".to_string(),
+            }),
+            Some("rename session")
+        );
+        assert_eq!(
+            read_only_effect_label(&Effect::DeleteSession("s1".to_string())),
+            Some("delete session")
+        );
+        assert!(
+            read_only_effect_label(&Effect::AttachFile {
+                path: std::path::PathBuf::from("file.txt"),
+            })
+            .is_some()
+        );
+        assert!(read_only_effect_label(&Effect::PasteClipboardImage).is_some());
+        assert!(read_only_effect_label(&Effect::LoadSessions { request_id: 1 }).is_none());
+        assert!(read_only_effect_label(&Effect::LoadTree).is_none());
+        assert!(read_only_effect_label(&Effect::ToggleSidePanel("c1".to_string())).is_none());
+        assert!(read_only_effect_label(&Effect::Quit).is_none());
     }
 }

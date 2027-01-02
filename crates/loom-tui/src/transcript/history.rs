@@ -104,6 +104,44 @@ impl Transcript {
             }
             return;
         }
+        // Any tool call remaining in `kept` had no matching result in either
+        // the older page or the live transcript, so finalize it rather than
+        // leaving a historical entry stuck in `Running`.
+        for cell in &mut kept {
+            match &mut cell.kind {
+                CellKind::Tool {
+                    status,
+                    started_at,
+                    live_output,
+                    ..
+                } if *status == ToolStatus::Running => {
+                    *status = ToolStatus::Done;
+                    *started_at = None;
+                    *live_output = None;
+                    cell.set_finalized(true);
+                    cell.invalidate();
+                }
+                CellKind::ActivityGroup { entries, .. } => {
+                    let mut changed = false;
+                    for entry in entries.iter_mut() {
+                        if let ActivityEntry::Tool { tool, .. } = entry
+                            && tool.status == ToolStatus::Running
+                        {
+                            tool.status = ToolStatus::Done;
+                            tool.started_at = None;
+                            tool.live_output = None;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        activity_group::update_group_state(cell);
+                        cell.set_finalized(true);
+                        cell.invalidate();
+                    }
+                }
+                _ => {}
+            }
+        }
         let base = self.next_cell_id;
         for (offset, cell) in kept.iter_mut().enumerate() {
             cell.set_id(CellId::new(base.wrapping_add(offset as u64)));
@@ -447,5 +485,104 @@ mod tests {
         };
         transcript.prepend_snapshot_messages(&[older]);
         assert_eq!(transcript.committed_cell_count, 2);
+    }
+
+    #[test]
+    fn prepend_messages_finalizes_orphaned_standalone_and_grouped_running_tools() {
+        // Standalone orphaned ToolCall.
+        let mut transcript = Transcript::new();
+        transcript.push_snapshot_message(&Message::user("newer"));
+        let orphan_standalone = Message::assistant(vec![ContentBlock::tool_call(
+            "call-orphan-1",
+            "read",
+            serde_json::json!({ "path": "a.txt" }),
+        )]);
+        transcript.prepend_messages(&[&orphan_standalone]);
+        let tool_cell = transcript
+            .cells()
+            .iter()
+            .find(
+                |c| matches!(&c.kind, CellKind::Tool { call_id, .. } if call_id == "call-orphan-1"),
+            )
+            .expect("standalone tool cell prepended");
+        assert!(tool_cell.is_finalized());
+        match &tool_cell.kind {
+            CellKind::Tool {
+                status,
+                started_at,
+                live_output,
+                ..
+            } => {
+                assert_eq!(*status, ToolStatus::Done);
+                assert!(started_at.is_none());
+                assert!(live_output.is_none());
+            }
+            _ => unreachable!(),
+        }
+
+        // Grouped orphaned ToolCalls (using a tool renderer that supplies group hint).
+        use crate::tool::{ToolGroupHint, ToolRenderer, ToolRendererRegistry, ToolView};
+        use ratatui::text::Line;
+        use std::sync::Arc;
+        struct GroupRenderer;
+        impl ToolRenderer for GroupRenderer {
+            fn render_header(
+                &self,
+                _name: &str,
+                _arguments: &serde_json::Value,
+                _theme: &crate::theme::Theme,
+                _width: usize,
+            ) -> Vec<Line<'static>> {
+                Vec::new()
+            }
+            fn render_output(
+                &self,
+                _view: &ToolView<'_>,
+                _expanded: bool,
+                _theme: &crate::theme::Theme,
+                _width: usize,
+            ) -> Vec<Line<'static>> {
+                Vec::new()
+            }
+            fn activity_group(
+                &self,
+                _name: &str,
+                _args: &serde_json::Value,
+            ) -> Option<ToolGroupHint> {
+                Some(ToolGroupHint {
+                    key: "grp".into(),
+                    active_label: "Working".into(),
+                    done_label: "Done".into(),
+                    item_summary: "item".to_string(),
+                })
+            }
+        }
+        let mut renderers = ToolRendererRegistry::new();
+        renderers.register("grouped_tool", Arc::new(GroupRenderer));
+        let mut grouped_transcript = Transcript::new().with_tool_renderers(renderers);
+        grouped_transcript.push_snapshot_message(&Message::user("newer"));
+        let orphan_grouped = Message::assistant(vec![
+            ContentBlock::tool_call("g-1", "grouped_tool", serde_json::json!({})),
+            ContentBlock::tool_call("g-2", "grouped_tool", serde_json::json!({})),
+        ]);
+        grouped_transcript.prepend_messages(&[&orphan_grouped]);
+        let group_cell = grouped_transcript
+            .cells()
+            .iter()
+            .find(|c| matches!(&c.kind, CellKind::ActivityGroup { .. }))
+            .expect("activity group prepended");
+        assert!(group_cell.is_finalized());
+        match &group_cell.kind {
+            CellKind::ActivityGroup { entries, .. } => {
+                for entry in entries {
+                    if let ActivityEntry::Tool { tool, .. } = entry {
+                        assert_eq!(tool.status, ToolStatus::Done);
+                        assert!(tool.started_at.is_none());
+                        assert!(tool.live_output.is_none());
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
     }
 }

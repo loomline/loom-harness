@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::action::Action;
+use crate::action::{Action, ModalAction};
 use crate::input::KeyStroke;
 use crate::keymap_config::key_label;
 
@@ -452,6 +452,13 @@ impl KeyMap {
     /// `active_contexts` contains [`Context::Global`] and no binding matched.
     pub fn resolve(&self, active_contexts: &[Context], key: KeyStroke) -> Option<Action> {
         self.resolve_inner(active_contexts, key, true)
+    }
+
+    /// Resolve `key` strictly within [`Context::Modal`] into a typed
+    /// [`ModalAction`]. Non-modal actions cannot be returned from this method.
+    pub fn resolve_modal(&self, key: KeyStroke) -> Option<ModalAction> {
+        self.resolve(&[Context::Modal], key)
+            .and_then(|action| ModalAction::from_action(&action))
     }
 
     /// Resolve `key` across `active_contexts` ignoring advisory extension

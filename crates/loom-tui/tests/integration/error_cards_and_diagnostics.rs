@@ -504,6 +504,7 @@ fn session_switch_and_reload_reset_stale_metrics_and_preserve_reveal_mode() {
         session_id: "sess-new".to_string(),
         snapshot: Box::new(opened_snap),
         capabilities: Default::default(),
+        read_only: false,
         commands: Vec::new(),
         command_diagnostics: Vec::new(),
         models: Vec::new(),

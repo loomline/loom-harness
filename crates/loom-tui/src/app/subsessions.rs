@@ -151,7 +151,8 @@ impl AppState {
                 Activity::Idle
             };
             self.set_activity(next_activity);
-            self.read_only = compute_read_only(self.status, Some(&descriptor), false);
+            self.read_only =
+                compute_read_only(self.status, Some(&descriptor), self.opened_read_only);
             self.subsession = Some(descriptor.clone());
         }
         if self.is_in_session_tree(&descriptor) {
@@ -756,5 +757,80 @@ mod tests {
         assert!(!parent.is_in_session_tree(&contradictory));
         parent.apply_subsession_updated(contradictory);
         assert_eq!(parent.subsessions.len(), 1);
+    }
+
+    #[test]
+    fn opened_read_only_persists_across_subsession_and_snapshot_updates() {
+        let snap = Snapshot {
+            session_id: "child-ro".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let mut state = empty_state("parent");
+        let _ = state.apply_opened(super::super::effects::OpenedSession {
+            session_id: "child-ro".to_string(),
+            snapshot: Box::new(snap.clone()),
+            commands: Vec::new(),
+            command_diagnostics: Vec::new(),
+            models: Vec::new(),
+            capabilities: Default::default(),
+            read_only: true,
+        });
+        assert!(state.opened_read_only);
+        assert!(state.read_only);
+
+        // An interactive running SubsessionUpdated must not clear opened_read_only.
+        state.apply_subsession_updated(desc("child-ro", "parent", "parent", 1));
+        assert!(state.opened_read_only);
+        assert!(state.read_only);
+
+        // Same-session refresh, resync, and reload preserve opened_read_only.
+        let mut newer = snap.clone();
+        newer.seq = 2;
+        state.apply_refreshed(&newer);
+        assert!(state.read_only);
+        let _ = state.apply_resync(&newer);
+        assert!(state.read_only);
+        let _ = state.apply_reloaded(&newer);
+        assert!(state.read_only);
+
+        // Opening interactively clears opened_read_only.
+        let _ = state.apply_opened(super::super::effects::OpenedSession {
+            session_id: "child-ro".to_string(),
+            snapshot: Box::new(newer),
+            commands: Vec::new(),
+            command_diagnostics: Vec::new(),
+            models: Vec::new(),
+            capabilities: Default::default(),
+            read_only: false,
+        });
+        assert!(!state.opened_read_only);
+        assert!(!state.read_only);
     }
 }

@@ -9,7 +9,7 @@ use loom_app_client::{
     BoardReadParams, BoardReadResult, BoardSummary, ClientError, methods,
 };
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::editor::Composer;
 use crate::input::KeyStroke;
 
@@ -336,7 +336,7 @@ fn list_effect(state: &mut BoardModalState) -> Effect {
 pub(crate) fn board_modal_key(
     state: &mut BoardModalState,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> ModalKeyOutcome {
     let session_id = state.session_id.clone();
@@ -355,18 +355,18 @@ fn posts_mode_key(
     state: &mut BoardModalState,
     session_id: &str,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Cancel) => ModalKeyOutcome::Close,
+        Some(ModalAction::Up) => {
             if !state.posts.is_empty() {
                 state.follow = false;
                 state.selected_post = move_selection(state.selected_post, -1, state.posts.len());
             }
             ModalKeyOutcome::None
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             if !state.posts.is_empty() {
                 state.selected_post = move_selection(state.selected_post, 1, state.posts.len());
                 if state.selected_post + 1 == state.posts.len() {
@@ -470,23 +470,23 @@ fn adjacency_mode_key(
     state: &mut BoardModalState,
     session_id: &str,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::ModalCancel) => {
+        Some(ModalAction::Cancel) => {
             state.compose_reply_to = None;
             state.mode = BoardModalMode::Posts;
             ModalKeyOutcome::None
         }
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Up) => {
             state.selected_edge = move_selection(state.selected_edge, -1, state.adjacency.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             state.selected_edge = move_selection(state.selected_edge, 1, state.adjacency.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalConfirm) => {
+        Some(ModalAction::Confirm) => {
             let Some(edge) = state.adjacency.get(state.selected_edge) else {
                 state.mode = BoardModalMode::Posts;
                 return ModalKeyOutcome::None;
@@ -512,23 +512,23 @@ fn adjacency_mode_key(
 fn pick_board_key(
     state: &mut BoardModalState,
     session_id: &str,
-    action: Option<Action>,
+    action: Option<ModalAction>,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::ModalCancel) => {
+        Some(ModalAction::Cancel) => {
             state.compose_reply_to = None;
             state.mode = BoardModalMode::Posts;
             ModalKeyOutcome::None
         }
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Up) => {
             state.board_selected = move_selection(state.board_selected, -1, state.boards.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             state.board_selected = move_selection(state.board_selected, 1, state.boards.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalConfirm) => {
+        Some(ModalAction::Confirm) => {
             if let Some(board) = state.boards.get(state.board_selected) {
                 state.selected_board_id = Some(board.board_id.clone());
                 state.query = None;
@@ -551,16 +551,16 @@ fn input_mode_key(
     state: &mut BoardModalState,
     session_id: &str,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::ModalCancel) => {
+        Some(ModalAction::Cancel) => {
             state.compose_reply_to = None;
             state.mode = BoardModalMode::Posts;
             ModalKeyOutcome::None
         }
-        Some(Action::ModalConfirm) => {
+        Some(ModalAction::Confirm) => {
             let text = state.input.expanded_text().trim().to_string();
             let value = (!text.is_empty()).then_some(text);
             let mode = state.mode;

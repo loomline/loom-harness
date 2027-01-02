@@ -28,6 +28,8 @@ pub struct OpenedSession {
     pub models: Vec<ModelSummary>,
     /// Server capabilities negotiated on the connection.
     pub capabilities: ServerCapabilities,
+    /// True when opened via [`super::SessionTarget::ReadOnly`].
+    pub read_only: bool,
 }
 
 /// Result of an executed [`super::Effect`], consumed by [`super::AppState::apply_rpc`].

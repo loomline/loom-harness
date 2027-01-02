@@ -11,7 +11,7 @@ use loom_app_client::{
     TriggerItem,
 };
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::editor::Composer;
 use crate::input::KeyStroke;
 
@@ -422,7 +422,7 @@ pub(crate) fn order_subsession_tree(
 pub(crate) fn subsessions_modal_key(
     state: &mut SubsessionsModalState,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> ModalKeyOutcome {
     let is_tab_switch = state.tasks_enabled
@@ -442,19 +442,19 @@ pub(crate) fn subsessions_modal_key(
             action: prof_action,
             ref mut selected,
         } => match action {
-            Some(Action::ModalCancel) => {
+            Some(ModalAction::Cancel) => {
                 state.mode = SubsessionsModalMode::List;
                 ModalKeyOutcome::None
             }
-            Some(Action::ModalUp) => {
+            Some(ModalAction::Up) => {
                 *selected = move_selection(*selected, -1, state.profiles.len());
                 ModalKeyOutcome::None
             }
-            Some(Action::ModalDown) => {
+            Some(ModalAction::Down) => {
                 *selected = move_selection(*selected, 1, state.profiles.len());
                 ModalKeyOutcome::None
             }
-            Some(Action::ModalConfirm) => {
+            Some(ModalAction::Confirm) => {
                 let Some(profile) = state.profiles.get(*selected) else {
                     return ModalKeyOutcome::None;
                 };
@@ -493,18 +493,18 @@ pub(crate) fn subsessions_modal_key(
             }
             let filter_empty = state.filter.is_empty();
             match action {
-                Some(Action::ModalCancel) => ModalKeyOutcome::Close,
-                Some(Action::ModalUp) => {
+                Some(ModalAction::Cancel) => ModalKeyOutcome::Close,
+                Some(ModalAction::Up) => {
                     let len = state.filtered_entries().len();
                     state.selected = move_selection(state.selected, -1, len);
                     ModalKeyOutcome::None
                 }
-                Some(Action::ModalDown) => {
+                Some(ModalAction::Down) => {
                     let len = state.filtered_entries().len();
                     state.selected = move_selection(state.selected, 1, len);
                     ModalKeyOutcome::None
                 }
-                Some(Action::ModalConfirm) => {
+                Some(ModalAction::Confirm) => {
                     let Some(entry) = state.selected_entry() else {
                         return ModalKeyOutcome::None;
                     };

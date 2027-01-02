@@ -22,7 +22,7 @@ use super::composer::{
     attachments_line, composer_border_for_width, composer_window, compute_layout_with_queue,
 };
 use super::file_palette::{compose_file_palette, popup_rows as file_popup_rows};
-use super::footer::footer_line_with_composer;
+use super::footer::footer_line_with_composer_layout;
 use super::modal::{ModalRenderContext, compose_modal_with_quick_switch};
 use super::palette::{MAX_VISIBLE_ROWS as PALETTE_MAX_VISIBLE_ROWS, compose_palette};
 use super::queued_inputs::{queued_inputs_lines, queued_inputs_row_count};
@@ -444,10 +444,10 @@ pub(crate) fn compose_inline_live(
     }
     let mut composer_cursor = None;
     let composer_visible = layout.composer.is_some();
+    let mut composer_hidden_above = 0usize;
     if let Some(rect) = layout.composer {
         let inner = box_inner(rect);
         let mut inner_lines = Vec::new();
-        let mut hidden_above = 0usize;
         if inner.width > 0 && inner.height > 0 {
             let cursor_row = composer_render.cursor_row as usize;
             let (offset, rows) = composer_window(
@@ -455,7 +455,7 @@ pub(crate) fn compose_inline_live(
                 cursor_row,
                 inner.height as usize,
             );
-            hidden_above = offset;
+            composer_hidden_above = offset;
             if rows > 0 && offset < composer_render.lines.len() {
                 let end = (offset + rows).min(composer_render.lines.len());
                 inner_lines = composer_render.lines[offset..end].to_vec();
@@ -470,7 +470,7 @@ pub(crate) fn compose_inline_live(
             }
         }
         let (border_style, left_title, right_title) =
-            composer_border_for_width(state, theme, rect.width as usize, hidden_above);
+            composer_border_for_width(state, theme, rect.width as usize, composer_hidden_above);
         let lines = super::chrome::framed_box_with_titles(
             rect,
             left_title.as_ref(),
@@ -493,7 +493,13 @@ pub(crate) fn compose_inline_live(
     let mut footer_cursor = None;
     if let Some(rect) = layout.footer {
         let width = rect.width as usize;
-        let line = footer_line_with_composer(state, width, composer_visible, theme);
+        let line = footer_line_with_composer_layout(
+            state,
+            width,
+            composer_visible,
+            composer_hidden_above,
+            theme,
+        );
         if state.history_search.is_active()
             && let Some(col) = super::footer::history_search_footer_cursor(state, width)
         {
@@ -569,5 +575,90 @@ pub(crate) fn compose_inline_live(
         buffer,
         height: live_height,
         cursor,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_app_client::{
+        PermissionModeDescriptor, PermissionModeRisk, SessionInfo, SessionStatus, Snapshot,
+    };
+
+    #[test]
+    fn inline_footer_accounts_for_composer_hidden_above_when_showing_permission_mode() {
+        let mut state = AppState::from_snapshot(&Snapshot {
+            session_id: "s-inline".to_string(),
+            log_epoch: 1,
+            seq: 0,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: {
+                let mut info = SessionInfo::default();
+                info.permission_mode = Some("danger".to_string());
+                info
+            },
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        });
+        state.capabilities.permission_mode_descriptors = vec![PermissionModeDescriptor {
+            id: "danger".to_string(),
+            label: Some("Danger".to_string()),
+            risk: Some(PermissionModeRisk::High),
+            ..Default::default()
+        }];
+        state.show_session_id = false;
+        // Put enough lines in composer to scroll above (hidden_above > 0).
+        let text = (0..12)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        state.composer.set_text(&text);
+
+        let theme = Theme::dark();
+        // Choose a width where `! Danger · high risk` fits without `↑ N more`
+        // on the composer border, but is pushed off once `↑ N more` is shown.
+        let mut target_width = None;
+        for w in 16..=60 {
+            let shows_without_hidden =
+                super::super::composer::composer_shows_high_risk_badge(&state, &theme, w, 0);
+            let shows_with_hidden =
+                super::super::composer::composer_shows_high_risk_badge(&state, &theme, w, 6);
+            if shows_without_hidden && !shows_with_hidden {
+                target_width = Some(w as u16);
+                break;
+            }
+        }
+        let width = target_width.expect("found boundary width between hidden_above=0 and >0");
+        let live = compose_inline_live(&mut state, 0, false, width, 24, &theme);
+        let footer_y = live.height - 1;
+        let footer_text: String = (0..width)
+            .map(|x| live.buffer[(x, footer_y)].symbol())
+            .collect();
+        assert!(
+            footer_text.contains("perm:"),
+            "expected footer to keep perm: when composer border hides high-risk badge for ↑ N more, got {footer_text:?} (width={width})"
+        );
     }
 }

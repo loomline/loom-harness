@@ -3,7 +3,7 @@
 use loom_app_client::ThemeDescriptor;
 use serde_json::json;
 
-use crate::action::Action;
+use crate::action::ModalAction;
 
 use super::modal_keys::{ModalKeyOutcome, move_selection};
 use super::modals::MODAL_SCROLL_PAGE;
@@ -50,43 +50,43 @@ pub(crate) fn theme_picker_key(
     themes: &[ThemeDescriptor],
     selected: &mut usize,
     original_theme: &Option<String>,
-    action: Option<Action>,
+    action: Option<ModalAction>,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::ModalCancel) => ModalKeyOutcome::CloseWithTheme {
+        Some(ModalAction::Cancel) => ModalKeyOutcome::CloseWithTheme {
             name: original_theme.clone(),
             confirmed: false,
         },
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Up) => {
             let next = move_selection(*selected, -1, themes.len());
             *selected = next;
             ModalKeyOutcome::PreviewTheme(themes.get(next).map(|t| t.name.clone()))
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             let next = move_selection(*selected, 1, themes.len());
             *selected = next;
             ModalKeyOutcome::PreviewTheme(themes.get(next).map(|t| t.name.clone()))
         }
-        Some(Action::ModalPageUp) => {
+        Some(ModalAction::PageUp) => {
             let next = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), themes.len());
             *selected = next;
             ModalKeyOutcome::PreviewTheme(themes.get(next).map(|t| t.name.clone()))
         }
-        Some(Action::ModalPageDown) => {
+        Some(ModalAction::PageDown) => {
             let next = move_selection(*selected, MODAL_SCROLL_PAGE as isize, themes.len());
             *selected = next;
             ModalKeyOutcome::PreviewTheme(themes.get(next).map(|t| t.name.clone()))
         }
-        Some(Action::ModalTop) => {
+        Some(ModalAction::Top) => {
             *selected = 0;
             ModalKeyOutcome::PreviewTheme(themes.first().map(|t| t.name.clone()))
         }
-        Some(Action::ModalBottom) => {
+        Some(ModalAction::Bottom) => {
             let next = themes.len().saturating_sub(1);
             *selected = next;
             ModalKeyOutcome::PreviewTheme(themes.get(next).map(|t| t.name.clone()))
         }
-        Some(Action::ModalConfirm) => match themes.get(*selected) {
+        Some(ModalAction::Confirm) => match themes.get(*selected) {
             Some(theme) => ModalKeyOutcome::CloseWithTheme {
                 name: Some(theme.name.clone()),
                 confirmed: true,
@@ -192,7 +192,7 @@ mod tests {
             &themes,
             &mut selected,
             &original,
-            Some(crate::action::Action::ModalPageDown),
+            Some(crate::action::ModalAction::PageDown),
         );
         assert_eq!(selected, super::MODAL_SCROLL_PAGE);
         assert!(matches!(
@@ -205,7 +205,7 @@ mod tests {
             &themes,
             &mut selected,
             &original,
-            Some(crate::action::Action::ModalBottom),
+            Some(crate::action::ModalAction::Bottom),
         );
         assert_eq!(selected, 19);
         assert!(matches!(
@@ -217,7 +217,7 @@ mod tests {
             &themes,
             &mut selected,
             &original,
-            Some(crate::action::Action::ModalPageUp),
+            Some(crate::action::ModalAction::PageUp),
         );
         assert_eq!(selected, 19 - super::MODAL_SCROLL_PAGE);
         assert!(matches!(
@@ -230,7 +230,7 @@ mod tests {
             &themes,
             &mut selected,
             &original,
-            Some(crate::action::Action::ModalTop),
+            Some(crate::action::ModalAction::Top),
         );
         assert_eq!(selected, 0);
         assert!(matches!(

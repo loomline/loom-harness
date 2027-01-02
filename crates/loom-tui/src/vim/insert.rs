@@ -25,6 +25,15 @@ impl VimState {
         key: KeyStroke,
         editor: &mut Editor,
     ) -> InsertPrepare {
+        self.prepare_insert_key_at(key, editor, Instant::now())
+    }
+
+    pub(crate) fn prepare_insert_key_at(
+        &mut self,
+        key: KeyStroke,
+        editor: &mut Editor,
+        now: Instant,
+    ) -> InsertPrepare {
         let plain = !key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT);
         let is_escape = key.code == KeyCode::Esc && key.modifiers == KeyModifiers::NONE;
@@ -37,16 +46,21 @@ impl VimState {
             let chars: Vec<char> = sequence.chars().collect();
             if chars.len() == 2 {
                 let (first, second) = (chars[0], chars[1]);
-                if let Some((_pending, _since)) = self.escape_pending {
-                    let completes = plain && matches!(key.code, KeyCode::Char(ch) if ch == second);
+                if let Some((_pending, since)) = self.escape_pending {
+                    let within_timeout =
+                        now.saturating_duration_since(since) < ESCAPE_PENDING_TIMEOUT;
+                    let completes = within_timeout
+                        && plain
+                        && matches!(key.code, KeyCode::Char(ch) if ch == second);
                     if completes {
                         self.escape_pending = None;
                         self.exit_insert(editor);
                         return InsertPrepare::Exit;
                     }
                     self.flush_escape_pending(editor);
-                } else if plain && matches!(key.code, KeyCode::Char(ch) if ch == first) {
-                    self.escape_pending = Some((first, Instant::now()));
+                }
+                if plain && matches!(key.code, KeyCode::Char(ch) if ch == first) {
+                    self.escape_pending = Some((first, now));
                     return InsertPrepare::Buffered;
                 }
             }

@@ -677,7 +677,8 @@ pub async fn run_tui_shell(
             options.notifications.clone(),
             None,
         );
-        if let Some(model) = model_override.as_deref()
+        if !matches!(start, SessionTarget::ReadOnly(_))
+            && let Some(model) = model_override.as_deref()
             && model_override_needed(state.info.model.as_deref(), model)
         {
             client.session_set_model(&session_id, model).await?;

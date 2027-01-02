@@ -358,3 +358,31 @@ async fn switching_tabs_preserves_each_tabs_side_panel_state() {
     assert_eq!(child_panel_cells(&shell, 0), 2);
     assert_eq!(child_panel_cells(&shell, 1), 1);
 }
+
+#[tokio::test]
+async fn child_event_delivers_to_all_side_panels_pending_switches_and_pending_open_buffers() {
+    let (client, _events, _peer) = connect_client().await;
+    let mut panel_tab_a = tab(1, "conn-a", "s-parent-a");
+    attach_panel(&mut panel_tab_a, "child-1", SidePanelStatus::Ready, "A");
+    let mut panel_tab_b = tab(2, "conn-a", "s-parent-b");
+    attach_panel(&mut panel_tab_b, "child-1", SidePanelStatus::Ready, "B");
+    let mut switching = tab(3, "conn-a", "s-old");
+    switching.pending_switches = 1;
+
+    let mut shell = Shell::new(
+        vec![runtime("conn-a", client)],
+        vec![panel_tab_a, panel_tab_b, switching],
+    );
+    shell.register_pending_open("conn-a", "child-1");
+
+    let routed = shell.handle_connection_event("conn-a", assistant_end("child-1", 1, "shared"));
+    assert!(routed.changed);
+    assert_eq!(child_panel_cells(&shell, 0), 2);
+    assert_eq!(child_panel_cells(&shell, 1), 2);
+    assert!(!shell.tabs[0].unread);
+    assert!(!shell.tabs[1].unread);
+    assert_eq!(shell.tabs[2].buffered_events.len(), 1);
+
+    let pending_open = shell.take_pending_open("conn-a", "child-1");
+    assert_eq!(pending_open.len(), 1);
+}

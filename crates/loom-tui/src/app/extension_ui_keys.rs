@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::{ExtensionUiAction, UiAction};
 
-use crate::action::Action;
+use crate::action::ModalAction;
 use crate::input::KeyStroke;
 
 use super::effects::Effect;
@@ -156,7 +156,7 @@ pub(crate) fn extension_ui_key(
     bindings: ExtensionUiBindings<'_>,
     state: ExtensionUiKeyState<'_>,
     key: KeyStroke,
-    action: Option<Action>,
+    action: Option<ModalAction>,
     width: usize,
 ) -> ModalKeyOutcome {
     let ExtensionUiKeyState {
@@ -168,7 +168,7 @@ pub(crate) fn extension_ui_key(
         submitting,
         error,
     } = state;
-    if action == Some(Action::ModalCancel) {
+    if action == Some(ModalAction::Cancel) {
         return resolve_effect(
             bindings,
             ExtensionUiAction::Cancelled,
@@ -226,7 +226,7 @@ pub(crate) fn extension_ui_key(
             values: extension_ui_values(controls),
         });
     }
-    if action == Some(Action::ModalConfirm) {
+    if action == Some(ModalAction::Confirm) {
         if total_focus > 0 && *focus + 1 < total_focus {
             *focus += 1;
             *follow_focus = true;
@@ -242,7 +242,7 @@ pub(crate) fn extension_ui_key(
             values: extension_ui_values(controls),
         });
     }
-    if action == Some(Action::ModalNewline) {
+    if action == Some(ModalAction::Newline) {
         if let Some(ExtensionUiControlState::Input {
             composer,
             multiline: true,
@@ -275,19 +275,19 @@ pub(crate) fn extension_ui_key(
     if on_action_bar {
         let len = bindings.actions.len() as isize;
         match action {
-            Some(Action::ModalPrev | Action::ModalUp) => {
+            Some(ModalAction::Prev | ModalAction::Up) => {
                 *selected_action = (*selected_action as isize - 1).rem_euclid(len) as usize;
                 return ModalKeyOutcome::None;
             }
-            Some(Action::ModalNext | Action::ModalDown) => {
+            Some(ModalAction::Next | ModalAction::Down) => {
                 *selected_action = (*selected_action as isize + 1).rem_euclid(len) as usize;
                 return ModalKeyOutcome::None;
             }
             Some(
-                Action::ModalPageUp
-                | Action::ModalPageDown
-                | Action::ModalTop
-                | Action::ModalBottom,
+                ModalAction::PageUp
+                | ModalAction::PageDown
+                | ModalAction::Top
+                | ModalAction::Bottom,
             ) => {}
             _ => {
                 if action.is_none() && !ctrl_or_alt(key) && matches!(key.code, KeyCode::Char(' ')) {
@@ -312,10 +312,10 @@ pub(crate) fn extension_ui_key(
         if !matches!(
             action,
             Some(
-                Action::ModalPageUp
-                    | Action::ModalPageDown
-                    | Action::ModalTop
-                    | Action::ModalBottom
+                ModalAction::PageUp
+                    | ModalAction::PageDown
+                    | ModalAction::Top
+                    | ModalAction::Bottom
             )
         ) {
             return ModalKeyOutcome::None;
@@ -325,7 +325,7 @@ pub(crate) fn extension_ui_key(
         let multi = is_multi_select(controls, *focus);
         let confirm = is_confirm(controls, *focus);
         match action {
-            Some(Action::ModalUp) => {
+            Some(ModalAction::Up) => {
                 if select {
                     cycle_select(controls, *focus, -1);
                 } else if multi {
@@ -336,7 +336,7 @@ pub(crate) fn extension_ui_key(
                 }
                 return ModalKeyOutcome::None;
             }
-            Some(Action::ModalDown) => {
+            Some(ModalAction::Down) => {
                 if select {
                     cycle_select(controls, *focus, 1);
                 } else if multi {
@@ -347,7 +347,7 @@ pub(crate) fn extension_ui_key(
                 }
                 return ModalKeyOutcome::None;
             }
-            Some(Action::ModalPrev | Action::ModalNext) => {
+            Some(ModalAction::Prev | ModalAction::Next) => {
                 match key.code {
                     KeyCode::Left => {
                         if select {
@@ -377,7 +377,7 @@ pub(crate) fn extension_ui_key(
                         step_focus(
                             focus,
                             total_focus,
-                            if action == Some(Action::ModalNext) {
+                            if action == Some(ModalAction::Next) {
                                 1
                             } else {
                                 -1
@@ -389,10 +389,10 @@ pub(crate) fn extension_ui_key(
                 return ModalKeyOutcome::None;
             }
             Some(
-                Action::ModalPageUp
-                | Action::ModalPageDown
-                | Action::ModalTop
-                | Action::ModalBottom,
+                ModalAction::PageUp
+                | ModalAction::PageDown
+                | ModalAction::Top
+                | ModalAction::Bottom,
             ) => {}
             _ => {
                 if action.is_none()
@@ -422,12 +422,12 @@ pub(crate) fn extension_ui_key(
         }
     } else {
         match action {
-            Some(Action::ModalUp | Action::ModalPrev) => {
+            Some(ModalAction::Up | ModalAction::Prev) => {
                 *scroll = scroll.saturating_sub(1);
                 *follow_focus = false;
                 return ModalKeyOutcome::None;
             }
-            Some(Action::ModalDown | Action::ModalNext) => {
+            Some(ModalAction::Down | ModalAction::Next) => {
                 *scroll = scroll.saturating_add(1);
                 *follow_focus = false;
                 return ModalKeyOutcome::None;
@@ -437,27 +437,27 @@ pub(crate) fn extension_ui_key(
     }
 
     match action {
-        Some(Action::ModalUp) => {
+        Some(ModalAction::Up) => {
             *scroll = scroll.saturating_sub(1);
             *follow_focus = false;
         }
-        Some(Action::ModalDown) => {
+        Some(ModalAction::Down) => {
             *scroll = scroll.saturating_add(1);
             *follow_focus = false;
         }
-        Some(Action::ModalPageUp) => {
+        Some(ModalAction::PageUp) => {
             *scroll = scroll.saturating_sub(MODAL_SCROLL_PAGE);
             *follow_focus = false;
         }
-        Some(Action::ModalPageDown) => {
+        Some(ModalAction::PageDown) => {
             *scroll = scroll.saturating_add(MODAL_SCROLL_PAGE);
             *follow_focus = false;
         }
-        Some(Action::ModalTop) => {
+        Some(ModalAction::Top) => {
             *scroll = 0;
             *follow_focus = false;
         }
-        Some(Action::ModalBottom) => {
+        Some(ModalAction::Bottom) => {
             *scroll = usize::MAX;
             *follow_focus = false;
         }

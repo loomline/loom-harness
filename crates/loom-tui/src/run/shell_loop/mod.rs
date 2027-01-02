@@ -269,6 +269,11 @@ impl InlineReflowState {
         self.due
     }
 
+    pub(super) fn clear(&mut self) {
+        self.due = None;
+        self.pending = false;
+    }
+
     pub(super) fn take_ready(&mut self, now: Duration, streaming: bool) -> bool {
         if !self.pending {
             return false;
@@ -480,10 +485,11 @@ impl Runner<'_> {
                 let remaining = deadline.saturating_sub(now);
                 tokio::time::Instant::now() + remaining
             });
-            let reflow_target = self.inline_reflow.next_deadline().map(|deadline| {
-                let remaining = deadline.saturating_sub(now);
-                tokio::time::Instant::now() + remaining
-            });
+            let reflow_target = reflow_deadline_for_mode(self.session.mode(), &self.inline_reflow)
+                .map(|deadline| {
+                    let remaining = deadline.saturating_sub(now);
+                    tokio::time::Instant::now() + remaining
+                });
             let paste_target = self.paste_burst.next_deadline().map(|deadline| {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 tokio::time::Instant::now() + remaining
@@ -606,6 +612,7 @@ impl Runner<'_> {
                 _ = ticker.tick() => self.handle_tick()?,
             }
 
+            self.reap_background_tasks();
             let elapsed = self.start.elapsed();
             if self.inline_resize.take_due(elapsed) {
                 self.coalescer.request_immediate(elapsed);
@@ -992,6 +999,14 @@ impl Runner<'_> {
         resolve_shutdown_requests(clients, pending_ui, targets).await;
     }
 
+    fn reap_background_tasks(&mut self) {
+        while self.forwarders.try_join_next().is_some() {}
+        while self.reconnect_tasks.try_join_next().is_some() {}
+        while self.subscribe_tasks.try_join_next().is_some() {}
+        while self.open_tasks.try_join_next().is_some() {}
+        while self.unsubscribe_tasks.try_join_next().is_some() {}
+    }
+
     fn emit_notifications(&mut self) -> Result<(), TuiError> {
         let notifications: Vec<_> = self
             .shell
@@ -1035,6 +1050,15 @@ impl Runner<'_> {
         }
         Ok(())
     }
+}
+
+pub(super) fn reflow_deadline_for_mode(
+    mode: TerminalMode,
+    reflow: &InlineReflowState,
+) -> Option<Duration> {
+    (mode == TerminalMode::Inline)
+        .then(|| reflow.next_deadline())
+        .flatten()
 }
 
 pub(super) fn should_consume_coalescer_after_reflow(reflow_drew: bool) -> bool {

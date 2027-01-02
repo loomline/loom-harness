@@ -287,6 +287,58 @@ impl Action {
     }
 }
 
+/// Modal-scoped semantic action returned by [`crate::keymap::KeyMap::resolve_modal`].
+///
+/// Using a separate enum for `Context::Modal` guarantees at compile time that
+/// modal key handlers can never accidentally match global/composer actions such
+/// as `Action::Cancel` or `Action::Submit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ModalAction {
+    /// Cancel or go back one step in the topmost modal.
+    Cancel,
+    /// Confirm the current modal choice or input.
+    Confirm,
+    /// Insert a newline in a multiline modal input.
+    Newline,
+    /// Move selection or cursor to the previous modal item.
+    Prev,
+    /// Move selection or cursor to the next modal item.
+    Next,
+    /// Move modal selection or scroll one row up.
+    Up,
+    /// Move modal selection or scroll one row down.
+    Down,
+    /// Scroll a modal view up by one page.
+    PageUp,
+    /// Scroll a modal view down by one page.
+    PageDown,
+    /// Jump a modal view to the top.
+    Top,
+    /// Jump a modal view to the bottom.
+    Bottom,
+}
+
+impl ModalAction {
+    /// Convert a generic [`Action`] into a [`ModalAction`] if it belongs to
+    /// `Context::Modal`.
+    pub const fn from_action(action: &Action) -> Option<Self> {
+        match action {
+            Action::ModalCancel => Some(Self::Cancel),
+            Action::ModalConfirm => Some(Self::Confirm),
+            Action::ModalNewline => Some(Self::Newline),
+            Action::ModalPrev => Some(Self::Prev),
+            Action::ModalNext => Some(Self::Next),
+            Action::ModalUp => Some(Self::Up),
+            Action::ModalDown => Some(Self::Down),
+            Action::ModalPageUp => Some(Self::PageUp),
+            Action::ModalPageDown => Some(Self::PageDown),
+            Action::ModalTop => Some(Self::Top),
+            Action::ModalBottom => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.id())

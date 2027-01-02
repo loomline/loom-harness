@@ -23,6 +23,7 @@ fn opened_ok(state_id: &str, snapshot: Snapshot) -> RpcOutcome {
         command_diagnostics: Vec::new(),
         models: models(),
         capabilities: test_capabilities(),
+        read_only: false,
     }))
 }
 

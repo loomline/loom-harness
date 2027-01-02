@@ -3,7 +3,7 @@
 use super::motion;
 use super::{
     ChangeTarget, Motion, Operator, VimMode, VimState, find_kind, motion_for_char,
-    parse_text_object,
+    parse_text_object, push_count_digit,
 };
 use crate::editor::Editor;
 
@@ -132,9 +132,7 @@ impl VimState {
             return false;
         }
         if ch.is_ascii_digit() && !(ch == '0' && self.count.is_none()) {
-            let digit = ch.to_digit(10).unwrap_or(0) as usize;
-            let current = self.count.unwrap_or(0);
-            self.count = Some(current.saturating_mul(10).saturating_add(digit));
+            self.count = Some(push_count_digit(self.count, ch));
             return false;
         }
         if ch == '"' {
