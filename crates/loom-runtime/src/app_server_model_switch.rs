@@ -11,7 +11,7 @@ use crate::catalog::{EnvKeys, ResolvedModel, try_build_catalog_with_extensions};
 use crate::config::RuntimeConfig;
 use crate::services::SessionServices;
 use crate::session::RuntimeHooks;
-use crate::session::provider_ops::select_provider_with_auth;
+use crate::session::provider_ops::{overlay_remote_catalog_models, select_provider_with_auth};
 
 pub(crate) struct AppliedModelSwitch {
     pub(crate) config: RuntimeConfig,
@@ -47,7 +47,8 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
         model: &str,
         explicit_provider: Option<&str>,
     ) -> Result<ModelSwitchOutcome, LoomError> {
-        let (mut new_config, active_provider, live_hooks) = self.live_state.config_and_hooks();
+        let (mut new_config, active_provider, live_hooks, remote_catalog_models) =
+            self.live_state.model_switch_snapshot();
         new_config.model = Some(model.to_string());
         #[cfg(feature = "extensions")]
         let ext_models = self
@@ -57,11 +58,12 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
             .unwrap_or_default();
         #[cfg(not(feature = "extensions"))]
         let ext_models: Vec<loom_providers::ModelInfo> = Vec::new();
-        let new_catalog = try_build_catalog_with_extensions(
-            &new_config,
+        let base_catalog = overlay_remote_catalog_models(
             self.services.base_model_catalog().clone(),
-            &ext_models,
-        )?;
+            &remote_catalog_models,
+        );
+        let new_catalog =
+            try_build_catalog_with_extensions(&new_config, base_catalog, &ext_models)?;
         let env_keys = self
             .hook_config
             .lifecycle
@@ -148,6 +150,8 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                 {
+                    let compaction_cfg = state.config.compaction_config(&state.resolved.info);
+                    request_projector.apply_compaction_budget(&compaction_cfg);
                     live_state.update_rewrite_state(&state.config, &state.catalog, &state.resolved);
                 }
                 let session_id = session_id_shared

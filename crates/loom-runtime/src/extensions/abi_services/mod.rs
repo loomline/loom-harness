@@ -126,6 +126,7 @@ impl RuntimeExtensionController {
         self.session_log
             .clear_content_updates_for_session(session_id);
         self.timer.cancel_session(session_id);
+        self.nested_tool.unregister_agent(session_id);
         self.tool_registry.clear_session(session_id);
         self.ui.clear_session(session_id);
     }

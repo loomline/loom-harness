@@ -239,6 +239,15 @@ impl RuntimeRequestProjector {
             .unwrap_or_else(|e| e.into_inner()) = input_limit_tokens;
     }
 
+    /// Apply input and soft token limits derived from `cfg` (`0` clears the limit).
+    pub fn apply_compaction_budget(&self, cfg: &loom_session::CompactionConfig) {
+        let budget = cfg.context_budget();
+        let input_limit = budget.input_limit();
+        let soft_limit = budget.soft_limit();
+        self.set_input_limit_tokens((input_limit > 0).then_some(input_limit));
+        self.set_soft_limit_tokens((soft_limit > 0).then_some(soft_limit));
+    }
+
     pub fn set_hard_input_limit(&self, enabled: bool) {
         self.hard_input_limit_enabled
             .store(enabled, Ordering::SeqCst);

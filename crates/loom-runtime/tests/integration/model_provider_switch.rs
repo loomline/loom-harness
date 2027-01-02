@@ -247,3 +247,152 @@ async fn set_model_with_explicit_provider_switches_among_duplicate_model_ids() {
     assert_eq!(err.kind, loom_core::ErrorKind::InvalidRequest);
     let _ = handle_backend.model();
 }
+
+#[tokio::test]
+async fn mid_turn_model_switch_updates_request_projector_limits_on_applied() {
+    use async_trait::async_trait;
+    use loom_core::{ContentBlock, Hook, LoomError, ModelRequest, ReadonlyContext, Verdict};
+    use loom_runtime::RuntimeSession;
+
+    let env = TestEnv::new();
+    let mut config = RuntimeConfig {
+        model: Some("large-model".to_string()),
+        provider: Some("custom".to_string()),
+        permission_mode: Some("bypass".to_string()),
+        ..RuntimeConfig::default()
+    };
+    config.providers.insert(
+        "custom".to_string(),
+        ProviderSettings {
+            kind: "openai-compatible".to_string(),
+            api: Some("openai-chat".to_string()),
+            base_url: Some("http://127.0.0.1:1/v1".to_string()),
+            models: vec![
+                ProviderModelConfig {
+                    id: "large-model".to_string(),
+                    context_window: Some(128_000),
+                    max_output_tokens: Some(8_000),
+                    ..Default::default()
+                },
+                ProviderModelConfig {
+                    id: "small-model".to_string(),
+                    context_window: Some(8_000),
+                    max_output_tokens: Some(1_000),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::ToolCall {
+                id: "tc-1".to_string(),
+                name: "noop".to_string(),
+                arguments: json!({}),
+                arguments_error: None,
+            },
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+
+    type ObservedLimits = Arc<std::sync::Mutex<Vec<(Option<usize>, Option<usize>)>>>;
+    let observed_limits: ObservedLimits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let queued_handle: Arc<std::sync::Mutex<Option<Arc<dyn loom_app_server::ModelSwitchHandle>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let projector_ref: Arc<std::sync::Mutex<Option<Arc<loom_runtime::RuntimeRequestProjector>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    struct QueueSwitchHook {
+        handle: Arc<std::sync::Mutex<Option<Arc<dyn loom_app_server::ModelSwitchHandle>>>>,
+        projector: Arc<std::sync::Mutex<Option<Arc<loom_runtime::RuntimeRequestProjector>>>>,
+        observed: ObservedLimits,
+        switched: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Hook for QueueSwitchHook {
+        async fn before_provider_request(
+            &self,
+            _ctx: &ReadonlyContext,
+            _request: &mut ModelRequest,
+        ) -> Result<Verdict, LoomError> {
+            if let Some(projector) = self.projector.lock().unwrap().as_ref() {
+                self.observed.lock().unwrap().push((
+                    projector.input_limit_tokens(),
+                    projector.soft_limit_tokens(),
+                ));
+            }
+            if !self
+                .switched
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+                && let Some(handle) = self.handle.lock().unwrap().as_ref()
+            {
+                let _ = handle.request_model_switch("small-model")?;
+            }
+            Ok(Verdict::Continue)
+        }
+    }
+
+    let mut hooks = RuntimeHooks::new();
+    hooks.hooks.add(Arc::new(QueueSwitchHook {
+        handle: Arc::clone(&queued_handle),
+        projector: Arc::clone(&projector_ref),
+        observed: Arc::clone(&observed_limits),
+        switched: std::sync::atomic::AtomicBool::new(false),
+    }));
+    hooks
+        .tools
+        .base_tools
+        .push(Arc::new(crate::session_support::TestTool::new("noop")));
+
+    let resolved = env.resolved(&config, "large-model");
+    let session = RuntimeSession::new(
+        env.paths(),
+        config.clone(),
+        resolved,
+        Some(provider),
+        env.options(),
+        hooks,
+    )
+    .unwrap();
+    let expected_small = config
+        .compaction_config(session.model_info_for("small-model").unwrap())
+        .context_budget();
+    let expected_large = config
+        .compaction_config(session.model_info_for("large-model").unwrap())
+        .context_budget();
+    *projector_ref.lock().unwrap() = Some(Arc::clone(session.request_projector()));
+
+    let mut backend = loom_runtime::RuntimeSessionBackend::new(session);
+    *queued_handle.lock().unwrap() = Some(backend.model_switch_handle().unwrap());
+
+    use loom_app_server::SessionBackend;
+    backend
+        .run_turn(
+            loom_core::AgentInput::text("go"),
+            loom_core::CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+
+    let limits = observed_limits.lock().unwrap().clone();
+    assert_eq!(limits.len(), 2, "expected two provider requests in turn");
+    assert_eq!(
+        limits[0],
+        (
+            Some(expected_large.input_limit()),
+            Some(expected_large.soft_limit())
+        )
+    );
+    assert_eq!(
+        limits[1],
+        (
+            Some(expected_small.input_limit()),
+            Some(expected_small.soft_limit())
+        ),
+        "second request in the same turn must enforce small-model limits immediately after on_applied"
+    );
+}

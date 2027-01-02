@@ -131,6 +131,23 @@ impl RuntimeSessionControlService {
             .collect()
     }
 
+    /// Drains queued control requests for `session_id`, retaining other
+    /// sessions' entries in FIFO order.
+    pub fn take_control_requests_for_session(&self, session_id: &str) -> Vec<QueuedControlRequest> {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut taken = Vec::new();
+        let mut remaining = VecDeque::with_capacity(queue.len());
+        for item in queue.drain(..) {
+            if item.session_id == session_id {
+                taken.push(item);
+            } else {
+                remaining.push_back(item);
+            }
+        }
+        *queue = remaining;
+        taken
+    }
+
     pub fn clear_control_requests(&self) {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }

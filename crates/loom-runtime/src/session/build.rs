@@ -1,7 +1,8 @@
 //! Agent assembly and rebuilds for `RuntimeSession`.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+#[cfg(feature = "extensions")]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use loom_artifacts::{OutputBudgetConfig, OutputBudgetMiddleware};
@@ -10,7 +11,6 @@ use loom_core::{
     Agent, LoomError, Middleware, ModelProvider, PermissionPolicy, RetryMiddleware, SystemPrompt,
     Tool, ToolGroup, ToolOrigin,
 };
-use loom_ext::abi::AbiExecutionScope;
 
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
@@ -31,41 +31,13 @@ use crate::tools::{ContextReadTool, ContextSearchTool, ToolOverlayPolicy, overla
 
 use super::RuntimeSession;
 pub(crate) use super::build_policy::{
-    HostToolPolicy, RuntimePermissionPolicy, is_allowed_permission_mode,
+    HostToolPolicy, RuntimePermissionPolicy, is_allowed_permission_mode, session_scope,
     tool_names_from_definitions,
 };
 use super::capture::{ModelRequestCaptureMiddleware, SystemPromptCaptureMiddleware};
 use super::compaction::RuntimeCompactionHandler;
 use super::hooks::{PromptContext, RuntimeHooks};
 use super::seams::RebuildView;
-
-pub(crate) fn session_scope(
-    session_id: &str,
-    workspace: &Path,
-    config_dir: Option<&Path>,
-    resolved: &ResolvedModel,
-    permission_mode: &loom_core::PermissionMode,
-    trigger: &str,
-    metadata: BTreeMap<String, serde_json::Value>,
-) -> AbiExecutionScope {
-    let mut scope = AbiExecutionScope::root(session_id)
-        .with_model(resolved.model.clone())
-        .with_trigger(trigger.to_string())
-        .with_host_metadata("provider", resolved.provider.clone())
-        .with_host_metadata("permission_mode", permission_mode.as_str().to_string());
-    if !workspace.as_os_str().is_empty() {
-        scope = scope.with_workspace(workspace.to_path_buf());
-    }
-    if let Some(dir) = config_dir
-        && !dir.as_os_str().is_empty()
-    {
-        scope = scope.with_host_metadata("config_dir", dir.to_string_lossy().into_owned());
-    }
-    for (key, value) in metadata {
-        scope = scope.with_host_metadata(key, value);
-    }
-    scope
-}
 
 /// Select an extension-provided provider matching the resolved provider name,
 /// else build one from config with injected auth and header hooks.
@@ -114,7 +86,9 @@ pub(crate) fn select_provider_with_contributions(
 pub(crate) struct AgentRebuildOverrides<'a> {
     pub(crate) candidate_snapshot: Option<Arc<loom_resources::ResourceSnapshot>>,
     #[cfg(feature = "extensions")]
-    pub(crate) candidate_contributions: Option<&'a loom_ext::abi::ExtensionContributionSet>,
+    pub(crate) candidate_scoped_contributions: Option<loom_ext_host::ScopedContributions>,
+    #[cfg(all(test, feature = "extensions"))]
+    pub(crate) candidate_test_contributions: Option<&'a loom_ext::abi::ExtensionContributionSet>,
     #[cfg(feature = "extensions")]
     pub(crate) candidate_effective_grants:
         Option<&'a BTreeMap<String, loom_ext_host::GrantedCapabilities>>,
@@ -482,29 +456,44 @@ impl RuntimeSession {
         #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
         let mut external_tools: Vec<(Arc<dyn Tool>, ToolOrigin)> = Vec::new();
         #[cfg(feature = "extensions")]
-        let mut live_scoped_contributions: Option<loom_ext_host::ScopedContributions> = None;
+        let mut live_scoped_contributions: Option<loom_ext_host::ScopedContributions> =
+            overrides.candidate_scoped_contributions;
         #[cfg(feature = "extensions")]
         let owned_live_grants;
+        #[cfg(feature = "extensions")]
+        let test_contributions: Option<&loom_ext::abi::ExtensionContributionSet> = {
+            #[cfg(test)]
+            {
+                overrides.candidate_test_contributions
+            }
+            #[cfg(not(test))]
+            {
+                None
+            }
+        };
         #[cfg(feature = "extensions")]
         let (effective_contributions, effective_grants): (
             Option<&loom_ext::abi::ExtensionContributionSet>,
             Option<&BTreeMap<String, loom_ext_host::GrantedCapabilities>>,
-        ) = match overrides.candidate_contributions {
-            Some(contributions) => (Some(contributions), overrides.candidate_effective_grants),
-            None => match &self.composite_host {
-                Some(composite) => {
-                    live_scoped_contributions =
-                        Some(composite.scoped_contributions_guarded(self.main_scope()));
-                    owned_live_grants = composite.effective_grants();
-                    (
-                        live_scoped_contributions
-                            .as_ref()
-                            .map(loom_ext_host::ScopedContributions::contributions),
-                        Some(&owned_live_grants),
-                    )
-                }
-                None => (None, None),
-            },
+        ) = if let Some(scoped) = live_scoped_contributions.as_ref() {
+            (
+                Some(scoped.contributions()),
+                overrides.candidate_effective_grants,
+            )
+        } else if let Some(contributions) = test_contributions {
+            (Some(contributions), overrides.candidate_effective_grants)
+        } else if let Some(composite) = &self.composite_host {
+            live_scoped_contributions =
+                Some(composite.scoped_contributions_guarded(self.main_scope()));
+            owned_live_grants = composite.effective_grants();
+            (
+                live_scoped_contributions
+                    .as_ref()
+                    .map(loom_ext_host::ScopedContributions::contributions),
+                Some(&owned_live_grants),
+            )
+        } else {
+            (None, None)
         };
         #[cfg(feature = "extensions")]
         if let Some(contributions) = effective_contributions {
@@ -939,13 +928,8 @@ impl RuntimeSession {
                 rev_toolkit.revocation_generation()
             })));
         let compaction_cfg = self.config.compaction_config(&self.resolved.info);
-        let budget = compaction_cfg.context_budget();
-        let input_limit = budget.input_limit();
-        let soft_limit = budget.soft_limit();
         self.request_projector
-            .set_input_limit_tokens((input_limit > 0).then_some(input_limit));
-        self.request_projector
-            .set_soft_limit_tokens((soft_limit > 0).then_some(soft_limit));
+            .apply_compaction_budget(&compaction_cfg);
         self.request_projector
             .set_compaction_middleware_disabled(self.config.is_middleware_disabled("compaction"));
         #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]

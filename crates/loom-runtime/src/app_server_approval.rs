@@ -260,6 +260,9 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
         };
         if let Some(live) = &self.live {
             live.add_persistent_rules(&rules)?;
+            // RuntimePermissionPolicy is the single authoritative evaluator so
+            // live overlays and subsequent Ask/Deny rules are never bypassed.
+            return Ok(Arc::new(NoopRememberedApproval));
         }
         Ok(Arc::new(PermissionRuleApproval {
             rules,
@@ -407,5 +410,70 @@ mod tests {
             ..ToolAnnotations::default()
         });
         assert!(!approval.matches(&readonly_req));
+    }
+
+    #[test]
+    fn remember_tool_approval_with_live_policy_returns_noop_for_overlays_and_ask_rules() {
+        use crate::permission::PermissionOverlayFn;
+        use crate::permission_grants::SessionGrantCache;
+        use crate::session::build_policy::{LivePermissionHandle, LivePermissionPolicyState};
+        use loom_core::PermissionDecision;
+
+        let overlay = Arc::new(PermissionOverlayFn(|req: &PermissionRequest, base, _| {
+            if req.tool_name == "run_cmd" {
+                PermissionDecision::ask("overlay requires approval")
+            } else {
+                base
+            }
+        }));
+        let live = LivePermissionHandle::new(
+            LivePermissionPolicyState::new(
+                PermissionMode::new(PermissionMode::DEFAULT),
+                Vec::new(),
+                PathBuf::from("/workspace"),
+                Vec::new(),
+                None,
+            ),
+            SessionGrantCache::new(),
+            Some(overlay),
+            None,
+        );
+        let recorder = RuntimeApprovalRecorder::new()
+            .with_workspace_root("/workspace")
+            .with_live_permissions(live.clone());
+        let annotations = ToolAnnotations {
+            shell_command_arg: Some("command".to_string()),
+            ..ToolAnnotations::default()
+        };
+        let interaction = PendingInteraction::new(
+            "call-1",
+            InteractionKind::ToolApproval {
+                call_id: "call-1".to_string(),
+                tool_name: "run_cmd".to_string(),
+                arguments: json!({"command": "cargo test"}),
+                annotations: annotations.clone(),
+                reason: Some("needs approval".to_string()),
+            },
+        );
+        let req = PermissionRequest::new(
+            "call-1",
+            "run_cmd",
+            json!({"command": "cargo test"}),
+            PermissionMode::new(PermissionMode::DEFAULT),
+            false,
+        )
+        .with_annotations(annotations);
+
+        let remembered = recorder.remember_tool_approval(&interaction).unwrap();
+        assert!(!remembered.matches(&req));
+        assert!(matches!(
+            loom_core::PermissionPolicy::evaluate(&live.policy(), &req),
+            PermissionDecision::Ask { .. }
+        ));
+
+        // Even with a restrictive Ask rule added later, the returned handle stays a no-op.
+        let ask_rule = PermissionRule::new("run_cmd", PermissionDecision::ask("ask again"));
+        live.add_persistent_rules(&[ask_rule]).unwrap();
+        assert!(!remembered.matches(&req));
     }
 }

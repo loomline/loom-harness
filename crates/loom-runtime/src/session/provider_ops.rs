@@ -114,7 +114,27 @@ pub(crate) fn maybe_push_credential_refresh_layer(
     }
 }
 
+/// Overlay accepted remote catalog entries onto a base [`ModelCatalog`].
+pub(crate) fn overlay_remote_catalog_models(
+    mut base: ModelCatalog,
+    remote_models: &[loom_providers::ModelInfo],
+) -> ModelCatalog {
+    for model in remote_models {
+        base.upsert(model.clone());
+    }
+    base
+}
+
 impl RuntimeSession {
+    /// Build the effective base catalog by overlaying accepted remote catalog
+    /// models onto the host-supplied base catalog.
+    pub(crate) fn effective_base_model_catalog(&self) -> ModelCatalog {
+        overlay_remote_catalog_models(
+            self.services.base_model_catalog().clone(),
+            &self.remote_catalog_models,
+        )
+    }
+
     /// Count input tokens for `request` against the active resolved model
     /// using the injected [`crate::TokenCounter`] (defaults to the offline
     /// [`crate::HeuristicTokenCounter`]).
@@ -142,23 +162,26 @@ impl RuntimeSession {
         let outcome = remote_stage
             .refresh_from_url_default(url, &mut next_cache_state)
             .await?;
-        let mut next_base = self.services.base_model_catalog().clone();
-        if matches!(outcome, CatalogRefreshOutcome::Updated(_)) {
-            for model in remote_stage.models() {
-                let mut remote_model = model.clone();
-                remote_model.source = CatalogSource::Remote;
-                next_base.try_upsert(remote_model)?;
-            }
-            self.remote_catalog_models = next_base
-                .iter()
-                .filter(|m| m.source == CatalogSource::Remote)
-                .cloned()
-                .collect();
-        } else {
-            for model in &self.remote_catalog_models {
-                next_base.upsert(model.clone());
-            }
-        }
+        let (next_base, next_remote_models) =
+            if matches!(outcome, CatalogRefreshOutcome::Updated(_)) {
+                let mut next_base = self.services.base_model_catalog().clone();
+                for model in remote_stage.models() {
+                    let mut remote_model = model.clone();
+                    remote_model.source = CatalogSource::Remote;
+                    next_base.try_upsert(remote_model)?;
+                }
+                let next_remote = next_base
+                    .iter()
+                    .filter(|m| m.source == CatalogSource::Remote)
+                    .cloned()
+                    .collect();
+                (next_base, next_remote)
+            } else {
+                (
+                    self.effective_base_model_catalog(),
+                    self.remote_catalog_models.clone(),
+                )
+            };
         #[cfg(feature = "extensions")]
         let ext_models = self
             .composite_host
@@ -178,9 +201,13 @@ impl RuntimeSession {
             &next_catalog,
             &mut next_resolved,
         );
+        let compaction_cfg = self.config.compaction_config(&next_resolved.info);
         self.catalog = next_catalog;
         self.resolved = next_resolved;
+        self.remote_catalog_models = next_remote_models;
         self.catalog_cache_state = next_cache_state;
+        self.request_projector
+            .apply_compaction_budget(&compaction_cfg);
         self.sync_after_rebuild();
         Ok(outcome)
     }
@@ -188,5 +215,281 @@ impl RuntimeSession {
     /// Current HTTP cache validators recorded by [`Self::refresh_model_catalog`].
     pub fn catalog_cache_state(&self) -> &loom_providers::CatalogCacheState {
         &self.catalog_cache_state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use loom_providers::{CatalogDocument, ModelInfo};
+
+    fn serve_json_once(body: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).expect("write");
+            let _ = stream.flush();
+        });
+        (format!("http://{addr}/catalog.json"), handle)
+    }
+
+    fn base_test_session_with_catalog(
+        config: RuntimeConfig,
+        base_catalog: Option<ModelCatalog>,
+    ) -> (tempfile::TempDir, RuntimeSession) {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = match &base_catalog {
+            Some(base) => {
+                crate::catalog::try_build_catalog_with_extensions(&config, base.clone(), &[])
+                    .unwrap()
+            }
+            None => crate::catalog::build_catalog(&config),
+        };
+        let resolved = crate::catalog::resolve_model(
+            &config,
+            &catalog,
+            &crate::catalog::EnvKeys::new("T_M", "T_P", "T_U"),
+            "model-a",
+            &crate::catalog::no_env,
+        )
+        .unwrap();
+        let provider: Arc<dyn loom_core::ModelProvider> =
+            Arc::new(loom_testing::ScriptedProvider::new(vec![]));
+        let mut options = crate::services::SessionOptions::new()
+            .with_session_store(Arc::new(loom_testing::MemorySessionStore::new()))
+            .with_blob_store(Arc::new(loom_testing::MemoryBlobStore::new()))
+            .without_extensions();
+        if let Some(base) = base_catalog {
+            options = options.with_model_catalog(base);
+        }
+        let session = RuntimeSession::new(
+            crate::paths::SessionPaths::new(dir.path().join("ws"), ".state"),
+            config,
+            resolved,
+            Some(provider),
+            options,
+            RuntimeHooks::new(),
+        )
+        .unwrap();
+        (dir, session)
+    }
+
+    fn base_test_session(config: RuntimeConfig) -> (tempfile::TempDir, RuntimeSession) {
+        base_test_session_with_catalog(config, None)
+    }
+
+    fn base_test_config() -> RuntimeConfig {
+        let mut config = RuntimeConfig {
+            model: Some("model-a".to_string()),
+            provider: Some("custom".to_string()),
+            ..Default::default()
+        };
+        config.providers.insert(
+            "custom".to_string(),
+            crate::config::ProviderSettings {
+                kind: "openai-compatible".to_string(),
+                api: Some("openai-chat".to_string()),
+                base_url: Some("http://127.0.0.1:1/v1".to_string()),
+                models: vec![
+                    crate::config::ProviderModelConfig {
+                        id: "model-a".to_string(),
+                        context_window: Some(64_000),
+                        max_output_tokens: Some(4_000),
+                        ..Default::default()
+                    },
+                    crate::config::ProviderModelConfig {
+                        id: "model-b".to_string(),
+                        context_window: Some(64_000),
+                        max_output_tokens: Some(4_000),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    fn remote_info(id: &str, context_window: usize, max_output_tokens: usize) -> ModelInfo {
+        let caps = loom_providers::ModelCapabilities {
+            context_window,
+            max_output_tokens,
+            ..Default::default()
+        };
+        ModelInfo::new(id, "custom", caps).with_api(loom_providers::WireApi::OpenAiChat)
+    }
+
+    #[tokio::test]
+    async fn remote_catalog_models_survive_switch_config_reload_and_mid_turn_switch() {
+        let config = base_test_config();
+        let (_dir, mut session) = base_test_session(config.clone());
+
+        let doc = CatalogDocument {
+            models: vec![remote_info("remote-only", 16_000, 2_000)],
+        };
+        let (url, server) = serve_json_once(serde_json::to_string(&doc).unwrap());
+        let outcome = session.refresh_model_catalog(&url).await.unwrap();
+        server.join().unwrap();
+        assert!(matches!(outcome, CatalogRefreshOutcome::Updated(_)));
+        assert!(session.model_catalog().get("remote-only").is_some());
+
+        session.switch_model("model-b").unwrap();
+        assert!(
+            session.model_catalog().get("remote-only").is_some(),
+            "remote model must survive switch_model"
+        );
+
+        let mut next_cfg = config.clone();
+        next_cfg.model = Some("model-a".to_string());
+        session.apply_runtime_config(next_cfg).unwrap();
+        assert!(
+            session.model_catalog().get("remote-only").is_some(),
+            "remote model must survive apply_runtime_config"
+        );
+
+        #[cfg(feature = "extensions")]
+        {
+            // Verify reload_extensions candidate catalog also preserves remote models.
+            let candidate = crate::catalog::try_build_catalog_with_extensions(
+                &session.config,
+                session.effective_base_model_catalog(),
+                &[],
+            )
+            .unwrap();
+            assert!(candidate.get("remote-only").is_some());
+        }
+
+        #[cfg(feature = "app-server")]
+        {
+            use loom_app_server::ModelSwitchHandle;
+            let handle = crate::app_server_model_switch::SessionModelSwitchHandle {
+                slot: session.model_switch_slot(),
+                session_id_shared: session.session_id_shared(),
+                store: session.store(),
+                live_state: session.live_state.clone(),
+                services: session.services.clone(),
+                hook_config: session.hook_config.clone(),
+                provider_override: session.provider_override.clone(),
+                request_projector: Arc::clone(session.request_projector()),
+                #[cfg(feature = "extensions")]
+                composite_host: session.composite_host.clone(),
+                applied: Arc::new(std::sync::Mutex::new(None)),
+            };
+            let queued = handle.request_model_switch("remote-only").unwrap();
+            assert_eq!(
+                queued,
+                loom_app_server::ModelSwitchOutcome::Queued {
+                    model: "remote-only".to_string(),
+                    provider: Some("custom".to_string()),
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_model_catalog_validation_failure_preserves_remote_models_and_updates_budget() {
+        let mut config = RuntimeConfig {
+            model: Some("model-a".to_string()),
+            provider: Some("custom".to_string()),
+            ..Default::default()
+        };
+        config.providers.insert(
+            "custom".to_string(),
+            crate::config::ProviderSettings {
+                kind: "openai-compatible".to_string(),
+                api: Some("openai-chat".to_string()),
+                base_url: Some("http://127.0.0.1:1/v1".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut base_catalog = ModelCatalog::new();
+        base_catalog.upsert(remote_info("model-a", 64_000, 4_000));
+        let (_dir, mut session) = base_test_session_with_catalog(config, Some(base_catalog));
+        let initial_input_limit = session.request_projector().input_limit_tokens();
+
+        // First refresh introduces a valid remote model and shrinks model-a context window.
+        let good_doc = CatalogDocument {
+            models: vec![
+                remote_info("remote-guarded", 16_000, 1_000),
+                remote_info("model-a", 12_000, 1_000),
+            ],
+        };
+        let (good_url, good_srv) = serve_json_once(serde_json::to_string(&good_doc).unwrap());
+        let outcome = session.refresh_model_catalog(&good_url).await.unwrap();
+        good_srv.join().unwrap();
+        assert!(matches!(outcome, CatalogRefreshOutcome::Updated(_)));
+        assert_eq!(
+            session
+                .model_catalog()
+                .get("remote-guarded")
+                .unwrap()
+                .effective
+                .context_window,
+            16_000
+        );
+        // Active model-a budget reflects the refreshed context window immediately.
+        let updated_input_limit = session.request_projector().input_limit_tokens();
+        assert_ne!(updated_input_limit, initial_input_limit);
+        let expected_budget = session
+            .config()
+            .compaction_config(session.model_info())
+            .context_budget();
+        assert_eq!(
+            updated_input_limit,
+            (expected_budget.input_limit() > 0).then_some(expected_budget.input_limit())
+        );
+        assert_eq!(
+            session.request_projector().soft_limit_tokens(),
+            (expected_budget.soft_limit() > 0).then_some(expected_budget.soft_limit())
+        );
+
+        // Add a config virtual model referencing remote-guarded; a refresh that drops
+        // remote-guarded succeeds at HTTP/upsert time but fails catalog validation
+        // in try_build_catalog_with_extensions.
+        session.config.models.insert(
+            "alias-for-remote".to_string(),
+            crate::config::ModelOverride {
+                base_model: Some("remote-guarded".to_string()),
+                ..Default::default()
+            },
+        );
+        let bad_doc = CatalogDocument {
+            models: vec![remote_info("model-a", 12_000, 1_000)],
+        };
+        let (bad_url, bad_srv) = serve_json_once(serde_json::to_string(&bad_doc).unwrap());
+        assert!(session.refresh_model_catalog(&bad_url).await.is_err());
+        bad_srv.join().unwrap();
+
+        assert_eq!(
+            session
+                .remote_catalog_models
+                .iter()
+                .find(|m| m.id == "remote-guarded")
+                .unwrap()
+                .effective
+                .context_window,
+            16_000,
+            "failed catalog validation must leave remote_catalog_models untouched"
+        );
+        assert_eq!(
+            session
+                .model_catalog()
+                .get("remote-guarded")
+                .unwrap()
+                .effective
+                .context_window,
+            16_000
+        );
     }
 }

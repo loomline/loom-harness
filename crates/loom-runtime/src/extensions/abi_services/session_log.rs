@@ -54,6 +54,23 @@ impl RuntimeSessionLogService {
             .collect()
     }
 
+    /// Drains pending [`ExtensionStateSnapshot`] updates produced by `set_state`
+    /// for `session_id`, preserving FIFO order for other sessions.
+    pub fn take_state_updates_for_session(&self, session_id: &str) -> Vec<ExtensionStateSnapshot> {
+        let mut updates = self.state_updates.lock().unwrap_or_else(|e| e.into_inner());
+        let mut taken = Vec::new();
+        let mut remaining = Vec::with_capacity(updates.len());
+        for (sid, snapshot) in updates.drain(..) {
+            if sid == session_id {
+                taken.push(snapshot);
+            } else {
+                remaining.push((sid, snapshot));
+            }
+        }
+        *updates = remaining;
+        taken
+    }
+
     /// Clears queued state updates (for example on session reset/switch).
     pub fn clear_state_updates(&self) {
         self.state_updates

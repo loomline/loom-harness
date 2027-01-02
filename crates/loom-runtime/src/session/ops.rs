@@ -70,7 +70,7 @@ impl RuntimeSession {
         let ext_models: Vec<loom_providers::ModelInfo> = Vec::new();
         let new_catalog = crate::catalog::try_build_catalog_with_extensions(
             &new_config,
-            self.services.base_model_catalog().clone(),
+            self.effective_base_model_catalog(),
             &ext_models,
         )?;
         let env_keys = self
@@ -195,7 +195,7 @@ impl RuntimeSession {
         let ext_models: Vec<loom_providers::ModelInfo> = Vec::new();
         let new_catalog = crate::catalog::try_build_catalog_with_extensions(
             &new_config,
-            self.services.base_model_catalog().clone(),
+            self.effective_base_model_catalog(),
             &ext_models,
         )?;
         let env_keys = self

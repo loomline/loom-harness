@@ -347,3 +347,89 @@ async fn tasks_bridge_isolates_pruned_tasks_survives_set_hooks_tracks_switch_and
     session.shutdown();
     assert_eq!(registry.observer_count(), 0);
 }
+
+#[tokio::test]
+async fn reset_to_new_session_cancels_old_tasks_and_notifies_background_hook() {
+    type BranchChanges = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    struct RecordingBackgroundHook {
+        branch_changes: BranchChanges,
+    }
+
+    impl loom_runtime::session::BackgroundInputHook for RecordingBackgroundHook {
+        fn on_branch_changed(&self, session_id: &str, new_head: Option<&str>) {
+            self.branch_changes
+                .lock()
+                .unwrap()
+                .push((session_id.to_string(), new_head.map(str::to_string)));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySessionStore::new());
+    let blob = Arc::new(MemoryBlobStore::new());
+    let config = test_config(4096);
+    let resolved = resolve_test_model(&config);
+    let done = Arc::new(tokio::sync::Notify::new());
+    let registry = Arc::new(
+        TaskRegistry::new(Arc::new(FakeTaskBackend {
+            done: Arc::clone(&done),
+        }))
+        .with_clocks(TaskClocks {
+            spawn_yield_ms: 0,
+            default_wait_ms: 50,
+            idle_timeout_ms: None,
+            max_lifetime_ms: None,
+            retention_ttl_ms: 60_000,
+        }),
+    );
+    let branch_changes = Arc::new(Mutex::new(Vec::new()));
+    let mut hooks = RuntimeHooks::new();
+    hooks.lifecycle.background_input_hook = Some(Arc::new(RecordingBackgroundHook {
+        branch_changes: Arc::clone(&branch_changes),
+    }));
+
+    let mut session = RuntimeSession::new(
+        test_paths(&dir),
+        config,
+        resolved,
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        SessionOptions::new()
+            .with_session_store(store)
+            .with_blob_store(blob)
+            .with_task_registry(Arc::clone(&registry))
+            .without_extensions(),
+        hooks,
+    )
+    .unwrap();
+    let old_id = session.session_id().to_string();
+    let spawned = registry
+        .spawn(TaskSpec::new(
+            &old_id,
+            "job",
+            "detached",
+            json!({}),
+            LaunchAuthorityDescriptor::new(&old_id, "t", "d", 1),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(registry.active_count(&old_id), 1);
+
+    let new_id = session.reset_to_new_session().unwrap();
+    assert_ne!(new_id, old_id);
+    assert_eq!(
+        *branch_changes.lock().unwrap(),
+        vec![(old_id.clone(), None)]
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(registry.active_count(&old_id), 0);
+    let record = registry
+        .get(&old_id, spawned.record.id.as_str())
+        .expect("task record remains inspectable");
+    assert!(
+        matches!(record.state, loom_tasks::TaskState::Cancelled { .. }),
+        "expected cancelled status for old session task, got {:?}",
+        record.state
+    );
+}

@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex, RwLock};
 
 use loom_core::{HookRegistry, PermissionMode};
-use loom_providers::ModelCatalog;
+use loom_providers::{ModelCatalog, ModelInfo};
 
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
@@ -23,6 +23,8 @@ struct LiveSessionSnapshot {
     permission_mode: PermissionMode,
     #[cfg_attr(not(feature = "app-server"), allow(dead_code))]
     hooks: HookRegistry,
+    #[cfg_attr(not(feature = "app-server"), allow(dead_code))]
+    remote_catalog_models: Vec<ModelInfo>,
 }
 
 /// Shared live session state read by closures that outlive individual rebuilds.
@@ -50,6 +52,7 @@ impl LiveSessionState {
                 resolved: resolved.clone(),
                 permission_mode: permission_mode.clone(),
                 hooks: hooks.clone(),
+                remote_catalog_models: Vec::new(),
             })),
             rewrite_state: Arc::new(RwLock::new(LiveModelRewriteState {
                 config: config.clone(),
@@ -66,12 +69,14 @@ impl LiveSessionState {
         resolved: &ResolvedModel,
         permission_mode: &PermissionMode,
         hooks: &HookRegistry,
+        remote_catalog_models: &[ModelInfo],
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.config = config.clone();
         guard.resolved = resolved.clone();
         guard.permission_mode = permission_mode.clone();
         guard.hooks = hooks.clone();
+        guard.remote_catalog_models = remote_catalog_models.to_vec();
         drop(guard);
         *self
             .rewrite_state
@@ -110,12 +115,15 @@ impl LiveSessionState {
     }
 
     #[cfg(feature = "app-server")]
-    pub(crate) fn config_and_hooks(&self) -> (RuntimeConfig, String, HookRegistry) {
+    pub(crate) fn model_switch_snapshot(
+        &self,
+    ) -> (RuntimeConfig, String, HookRegistry, Vec<ModelInfo>) {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
             guard.config.clone(),
             guard.resolved.provider.clone(),
             guard.hooks.clone(),
+            guard.remote_catalog_models.clone(),
         )
     }
 

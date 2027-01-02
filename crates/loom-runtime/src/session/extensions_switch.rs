@@ -69,7 +69,9 @@ impl RuntimeSession {
     pub async fn process_extension_control_requests(&mut self) -> Result<(), LoomError> {
         #[cfg(feature = "extensions")]
         if let Some(controller) = self.extension_controller.clone() {
-            let requests = controller.session_control.take_control_requests();
+            let requests = controller
+                .session_control
+                .take_control_requests_for_session(&self.session_id);
             for item in requests {
                 let current_generation = controller.host.current_generation();
                 if item.generation != current_generation || item.session_id != self.session_id {
@@ -85,7 +87,9 @@ impl RuntimeSession {
                 self.apply_extension_control_request(item.extension_id, item.request)
                     .await?;
             }
-            let model_requests = controller.model_control.take_requests();
+            let model_requests = controller
+                .model_control
+                .take_requests_for_session(&self.session_id);
             for item in model_requests {
                 let current_generation = controller.host.current_generation();
                 if item.generation != current_generation || item.session_id != self.session_id {

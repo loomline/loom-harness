@@ -322,6 +322,14 @@ impl LivePermissionSource {
         self.0.engine().has_matching_rule(request)
     }
 
+    /// Evaluate `request` against the live policy handle (mode, rules,
+    /// workspace root, protected paths, read-only shell classifier, optional
+    /// host [`PermissionOverlay`], and policy-fingerprinted
+    /// [`SessionGrantCache`]) atomically.
+    pub fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
+        self.0.policy().evaluate(request)
+    }
+
     /// Evaluate `request` under `mode` using the live rules, workspace root,
     /// protected paths, and optional read-only shell classifier, then consult
     /// the shared [`SessionGrantCache`] (bound to the live policy fingerprint)
@@ -624,4 +632,32 @@ pub(crate) fn is_allowed_permission_mode(mode: &str, custom_modes: &[String]) ->
     let trimmed = mode.trim();
     loom_core::PermissionMode::BUILTIN_MODES.contains(&trimmed)
         || custom_modes.iter().any(|custom| custom.trim() == trimmed)
+}
+
+pub(crate) fn session_scope(
+    session_id: &str,
+    workspace: &std::path::Path,
+    config_dir: Option<&std::path::Path>,
+    resolved: &crate::catalog::ResolvedModel,
+    permission_mode: &PermissionMode,
+    trigger: &str,
+    metadata: std::collections::BTreeMap<String, serde_json::Value>,
+) -> loom_ext::abi::AbiExecutionScope {
+    let mut scope = loom_ext::abi::AbiExecutionScope::root(session_id)
+        .with_model(resolved.model.clone())
+        .with_trigger(trigger.to_string())
+        .with_host_metadata("provider", resolved.provider.clone())
+        .with_host_metadata("permission_mode", permission_mode.as_str().to_string());
+    if !workspace.as_os_str().is_empty() {
+        scope = scope.with_workspace(workspace.to_path_buf());
+    }
+    if let Some(dir) = config_dir
+        && !dir.as_os_str().is_empty()
+    {
+        scope = scope.with_host_metadata("config_dir", dir.to_string_lossy().into_owned());
+    }
+    for (key, value) in metadata {
+        scope = scope.with_host_metadata(key, value);
+    }
+    scope
 }

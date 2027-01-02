@@ -362,7 +362,7 @@ impl RuntimeSession {
         if let Some(controller) = &self.extension_controller {
             return controller
                 .session_log
-                .take_state_updates()
+                .take_state_updates_for_session(&self.session_id)
                 .into_iter()
                 .map(protocol_state_snapshot)
                 .collect();
@@ -625,6 +625,7 @@ impl RuntimeSession {
             &self.resolved,
             &permission_mode,
             &self.hooks,
+            &self.remote_catalog_models,
         );
         self.sync_extension_runtime_context();
     }

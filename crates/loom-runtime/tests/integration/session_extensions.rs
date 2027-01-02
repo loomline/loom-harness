@@ -402,3 +402,181 @@ async fn extension_content_drainer_reads_live_session_updates_without_locking_ba
     assert_eq!(drained_2.len(), 1);
     assert_eq!(drained_2[0].0, entry_2);
 }
+
+#[tokio::test]
+async fn shared_extension_controller_isolates_per_session_drains_and_unregisters_agent() {
+    use loom_ext::abi::{SERVICE_MODEL_CONTROL, SERVICE_SESSION_LOG};
+
+    let env = TestEnv::new();
+    let mut config = custom_provider_config("custom", "anthropic", &["model-a", "model-b"]);
+    config.model = Some("model-a".into());
+    config.permission_mode = Some("bypass".into());
+
+    let ext = Arc::new(TestExt::new("ext-shared"));
+    let controller = Arc::new(
+        loom_runtime::extensions::RuntimeExtensionController::builder(env.store.clone())
+            .with_adapter(Arc::new(
+                StaticRustAdapter::new().with_extension(ext.clone()),
+            ))
+            .build(),
+    );
+    let spec_a =
+        loom_runtime::extensions::ExtensionHostSpec::from_controller(Arc::clone(&controller));
+    let adapter_specs = StaticRustAdapter::new()
+        .with_extension(ext)
+        .extension_specs();
+    let scope_seed = loom_ext::abi::AbiExecutionScope::root("seed");
+    controller
+        .host
+        .reload(
+            &loom_ext_host::InMemoryExtensionSource::new(adapter_specs),
+            scope_seed,
+            SessionStartReason::Initial,
+        )
+        .await
+        .unwrap();
+    let generation = controller.host.current_generation();
+
+    let resolved_a = env.resolved(&config, "model-a");
+    let mut session_a = loom_runtime::RuntimeSession::new(
+        env.paths(),
+        config.clone(),
+        resolved_a,
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        env.options()
+            .with_acquire_writer_lease(false)
+            .with_extension_host_spec(spec_a),
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+
+    let spec_b =
+        loom_runtime::extensions::ExtensionHostSpec::from_controller(Arc::clone(&controller));
+    let resolved_b = env.resolved(&config, "model-a");
+    let mut session_b = loom_runtime::RuntimeSession::new(
+        env.paths(),
+        config,
+        resolved_b,
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        env.options()
+            .with_acquire_writer_lease(false)
+            .with_extension_host_spec(spec_b),
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+
+    let sid_a = session_a.session_id().to_string();
+    let sid_b = session_b.session_id().to_string();
+    let scope_a = session_a.main_scope();
+    let scope_b = session_b.main_scope();
+
+    // Interleave state updates, session_control renames, and model_control switches.
+    for (scope, key, val) in [
+        (&scope_a, "k1", "a1"),
+        (&scope_b, "k1", "b1"),
+        (&scope_a, "k2", "a2"),
+        (&scope_b, "k2", "b2"),
+    ] {
+        invoke_service(
+            &controller.host,
+            "ext-shared",
+            generation,
+            scope.clone(),
+            SERVICE_SESSION_LOG,
+            "set_state",
+            json!({ "key": key, "value": val }),
+        )
+        .await
+        .unwrap();
+    }
+    invoke_service(
+        &controller.host,
+        "ext-shared",
+        generation,
+        scope_b.clone(),
+        SERVICE_SESSION_CONTROL,
+        "rename",
+        json!({ "title": "Session B" }),
+    )
+    .await
+    .unwrap();
+    invoke_service(
+        &controller.host,
+        "ext-shared",
+        generation,
+        scope_a.clone(),
+        SERVICE_SESSION_CONTROL,
+        "rename",
+        json!({ "title": "Session A" }),
+    )
+    .await
+    .unwrap();
+    invoke_service(
+        &controller.host,
+        "ext-shared",
+        generation,
+        scope_b.clone(),
+        SERVICE_MODEL_CONTROL,
+        "set_model",
+        json!({ "model": "model-b" }),
+    )
+    .await
+    .unwrap();
+    invoke_service(
+        &controller.host,
+        "ext-shared",
+        generation,
+        scope_a.clone(),
+        SERVICE_MODEL_CONTROL,
+        "set_thinking_level",
+        json!({ "thinking_level": "high" }),
+    )
+    .await
+    .unwrap();
+
+    // Draining session A leaves session B's state updates intact in FIFO order.
+    let states_a = session_a.take_extension_state_updates();
+    assert_eq!(
+        states_a
+            .iter()
+            .map(|s| s.value.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["a1", "a2"]
+    );
+    let states_b = session_b.take_extension_state_updates();
+    assert_eq!(
+        states_b
+            .iter()
+            .map(|s| s.value.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["b1", "b2"]
+    );
+
+    // Processing session A controls must not drop session B's queued control or model requests.
+    session_a
+        .process_extension_control_requests()
+        .await
+        .unwrap();
+    assert_eq!(
+        session_a.session_name().unwrap().as_deref(),
+        Some("Session A")
+    );
+    assert_eq!(session_a.thinking_level(), Some("high"));
+    assert_eq!(session_b.session_name().unwrap(), None);
+    assert_eq!(session_b.model(), "model-a");
+
+    session_b
+        .process_extension_control_requests()
+        .await
+        .unwrap();
+    assert_eq!(
+        session_b.session_name().unwrap().as_deref(),
+        Some("Session B")
+    );
+    assert_eq!(session_b.model(), "model-b");
+
+    // clear_session must unregister only session A's agent from nested_tool.
+    controller.clear_session(&sid_a).await;
+    assert!(controller.nested_tool.unregister_agent(&sid_a).is_none());
+    assert!(controller.nested_tool.unregister_agent(&sid_b).is_some());
+}

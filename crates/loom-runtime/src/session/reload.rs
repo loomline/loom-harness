@@ -352,7 +352,7 @@ impl RuntimeSession {
             crate::catalog::extension_catalog_models_from_contributions(candidate_contributions);
         let candidate_catalog = crate::catalog::try_build_catalog_with_extensions(
             &self.config,
-            self.services.base_model_catalog().clone(),
+            self.effective_base_model_catalog(),
             &ext_models,
         )?;
         let catalog_changed = candidate_catalog.models() != self.catalog.models();
@@ -448,13 +448,15 @@ impl RuntimeSession {
             resources_changed.then(|| self.build_next_resource_snapshot(Arc::new(merged)));
         let prepared_agent = self.prepare_agent_rebuild(AgentRebuildOverrides {
             candidate_snapshot,
-            candidate_contributions: reloaded.then_some(candidate_contributions),
+            candidate_scoped_contributions: reloaded.then_some(scoped_contributions),
             candidate_effective_grants: reloaded.then_some(candidate_grants),
             candidate_catalog: Some(&candidate_catalog),
             candidate_resolved: Some(&candidate_resolved),
             candidate_provider: candidate_provider.as_ref(),
             candidate_package_subagents: Some(&raw_package_subagents),
             candidate_all_subagents: Some(&next_subagents),
+            #[cfg(test)]
+            candidate_test_contributions: None,
         })?;
 
         Ok(Some(PreparedSessionCommit {
@@ -745,7 +747,7 @@ mod tests {
         let empty = BTreeMap::new();
         let denied = session
             .prepare_agent_rebuild(AgentRebuildOverrides {
-                candidate_contributions: Some(&contribs),
+                candidate_test_contributions: Some(&contribs),
                 candidate_effective_grants: Some(&empty),
                 ..Default::default()
             })
@@ -759,7 +761,7 @@ mod tests {
         );
         let allowed = session
             .prepare_agent_rebuild(AgentRebuildOverrides {
-                candidate_contributions: Some(&contribs),
+                candidate_test_contributions: Some(&contribs),
                 candidate_effective_grants: Some(&granted),
                 ..Default::default()
             })

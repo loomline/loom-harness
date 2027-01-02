@@ -327,6 +327,9 @@ impl RuntimeSession {
             }
         }
         self.sync_extension_runtime_context();
+        if new_id != old_id {
+            self.notify_branch_changed_sync(&old_id, None);
+        }
         Ok(new_id)
     }
 

@@ -68,9 +68,8 @@ impl ActionAuthorizer for PolicyPrivilegedActionAuthorizer {
                 policy.evaluate(&req)
             }
             PolicySource::Live(live) => {
-                let mode = live.mode();
-                let req = Self::request_for(action, mode.clone());
-                live.evaluate_in_mode(&mode, &req)
+                let req = Self::request_for(action, live.mode());
+                live.evaluate(&req)
             }
         };
         match decision {
@@ -112,5 +111,70 @@ impl ActionAuthorizer for PolicyPrivilegedActionAuthorizer {
             )
             .with_retryable(false)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use crate::permission::PermissionOverlayFn;
+    use crate::permission_grants::SessionGrantCache;
+    use crate::session::build_policy::{LivePermissionHandle, LivePermissionPolicyState};
+
+    #[test]
+    fn live_authorizer_enforces_permission_overlay_for_privileged_actions() {
+        let overlay = Arc::new(PermissionOverlayFn(
+            |req: &PermissionRequest, base, _| match req.tool_name.as_str() {
+                "command:restricted" => PermissionDecision::deny("blocked by overlay"),
+                "rpc:admin.mutate" => PermissionDecision::ask("overlay requires approval"),
+                _ => base,
+            },
+        ));
+        let live = LivePermissionHandle::new(
+            LivePermissionPolicyState::new(
+                PermissionMode::new(PermissionMode::BYPASS),
+                Vec::new(),
+                PathBuf::from("/workspace"),
+                Vec::new(),
+                None,
+            ),
+            SessionGrantCache::new(),
+            Some(overlay),
+            None,
+        );
+        let authorizer = PolicyPrivilegedActionAuthorizer::from_live(live.source());
+
+        let denied_cmd = PrivilegedAction {
+            kind: PrivilegedActionKind::Command,
+            name: "restricted".to_string(),
+            session_id: "sess-1".to_string(),
+            params_summary: None,
+            origin: Some("rpc".to_string()),
+        };
+        let err = authorizer.authorize(&denied_cmd).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Permission);
+        assert!(err.message.contains("blocked by overlay"), "{err}");
+
+        let asked_rpc = PrivilegedAction {
+            kind: PrivilegedActionKind::CustomRpc,
+            name: "admin.mutate".to_string(),
+            session_id: "sess-1".to_string(),
+            params_summary: None,
+            origin: Some("rpc".to_string()),
+        };
+        let err = authorizer.authorize(&asked_rpc).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Permission);
+        assert!(err.message.contains("approval required"), "{err}");
+
+        let allowed_cmd = PrivilegedAction {
+            kind: PrivilegedActionKind::Command,
+            name: "safe".to_string(),
+            session_id: "sess-1".to_string(),
+            params_summary: None,
+            origin: Some("rpc".to_string()),
+        };
+        assert!(authorizer.authorize(&allowed_cmd).is_ok());
     }
 }
