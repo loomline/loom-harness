@@ -331,7 +331,7 @@ impl ProviderAuth {
             base_url: None,
             refresh_lock: Arc::new(AsyncMutex::new(())),
             default_style: AuthStyle::Bearer,
-            refresh_client: reqwest::Client::new(),
+            refresh_client: crate::spec::default_shared_http_client(),
         }
     }
 

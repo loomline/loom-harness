@@ -11,6 +11,7 @@ mod error_classification_defects;
 mod factory;
 mod failure_wire_invariance;
 mod handoff;
+mod http_client_pool;
 mod malformed_tool_args;
 mod media_conformance;
 mod model_discovery;

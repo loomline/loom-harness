@@ -657,7 +657,7 @@ mod tests {
                 StaticHeaderHook::new(Vec::new()).with_header("x-hook", "applied"),
             )],
             response_observers: Vec::new(),
-            client: reqwest::Client::new(),
+            client: crate::spec::default_shared_http_client(),
             media_limits: OPENAI_MEDIA_LIMITS,
             capabilities: None,
             idle_timeout: None,

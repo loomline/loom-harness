@@ -47,7 +47,7 @@ impl ProviderCore {
     ) -> Self {
         Self {
             provider_name: default_provider.to_string(),
-            client: reqwest::Client::new(),
+            client: crate::spec::default_shared_http_client(),
             auth: ProviderAuthSpec::api_key(api_key),
             extra_headers: Vec::new(),
             base_url: default_base_url.to_string(),
@@ -91,10 +91,7 @@ impl ProviderCore {
             .or(auth_base_url)
             .unwrap_or(default_base_url)
             .to_string();
-        let client = match spec.client.clone() {
-            Some(client) => client,
-            None => spec.transport.build_client()?,
-        };
+        let client = spec.resolve_client()?;
         let stream_idle_timeout = spec
             .stream_idle_timeout
             .or(spec.transport.stream_idle_timeout);
@@ -432,7 +429,7 @@ mod tests {
                     .with_header("x-one", "1")
                     .with_headers([("x-two".to_string(), "2".to_string())])
                     .with_base_url("https://example.test/v1")
-                    .with_client(reqwest::Client::new())
+                    .with_client(crate::spec::default_shared_http_client())
                     .with_model_capabilities(ModelCapabilities::default())
                     .with_catalog(ModelCatalog::default())
                     .with_stream_idle_timeout(Duration::from_secs(7))

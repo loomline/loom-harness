@@ -127,11 +127,8 @@ pub async fn discover_models(
         return Ok(Vec::new());
     }
     let url = models_endpoint_url(base_url);
-    let client = reqwest::Client::builder()
-        .timeout(config.timeout)
-        .build()
-        .map_err(|error| LoomError::new(ErrorKind::Network, error.to_string()))?;
-    let mut request = client.get(&url);
+    let client = crate::spec::default_shared_http_client();
+    let mut request = client.get(&url).timeout(config.timeout);
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         request = request.bearer_auth(key).header("x-api-key", key);
     }

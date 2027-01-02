@@ -81,8 +81,9 @@ pub use selection::{
     run_model_selection_hooks, validate_model_selection,
 };
 pub use spec::{
-    CacheRetention, OPTION_CACHE_RETENTION, OPTION_COMPAT, OPTION_PROMPT_CACHE, ProviderAuthSpec,
-    ProviderConfig, ProviderSpec, TransportConfig,
+    CacheRetention, DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_POOL_MAX_IDLE_PER_HOST,
+    DEFAULT_TCP_KEEPALIVE, OPTION_CACHE_RETENTION, OPTION_COMPAT, OPTION_PROMPT_CACHE,
+    ProviderAuthSpec, ProviderConfig, ProviderSpec, TransportConfig, default_shared_http_client,
 };
 pub use sse::SseDecoder;
 pub use tokens::{

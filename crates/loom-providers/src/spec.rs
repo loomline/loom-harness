@@ -1,7 +1,7 @@
 //! Wire-agnostic provider configuration and construction specs.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use loom_core::LoomError;
@@ -166,6 +166,39 @@ impl ProviderAuthSpec {
     }
 }
 
+/// Default idle connection timeout applied to shared and built HTTP clients.
+pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Default maximum idle connections retained per host in the pool.
+pub const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 8;
+/// Default TCP keep-alive interval applied to pooled sockets.
+pub const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+
+fn tuned_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(DEFAULT_TCP_KEEPALIVE))
+        .pool_idle_timeout(Some(DEFAULT_POOL_IDLE_TIMEOUT))
+        .pool_max_idle_per_host(DEFAULT_POOL_MAX_IDLE_PER_HOST)
+}
+
+/// Process-default shared HTTP client configured with connection-pool tuning
+/// defaults (`tcp_nodelay`, TCP keep-alive, idle pool timeout, and bounded
+/// idle connections per host).
+///
+/// Cloning [`reqwest::Client`] is cheap because it wraps an `Arc` to the
+/// underlying connection pool, so providers, auth refreshes, catalog lookups,
+/// and model discovery share warm TCP/TLS connections unless overridden.
+pub fn default_shared_http_client() -> reqwest::Client {
+    static SHARED_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    SHARED_CLIENT
+        .get_or_init(|| {
+            tuned_client_builder()
+                .build()
+                .expect("failed to build default shared HTTP client")
+        })
+        .clone()
+}
+
 /// HTTP and SSE timeout settings forwarded into provider transport construction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransportConfig {
@@ -175,10 +208,20 @@ pub struct TransportConfig {
 }
 
 impl TransportConfig {
+    /// Returns `true` when no client-level timeout overrides are set and
+    /// [`Self::build_client`] can reuse [`default_shared_http_client`].
+    pub fn uses_default_client(&self) -> bool {
+        self.connect_timeout.is_none() && self.request_timeout.is_none()
+    }
+
     /// Build a [`reqwest::Client`] reflecting `connect_timeout` and
-    /// `request_timeout`.
+    /// `request_timeout`, reusing [`default_shared_http_client`] when neither
+    /// client-level timeout override is set.
     pub fn build_client(&self) -> Result<reqwest::Client, LoomError> {
-        let mut builder = reqwest::Client::builder();
+        if self.uses_default_client() {
+            return Ok(default_shared_http_client());
+        }
+        let mut builder = tuned_client_builder();
         if let Some(connect) = self.connect_timeout {
             builder = builder.connect_timeout(connect);
         }
@@ -250,6 +293,16 @@ impl ProviderSpec {
         self
     }
 
+    /// Resolve the HTTP client for this spec: an explicitly injected
+    /// [`Self::client`] always takes precedence; otherwise delegates to
+    /// [`TransportConfig::build_client`].
+    pub fn resolve_client(&self) -> Result<reqwest::Client, LoomError> {
+        match self.client.clone() {
+            Some(client) => Ok(client),
+            None => self.transport.build_client(),
+        }
+    }
+
     pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
         self.capabilities = Some(capabilities);
         self
@@ -298,5 +351,75 @@ impl ProviderSpec {
     ) -> Self {
         self.response_observers.extend(observers);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{
+        DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_POOL_MAX_IDLE_PER_HOST, DEFAULT_TCP_KEEPALIVE,
+        ProviderConfig, ProviderSpec, TransportConfig, default_shared_http_client,
+    };
+    use crate::catalog::WireApi;
+
+    #[test]
+    fn transport_config_reuses_default_client_unless_client_timeout_is_set() {
+        assert!(TransportConfig::default().uses_default_client());
+        assert!(
+            TransportConfig {
+                connect_timeout: None,
+                request_timeout: None,
+                stream_idle_timeout: Some(Duration::from_secs(5)),
+            }
+            .uses_default_client()
+        );
+        assert!(
+            !TransportConfig {
+                connect_timeout: Some(Duration::from_secs(2)),
+                request_timeout: None,
+                stream_idle_timeout: None,
+            }
+            .uses_default_client()
+        );
+        assert!(
+            !TransportConfig {
+                connect_timeout: None,
+                request_timeout: Some(Duration::from_secs(10)),
+                stream_idle_timeout: None,
+            }
+            .uses_default_client()
+        );
+    }
+
+    #[test]
+    fn pool_tuning_constants_are_positive() {
+        const {
+            assert!(!DEFAULT_POOL_IDLE_TIMEOUT.is_zero());
+            assert!(DEFAULT_POOL_MAX_IDLE_PER_HOST >= 1);
+            assert!(!DEFAULT_TCP_KEEPALIVE.is_zero());
+        }
+    }
+
+    #[test]
+    fn build_and_resolve_client_succeed_for_default_custom_and_injected_specs() {
+        let _shared = default_shared_http_client();
+        let _default = TransportConfig::default()
+            .build_client()
+            .expect("default client builds");
+        let _custom = TransportConfig {
+            connect_timeout: Some(Duration::from_secs(2)),
+            request_timeout: Some(Duration::from_secs(5)),
+            stream_idle_timeout: Some(Duration::from_secs(3)),
+        }
+        .build_client()
+        .expect("custom tuned client builds");
+
+        let spec = ProviderSpec::new(ProviderConfig::new("ep", WireApi::OpenAiChat))
+            .with_client(reqwest::Client::new());
+        let _resolved = spec
+            .resolve_client()
+            .expect("injected client resolves cleanly");
     }
 }

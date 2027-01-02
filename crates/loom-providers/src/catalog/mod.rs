@@ -874,7 +874,7 @@ impl ModelCatalog {
         url: &str,
         cache_state: &mut CatalogCacheState,
     ) -> Result<CatalogRefreshOutcome, LoomError> {
-        let client = reqwest::Client::new();
+        let client = crate::spec::default_shared_http_client();
         self.refresh_from_url(url, &client, cache_state).await
     }
 }
