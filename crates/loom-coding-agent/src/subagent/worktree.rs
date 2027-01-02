@@ -298,8 +298,17 @@ fn git_output_with_index(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+#[allow(dead_code)]
 pub(crate) fn worktree_path_for(
     workspace: &Path,
+    child_session_id: &str,
+) -> Result<PathBuf, LoomError> {
+    worktree_path_for_config_dir(workspace, None, child_session_id)
+}
+
+pub(crate) fn worktree_path_for_config_dir(
+    workspace: &Path,
+    config_dir: Option<&Path>,
     child_session_id: &str,
 ) -> Result<PathBuf, LoomError> {
     // `git -C` changes into the workspace before resolving later arguments, so
@@ -314,14 +323,23 @@ pub(crate) fn worktree_path_for(
             ),
         )
     })?;
-    Ok(crate::config::workspace_layout(&workspace)
+    Ok(crate::config::workspace_layout_for(&workspace, config_dir)
         .state_dir()
         .join("worktrees")
         .join(child_session_id))
 }
 
+#[allow(dead_code)]
 pub(crate) fn create_worktree(
     workspace: &Path,
+    child_session_id: &str,
+) -> Result<PathBuf, LoomError> {
+    create_worktree_with_config_dir(workspace, None, child_session_id)
+}
+
+pub(crate) fn create_worktree_with_config_dir(
+    workspace: &Path,
+    config_dir: Option<&Path>,
     child_session_id: &str,
 ) -> Result<PathBuf, LoomError> {
     let workspace = std::path::absolute(workspace).map_err(|error| {
@@ -340,7 +358,7 @@ pub(crate) fn create_worktree(
             "failed to resolve git repository root for worktree",
         ));
     }
-    let worktree_path = worktree_path_for(&workspace, child_session_id)?;
+    let worktree_path = worktree_path_for_config_dir(&workspace, config_dir, child_session_id)?;
     if let Some(parent) = worktree_path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             LoomError::new(

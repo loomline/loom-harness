@@ -27,6 +27,7 @@ use tracing::warn;
 pub use builder::CompositeHostBuilder;
 pub(crate) use dispatch::{
     build_extension_infos, dispatch_bus_to_generation, mint_guarded_leases_with_router,
+    share_lease_guards,
 };
 
 use crate::participant::{GenerationCommitContext, GenerationParticipant, ParticipantState};
@@ -105,10 +106,11 @@ pub struct ReloadReport {
 }
 
 /// Scoped contributions paired with RAII guards that revoke the call leases
-/// bound to them when dropped.
+/// bound to them when the last clone drops.
+#[derive(Clone)]
 pub struct ScopedContributions {
     pub(crate) contributions: ExtensionContributionSet,
-    pub(crate) _guards: Vec<crate::lease::CallLeaseGuard>,
+    pub(crate) _guards: Arc<Vec<crate::lease::CallLeaseGuard>>,
 }
 
 impl ScopedContributions {
@@ -418,12 +420,13 @@ impl CompositeExtensionHost {
         scope: &AbiExecutionScope,
         reason: SessionShutdownReason,
     ) {
-        let (_guards, leases) = self.mint_guarded_leases(
+        let (guards, leases) = self.mint_guarded_leases(
             outgoing.generation,
             outgoing.effective_grants.keys(),
             scope,
             "shutdown",
         );
+        let shared_guards = crate::composite::share_lease_guards(guards);
         for adapter in &outgoing.adapters {
             if let Err(err) = adapter
                 .dispatch_lifecycle(
@@ -431,7 +434,8 @@ impl CompositeExtensionHost {
                         LifecycleEvent::SessionShutdown { reason },
                         scope.clone(),
                     )
-                    .with_leases(leases.clone()),
+                    .with_leases(leases.clone())
+                    .with_lease_guards(shared_guards.clone()),
                 )
                 .await
             {

@@ -484,12 +484,22 @@ pub(crate) fn evaluate_policy(
 
     // Compound commands may be allowed only if every subcommand matches at
     // least one applicable Allow rule (or is proven read-only when the opt-in
-    // classifier is enabled for this mode).
-    let readonly_for_compound = readonly_shell.filter(|_| {
-        matches!(
-            mode.as_str(),
-            PermissionMode::DEFAULT | PermissionMode::ACCEPT_EDITS | PermissionMode::GUARDED
+    // classifier is enabled for this mode and workdir does not escape the
+    // workspace root, preventing read-only segments from piggybacking on an
+    // unrelated outside-workspace workdir-scoped Allow rule).
+    let workdir_outside_workspace = workspace_root.is_some_and(|ws| {
+        annotated_workdir(
+            &request.arguments,
+            request.annotations.workdir_arg.as_deref(),
         )
+        .is_some_and(|wd| is_outside_workspace(wd, ws))
+    });
+    let readonly_for_compound = readonly_shell.filter(|_| {
+        !workdir_outside_workspace
+            && matches!(
+                mode.as_str(),
+                PermissionMode::DEFAULT | PermissionMode::ACCEPT_EDITS | PermissionMode::GUARDED
+            )
     });
     let mut compound_allow_match: Option<CompoundAllowMatch> = None;
     if best_allow.is_none()

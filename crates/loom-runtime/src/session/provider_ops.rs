@@ -18,6 +18,28 @@ use crate::services::SessionServices;
 use super::RuntimeHooks;
 use super::RuntimeSession;
 
+#[cfg(feature = "extensions")]
+struct LeasedModelProvider {
+    inner: Arc<dyn loom_core::ModelProvider>,
+    _scoped: Arc<loom_ext_host::ScopedContributions>,
+}
+
+#[cfg(feature = "extensions")]
+impl loom_core::ModelProvider for LeasedModelProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn stream(&self, request: ModelRequest) -> loom_core::ModelStream {
+        let scoped = Arc::clone(&self._scoped);
+        let mut inner_stream = self.inner.stream(request);
+        Box::pin(futures::stream::poll_fn(move |cx| {
+            let _keep_alive = &scoped;
+            inner_stream.as_mut().poll_next(cx)
+        }))
+    }
+}
+
 /// Select an extension-provided provider matching the resolved provider name,
 /// else build one from config with injected auth, OAuth store, headers,
 /// timeouts, and header hooks. Returns the paired [`AuthProvider`] handle when
@@ -29,24 +51,21 @@ pub(crate) fn select_provider_with_auth(
     #[cfg(feature = "extensions")] composite_host: Option<
         &Arc<loom_ext_host::CompositeExtensionHost>,
     >,
+    #[cfg(feature = "extensions")] scope: loom_ext::abi::AbiExecutionScope,
     hooks: &RuntimeHooks,
 ) -> Result<ProviderWithAuth, LoomError> {
     #[cfg(feature = "extensions")]
     let scoped = composite_host.and_then(|host| {
-        host.metadata().has_provider(&resolved.provider).then(|| {
-            host.scoped_contributions_guarded(loom_ext::abi::AbiExecutionScope::root(
-                "provider_select",
-            ))
-        })
+        host.metadata()
+            .has_provider(&resolved.provider)
+            .then(|| Arc::new(host.scoped_contributions_guarded(scope)))
     });
     select_provider_with_contributions_and_auth(
         services,
         config,
         resolved,
         #[cfg(feature = "extensions")]
-        scoped
-            .as_ref()
-            .map(loom_ext_host::ScopedContributions::contributions),
+        scoped.as_ref(),
         hooks,
     )
 }
@@ -55,16 +74,21 @@ pub(crate) fn select_provider_with_contributions_and_auth(
     services: &SessionServices,
     config: &RuntimeConfig,
     resolved: &ResolvedModel,
-    #[cfg(feature = "extensions")] contributions: Option<&loom_ext::abi::ExtensionContributionSet>,
+    #[cfg(feature = "extensions")] scoped: Option<&Arc<loom_ext_host::ScopedContributions>>,
     hooks: &RuntimeHooks,
 ) -> Result<ProviderWithAuth, LoomError> {
     #[cfg(feature = "extensions")]
-    if let Some(contributions) = contributions
-        && let Some(entry) = contributions
+    if let Some(scoped) = scoped
+        && let Some(entry) = scoped
+            .contributions()
             .providers()
             .find(|provider| provider.name == resolved.provider)
     {
-        return Ok((Arc::clone(&entry.provider), services.provider_auth()));
+        let leased: Arc<dyn loom_core::ModelProvider> = Arc::new(LeasedModelProvider {
+            inner: Arc::clone(&entry.provider),
+            _scoped: Arc::clone(scoped),
+        });
+        return Ok((leased, services.provider_auth()));
     }
     if let Some(policy) = &hooks.lifecycle.provider_policy {
         policy(resolved)?;

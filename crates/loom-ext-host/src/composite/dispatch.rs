@@ -73,21 +73,36 @@ pub(crate) fn mint_guarded_leases_with_router<'a>(
     (guards, leases)
 }
 
+pub(crate) fn share_lease_guards(
+    guards: Vec<crate::lease::CallLeaseGuard>,
+) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
+    if guards.is_empty() {
+        Vec::new()
+    } else {
+        vec![Arc::new(guards) as Arc<dyn std::any::Any + Send + Sync>]
+    }
+}
+
 pub(crate) async fn dispatch_bus_to_generation(
     current: &ActiveGeneration,
     router: &Arc<ScopedServiceRouter>,
     envelope: BusEnvelope,
 ) {
-    let (_guards, leases) = mint_guarded_leases_with_router(
+    let (guards, leases) = mint_guarded_leases_with_router(
         router,
         current.generation,
         current.effective_grants.keys(),
         &envelope.scope,
         "bus",
     );
+    let shared_guards = share_lease_guards(guards);
     for adapter in &current.adapters {
         if let Err(err) = adapter
-            .dispatch_bus(BusDispatchRequest::new(envelope.clone()).with_leases(leases.clone()))
+            .dispatch_bus(
+                BusDispatchRequest::new(envelope.clone())
+                    .with_leases(leases.clone())
+                    .with_lease_guards(shared_guards.clone()),
+            )
             .await
         {
             warn!(
@@ -123,7 +138,7 @@ impl CompositeExtensionHost {
         let contributions = build_scoped_contributions(&current, scope, &leases);
         ScopedContributions {
             contributions,
-            _guards: guards,
+            _guards: Arc::new(guards),
         }
     }
 
@@ -232,11 +247,7 @@ impl CompositeExtensionHost {
             &scope,
             "lifecycle",
         );
-        let shared_guards: Vec<Arc<dyn std::any::Any + Send + Sync>> = if guards.is_empty() {
-            Vec::new()
-        } else {
-            vec![Arc::new(guards) as Arc<dyn std::any::Any + Send + Sync>]
-        };
+        let shared_guards = share_lease_guards(guards);
         for adapter in &current.adapters {
             if let Err(err) = adapter
                 .dispatch_lifecycle(

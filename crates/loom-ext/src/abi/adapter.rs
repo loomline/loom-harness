@@ -434,7 +434,7 @@ impl LifecycleDispatchRequest {
 }
 
 /// Parameter object for [`AdapterGeneration::dispatch_bus`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BusDispatchRequest {
     pub envelope: BusEnvelope,
     /// Per-extension leases for this dispatch. When empty, adapters may fall
@@ -442,6 +442,20 @@ pub struct BusDispatchRequest {
     /// When non-empty, only leases present in this map are applied (extensions
     /// omitted from the map receive no lease).
     pub leases: BTreeMap<String, CallLease>,
+    /// Type-erased RAII lease guards kept alive by adapters that enqueue
+    /// asynchronous callbacks (such as one-way RPC `bus/deliver`) so leases
+    /// stay valid until the notification scope is cleared or evicted.
+    pub lease_guards: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for BusDispatchRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BusDispatchRequest")
+            .field("envelope", &self.envelope)
+            .field("leases", &self.leases)
+            .field("lease_guards_len", &self.lease_guards.len())
+            .finish()
+    }
 }
 
 impl BusDispatchRequest {
@@ -449,11 +463,20 @@ impl BusDispatchRequest {
         Self {
             envelope,
             leases: BTreeMap::new(),
+            lease_guards: Vec::new(),
         }
     }
 
     pub fn with_leases(mut self, leases: BTreeMap<String, CallLease>) -> Self {
         self.leases = leases;
+        self
+    }
+
+    pub fn with_lease_guards(
+        mut self,
+        lease_guards: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
+        self.lease_guards = lease_guards;
         self
     }
 }

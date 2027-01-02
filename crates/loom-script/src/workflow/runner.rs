@@ -332,7 +332,11 @@ impl WorkflowBridge {
                 Ok(parallel_result)
             }
             Err(err) => {
-                let is_fatal_timeout = err.kind == ErrorKind::Timeout && !is_pipeline_only_timeout;
+                // Only treat a timeout as fatal when the workflow-level deadline
+                // actually expired; catchable stage-level `loom.parallel` or
+                // `loom.pipeline` timeouts must not poison `fatal_error`.
+                let is_fatal_timeout =
+                    err.kind == ErrorKind::Timeout && self.timed_out.load(Ordering::Acquire);
                 if is_fatal_timeout || err.kind == ErrorKind::Cancelled {
                     *self.fatal_error.borrow_mut() = Some(err.clone());
                 }
@@ -940,5 +944,61 @@ return { caught = true, recovered = next_res.items[1].output }
             .expect("workflow should recover after catching pipeline timeout");
         assert_eq!(result.output["caught"], serde_json::json!(true));
         assert_eq!(result.output["recovered"], serde_json::json!("recovered"));
+    }
+
+    struct StageTimeoutExecutor;
+
+    #[async_trait]
+    impl WorkflowExecutor for StageTimeoutExecutor {
+        async fn run_parallel(
+            &self,
+            _parent_session_id: &str,
+            _depth: usize,
+            _tasks: Vec<WorkflowTaskSpec>,
+            options: ParallelOptions,
+            _cancel: CancellationToken,
+        ) -> Result<ParallelResult, LoomError> {
+            let ms = options.timeout_ms.unwrap_or(50);
+            Err(LoomError::new(
+                ErrorKind::Timeout,
+                format!("parallel stage timed out after {ms} ms"),
+            ))
+        }
+
+        async fn run_pipeline(
+            &self,
+            _parent_session_id: &str,
+            _depth: usize,
+            _stages: Vec<PipelineStage>,
+            _options: PipelineOptions,
+            _cancel: CancellationToken,
+        ) -> Result<PipelineResult, LoomError> {
+            unreachable!("LuaWorkflowRunner drives stages via run_parallel")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn caught_parallel_stage_timeout_does_not_poison_later_error() {
+        let runner = LuaWorkflowRunner::new();
+        let script = r#"
+local ok, err = pcall(loom.parallel, {
+  { subagent = "worker", prompt = "slow" },
+}, { timeout_ms = 50 })
+assert(not ok, "expected stage timeout error")
+error("later failure")
+"#;
+        let err = runner
+            .run(
+                Arc::new(StageTimeoutExecutor),
+                WorkflowRunRequest::inline("catch-parallel-timeout", script, "sess-wf")
+                    .with_timeout_ms(5_000),
+            )
+            .await
+            .expect_err("later Lua error must surface");
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(
+            err.message.contains("later failure"),
+            "caught parallel timeout poisoned fatal_error: {err:?}"
+        );
     }
 }

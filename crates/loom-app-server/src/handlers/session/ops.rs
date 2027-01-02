@@ -739,7 +739,7 @@ pub(in crate::handlers) async fn compact(
     super::super::subsession::ensure_mutable(&runtime)?;
     let shared = runtime.shared.clone();
     let cancel = CancellationToken::new();
-    let mut cancel_guard = {
+    let cancel_guard = {
         let mut runtime_state = shared.state.lock().await;
         if let Some(key) = params.client_request_id.as_deref()
             && let Some(cached) = runtime_state.idempotency.get(methods::SESSION_COMPACT, key)
@@ -766,7 +766,7 @@ pub(in crate::handlers) async fn compact(
             None => "session is busy",
         };
         crate::runtime::ExclusiveOpGuard::from_locked(
-            Arc::clone(&shared),
+            &runtime,
             &mut runtime_state,
             crate::runtime::ExclusiveOpKind::Compaction,
             cancel.clone(),
@@ -838,26 +838,7 @@ pub(in crate::handlers) async fn compact(
         }
     }
     .await;
-    {
-        let mut runtime_state = shared.state.lock().await;
-        runtime_state.clear_non_turn_op_if_token(&cancel);
-        cancel_guard.disarm();
-        // Wake inputs arriving during compaction were queued as follow-ups;
-        // start the first one now that the backend is idle again unless the
-        // session was cancelled, killed, or closed while compacting.
-        if shared.is_killed() || cancel.is_cancelled() {
-            runtime_state.follow_ups.clear();
-            if runtime_state.clear_tracked_follow_ups() {
-                shared.emit_queued_inputs_locked(&mut runtime_state).await;
-            }
-        } else if !shared.is_closed()
-            && runtime_state.is_idle()
-            && !runtime_state.follow_ups.is_empty()
-        {
-            crate::turn::promote_follow_up_locked(&runtime, &mut runtime_state).await;
-        }
-        shared.sync_user_input_pending(&runtime_state);
-    }
+    cancel_guard.clear_and_promote(&runtime).await;
     let status = outcome?;
     let value = to_value(SessionCompactResult { status })?;
     if let Some(key) = params.client_request_id {

@@ -429,6 +429,9 @@ fn suggest_command_rules(
     ) else {
         return Err(ScopedRuleRejectReason::MissingCommand);
     };
+    if has_forbidden_control_chars(command) {
+        return Err(ScopedRuleRejectReason::ControlChars);
+    }
     let segments =
         split_compound_commands(command).map_err(ScopedRuleRejectReason::UnparseableCommand)?;
     if segments.is_empty() {

@@ -683,26 +683,20 @@ impl loom_runtime::PermissionOverlay for ChildWorktreePermissionOverlay {
             .state
             .subagent()
             .child_worktree_access_hook(self.state.session_id());
-        match crate::permission::check_child_worktree_access(Some(ws), Some(&hook), request) {
-            crate::permission::ChildWorktreeAccess::ConflictRunning { child_session_id } => {
-                crate::permission::worktree_conflict_denial(&child_session_id)
-            }
-            crate::permission::ChildWorktreeAccess::Allowed { .. } => {
-                let protected = crate::permission::coding_protected_paths(Some(&self.config_dir));
-                let (mode, rules) = match self.state.live_permission_source() {
-                    Some(source) => (source.mode(), source.rules()),
-                    None => (self.state.permission_mode(), self.state.permission_rules()),
-                };
-                crate::permission::evaluate_protected_without_loom(
-                    &mode,
-                    &rules,
-                    Some(ws),
-                    &protected,
-                    request,
-                    false,
-                )
-            }
-            crate::permission::ChildWorktreeAccess::NotOwned => base,
-        }
+        let protected = crate::permission::coding_protected_paths(Some(&self.config_dir));
+        let (mode, rules) = match self.state.live_permission_source() {
+            Some(source) => (source.mode(), source.rules()),
+            None => (self.state.permission_mode(), self.state.permission_rules()),
+        };
+        crate::permission::evaluate_child_worktree_overlay(
+            ws,
+            Some(&self.config_dir),
+            &hook,
+            &mode,
+            &rules,
+            &protected,
+            request,
+            base,
+        )
     }
 }

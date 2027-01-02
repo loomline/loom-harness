@@ -679,3 +679,270 @@ async fn active_command_blocks_unsubscribe_prompt_and_continue_while_cancel_succ
     assert!(cancelled.load(Ordering::SeqCst));
     assert!(runtime.shared.state.lock().await.is_idle());
 }
+
+#[tokio::test]
+async fn wake_queued_during_command_run_promotes_to_turn_on_completion() {
+    struct WakePromotingCommandBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        wake_ran: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl CommandFacet for WakePromotingCommandBackend {
+        async fn run_command_cancellable(
+            &mut self,
+            _session_id: &str,
+            _name: &str,
+            _arguments: &str,
+            _cancel: CancellationToken,
+        ) -> Result<CommandRunResult, LoomError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(CommandRunResult::display("ok"))
+        }
+    }
+
+    #[async_trait]
+    impl SessionBackend for WakePromotingCommandBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn command_facet(&self) -> Option<&dyn CommandFacet> {
+            Some(self)
+        }
+        fn command_facet_mut(&mut self) -> Option<&mut dyn CommandFacet> {
+            Some(self)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+        async fn run_wake_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            self.wake_ran.notify_one();
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session_id = store.create().unwrap().id;
+    let (outbound, _rx) = tokio::sync::mpsc::channel(16);
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))))
+        .with_store(store.clone());
+    let factory: crate::backend::BackendFactory = Arc::new(|_req: BackendRequest| {
+        Err(LoomError::new(loom_core::ErrorKind::Internal, "unused"))
+    });
+    let state = Arc::new(ConnectionState::new(config, factory, outbound.clone()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let wake_ran = Arc::new(tokio::sync::Notify::new());
+    let runtime = Arc::new(SessionRuntime {
+        shared: Arc::new(RuntimeShared::new(
+            session_id.clone(),
+            store.clone(),
+            outbound,
+            16,
+        )),
+        backend: AsyncMutex::new(Box::new(WakePromotingCommandBackend {
+            session_id: session_id.clone(),
+            store,
+            entered: entered.clone(),
+            release: release.clone(),
+            wake_ran: wake_ran.clone(),
+        })),
+        extension_ui: None,
+        extensions_enabled: false,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
+        detached: std::sync::atomic::AtomicBool::new(false),
+        background_tasks: StdMutex::new(Vec::new()),
+    });
+    state
+        .ownership
+        .insert(session_id.clone(), runtime.clone())
+        .await;
+
+    let cmd_state = state.clone();
+    let cmd_sid = session_id.clone();
+    let cmd_task = tokio::spawn(async move {
+        command_run(
+            &cmd_state,
+            &Request::new(1, methods::COMMAND_RUN).with_params(json!({
+                "session_id": cmd_sid,
+                "name": "demo"
+            })),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("command entered backend");
+
+    {
+        let mut rt_state = runtime.shared.state.lock().await;
+        assert_eq!(
+            rt_state.exclusive_op_kind(),
+            Some(crate::runtime::ExclusiveOpKind::Command)
+        );
+        rt_state.follow_ups.push_back(crate::runtime::QueuedTurn {
+            turn_id: "wake-during-command".to_string(),
+            input: AgentInput::text("wake after command"),
+            wake: true,
+            entry_backed: false,
+        });
+        runtime.shared.sync_user_input_pending(&rt_state);
+    }
+    assert!(runtime.shared.user_input_pending.load(Ordering::SeqCst));
+
+    release.notify_one();
+    cmd_task.await.unwrap().expect("command/run must succeed");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), wake_ran.notified())
+        .await
+        .expect("queued wake input must be promoted once command/run completes");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let idle = runtime.shared.state.lock().await.is_idle();
+            if idle {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("promoted wake turn finishes");
+    assert!(
+        !runtime.shared.user_input_pending.load(Ordering::SeqCst),
+        "user_input_pending must clear after promoted wake turn runs"
+    );
+}
+
+#[tokio::test]
+async fn exclusive_op_guard_drop_promotes_queued_wake_input() {
+    struct DropWakeBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        wake_ran: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl SessionBackend for DropWakeBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+        async fn run_wake_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            self.wake_ran.notify_one();
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session_id = store.create().unwrap().id;
+    let (outbound, _rx) = tokio::sync::mpsc::channel(16);
+    let wake_ran = Arc::new(tokio::sync::Notify::new());
+    let runtime = Arc::new(SessionRuntime {
+        shared: Arc::new(RuntimeShared::new(
+            session_id.clone(),
+            store.clone(),
+            outbound,
+            16,
+        )),
+        backend: AsyncMutex::new(Box::new(DropWakeBackend {
+            session_id,
+            store,
+            wake_ran: wake_ran.clone(),
+        })),
+        extension_ui: None,
+        extensions_enabled: false,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
+        detached: std::sync::atomic::AtomicBool::new(false),
+        background_tasks: StdMutex::new(Vec::new()),
+    });
+
+    let guard = crate::runtime::ExclusiveOpGuard::begin(
+        &runtime,
+        crate::runtime::ExclusiveOpKind::BranchOp,
+        CancellationToken::new(),
+        "busy",
+    )
+    .await
+    .expect("guard begins");
+    {
+        let mut rt_state = runtime.shared.state.lock().await;
+        rt_state.follow_ups.push_back(crate::runtime::QueuedTurn {
+            turn_id: "wake-on-drop".to_string(),
+            input: AgentInput::text("wake after drop"),
+            wake: true,
+            entry_backed: false,
+        });
+        runtime.shared.sync_user_input_pending(&rt_state);
+    }
+    drop(guard);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), wake_ran.notified())
+        .await
+        .expect("ExclusiveOpGuard drop must promote queued wake input");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let idle = runtime.shared.state.lock().await.is_idle();
+            if idle {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("promoted wake turn finishes");
+    assert!(!runtime.shared.user_input_pending.load(Ordering::SeqCst));
+}

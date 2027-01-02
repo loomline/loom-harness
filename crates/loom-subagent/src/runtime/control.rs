@@ -190,11 +190,8 @@ impl SubagentRuntime {
             SubAgentEvent::started(child_session_id.clone(), handle.mode),
         );
         self.inner.notify_spawned(&child_session_id);
-        self.inner
-            .emit_hook_async(HookEvent::SubagentSpawned {
-                child_session_id: child_session_id.clone(),
-            })
-            .await;
+        // Construct the RAII rollback guard before awaiting the async hook so
+        // dropping this future mid-await never wedges the child in Running.
         let run = BackgroundRun::new(
             self.inner.clone(),
             child_session_id.clone(),
@@ -202,6 +199,11 @@ impl SubagentRuntime {
             setup,
             Some(permit),
         );
+        self.inner
+            .emit_hook_async(HookEvent::SubagentSpawned {
+                child_session_id: child_session_id.clone(),
+            })
+            .await;
         let task_prompt = prompt.to_string();
         let spawned = std::panic::catch_unwind(AssertUnwindSafe(move || {
             spawner.spawn(Box::pin(async move {
@@ -374,7 +376,7 @@ impl SubagentRuntime {
                     ));
                 }
                 Ok(Ok(false)) => {
-                    action = self.prepare_resend_action(child_session_id, &input)?;
+                    action = self.prepare_resend_action(child_session_id, &input, false)?;
                 }
             }
         }
@@ -510,6 +512,7 @@ impl SubagentRuntime {
         &self,
         child_session_id: &str,
         input: &AgentInput,
+        allow_queue_while_finishing: bool,
     ) -> Result<SendAction, LoomError> {
         let resume_spec = {
             let children = self.inner.lock_children();
@@ -526,9 +529,15 @@ impl SubagentRuntime {
                 return Err(session_killed_error(child_session_id));
             }
             if child.finishing {
-                return Err(still_stopping_error(child_session_id));
-            }
-            if child.state == ChildState::Running {
+                if allow_queue_while_finishing && !child.stop_requested && child.setup.is_some() {
+                    if self.inner.spawner.is_none() {
+                        return Err(spawner_missing_error());
+                    }
+                    child.setup.as_ref().map(|s| s.spec.clone())
+                } else {
+                    return Err(still_stopping_error(child_session_id));
+                }
+            } else if child.state == ChildState::Running {
                 None
             } else {
                 child.setup.as_ref().map(|s| s.spec.clone())
@@ -560,6 +569,15 @@ impl SubagentRuntime {
             return Err(session_killed_error(child_session_id));
         }
         if child.finishing {
+            // Queue wakes arriving during terminal publication so
+            // FinishCleanup::drop starts the resume instead of losing the wake.
+            if allow_queue_while_finishing && !child.stop_requested && child.setup.is_some() {
+                if self.inner.spawner.is_none() {
+                    return Err(spawner_missing_error());
+                }
+                child.pending_resumes.push_back(input.clone());
+                return Ok(SendAction::QueuedPending);
+            }
             return Err(still_stopping_error(child_session_id));
         }
         if child.state == ChildState::Running {
@@ -825,7 +843,7 @@ impl SubagentRuntime {
                 "child input must not be empty",
             ));
         }
-        let action = self.prepare_resend_action(child_session_id, &input)?;
+        let action = self.prepare_resend_action(child_session_id, &input, true)?;
         if matches!(action, SendAction::QueuedPending) {
             return Ok(SendInputOutcome::Queued);
         }

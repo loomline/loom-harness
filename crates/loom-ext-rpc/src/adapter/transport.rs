@@ -83,6 +83,7 @@ struct NotifyCallEntry {
     scope: AbiExecutionScope,
     lease: Option<CallLease>,
     cancel: CancellationToken,
+    _lease_guards: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 pub(super) struct ResolvedRpcCaller {
@@ -415,6 +416,7 @@ impl RpcAsyncTransport {
         call_id: &str,
         scope: &AbiExecutionScope,
         lease: Option<&CallLease>,
+        lease_guards: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
         let mut scopes = self.inner.lock_scopes();
         if let Some(pos) = scopes
@@ -430,6 +432,7 @@ impl RpcAsyncTransport {
                 scope: scope.clone(),
                 lease: lease.cloned(),
                 cancel: self.inner.transport_cancel.child_token(),
+                _lease_guards: lease_guards,
             },
         );
         scopes.recent_notify_order.push_back(call_id.to_string());
@@ -438,6 +441,12 @@ impl RpcAsyncTransport {
                 scopes.recent_notify_scopes.remove(&evicted);
             }
         }
+    }
+
+    pub(crate) fn clear_notify_scopes(&self) {
+        let mut scopes = self.inner.lock_scopes();
+        scopes.recent_notify_scopes.clear();
+        scopes.recent_notify_order.clear();
     }
 
     pub(crate) fn enter_call_scope(
@@ -553,6 +562,7 @@ impl RpcAsyncTransport {
             return Ok(());
         }
         self.inner.transport_cancel.cancel();
+        self.clear_notify_scopes();
         let notify_env = notification_envelope("shutdown", json!({ "reason": "host_shutdown" }));
         let _ = self.inner.send_value(&notify_env).await;
         self.inner.close_writer();
@@ -822,6 +832,11 @@ impl TransportInner {
             state.provider_streams.clear();
             state.pending.drain().map(|(_, req)| req).collect()
         };
+        {
+            let mut scopes = self.lock_scopes();
+            scopes.recent_notify_scopes.clear();
+            scopes.recent_notify_order.clear();
+        }
         self.close_writer();
         for req in pending {
             let _ = req.sender.send(Err(error.clone()));

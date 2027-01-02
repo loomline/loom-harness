@@ -384,3 +384,94 @@ fn approval_cleanup_continues_after_panicking_handler() {
     observer.on_approval_cleanup("child-123");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn shutdown_cancels_running_task_owned_by_pruned_child_with_waker() {
+    use loom_tasks::{LaunchAuthorityDescriptor, TaskNotifications, TaskRegistry, TaskSpec};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (host, _root_id, store) = empty_host(&workspace);
+
+    let backend = Arc::new(crate::tasks::ShellTaskBackend::new(workspace.clone()));
+    let notifications = TaskNotifications::new(store);
+    let registry = Arc::new(TaskRegistry::new(backend).with_notifications(notifications));
+    host.set_task_registry(Some(Arc::clone(&registry)));
+
+    let pruned_child_id = "pruned-child-with-task";
+    assert!(host.runtime().child_status(pruned_child_id).is_none());
+    host.ensure_child_task_waker(pruned_child_id);
+
+    let spec = TaskSpec::new(
+        pruned_child_id.to_string(),
+        "shell",
+        "sleep 30",
+        crate::tasks::shell_task_payload("sleep 30", Some(workspace), false),
+        LaunchAuthorityDescriptor::new(pruned_child_id.to_string(), "bash", "d1", 1),
+    );
+    let snap = registry.spawn(spec).await.unwrap();
+    assert!(!snap.record.state.is_terminal());
+    assert_eq!(registry.active_count(pruned_child_id), 1);
+
+    // Shutdown must union child_task_wakers keys with runtime.list_children
+    // so the pruned child's background task is cancelled.
+    host.shutdown();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if registry.active_count(pruned_child_id) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        registry.active_count(pruned_child_id),
+        0,
+        "shutdown must cancel running task owned by pruned child"
+    );
+    assert!(
+        !host
+            .inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key(pruned_child_id),
+        "shutdown must clear child_task_wakers"
+    );
+}
+
+#[test]
+fn idle_child_task_waker_is_dropped_when_no_active_tasks_remain() {
+    use loom_tasks::{TaskNotifications, TaskRegistry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (host, _root_id, store) = empty_host(&workspace);
+
+    let backend = Arc::new(crate::tasks::ShellTaskBackend::new(workspace));
+    let notifications = TaskNotifications::new(store);
+    let registry = Arc::new(TaskRegistry::new(backend).with_notifications(notifications));
+    host.set_task_registry(Some(registry));
+
+    host.ensure_child_task_waker("idle-child-no-tasks");
+    assert!(
+        host.inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key("idle-child-no-tasks")
+    );
+    host.prune_idle_child_task_waker("idle-child-no-tasks");
+    assert!(
+        !host
+            .inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key("idle-child-no-tasks"),
+        "idle child with zero active tasks must not leak its task waker"
+    );
+}

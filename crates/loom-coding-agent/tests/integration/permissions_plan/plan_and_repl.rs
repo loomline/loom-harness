@@ -620,3 +620,51 @@ async fn repl_approval_eof_denies_with_no_input_available() {
         results[0].2
     );
 }
+
+#[tokio::test]
+async fn session_options_with_config_dir_isolates_plan_file_location() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("custom-cfg");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_call("call_enter", "enter_plan_mode", json!({})),
+        assistant_call(
+            "call_write_plan",
+            "write_plan",
+            json!({"content": "isolated"}),
+        ),
+        assistant_text("done"),
+    ]));
+    let mut session = CodingSession::builder(&workspace)
+        .config(config_with_mode("default"))
+        .provider(provider)
+        .options(loom_coding_agent::session::SessionOptions::new().with_config_dir(&config_dir))
+        .build()
+        .unwrap();
+    let broker = RecordingBroker::new(PermissionDecision::allow());
+    install_broker(&mut session, &broker);
+
+    let expected_dir =
+        loom_coding_agent::config::workspace_layout_with_config_dir(&workspace, &config_dir)
+            .state_dir()
+            .join("plans");
+    assert!(
+        session.plan_path().starts_with(&expected_dir),
+        "expected plan path under {}, got {}",
+        expected_dir.display(),
+        session.plan_path().display()
+    );
+    assert!(session.plan_path().starts_with(&config_dir));
+
+    assert_eq!(
+        run_turn(&mut session, "write plan").await,
+        AgentEndReason::Completed
+    );
+    assert_eq!(
+        std::fs::read_to_string(session.plan_path()).unwrap(),
+        "isolated"
+    );
+}

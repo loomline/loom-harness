@@ -622,3 +622,194 @@ async fn session_fork_and_switch_leaf_reject_revision_bump_under_backend_lock() 
         .expect_err("stale revision after lock must reject fork");
     assert_eq!(err.code, error_codes::CONFLICT);
 }
+
+#[tokio::test]
+async fn wake_queued_during_switch_leaf_promotes_to_turn_on_completion() {
+    struct WakePromotingSwitchBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        switch_entered: Arc<tokio::sync::Notify>,
+        release_switch: Arc<tokio::sync::Notify>,
+        wake_ran: Arc<tokio::sync::Notify>,
+        wake_inputs: Arc<std::sync::Mutex<Vec<crate::backend::WakeInput>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::facets::ControlFacet for WakePromotingSwitchBackend {
+        async fn switch_leaf(
+            &mut self,
+            _entry_id: &str,
+            _summarize: bool,
+        ) -> Result<Option<String>, LoomError> {
+            self.switch_entered.notify_one();
+            self.release_switch.notified().await;
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::backend::SessionBackend for WakePromotingSwitchBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn loom_core::PermissionBroker>>) {
+        }
+        fn steering_handle(&self) -> Box<dyn crate::backend::SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn control_facet(&self) -> Option<&dyn crate::facets::ControlFacet> {
+            Some(self)
+        }
+        fn control_facet_mut(&mut self) -> Option<&mut dyn crate::facets::ControlFacet> {
+            Some(self)
+        }
+        fn take_wake_inputs(&mut self) -> Vec<crate::backend::WakeInput> {
+            std::mem::take(&mut *self.wake_inputs.lock().unwrap())
+        }
+        async fn run_turn(
+            &mut self,
+            _input: loom_core::AgentInput,
+            _cancel: loom_core::CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a loom_core::AgentEvent) + Send),
+        ) -> Result<loom_core::AgentEndReason, LoomError> {
+            Ok(loom_core::AgentEndReason::Completed)
+        }
+        async fn run_wake_turn(
+            &mut self,
+            _input: loom_core::AgentInput,
+            _cancel: loom_core::CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a loom_core::AgentEvent) + Send),
+        ) -> Result<loom_core::AgentEndReason, LoomError> {
+            self.wake_ran.notify_one();
+            Ok(loom_core::AgentEndReason::Completed)
+        }
+        async fn compact(
+            &mut self,
+            _cancel: loom_core::CancellationToken,
+        ) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session_id = store.create().unwrap().id;
+    let entry = store
+        .append(
+            &session_id,
+            EntryKind::Message {
+                message: Message::user("anchor"),
+            },
+        )
+        .unwrap();
+    let (outbound, _rx) = tokio::sync::mpsc::channel(16);
+    let config = crate::server::ServerConfig::new(Arc::new(FileBlobStore::for_dir(
+        dir.path().join("blobs"),
+    )))
+    .with_store(store.clone());
+    let factory: crate::backend::BackendFactory =
+        Arc::new(|_| Err(LoomError::new(ErrorKind::Internal, "unused")));
+    let state = Arc::new(ConnectionState::new(config, factory, outbound.clone()));
+    let switch_entered = Arc::new(tokio::sync::Notify::new());
+    let release_switch = Arc::new(tokio::sync::Notify::new());
+    let wake_ran = Arc::new(tokio::sync::Notify::new());
+    let wake_inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runtime = Arc::new(SessionRuntime {
+        shared: Arc::new(crate::runtime::RuntimeShared::new(
+            session_id.clone(),
+            store.clone(),
+            outbound,
+            16,
+        )),
+        backend: tokio::sync::Mutex::new(Box::new(WakePromotingSwitchBackend {
+            session_id: session_id.clone(),
+            store,
+            switch_entered: switch_entered.clone(),
+            release_switch: release_switch.clone(),
+            wake_ran: wake_ran.clone(),
+            wake_inputs: wake_inputs.clone(),
+        })),
+        extension_ui: None,
+        extensions_enabled: false,
+        ownership: crate::runtime::RuntimeOwnership::Standalone,
+        detached: std::sync::atomic::AtomicBool::new(false),
+        background_tasks: std::sync::Mutex::new(Vec::new()),
+    });
+    state
+        .ownership
+        .insert(session_id.clone(), runtime.clone())
+        .await;
+
+    let switch_state = state.clone();
+    let switch_sid = session_id.clone();
+    let switch_eid = entry.id.clone();
+    let switch_task = tokio::spawn(async move {
+        session_switch_leaf(
+            &switch_state,
+            &Request::new(1, methods::SESSION_SWITCH_LEAF).with_params(json!({
+                "session_id": switch_sid,
+                "entry_id": switch_eid
+            })),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), switch_entered.notified())
+        .await
+        .expect("switch_leaf entered backend");
+
+    // Simulate a wake input arriving while BranchOp holds the exclusive slot.
+    {
+        let mut rt_state = runtime.shared.state.lock().await;
+        assert_eq!(
+            rt_state.exclusive_op_kind(),
+            Some(crate::runtime::ExclusiveOpKind::BranchOp)
+        );
+        rt_state.follow_ups.push_back(crate::runtime::QueuedTurn {
+            turn_id: "wake-during-switch".to_string(),
+            input: loom_core::AgentInput::text("wake now"),
+            wake: true,
+            entry_backed: false,
+        });
+        runtime.shared.sync_user_input_pending(&rt_state);
+    }
+    assert!(
+        runtime
+            .shared
+            .user_input_pending
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+
+    release_switch.notify_one();
+    switch_task
+        .await
+        .unwrap()
+        .expect("switch_leaf must succeed");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), wake_ran.notified())
+        .await
+        .expect("queued wake input must be promoted to a turn once switch_leaf completes");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let idle = runtime.shared.state.lock().await.is_idle();
+            if idle {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("promoted wake turn finishes");
+    assert!(
+        !runtime
+            .shared
+            .user_input_pending
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "user_input_pending must clear after promoted wake turn runs"
+    );
+}

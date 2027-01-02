@@ -700,3 +700,189 @@ async fn cancelling_commit_reload_during_ui_broker_notification_keeps_host_and_u
     );
     release.notify_one();
 }
+
+struct MixedEvictGen {
+    generation: u64,
+    contributions: ExtensionContributionSet,
+    block_evict: bool,
+    evict_entered: Arc<tokio::sync::Notify>,
+    evict_release: Arc<tokio::sync::Notify>,
+    shutdown_count: Arc<AtomicUsize>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl AdapterGeneration for MixedEvictGen {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn contributions(&self) -> &ExtensionContributionSet {
+        &self.contributions
+    }
+
+    fn load_errors(&self) -> &[ExtensionLoadError] {
+        &[]
+    }
+
+    async fn dispatch_lifecycle(
+        &self,
+        _request: loom_ext::abi::LifecycleDispatchRequest,
+    ) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn dispatch_bus(
+        &self,
+        _request: loom_ext::abi::BusDispatchRequest,
+    ) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn evict_extensions(
+        &self,
+        _extension_ids: &BTreeSet<String>,
+        _grace: Duration,
+    ) -> Result<(), LoomError> {
+        if self.block_evict {
+            self.evict_entered.notify_one();
+            self.evict_release.notified().await;
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self, _grace: Duration) -> Result<(), LoomError> {
+        self.shutdown_count.fetch_add(1, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+        Ok(())
+    }
+}
+
+struct MixedEvictAdapter {
+    runtime: &'static str,
+    rejected_ext_id: &'static str,
+    block_evict: bool,
+    evict_entered: Arc<tokio::sync::Notify>,
+    evict_release: Arc<tokio::sync::Notify>,
+    shutdown_count: Arc<AtomicUsize>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl RuntimeAdapter for MixedEvictAdapter {
+    fn runtime_kind(&self) -> &str {
+        self.runtime
+    }
+
+    async fn preview(
+        &self,
+        _specs: &[ExtensionLoadSpec],
+        _host_capabilities: &BTreeSet<String>,
+    ) -> Result<AdapterPreview, LoomError> {
+        Ok(AdapterPreview::default())
+    }
+
+    async fn load_generation(
+        &self,
+        request: loom_ext::abi::LoadGenerationRequest,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        let mut contributions = ExtensionContributionSet::new();
+        for spec in &request.specs {
+            let mut entry = ExtensionContribution::new(&spec.id, spec.origin.clone());
+            if spec.id == self.rejected_ext_id {
+                // Undeclared custom point triggers central rejection after load.
+                entry
+                    .custom_points
+                    .push(loom_ext::abi::CustomPointContribution::new(
+                        "unregistered:point",
+                        loom_core::HookRegistration::new("bad"),
+                        Arc::new(NoopCustomPoint),
+                    ));
+            }
+            contributions.push(entry);
+        }
+        Ok(Box::new(MixedEvictGen {
+            generation: request.generation,
+            contributions,
+            block_evict: self.block_evict,
+            evict_entered: self.evict_entered.clone(),
+            evict_release: self.evict_release.clone(),
+            shutdown_count: self.shutdown_count.clone(),
+            shutdown_notify: self.shutdown_notify.clone(),
+        }))
+    }
+}
+
+struct NoopCustomPoint;
+
+#[async_trait]
+impl loom_ext::abi::AbiCustomPointHandler for NoopCustomPoint {
+    async fn invoke(
+        &self,
+        _payload: serde_json::Value,
+        _scope: &AbiExecutionScope,
+        _cancel: CancellationToken,
+    ) -> Result<serde_json::Value, LoomError> {
+        Ok(json!({}))
+    }
+}
+
+#[tokio::test]
+async fn cancelling_prepare_reload_during_evict_shuts_down_all_sibling_adapters() {
+    let evict_entered = Arc::new(tokio::sync::Notify::new());
+    let evict_release = Arc::new(tokio::sync::Notify::new());
+    let slow_shutdowns = Arc::new(AtomicUsize::new(0));
+    let rejected_shutdowns = Arc::new(AtomicUsize::new(0));
+    let notify = Arc::new(tokio::sync::Notify::new());
+
+    let slow_adapter = Arc::new(MixedEvictAdapter {
+        runtime: "a-slow",
+        rejected_ext_id: "bad-mixed",
+        block_evict: true,
+        evict_entered: evict_entered.clone(),
+        evict_release: evict_release.clone(),
+        shutdown_count: slow_shutdowns.clone(),
+        shutdown_notify: notify.clone(),
+    });
+    let sibling_adapter = Arc::new(MixedEvictAdapter {
+        runtime: "b-rejected",
+        rejected_ext_id: "bad-only",
+        block_evict: false,
+        evict_entered: Arc::new(tokio::sync::Notify::new()),
+        evict_release: Arc::new(tokio::sync::Notify::new()),
+        shutdown_count: rejected_shutdowns.clone(),
+        shutdown_notify: notify.clone(),
+    });
+    let host = Arc::new(
+        CompositeExtensionHost::builder()
+            .with_adapter(slow_adapter)
+            .with_adapter(sibling_adapter)
+            .with_capability(UI_REQUEST)
+            .build(),
+    );
+    let source = InMemoryExtensionSource::new(vec![
+        spec("good-mixed", "a-slow"),
+        spec("bad-mixed", "a-slow"),
+        spec("bad-only", "b-rejected"),
+    ]);
+    let scope = AbiExecutionScope::root("s-evict-cancel");
+    let host_clone = host.clone();
+    let task = tokio::spawn(async move {
+        let _ = host_clone.prepare_reload(&source, &scope, None).await;
+    });
+    tokio::time::timeout(Duration::from_secs(3), evict_entered.notified())
+        .await
+        .expect("mixed adapter should enter evict_extensions");
+    task.abort();
+    let _ = task.await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while slow_shutdowns.load(Ordering::SeqCst) < 1
+            || rejected_shutdowns.load(Ordering::SeqCst) < 1
+        {
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("drop rollback must shut down both the slow and sibling adapters");
+}

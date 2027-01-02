@@ -41,14 +41,18 @@ pub fn coding_protected_paths(config_dir: Option<&Path>) -> Vec<String> {
     paths
 }
 
-fn is_loom_state_pattern(pattern: &str, workspace_root: Option<&Path>) -> bool {
+fn is_loom_state_pattern_for(
+    pattern: &str,
+    workspace_root: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> bool {
     if matches!(pattern, ".loom" | ".loom/**" | "**/.loom" | "**/.loom/**") {
         return true;
     }
     let Some(ws) = workspace_root else {
         return false;
     };
-    let worktrees_dir = crate::config::workspace_layout(ws)
+    let worktrees_dir = crate::config::workspace_layout_for(ws, config_dir)
         .state_dir()
         .join("worktrees");
     let wt_norm = normalize_lexical(&absolutize(&worktrees_dir))
@@ -82,10 +86,21 @@ pub type ChildWorktreeAccessHook = Arc<dyn Fn(&str) -> ChildWorktreeAccess + Sen
 /// without symlinks escaping the worktree and without targeting nested
 /// `.git` or `.loom` metadata inside the worktree, returns `Some(child_id)`.
 pub fn resolve_child_worktree_id(workspace_root: &Path, raw_path: &str) -> Option<String> {
+    resolve_child_worktree_id_with_config_dir(workspace_root, None, raw_path)
+}
+
+/// Variant of [`resolve_child_worktree_id`] using an explicit `config_dir` so
+/// managed state isolation honors `SessionOptions::with_config_dir`.
+pub fn resolve_child_worktree_id_with_config_dir(
+    workspace_root: &Path,
+    config_dir: Option<&Path>,
+    raw_path: &str,
+) -> Option<String> {
     let ws = normalize_lexical(&absolutize(workspace_root));
-    let worktrees_dir = crate::config::workspace_layout(&ws)
-        .state_dir()
-        .join("worktrees");
+    let state_dir = normalize_lexical(&absolutize(
+        &crate::config::workspace_layout_for(&ws, config_dir).state_dir(),
+    ));
+    let worktrees_dir = state_dir.join("worktrees");
     let resolved = resolve_argument_path(&ws, raw_path);
     let relative = resolved.strip_prefix(&worktrees_dir).ok()?;
     let mut components = relative.components();
@@ -96,9 +111,13 @@ pub fn resolve_child_worktree_id(workspace_root: &Path, raw_path: &str) -> Optio
     let symlink_root = if worktrees_dir.starts_with(&ws) {
         &ws
     } else {
-        &worktrees_dir
+        &state_dir
     };
-    if child_id.is_empty() || path_contains_symlink(symlink_root, &resolved) {
+    if child_id.is_empty()
+        || is_symlink_entry(&state_dir)
+        || is_symlink_entry(&worktrees_dir)
+        || path_contains_symlink(symlink_root, &resolved)
+    {
         return None;
     }
     // Keep nested `.git` and `.loom` inside a child worktree protected.
@@ -126,8 +145,9 @@ fn request_target_path(request: &PermissionRequest) -> Option<&str> {
 }
 
 /// Evaluate the worktree conflict/exemption check for a mutating request.
-pub(crate) fn check_child_worktree_access(
+pub(crate) fn check_child_worktree_access_with_config_dir(
     workspace_root: Option<&Path>,
+    config_dir: Option<&Path>,
     hook: Option<&ChildWorktreeAccessHook>,
     request: &PermissionRequest,
 ) -> ChildWorktreeAccess {
@@ -139,7 +159,7 @@ pub(crate) fn check_child_worktree_access(
     else {
         return ChildWorktreeAccess::NotOwned;
     };
-    let Some(child_id) = resolve_child_worktree_id(ws, raw_path) else {
+    let Some(child_id) = resolve_child_worktree_id_with_config_dir(ws, config_dir, raw_path) else {
         return ChildWorktreeAccess::NotOwned;
     };
     hook(&child_id)
@@ -151,17 +171,51 @@ pub(crate) fn worktree_conflict_denial(child_session_id: &str) -> PermissionDeci
     ))
 }
 
-pub(crate) fn evaluate_protected_without_loom(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_child_worktree_overlay(
+    workspace_root: &Path,
+    config_dir: Option<&Path>,
+    hook: &ChildWorktreeAccessHook,
+    mode: &PermissionMode,
+    rules: &[PermissionRule],
+    protected_paths: &[String],
+    request: &PermissionRequest,
+    base: PermissionDecision,
+) -> PermissionDecision {
+    match check_child_worktree_access_with_config_dir(
+        Some(workspace_root),
+        config_dir,
+        Some(hook),
+        request,
+    ) {
+        ChildWorktreeAccess::ConflictRunning { child_session_id } => {
+            worktree_conflict_denial(&child_session_id)
+        }
+        ChildWorktreeAccess::Allowed { .. } => evaluate_protected_without_loom_with_config_dir(
+            mode,
+            rules,
+            Some(workspace_root),
+            config_dir,
+            protected_paths,
+            request,
+            false,
+        ),
+        ChildWorktreeAccess::NotOwned => base,
+    }
+}
+
+pub(crate) fn evaluate_protected_without_loom_with_config_dir(
     mode: &PermissionMode,
     rules: &[PermissionRule],
     workspace_root: Option<&Path>,
+    config_dir: Option<&Path>,
     protected_paths: &[String],
     request: &PermissionRequest,
     snapshot: bool,
 ) -> PermissionDecision {
     let filtered: Vec<String> = protected_paths
         .iter()
-        .filter(|pattern| !is_loom_state_pattern(pattern, workspace_root))
+        .filter(|pattern| !is_loom_state_pattern_for(pattern, workspace_root, config_dir))
         .cloned()
         .collect();
     // When child worktrees live outside the parent workspace (under the user
@@ -170,9 +224,10 @@ pub(crate) fn evaluate_protected_without_loom(
     // rather than rejecting them as outside the parent workspace.
     let policy_root: Option<PathBuf> = workspace_root.map(|ws| {
         if let Some(raw_path) = request_target_path(request)
-            && let Some(child_id) = resolve_child_worktree_id(ws, raw_path)
+            && let Some(child_id) =
+                resolve_child_worktree_id_with_config_dir(ws, config_dir, raw_path)
         {
-            let wt_dir = crate::config::workspace_layout(ws)
+            let wt_dir = crate::config::workspace_layout_for(ws, config_dir)
                 .state_dir()
                 .join("worktrees")
                 .join(child_id);
@@ -238,6 +293,8 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 pub struct PlanModeState {
     active: Arc<AtomicBool>,
     workspace: PathBuf,
+    config_dir: Option<PathBuf>,
+    state_dir: PathBuf,
     plan_dir: PathBuf,
     default_plan_path: Arc<RwLock<PathBuf>>,
     plan_path: Arc<RwLock<PathBuf>>,
@@ -245,18 +302,38 @@ pub struct PlanModeState {
 
 impl PlanModeState {
     pub fn new(workspace: impl AsRef<Path>, session_id: &str) -> Self {
+        Self::with_config_dir(workspace, session_id, None)
+    }
+
+    pub fn with_config_dir(
+        workspace: impl AsRef<Path>,
+        session_id: &str,
+        config_dir: Option<&Path>,
+    ) -> Self {
         let workspace = normalize_lexical(&absolutize(workspace.as_ref()));
-        let plan_dir = crate::config::workspace_layout(&workspace)
-            .state_dir()
-            .join("plans");
+        let config_dir = config_dir.map(|dir| normalize_lexical(&absolutize(dir)));
+        let state_dir = normalize_lexical(&absolutize(
+            &crate::config::workspace_layout_for(&workspace, config_dir.as_deref()).state_dir(),
+        ));
+        let plan_dir = state_dir.join("plans");
         let plan_path = plan_dir.join(format!("{session_id}.md"));
         Self {
             active: Arc::new(AtomicBool::new(false)),
             workspace,
+            config_dir,
+            state_dir,
             plan_dir,
             default_plan_path: Arc::new(RwLock::new(plan_path.clone())),
             plan_path: Arc::new(RwLock::new(plan_path)),
         }
+    }
+
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.config_dir.as_deref()
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
 
     /// Point this shared plan state at a new session log id and clear the
@@ -351,7 +428,7 @@ impl PlanModeState {
         if self.plan_dir.starts_with(&self.workspace) {
             &self.workspace
         } else {
-            &self.plan_dir
+            &self.state_dir
         }
     }
 
@@ -361,7 +438,9 @@ impl PlanModeState {
         let resolved = resolve_argument_path(&self.workspace, raw_path);
         let root = self.confinement_root();
         if !self.is_valid_plan_file_path(&resolved)
-            || raw_path_contains_symlink(root, raw_path)
+            || is_symlink_entry(&self.state_dir)
+            || is_symlink_entry(&self.plan_dir)
+            || raw_path_contains_symlink(root, &self.workspace, raw_path)
             || path_contains_symlink(root, &resolved)
         {
             return false;
@@ -382,6 +461,8 @@ impl PlanModeState {
     pub fn plan_contents(&self) -> Option<String> {
         let path = self.plan_path();
         if !path.starts_with(&self.plan_dir)
+            || is_symlink_entry(&self.state_dir)
+            || is_symlink_entry(&self.plan_dir)
             || path_contains_symlink(self.confinement_root(), &path)
         {
             return None;
@@ -419,19 +500,25 @@ impl PlanModeState {
         let resolved = resolve_argument_path(&self.workspace, raw_path);
         let root = self.confinement_root();
         resolved.starts_with(&self.plan_dir)
-            && !raw_path_contains_symlink(root, raw_path)
+            && !is_symlink_entry(&self.state_dir)
+            && !is_symlink_entry(&self.plan_dir)
+            && !raw_path_contains_symlink(root, &self.workspace, raw_path)
             && !path_contains_symlink(root, &resolved)
     }
 
     /// True when the fixed plan file path has no symlinked component.
     pub fn plan_path_is_confined(&self) -> bool {
         let path = self.plan_path();
-        path.starts_with(&self.plan_dir) && !path_contains_symlink(self.confinement_root(), &path)
+        path.starts_with(&self.plan_dir)
+            && !is_symlink_entry(&self.state_dir)
+            && !is_symlink_entry(&self.plan_dir)
+            && !path_contains_symlink(self.confinement_root(), &path)
     }
 
     /// Write `bytes` to the session's confined plan file, refusing symlinked
     /// path components both before and after `create_dir_all`, opening with
-    /// `O_NOFOLLOW` on Unix, and verifying the opened target is a regular file.
+    /// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix, and verifying the opened
+    /// target is a regular file.
     pub(crate) fn write_plan_file_confined(&self, bytes: &[u8]) -> Result<PathBuf, String> {
         if !self.plan_path_is_confined() {
             return Err(format!(
@@ -457,7 +544,7 @@ impl PlanModeState {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
         }
         let mut file = opts
             .open(&path)
@@ -480,8 +567,9 @@ impl PlanModeState {
 
     /// Plan-mode restriction overlay applied on top of a base permission
     /// decision. Explicit deny/ask rules keep precedence; while active,
-    /// `exit_plan_mode` asks for approval, read-only calls stay allowed, plan
-    /// path writes require confinement, and other mutating calls are denied.
+    /// `exit_plan_mode` intersects with `Ask`, read-only calls intersect with
+    /// `Allow`, plan path writes exempt only standard mode-fallback `Ask`, and
+    /// other mutating calls are denied.
     pub(crate) fn overlay_permission(
         &self,
         base: PermissionDecision,
@@ -492,20 +580,21 @@ impl PlanModeState {
             return base;
         }
         // Explicit ordered rules from the base policy always win, including
-        // deny/ask. A non-allow decision produced only by the base mode
-        // fallback (for example default mode asking for every write) stays
-        // subject to the plan-mode restriction overlay below.
+        // deny/ask. Intersecting non-allow base decisions prevents plan mode
+        // from widening workspace-escape asks, UserOnce prompts, or dont-ask
+        // denials.
         if base_has_matching_rule && !matches!(base, PermissionDecision::Allow) {
             return base;
         }
         if request.tool_name == "exit_plan_mode" {
-            return PermissionDecision::ask("approve plan before leaving plan mode");
+            let plan_decision = PermissionDecision::ask("approve plan before leaving plan mode");
+            return intersect_decisions(base, plan_decision);
         }
         if request.is_read_only
             && request.annotations.read_only_hint
             && !request.annotations.destructive_hint
         {
-            return PermissionDecision::allow();
+            return intersect_decisions(base, PermissionDecision::allow());
         }
         if request.annotations.file_edit_hint && !request.annotations.destructive_hint {
             let path_key = request.annotations.path_arg.as_deref().unwrap_or("path");
@@ -517,7 +606,14 @@ impl PlanModeState {
                 return PermissionDecision::deny(PLAN_WRITE_DENIED);
             };
             if self.allows_write_path(raw_path) {
-                return PermissionDecision::allow();
+                return match base {
+                    PermissionDecision::Allow => PermissionDecision::allow(),
+                    PermissionDecision::Ask {
+                        approval_mode: loom_core::ApprovalMode::Standard,
+                        ..
+                    } if !base_has_matching_rule => PermissionDecision::allow(),
+                    other => other,
+                };
             }
             return PermissionDecision::deny(PLAN_WRITE_DENIED);
         }
@@ -528,27 +624,30 @@ impl PlanModeState {
     }
 }
 
-/// Walk raw un-normalized path prefix components below `workspace` before any
-/// `..` collapse so traversals like `.loom/plans/symlink_dir/../escaped.md`
-/// are rejected.
-fn raw_path_contains_symlink(workspace: &Path, raw: &str) -> bool {
+fn is_symlink_entry(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// Walk raw un-normalized path prefix components before any `..` collapse so
+/// traversals like `.loom/plans/symlink_dir/../escaped.md` are rejected.
+fn raw_path_contains_symlink(root: &Path, workspace: &Path, raw: &str) -> bool {
+    if is_symlink_entry(root) {
+        return true;
+    }
     let candidate = Path::new(raw);
-    let tail = if candidate.is_absolute() {
-        let Ok(rel) = candidate.strip_prefix(workspace) else {
+    let (mut current, tail) = if candidate.is_absolute() {
+        let Ok(rel) = candidate.strip_prefix(root) else {
             return true;
         };
-        rel
+        (root.to_path_buf(), rel)
     } else {
-        candidate
+        (workspace.to_path_buf(), candidate)
     };
-    let mut current = workspace.to_path_buf();
     for component in tail.components() {
         match component {
             Component::Normal(part) => {
                 current.push(part);
-                if std::fs::symlink_metadata(&current)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                {
+                if is_symlink_entry(&current) {
                     return true;
                 }
             }
@@ -562,20 +661,22 @@ fn raw_path_contains_symlink(workspace: &Path, raw: &str) -> bool {
     false
 }
 
-/// Walk existing components below `workspace` and report any symlink, so a
-/// lexical containment check cannot be bypassed by a symlinked plan path.
-fn path_contains_symlink(workspace: &Path, resolved: &Path) -> bool {
-    let Ok(relative) = resolved.strip_prefix(workspace) else {
+/// Walk `root` and existing components below `root` and report any symlink or
+/// canonical containment escape, so a lexical containment check cannot be
+/// bypassed by a symlinked root directory or plan/worktree path.
+fn path_contains_symlink(root: &Path, resolved: &Path) -> bool {
+    if is_symlink_entry(root) {
+        return true;
+    }
+    let Ok(relative) = resolved.strip_prefix(root) else {
         return true;
     };
-    let mut current = workspace.to_path_buf();
+    let mut current = root.to_path_buf();
     for component in relative.components() {
         match component {
             Component::Normal(part) => {
                 current.push(part);
-                if std::fs::symlink_metadata(&current)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                {
+                if is_symlink_entry(&current) {
                     return true;
                 }
             }
@@ -583,7 +684,13 @@ fn path_contains_symlink(workspace: &Path, resolved: &Path) -> bool {
             _ => return true,
         }
     }
-    false
+    let Ok(canonical_root) = loom_policy::try_resolve_path_with_symlinks(root) else {
+        return true;
+    };
+    let Ok(canonical_resolved) = loom_policy::try_resolve_path_with_symlinks(resolved) else {
+        return true;
+    };
+    !canonical_resolved.starts_with(&canonical_root)
 }
 
 fn resolve_argument_path(workspace: &Path, raw: &str) -> PathBuf {
@@ -634,14 +741,21 @@ impl CodingPermissionPolicy {
 impl PermissionPolicy for CodingPermissionPolicy {
     fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
         let ws = self.base.workspace_root().or(Some(self.plan.workspace()));
-        let access = check_child_worktree_access(ws, self.child_worktree_hook.as_ref(), request);
+        let config_dir = self.plan.config_dir();
+        let access = check_child_worktree_access_with_config_dir(
+            ws,
+            config_dir,
+            self.child_worktree_hook.as_ref(),
+            request,
+        );
         let base = match &access {
             ChildWorktreeAccess::ConflictRunning { child_session_id } => {
                 return worktree_conflict_denial(child_session_id);
             }
             ChildWorktreeAccess::Allowed { child_session_id } => {
                 let eval_root = ws.map(|root| {
-                    let wt_dir = crate::config::workspace_layout(root)
+                    let wt_dir = self
+                        .plan
                         .state_dir()
                         .join("worktrees")
                         .join(child_session_id);
@@ -651,10 +765,11 @@ impl PermissionPolicy for CodingPermissionPolicy {
                         wt_dir
                     }
                 });
-                evaluate_protected_without_loom(
+                evaluate_protected_without_loom_with_config_dir(
                     self.base.mode(),
                     self.base.rules(),
                     eval_root.as_deref(),
+                    config_dir,
                     self.base.protected_paths(),
                     request,
                     false,
@@ -819,7 +934,13 @@ impl CodingPermissionSnapshot {
 impl PermissionPolicy for CodingPermissionSnapshot {
     fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
         let ws = self.base.workspace_root().or(Some(self.plan.workspace()));
-        let access = check_child_worktree_access(ws, self.child_worktree_hook.as_ref(), request);
+        let config_dir = self.plan.config_dir();
+        let access = check_child_worktree_access_with_config_dir(
+            ws,
+            config_dir,
+            self.child_worktree_hook.as_ref(),
+            request,
+        );
         let (base, has_matching_rule) = if let Some(source) = &self.live_source {
             let live_mode = source.mode();
             let live_rules = source.rules();
@@ -829,7 +950,8 @@ impl PermissionPolicy for CodingPermissionSnapshot {
                 }
                 ChildWorktreeAccess::Allowed { child_session_id } => {
                     let eval_root = ws.map(|root| {
-                        let wt_dir = crate::config::workspace_layout(root)
+                        let wt_dir = self
+                            .plan
                             .state_dir()
                             .join("worktrees")
                             .join(child_session_id);
@@ -839,10 +961,11 @@ impl PermissionPolicy for CodingPermissionSnapshot {
                             wt_dir
                         }
                     });
-                    evaluate_protected_without_loom(
+                    evaluate_protected_without_loom_with_config_dir(
                         &live_mode,
                         &live_rules,
                         eval_root.as_deref(),
+                        config_dir,
                         self.base.protected_paths(),
                         request,
                         true,
@@ -858,7 +981,8 @@ impl PermissionPolicy for CodingPermissionSnapshot {
                 }
                 ChildWorktreeAccess::Allowed { child_session_id } => {
                     let eval_root = ws.map(|root| {
-                        let wt_dir = crate::config::workspace_layout(root)
+                        let wt_dir = self
+                            .plan
                             .state_dir()
                             .join("worktrees")
                             .join(child_session_id);
@@ -868,10 +992,11 @@ impl PermissionPolicy for CodingPermissionSnapshot {
                             wt_dir
                         }
                     });
-                    evaluate_protected_without_loom(
+                    evaluate_protected_without_loom_with_config_dir(
                         self.base.mode(),
                         self.base.rules(),
                         eval_root.as_deref(),
+                        config_dir,
                         self.base.protected_paths(),
                         request,
                         true,

@@ -578,9 +578,9 @@ impl<B: AcpBackend + 'static> ServerState<B> {
             .session(&params.session_id)
             .ok_or_else(|| AcpError::session_not_found(&params.session_id))?;
         let _prompt_guard = session.prompt_lock.lock().await;
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err(AcpError::invalid_state("server is shutting down"));
-        }
+        // Publish the active cancellation token before checking `shutting_down`
+        // so concurrent `begin_shutdown()` + `cancel_all_tokens()` cannot miss
+        // an admitted prompt.
         let token = CancellationToken::new();
         *session
             .active
@@ -589,6 +589,9 @@ impl<B: AcpBackend + 'static> ServerState<B> {
         let _active_guard = ActiveGuard {
             session: session.clone(),
         };
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(AcpError::invalid_state("server is shutting down"));
+        }
         let sink: AcpEventSink = {
             let state = self.clone();
             let session_id = params.session_id.clone();
@@ -653,11 +656,22 @@ impl<B: AcpBackend + 'static> ServerState<B> {
                         .with_params(to_value(params).unwrap_or(Value::Null)),
                 );
                 if !sent {
-                    state
+                    let removed = state
                         .pending_permissions
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .remove(&request_id);
+                    if let Some(pending) = removed {
+                        let backend = state.backend.clone();
+                        tokio::spawn(async move {
+                            let _ = backend
+                                .resolve_permission(
+                                    &pending.interaction_id,
+                                    RequestPermissionOutcome::Cancelled,
+                                )
+                                .await;
+                        });
+                    }
                 }
             }
         }
@@ -750,3 +764,7 @@ fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, AcpErro
 fn to_value<T: Serialize>(value: T) -> Result<Value, AcpError> {
     serde_json::to_value(value).map_err(|error| AcpError::internal(error.to_string()))
 }
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;

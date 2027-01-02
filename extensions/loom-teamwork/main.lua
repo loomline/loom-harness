@@ -131,6 +131,11 @@ local VALID_MILESTONE_KINDS = {
   progress = true,
   milestone = true,
 }
+local VALID_PHASES = {
+  uninitialized = true,
+  interview = true,
+  execution = true,
+}
 
 local function default_teamwork_state()
   return {
@@ -260,9 +265,12 @@ local function normalize_lexical_path(raw)
 end
 
 local function normalize_rel_path(raw)
-  local normalized, err, _, escaped = normalize_lexical_path(raw)
+  local normalized, err, is_abs, escaped = normalize_lexical_path(raw)
   if err ~= nil then
     return nil, err
+  end
+  if is_abs then
+    return nil, "absolute path is not allowed: " .. raw
   end
   if escaped then
     return nil, "path traversal (`..`) is not allowed: " .. raw
@@ -271,27 +279,38 @@ local function normalize_rel_path(raw)
 end
 
 -- Returns (rel_path, err, outside_workspace). Absolute paths inside
--- `workspace` have the normalized workspace prefix stripped; absolute paths
--- outside `workspace` (or without a workspace root) and relative paths that
--- escape via leading `..` set `outside_workspace = true` so owned workers
--- fail closed.
+-- `workspace` have the normalized workspace prefix stripped; relative paths
+-- that start with `..` are resolved against `workspace` first so aliases like
+-- `../<workspace_name>/src/auth.rs` map back to `src/auth.rs` and hit
+-- exclusive ownership checks. Paths outside `workspace` (or without a valid
+-- workspace root) set `outside_workspace = true` so owned workers fail closed.
 local function to_workspace_rel_path(raw_path, workspace)
   local norm_path, path_err, is_abs, escaped = normalize_lexical_path(raw_path)
   if path_err ~= nil then
     return nil, path_err, escaped
   end
-  if not is_abs then
-    if escaped then
-      return nil, "path traversal (`..`) escapes workspace: " .. raw_path, true
-    end
+  if not is_abs and not escaped then
     return norm_path, nil, false
   end
   if type(workspace) ~= "string" or trim(workspace) == "" then
+    if not is_abs then
+      return nil, "path traversal (`..`) escapes workspace: " .. raw_path, true
+    end
     return nil, "absolute path is outside workspace (workspace root unavailable): " .. raw_path, true
   end
   local norm_ws, ws_err, ws_abs = normalize_lexical_path(workspace)
   if ws_err ~= nil or not ws_abs then
+    if not is_abs then
+      return nil, "path traversal (`..`) escapes workspace: " .. raw_path, true
+    end
     return nil, "absolute path is outside workspace (invalid workspace root): " .. raw_path, true
+  end
+  if not is_abs then
+    local resolved, res_err, res_abs = normalize_lexical_path(norm_ws .. "/" .. norm_path)
+    if res_err ~= nil or not res_abs then
+      return nil, "path traversal (`..`) escapes workspace: " .. raw_path, true
+    end
+    norm_path = resolved
   end
   if norm_path == norm_ws then
     return nil, "path resolves to workspace root: " .. raw_path, false
@@ -351,7 +370,7 @@ local function resolve_project_dir(dir_template, slug)
 end
 
 local function scratch_dir_for(agent_id)
-  if teamwork_state.project_dir == nil or trim(agent_id) == "" then
+  if teamwork_state.project_dir == nil or not is_valid_slug(agent_id) then
     return nil
   end
   return teamwork_state.project_dir .. "/scratch/" .. agent_id
@@ -433,14 +452,23 @@ local function rehydrate_state(ctx)
 
   local workspace = (type(ctx.workspace) == "string") and ctx.workspace or nil
   teamwork_state.initialized = true
-  if type(latest_value.phase) == "string" and trim(latest_value.phase) ~= "" then
-    teamwork_state.phase = trim(latest_value.phase)
+  if type(latest_value.phase) == "string" then
+    local phase = trim(latest_value.phase)
+    if VALID_PHASES[phase] then
+      teamwork_state.phase = phase
+    end
   end
-  if type(latest_value.slug) == "string" and trim(latest_value.slug) ~= "" then
-    teamwork_state.slug = trim(latest_value.slug)
+  if type(latest_value.slug) == "string" then
+    local slug = trim(latest_value.slug)
+    if is_valid_slug(slug) then
+      teamwork_state.slug = slug
+    end
   end
   if type(latest_value.project_dir) == "string" and trim(latest_value.project_dir) ~= "" then
-    teamwork_state.project_dir = trim(latest_value.project_dir)
+    local norm_dir, dir_err = normalize_rel_path(latest_value.project_dir)
+    if dir_err == nil and norm_dir ~= nil then
+      teamwork_state.project_dir = norm_dir
+    end
   end
   if type(latest_value.board_id) == "string" and trim(latest_value.board_id) ~= "" then
     teamwork_state.board_id = trim(latest_value.board_id)
@@ -478,27 +506,32 @@ local function rehydrate_state(ctx)
   if type(latest_value.ownership) == "table" then
     for i = 1, #latest_value.ownership do
       local entry = latest_value.ownership[i]
-      if type(entry) == "table" and type(entry.agent_id) == "string" and trim(entry.agent_id) ~= "" then
+      if type(entry) == "table" and type(entry.agent_id) == "string" then
         local agent_id = trim(entry.agent_id)
-        if teamwork_state.ownership_by_agent[agent_id] == nil then
-          teamwork_state.ownership_by_agent[agent_id] = {}
-          teamwork_state.agent_order[#teamwork_state.agent_order + 1] = agent_id
-        end
-        local owned = teamwork_state.ownership_by_agent[agent_id]
-        local owned_set = {}
-        for j = 1, #owned do
-          owned_set[owned[j]] = true
-        end
-        if type(entry.files) == "table" then
-          for j = 1, #entry.files do
-            local raw_file = entry.files[j]
-            if type(raw_file) == "string" then
-              local norm_file, err, outside = to_workspace_rel_path(raw_file, workspace)
-              if err == nil and not outside and norm_file ~= nil then
-                teamwork_state.file_owners[norm_file] = agent_id
-                if not owned_set[norm_file] then
-                  owned_set[norm_file] = true
-                  owned[#owned + 1] = norm_file
+        if is_valid_slug(agent_id) then
+          if teamwork_state.ownership_by_agent[agent_id] == nil then
+            teamwork_state.ownership_by_agent[agent_id] = {}
+            teamwork_state.agent_order[#teamwork_state.agent_order + 1] = agent_id
+          end
+          local owned = teamwork_state.ownership_by_agent[agent_id]
+          local owned_set = {}
+          for j = 1, #owned do
+            owned_set[owned[j]] = true
+          end
+          if type(entry.files) == "table" then
+            for j = 1, #entry.files do
+              local raw_file = entry.files[j]
+              if type(raw_file) == "string" then
+                local norm_file, err, outside = to_workspace_rel_path(raw_file, workspace)
+                if err == nil and not outside and norm_file ~= nil then
+                  local existing_owner = teamwork_state.file_owners[norm_file]
+                  if existing_owner == nil or existing_owner == agent_id then
+                    teamwork_state.file_owners[norm_file] = agent_id
+                    if not owned_set[norm_file] then
+                      owned_set[norm_file] = true
+                      owned[#owned + 1] = norm_file
+                    end
+                  end
                 end
               end
             end
@@ -767,8 +800,8 @@ end
 local function action_assign_files(args, ctx)
   require_execution_phase("assign_files")
   local agent_id = trim(args.agent_id)
-  if agent_id == "" then
-    error("teamwork action `assign_files` requires non-empty `agent_id`")
+  if not is_valid_slug(agent_id) then
+    error("teamwork action `assign_files` requires a safe non-empty `agent_id`")
   end
   if type(args.files) ~= "table" or #args.files == 0 then
     error("teamwork action `assign_files` requires a non-empty `files` array")

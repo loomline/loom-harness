@@ -210,7 +210,18 @@ pub async fn prepare_child_to_parent_message(
         );
     }
     if raw_spilled.truncated {
-        return raw_spilled;
+        // Re-bound the framed envelope without a blob store so untrusted
+        // framing and `<= budget.max_chars` are preserved without retrying a
+        // missing or failing store.
+        return bound_subagent_payload(
+            &rendered,
+            options.child_session_id,
+            options.source,
+            false,
+            budget.max_chars,
+            None,
+        )
+        .await;
     }
     let fallback = bound_subagent_payload(
         &rendered,
@@ -699,5 +710,106 @@ impl SubagentToolHost for RuntimeSubagentToolHost {
         let mut registry = self.registry.write().unwrap_or_else(|e| e.into_inner());
         let loaded = registry.register_session_temporary(definition)?;
         Ok(loaded.definition)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_artifacts::BlobStore;
+    use loom_core::ArtifactRef;
+
+    struct FailingBlobStore;
+
+    #[async_trait]
+    impl BlobStore for FailingBlobStore {
+        async fn put(&self, _bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
+            Err(LoomError::new(ErrorKind::Internal, "blob store down"))
+        }
+
+        async fn len(&self, _artifact: &ArtifactRef) -> Result<u64, LoomError> {
+            Err(LoomError::new(ErrorKind::Internal, "blob store down"))
+        }
+
+        async fn read(
+            &self,
+            _artifact: &ArtifactRef,
+            _offset: usize,
+            _limit: usize,
+        ) -> Result<Vec<u8>, LoomError> {
+            Err(LoomError::new(ErrorKind::Internal, "blob store down"))
+        }
+
+        async fn erase(&self, _id: &str) -> Result<bool, LoomError> {
+            Err(LoomError::new(ErrorKind::Internal, "blob store down"))
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_child_to_parent_message_preserves_untrusted_framing_without_blob_store() {
+        let budget = ReturnBudget::new(320);
+        let payload = "A".repeat(800);
+        let mut spilled = false;
+        let out = prepare_child_to_parent_message(
+            budget,
+            ChildMessageDeliveryOptions {
+                child_session_id: "child-1",
+                parent_session_id: "parent-1",
+                definition_name: Some("worker"),
+                definition_return_budget: None,
+                manifest_return_budget: None,
+                source: "send_message",
+            },
+            &payload,
+            |_| spilled = true,
+        )
+        .await;
+        assert!(!spilled);
+        assert!(out.truncated);
+        assert!(out.artifact.is_none());
+        assert!(
+            out.text.contains("[untrusted subagent output"),
+            "missing untrusted framing: {}",
+            out.text
+        );
+        assert!(
+            out.text.chars().count() <= 320,
+            "exceeded budget: {} > 320",
+            out.text.chars().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_child_to_parent_message_preserves_untrusted_framing_on_blob_store_failure() {
+        let budget = ReturnBudget::new(320).with_blob_store(Arc::new(FailingBlobStore));
+        let payload = "B".repeat(800);
+        let mut spilled = false;
+        let out = prepare_child_to_parent_message(
+            budget,
+            ChildMessageDeliveryOptions {
+                child_session_id: "child-2",
+                parent_session_id: "parent-1",
+                definition_name: Some("worker"),
+                definition_return_budget: None,
+                manifest_return_budget: None,
+                source: "send_message",
+            },
+            &payload,
+            |_| spilled = true,
+        )
+        .await;
+        assert!(!spilled);
+        assert!(out.truncated);
+        assert!(out.artifact.is_none());
+        assert!(
+            out.text.contains("[untrusted subagent output"),
+            "missing untrusted framing: {}",
+            out.text
+        );
+        assert!(
+            out.text.chars().count() <= 320,
+            "exceeded budget: {} > 320",
+            out.text.chars().count()
+        );
     }
 }

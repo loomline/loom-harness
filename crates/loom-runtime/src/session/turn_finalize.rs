@@ -229,6 +229,8 @@ impl RuntimeSession {
                 &candidate_resolved,
                 #[cfg(feature = "extensions")]
                 self.composite_host.as_ref(),
+                #[cfg(feature = "extensions")]
+                self.main_scope(),
                 &self.hook_config,
             )?)
         } else {

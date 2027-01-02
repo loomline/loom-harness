@@ -424,9 +424,35 @@ fn should_auto_approve_same_turn(
     workspace: &std::path::Path,
     protected_paths: &[String],
     plan: &crate::permission::PlanModeState,
+    child_worktree_overlay: Option<&Arc<dyn loom_runtime::PermissionOverlay>>,
     overlays: &[Arc<dyn loom_runtime::PermissionOverlay>],
 ) -> bool {
-    if new_rules.is_empty() || request.approval_mode == loom_core::ApprovalMode::UserOnce {
+    if new_rules.is_empty()
+        || request.approval_mode == loom_core::ApprovalMode::UserOnce
+        || matches!(
+            request.reason,
+            Some(loom_core::ApprovalReason::HookAsk { .. })
+        )
+    {
+        return false;
+    }
+    // Verify `new_rules` alone authorizes a stripped non-read-only dont-ask
+    // probe so unrelated rules cannot wave through hook asks, read-only
+    // fallbacks, accept-edits, or guarded mode prompts.
+    let mut probe = request.clone();
+    probe.mode = loom_core::PermissionMode::new(loom_core::PermissionMode::DONT_ASK);
+    probe.is_read_only = false;
+    probe.annotations.read_only_hint = false;
+    let probe_engine = loom_policy::PolicyEngine::with_rules(
+        loom_core::PermissionMode::new(loom_core::PermissionMode::DONT_ASK),
+        new_rules.to_vec(),
+    )
+    .with_workspace_root(workspace.to_path_buf())
+    .with_protected_paths(protected_paths.to_vec());
+    if !matches!(
+        loom_core::PermissionPolicy::evaluate(&probe_engine, &probe),
+        PermissionDecision::Allow
+    ) {
         return false;
     }
     let mut rules = base_rules.to_vec();
@@ -440,11 +466,47 @@ fn should_auto_approve_same_turn(
         .with_protected_paths(protected_paths.to_vec());
     let has_matching_rule = engine.has_matching_rule(request);
     let policy = crate::permission::CodingPermissionPolicy::new(engine, plan.clone());
-    let mut decision = loom_core::PermissionPolicy::evaluate(&policy, request);
-    for overlay in overlays {
-        decision = overlay.overlay(request, decision, has_matching_rule);
+    let decision = loom_core::PermissionPolicy::evaluate(&policy, request);
+    if decision.is_denied() {
+        return false;
     }
+    let decision = match loom_runtime::PermissionOverlayChain::from_host_and_extras(
+        child_worktree_overlay,
+        overlays,
+    ) {
+        Some(chain) => chain.overlay(request, decision, has_matching_rule),
+        None => decision,
+    };
     matches!(decision, PermissionDecision::Allow)
+}
+
+struct SnapshotChildWorktreeOverlay {
+    workspace: std::path::PathBuf,
+    config_dir: std::path::PathBuf,
+    hook: crate::permission::ChildWorktreeAccessHook,
+    mode: loom_core::PermissionMode,
+    rules: Vec<PermissionRule>,
+    protected_paths: Vec<String>,
+}
+
+impl loom_runtime::PermissionOverlay for SnapshotChildWorktreeOverlay {
+    fn overlay(
+        &self,
+        request: &loom_core::PermissionRequest,
+        base: PermissionDecision,
+        _base_has_matching_rule: bool,
+    ) -> PermissionDecision {
+        crate::permission::evaluate_child_worktree_overlay(
+            &self.workspace,
+            Some(&self.config_dir),
+            &self.hook,
+            &self.mode,
+            &self.rules,
+            &self.protected_paths,
+            request,
+            base,
+        )
+    }
 }
 
 enum PendingPrompt {
@@ -619,6 +681,10 @@ pub async fn run_repl_with_lines_mode<W: Write>(
         let live_permissions = session.live_permission_source();
         let fallback_mode = session.permission_mode().clone();
         let fallback_rules = session.permission_rules();
+        let config_dir = session.services().config_dir().to_path_buf();
+        let child_worktree_hook = session
+            .subagent_host()
+            .child_worktree_access_hook(session.session_id());
         let turn_result = {
             let cancel = CancellationToken::new();
             let steer = steer_during_turn.then(|| session.prepare_turn_steering());
@@ -642,6 +708,21 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                             Some(source) => (source.mode(), source.rules()),
                             None => (fallback_mode.clone(), fallback_rules.clone()),
                         };
+                        let mut overlay_rules = eval_rules.clone();
+                        for rule in &new_rules {
+                            if !overlay_rules.contains(rule) {
+                                overlay_rules.push(rule.clone());
+                            }
+                        }
+                        let child_worktree_overlay: Arc<dyn loom_runtime::PermissionOverlay> =
+                            Arc::new(SnapshotChildWorktreeOverlay {
+                                workspace: workspace.clone(),
+                                config_dir: config_dir.clone(),
+                                hook: Arc::clone(&child_worktree_hook),
+                                mode: eval_mode.clone(),
+                                rules: overlay_rules,
+                                protected_paths: protected_paths.clone(),
+                            });
                         let auto_allowed = should_auto_approve_same_turn(
                             &approval.request,
                             &new_rules,
@@ -650,6 +731,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                             &workspace,
                             &protected_paths,
                             &plan_state,
+                            Some(&child_worktree_overlay),
                             &overlays,
                         );
                         if auto_allowed {
@@ -775,230 +857,5 @@ pub async fn run_repl_with_lines_mode<W: Write>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::Config;
-    use loom_testing::ScriptedProvider;
-
-    fn test_config() -> Config {
-        Config {
-            model: Some("test-model".to_string()),
-            provider: Some("openai".to_string()),
-            ..Config::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn disabled_builtin_action_command_is_not_dispatched_by_repl() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = test_config();
-        config.builtins.disabled = vec!["command:cost".to_string()];
-        let provider = Arc::new(ScriptedProvider::new(vec![]));
-        let mut session = CodingSession::builder(dir.path())
-            .config(config)
-            .provider(provider)
-            .build()
-            .unwrap();
-
-        assert!(session.resolve_command_info("cost").is_none());
-        let action = handle_command(&mut session, "/cost").await.unwrap();
-        match action {
-            CommandAction::Output(text) => {
-                assert!(
-                    text.contains("unknown command: /cost"),
-                    "expected unknown command for disabled /cost, got: {text}"
-                );
-            }
-            other => panic!("expected Output, got {other:?}"),
-        }
-    }
-
-    #[cfg(feature = "scripting")]
-    #[tokio::test]
-    async fn extension_override_takes_precedence_over_repl_builtin_action() {
-        let dir = tempfile::tempdir().unwrap();
-        let ext_dir = dir.path().join(".loom/extensions");
-        std::fs::create_dir_all(&ext_dir).unwrap();
-        std::fs::write(
-            ext_dir.join("cost_override.lua"),
-            r#"
-loom.register_command{
-  name = "cost",
-  description = "Custom cost report",
-  execute = function(args) return "custom-cost:" .. args end,
-}
-"#,
-        )
-        .unwrap();
-        let mut config = test_config();
-        config.trust_project = true;
-        let provider = Arc::new(ScriptedProvider::new(vec![]));
-        let mut session = CodingSession::builder(dir.path())
-            .config(config)
-            .provider(provider)
-            .build()
-            .unwrap();
-
-        let action = handle_command(&mut session, "/cost summary").await.unwrap();
-        assert_eq!(
-            action,
-            CommandAction::Output("custom-cost:summary".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn descriptor_action_commands_and_quit_still_dispatch() {
-        let dir = tempfile::tempdir().unwrap();
-        let provider = Arc::new(ScriptedProvider::new(vec![]));
-        let mut session = CodingSession::builder(dir.path())
-            .config(test_config())
-            .provider(provider)
-            .build()
-            .unwrap();
-
-        assert_eq!(
-            handle_command(&mut session, "/quit").await.unwrap(),
-            CommandAction::Quit
-        );
-        match handle_command(&mut session, "/cost").await.unwrap() {
-            CommandAction::Output(text) => assert_eq!(text, "no usage recorded"),
-            other => panic!("expected Output, got {other:?}"),
-        }
-        match handle_command(&mut session, "/MODEL").await.unwrap() {
-            CommandAction::Output(text) => assert!(text.starts_with("model: "), "{text}"),
-            other => panic!("expected Output, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn same_turn_auto_approval_enforces_user_once_protected_paths_base_deny_and_overlays() {
-        use loom_core::{ApprovalMode, PermissionMode, PermissionRequest};
-
-        struct DenyAllOverlay;
-        impl loom_runtime::PermissionOverlay for DenyAllOverlay {
-            fn overlay(
-                &self,
-                _request: &PermissionRequest,
-                _base: PermissionDecision,
-                _base_has_matching_rule: bool,
-            ) -> PermissionDecision {
-                PermissionDecision::deny("blocked by overlay")
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        let cfg_dir = dir.path().join("cfg");
-        let protected = crate::permission::coding_protected_paths(Some(&cfg_dir));
-        let plan = crate::permission::PlanModeState::new(&ws, "sess-repl");
-        let allow_rule = PermissionRule::new("write", PermissionDecision::allow());
-
-        let mut normal = PermissionRequest::new(
-            "r1",
-            "write",
-            serde_json::json!({ "path": "src/lib.rs" }),
-            PermissionMode::default(),
-            false,
-        );
-        normal.annotations.file_edit_hint = true;
-        normal.annotations.path_arg = Some("path".to_string());
-
-        assert!(should_auto_approve_same_turn(
-            &normal,
-            std::slice::from_ref(&allow_rule),
-            &PermissionMode::default(),
-            &[],
-            &ws,
-            &protected,
-            &plan,
-            &[],
-        ));
-
-        // ApprovalMode::UserOnce must NEVER auto-approve from remembered rules.
-        let mut once = normal.clone();
-        once.approval_mode = ApprovalMode::UserOnce;
-        assert!(!should_auto_approve_same_turn(
-            &once,
-            std::slice::from_ref(&allow_rule),
-            &PermissionMode::default(),
-            &[],
-            &ws,
-            &protected,
-            &plan,
-            &[],
-        ));
-
-        // Protected paths must NOT auto-approve even when a matching rule exists.
-        let mut protected_req = normal.clone();
-        protected_req.arguments = serde_json::json!({ "path": ".git/config" });
-        assert!(!should_auto_approve_same_turn(
-            &protected_req,
-            std::slice::from_ref(&allow_rule),
-            &PermissionMode::default(),
-            &[],
-            &ws,
-            &protected,
-            &plan,
-            &[],
-        ));
-
-        // Explicit deny rule in base_rules keeps precedence over same-turn allow rule.
-        assert!(!should_auto_approve_same_turn(
-            &normal,
-            std::slice::from_ref(&allow_rule),
-            &PermissionMode::default(),
-            &[PermissionRule::new(
-                "write",
-                PermissionDecision::deny("explicit deny"),
-            )],
-            &ws,
-            &protected,
-            &plan,
-            &[],
-        ));
-
-        // Overlays can block same-turn auto-approval.
-        let overlays: Vec<Arc<dyn loom_runtime::PermissionOverlay>> =
-            vec![Arc::new(DenyAllOverlay)];
-        assert!(!should_auto_approve_same_turn(
-            &normal,
-            std::slice::from_ref(&allow_rule),
-            &PermissionMode::default(),
-            &[],
-            &ws,
-            &protected,
-            &plan,
-            &overlays,
-        ));
-    }
-
-    #[test]
-    fn answer_approval_always_refuses_rule_derivation_for_protected_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        let protected = crate::permission::coding_protected_paths(Some(&dir.path().join("cfg")));
-        let mut req = loom_core::PermissionRequest::new(
-            "r-prot",
-            "write",
-            serde_json::json!({ "path": ".git/hooks/pre-commit" }),
-            loom_core::PermissionMode::default(),
-            false,
-        );
-        req.annotations.file_edit_hint = true;
-        req.annotations.path_arg = Some("path".to_string());
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        let approval = ApprovalRequest {
-            interaction_id: "i-prot".to_string(),
-            request: req,
-            respond_to: tx,
-        };
-        let out = Rc::new(RefCell::new(Vec::<u8>::new()));
-        let rules = answer_approval(&out, approval, "always", &ws, &protected);
-        assert!(
-            rules.is_empty(),
-            "protected path must not derive always-allow rules: {rules:?}"
-        );
-    }
-}
+#[path = "repl_tests.rs"]
+mod tests;

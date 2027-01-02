@@ -192,7 +192,9 @@ impl AdapterGeneration for LuaAdapterGeneration {
     }
 
     async fn dispatch_bus(&self, request: BusDispatchRequest) -> Result<(), LoomError> {
-        let BusDispatchRequest { envelope, leases } = request;
+        let BusDispatchRequest {
+            envelope, leases, ..
+        } = request;
         let mut payload = Map::new();
         apply_scope_payload(&mut payload, &envelope.scope);
         payload.insert("type".to_string(), json!("bus"));

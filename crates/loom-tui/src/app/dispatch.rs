@@ -162,62 +162,7 @@ impl AppState {
                 DispatchOutcome::Handled(Vec::new())
             }
             ModalKeyOutcome::CloseWith(effect) => {
-                let closed_interaction = if let Some(modal) = self.modals.pop() {
-                    let was_interaction = modal.interaction().is_some();
-                    match &effect {
-                        Effect::ResolveInteraction {
-                            interaction_id,
-                            resolution: loom_app_client::InteractionResolution::Answered { .. },
-                            ..
-                        } => {
-                            self.clear_ask_user_draft(interaction_id);
-                        }
-                        Effect::ResolveInteraction {
-                            resolution: loom_app_client::InteractionResolution::Denied { .. },
-                            ..
-                        } => {
-                            self.preserve_ask_user_draft(&modal);
-                        }
-                        _ => {}
-                    }
-                    let keep_pending_ext_ui = match &effect {
-                        Effect::ExtensionUiResolve { request_id, .. }
-                            if matches!(
-                                &modal,
-                                super::modals::Modal::ExtensionUi {
-                                    request_id: modal_id,
-                                    ..
-                                } if modal_id == request_id
-                            ) =>
-                        {
-                            if let Some(pending) = self.pending_extension_ui.get_mut(request_id) {
-                                pending.cancelling = true;
-                            }
-                            true
-                        }
-                        _ => false,
-                    };
-                    if !keep_pending_ext_ui {
-                        self.cleanup_closed_modal(&modal);
-                    }
-                    was_interaction
-                } else {
-                    false
-                };
-                if closed_interaction {
-                    self.advance_interaction_queue();
-                }
-                if self.read_only
-                    && let Some(label) = complete::read_only_effect_label(&effect)
-                {
-                    settings_effects.extend(self.reject_read_only(label));
-                    return DispatchOutcome::Handled(settings_effects);
-                }
-                if let Effect::JumpPendingApproval(target) = effect {
-                    return DispatchOutcome::Handled(self.jump_pending_approval(target.as_deref()));
-                }
-                settings_effects.push(effect);
-                DispatchOutcome::Handled(settings_effects)
+                self.finish_modal_close_with(effect, settings_effects)
             }
         }
     }

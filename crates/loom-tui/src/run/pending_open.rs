@@ -127,37 +127,18 @@ impl PendingOpenBuffers {
             if conn != connection_id {
                 continue;
             }
-            let has_show = entry.events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    PendingOpenNotification::ExtensionUiShow(show)
-                        if show.request_id == params.request_id
-                )
-            });
-            if has_show {
-                // Prune matching Show/Update entries in place so a closed modal
-                // cannot be resurrected even when the buffer is at capacity.
-                entry.events.retain(|ev| match ev {
-                    PendingOpenNotification::ExtensionUiShow(show) => {
-                        show.request_id != params.request_id
-                    }
-                    PendingOpenNotification::ExtensionUiUpdate(update) => {
-                        update.request_id != params.request_id
-                    }
-                    PendingOpenNotification::Session(_)
-                    | PendingOpenNotification::ExtensionUiClose(_) => true,
-                });
-                continue;
-            }
-            // Snapshot-seeded prompt: no Show is in the buffer, so drop any
-            // superseded Update and record Close for replay after the snapshot
-            // seeds the modal.
-            entry.events.retain(|ev| {
-                !matches!(
-                    ev,
-                    PendingOpenNotification::ExtensionUiUpdate(update)
-                        if update.request_id == params.request_id
-                )
+            // Prune matching Show/Update entries in place so a closed modal
+            // cannot be resurrected, and always retain a deduplicated Close so
+            // snapshot-seeded modals that also observed a Show still close.
+            entry.events.retain(|ev| match ev {
+                PendingOpenNotification::ExtensionUiShow(show) => {
+                    show.request_id != params.request_id
+                }
+                PendingOpenNotification::ExtensionUiUpdate(update) => {
+                    update.request_id != params.request_id
+                }
+                PendingOpenNotification::Session(_)
+                | PendingOpenNotification::ExtensionUiClose(_) => true,
             });
             let already_closed = entry.events.iter().any(|ev| {
                 matches!(
@@ -166,10 +147,22 @@ impl PendingOpenBuffers {
                         if close.request_id == params.request_id
                 )
             });
-            if !already_closed && entry.events.len() < MAX_PENDING_OPEN_EVENTS {
-                entry
-                    .events
-                    .push(PendingOpenNotification::ExtensionUiClose(params.clone()));
+            if !already_closed {
+                // Evict the oldest Session event when at capacity so a burst
+                // of transcript updates never drops an ExtensionUiClose.
+                if entry.events.len() >= MAX_PENDING_OPEN_EVENTS
+                    && let Some(pos) = entry
+                        .events
+                        .iter()
+                        .position(|ev| matches!(ev, PendingOpenNotification::Session(_)))
+                {
+                    entry.events.remove(pos);
+                }
+                if entry.events.len() < MAX_PENDING_OPEN_EVENTS {
+                    entry
+                        .events
+                        .push(PendingOpenNotification::ExtensionUiClose(params.clone()));
+                }
             }
         }
     }

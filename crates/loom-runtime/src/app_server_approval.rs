@@ -241,13 +241,7 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
             interaction.execution_scope_label.clone(),
         );
         let engine = self.build_engine();
-        let rules = match suggest_prefix_rules_or_exact(&request, &engine, &[]) {
-            Ok(suggestion) => suggestion.rules,
-            Err(_) => crate::permission::scoped_always_allow_rules_checked(
-                &request,
-                self.workspace_root.as_deref(),
-                &self.protected_paths,
-            )
+        let rules = suggest_prefix_rules_or_exact(&request, &engine, &[])
             .map_err(|reason| {
                 LoomError::new(
                     ErrorKind::InvalidRequest,
@@ -256,8 +250,8 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
                     ),
                 )
                 .with_retryable(false)
-            })?,
-        };
+            })?
+            .rules;
         if let Some(live) = &self.live {
             live.add_persistent_rules(&rules)?;
             // RuntimePermissionPolicy is the single authoritative evaluator so
@@ -310,13 +304,7 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
             );
         }
         let engine = self.build_engine();
-        let rules = match suggest_prefix_rules_or_exact(&request, &engine, &[]) {
-            Ok(suggestion) => suggestion.rules,
-            Err(_) => crate::permission::scoped_always_allow_rules_checked(
-                &request,
-                self.workspace_root.as_deref(),
-                &self.protected_paths,
-            )
+        let rules = suggest_prefix_rules_or_exact(&request, &engine, &[])
             .map_err(|reason| {
                 LoomError::new(
                     ErrorKind::InvalidRequest,
@@ -325,8 +313,8 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
                     ),
                 )
                 .with_retryable(false)
-            })?,
-        };
+            })?
+            .rules;
         if let Some(live) = &self.live {
             match scope {
                 GrantScope::Session { .. } => {
@@ -475,5 +463,105 @@ mod tests {
         let ask_rule = PermissionRule::new("run_cmd", PermissionDecision::ask("ask again"));
         live.add_persistent_rules(&[ask_rule]).unwrap();
         assert!(!remembered.matches(&req));
+    }
+
+    #[test]
+    fn remember_tool_approval_propagates_control_char_and_simulation_rejections() {
+        use crate::permission_grants::SessionGrantCache;
+        use crate::session::build_policy::{LivePermissionHandle, LivePermissionPolicyState};
+        use loom_core::PermissionDecision;
+
+        let annotations = ToolAnnotations {
+            shell_command_arg: Some("command".to_string()),
+            ..ToolAnnotations::default()
+        };
+
+        // Control chars (\x1b) must be rejected in both remember methods.
+        let control_interaction = PendingInteraction::new(
+            "call-esc",
+            InteractionKind::ToolApproval {
+                call_id: "call-esc".to_string(),
+                tool_name: "run_cmd".to_string(),
+                arguments: json!({"command": "echo \x1b[31mhi"}),
+                annotations: annotations.clone(),
+                reason: Some("needs approval".to_string()),
+            },
+        );
+        let recorder = RuntimeApprovalRecorder::new().with_workspace_root("/workspace");
+        let err = recorder
+            .remember_tool_approval(&control_interaction)
+            .err()
+            .expect("control chars must be rejected");
+        assert!(
+            err.message.contains("control characters"),
+            "unexpected error: {}",
+            err.message
+        );
+        let scoped_err = recorder
+            .remember_tool_approval_with_scope(
+                &control_interaction,
+                &GrantScope::Session {
+                    key: "echo".to_string(),
+                },
+            )
+            .err()
+            .expect("control chars must be rejected with scope");
+        assert!(
+            scoped_err.message.contains("control characters"),
+            "unexpected error: {}",
+            scoped_err.message
+        );
+
+        // Explicit Ask rule causing SimulationFailed must be rejected in both methods.
+        let ask_rule = PermissionRule::new("run_cmd", PermissionDecision::ask("always confirm"))
+            .with_command("cargo test*");
+        let live = LivePermissionHandle::new(
+            LivePermissionPolicyState::new(
+                PermissionMode::new(PermissionMode::DEFAULT),
+                vec![ask_rule],
+                PathBuf::from("/workspace"),
+                Vec::new(),
+                None,
+            ),
+            SessionGrantCache::new(),
+            None,
+            None,
+        );
+        let live_recorder = RuntimeApprovalRecorder::new()
+            .with_workspace_root("/workspace")
+            .with_live_permissions(live);
+        let sim_interaction = PendingInteraction::new(
+            "call-sim",
+            InteractionKind::ToolApproval {
+                call_id: "call-sim".to_string(),
+                tool_name: "run_cmd".to_string(),
+                arguments: json!({"command": "cargo test --lib"}),
+                annotations,
+                reason: Some("explicit ask rule".to_string()),
+            },
+        );
+        let sim_err = live_recorder
+            .remember_tool_approval(&sim_interaction)
+            .err()
+            .expect("simulation failure must be rejected");
+        assert!(
+            sim_err.message.contains("policy simulation"),
+            "unexpected error: {}",
+            sim_err.message
+        );
+        let sim_scoped_err = live_recorder
+            .remember_tool_approval_with_scope(
+                &sim_interaction,
+                &GrantScope::Session {
+                    key: "cargo test".to_string(),
+                },
+            )
+            .err()
+            .expect("simulation failure must be rejected with scope");
+        assert!(
+            sim_scoped_err.message.contains("policy simulation"),
+            "unexpected error: {}",
+            sim_scoped_err.message
+        );
     }
 }

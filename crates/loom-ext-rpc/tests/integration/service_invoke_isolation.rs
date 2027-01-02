@@ -480,3 +480,215 @@ async fn concurrent_sessions_and_overlapping_same_session_calls_never_cross_cont
     generation.shutdown(Duration::from_secs(1)).await.unwrap();
     gen_dual.shutdown(Duration::from_secs(1)).await.unwrap();
 }
+
+struct RevocableGuard {
+    token: String,
+    active: Arc<Mutex<BTreeSet<String>>>,
+    dropped: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for RevocableGuard {
+    fn drop(&mut self) {
+        self.active.lock().unwrap().remove(&self.token);
+        self.dropped.notify_waiters();
+    }
+}
+
+struct GuardedLeaseRouter {
+    active: Arc<Mutex<BTreeSet<String>>>,
+    seen: Arc<Mutex<Vec<(String, String)>>>,
+    seen_notify: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl HostServiceRouter for GuardedLeaseRouter {
+    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+        let Some(lease) = call.lease.as_ref() else {
+            return Err(ServiceError::LeaseInvalid {
+                reason: "call lease is required".to_string(),
+            });
+        };
+        if !self.active.lock().unwrap().contains(lease.as_str()) {
+            return Err(ServiceError::LeaseInvalid {
+                reason: format!("lease `{}` already revoked", lease.as_str()),
+            });
+        }
+        self.seen
+            .lock()
+            .unwrap()
+            .push((call.method.clone(), call.scope.session_id.clone()));
+        self.seen_notify.notify_waiters();
+        Ok(json!({ "ok": true }))
+    }
+
+    fn supports_service(&self, service: &str) -> bool {
+        service == "custom"
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        vec!["custom".to_string()]
+    }
+}
+
+#[tokio::test]
+async fn notify_callbacks_retain_lease_guards_until_eviction_or_shutdown() {
+    use loom_ext::abi::{LoadGenerationRequest, PROVIDER_REGISTER};
+    use std::collections::BTreeMap;
+
+    let active = Arc::new(Mutex::new(BTreeSet::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_notify = Arc::new(tokio::sync::Notify::new());
+    let router = Arc::new(GuardedLeaseRouter {
+        active: Arc::clone(&active),
+        seen: Arc::clone(&seen),
+        seen_notify: Arc::clone(&seen_notify),
+    });
+
+    let mut caps = BTreeSet::new();
+    for cap in [
+        TOOL_REGISTER,
+        COMMAND_REGISTER,
+        EVENT_SUBSCRIBE,
+        HOOK_REGISTER,
+        MIDDLEWARE_REGISTER,
+        CONTEXT_READ,
+        TOOL_INTERCEPT,
+        MODEL_REQUEST,
+        PROVIDER_REGISTER,
+        "custom:test",
+    ] {
+        caps.insert(cap.to_string());
+    }
+    let spec = ExtensionLoadSpec {
+        id: "rpc-notify-guards".to_string(),
+        origin: ExtensionOrigin::extension("rpc-notify-guards"),
+        manifest: AbiManifest {
+            id: "rpc-notify-guards".to_string(),
+            name: "rpc-notify-guards".to_string(),
+            version: "0.1.0".to_string(),
+            api_version: ABI_API_VERSION,
+            runtime: Some(RPC_RUNTIME_KIND.to_string()),
+            runtime_config: json!({
+                "command": [env!("CARGO_BIN_EXE_loom-rpc-fixture")],
+                "args": ["--v2", "--init-mode", "hardening"],
+                "limits": {
+                    "max_message_bytes": 1024 * 1024,
+                    "request_timeout_ms": 5000,
+                    "startup_timeout_ms": 5000,
+                    "shutdown_grace_ms": 300,
+                    "max_stderr_line_bytes": 4096
+                }
+            }),
+            requires: caps.iter().cloned().collect(),
+            ..AbiManifest::default()
+        },
+        root_dir: None,
+        config: Value::Null,
+        consented_capabilities: None,
+    };
+
+    active.lock().unwrap().insert("lease-init".to_string());
+    let generation = RpcRuntimeAdapter::new()
+        .load_generation(
+            LoadGenerationRequest::new(1, vec![spec], caps, router.clone()).with_leases(
+                BTreeMap::from([(
+                    "rpc-notify-guards".to_string(),
+                    CallLease::new("lease-init"),
+                )]),
+            ),
+        )
+        .await
+        .expect("load rpc notify guard fixture");
+    assert!(
+        generation.load_errors().is_empty(),
+        "unexpected load errors: {:?}",
+        generation.load_errors()
+    );
+    active.lock().unwrap().remove("lease-init");
+    seen.lock().unwrap().clear();
+
+    let lc_dropped = Arc::new(tokio::sync::Notify::new());
+    let bus_dropped = Arc::new(tokio::sync::Notify::new());
+    active
+        .lock()
+        .unwrap()
+        .extend(["lease-lc".to_string(), "lease-bus".to_string()]);
+    let lc_guard: Arc<dyn std::any::Any + Send + Sync> = Arc::new(RevocableGuard {
+        token: "lease-lc".to_string(),
+        active: Arc::clone(&active),
+        dropped: Arc::clone(&lc_dropped),
+    });
+    let bus_guard: Arc<dyn std::any::Any + Send + Sync> = Arc::new(RevocableGuard {
+        token: "lease-bus".to_string(),
+        active: Arc::clone(&active),
+        dropped: Arc::clone(&bus_dropped),
+    });
+
+    generation
+        .dispatch_lifecycle(
+            loom_ext::abi::LifecycleDispatchRequest::new(
+                loom_ext::abi::LifecycleEvent::TurnStart { turn: 1 },
+                AbiExecutionScope::root("sess-lc"),
+            )
+            .with_leases(BTreeMap::from([(
+                "rpc-notify-guards".to_string(),
+                CallLease::new("lease-lc"),
+            )]))
+            .with_lease_guards(vec![lc_guard]),
+        )
+        .await
+        .expect("dispatch_lifecycle should succeed");
+
+    generation
+        .dispatch_bus(
+            loom_ext::abi::BusDispatchRequest::new(loom_ext::abi::BusEnvelope {
+                topic: "demo/ping".to_string(),
+                payload: json!({ "n": 1 }),
+                sender: "host".to_string(),
+                generation: 1,
+                scope: AbiExecutionScope::root("sess-bus"),
+            })
+            .with_leases(BTreeMap::from([(
+                "rpc-notify-guards".to_string(),
+                CallLease::new("lease-bus"),
+            )]))
+            .with_lease_guards(vec![bus_guard]),
+        )
+        .await
+        .expect("dispatch_bus should succeed");
+
+    // Both guards were dropped by this caller after dispatch_* returned; the
+    // RPC transport must keep them alive so async service/invoke callbacks pass.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while seen.lock().unwrap().len() < 2 {
+            seen_notify.notified().await;
+        }
+    })
+    .await
+    .expect("both lifecycle/notify and bus/deliver callbacks should invoke host service");
+    let mut recorded = seen.lock().unwrap().clone();
+    recorded.sort();
+    assert_eq!(
+        recorded,
+        vec![
+            ("bus_ping".to_string(), "sess-bus".to_string()),
+            ("lifecycle_ping".to_string(), "sess-lc".to_string()),
+        ]
+    );
+
+    generation
+        .evict_extensions(
+            &BTreeSet::from(["rpc-notify-guards".to_string()]),
+            Duration::from_millis(300),
+        )
+        .await
+        .expect("evict_extensions should succeed");
+    assert!(
+        active.lock().unwrap().is_empty(),
+        "evicting extension must clear notify scopes and drop lease guards promptly"
+    );
+    generation
+        .shutdown(Duration::from_millis(300))
+        .await
+        .unwrap();
+}

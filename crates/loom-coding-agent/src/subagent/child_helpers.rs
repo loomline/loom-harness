@@ -9,7 +9,7 @@ use loom_subagent::{ChildRunResult, ScopedHandlePolicy};
 
 use super::SubagentContext;
 use super::spawn::ChildMetadata;
-use super::worktree::{format_worktree_diff, worktree_diff_summary, worktree_path_for};
+use super::worktree::{format_worktree_diff, worktree_diff_summary, worktree_path_for_config_dir};
 
 pub(super) enum WorktreeChoice {
     Flag(bool),
@@ -23,8 +23,9 @@ pub(super) fn resolve_worktree(
     worktree: &WorktreeChoice,
 ) -> Result<Option<PathBuf>, LoomError> {
     let path = match worktree {
-        WorktreeChoice::Flag(true) => Some(worktree_path_for(
+        WorktreeChoice::Flag(true) => Some(worktree_path_for_config_dir(
             &parent_context.workspace,
+            parent_context.config_dir(),
             child_session_id,
         )?),
         WorktreeChoice::Flag(false) => None,
@@ -32,8 +33,9 @@ pub(super) fn resolve_worktree(
             if let Some(path) = &metadata.worktree_path {
                 Some(path.clone())
             } else if metadata.worktree {
-                Some(worktree_path_for(
+                Some(worktree_path_for_config_dir(
                     &parent_context.workspace,
+                    parent_context.config_dir(),
                     child_session_id,
                 )?)
             } else {

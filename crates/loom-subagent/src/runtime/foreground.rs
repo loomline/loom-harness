@@ -566,12 +566,20 @@ impl SubagentRuntime {
                 SubAgentEvent::started(child_session_id.clone(), setup.spec.mode),
             );
             self.inner.notify_spawned(&child_session_id);
+            // Construct the RAII rollback guard before awaiting the async hook
+            // so dropping this future mid-await never wedges the child in Running.
+            let run = BackgroundRun::new(
+                self.inner.clone(),
+                child_session_id.clone(),
+                run_id,
+                setup,
+                None,
+            );
             self.inner
                 .emit_hook_async(HookEvent::SubagentSpawned {
                     child_session_id: child_session_id.clone(),
                 })
                 .await;
-            let run = BackgroundRun::new(self.inner.clone(), child_session_id, run_id, setup, None);
             let _ = std::panic::catch_unwind(AssertUnwindSafe(move || {
                 spawner.spawn(Box::pin(async move {
                     run_background_attempt(run, next_input, next_cancel, BackgroundAttempt::Resume)

@@ -15,6 +15,10 @@ pub(crate) struct BackgroundTracker {
 struct TrackerInner {
     active: AtomicUsize,
     ids: StdMutex<HashSet<String>>,
+    /// Children ever admitted as background runs whose task wakers remain
+    /// active; distinguishes pruned background children (eligible for
+    /// cold-resume on task completion) from foreground-only child runs.
+    wake_eligible: StdMutex<HashSet<String>>,
 }
 
 impl BackgroundTracker {
@@ -27,6 +31,12 @@ impl BackgroundTracker {
         if ids.insert(child_session_id.to_string()) {
             self.inner.active.fetch_add(1, Ordering::SeqCst);
         }
+        drop(ids);
+        self.inner
+            .wake_eligible
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(child_session_id.to_string());
     }
 
     pub(super) fn untrack(&self, child_session_id: &str) {
@@ -45,6 +55,22 @@ impl BackgroundTracker {
         }
     }
 
+    pub(super) fn is_wake_eligible(&self, child_session_id: &str) -> bool {
+        self.inner
+            .wake_eligible
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(child_session_id)
+    }
+
+    pub(super) fn clear_wake_eligible(&self, child_session_id: &str) {
+        self.inner
+            .wake_eligible
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(child_session_id);
+    }
+
     pub(super) fn active_count(&self) -> usize {
         self.inner.active.load(Ordering::SeqCst)
     }
@@ -56,6 +82,12 @@ impl BackgroundTracker {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         ids.clear();
+        drop(ids);
+        self.inner
+            .wake_eligible
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         self.inner.active.store(0, Ordering::SeqCst);
     }
 }
@@ -67,6 +99,14 @@ impl SubagentHost {
 
     pub(crate) fn untrack_background(&self, child_session_id: &str) {
         self.inner.background.untrack(child_session_id);
+    }
+
+    pub(crate) fn is_background_wake_eligible(&self, child_session_id: &str) -> bool {
+        self.inner.background.is_wake_eligible(child_session_id)
+    }
+
+    pub(crate) fn clear_background_wake_eligible(&self, child_session_id: &str) {
+        self.inner.background.clear_wake_eligible(child_session_id);
     }
 
     pub(crate) fn clear_background(&self) {

@@ -18,7 +18,7 @@ use crate::permission::ChildWorktreeAccess;
 use super::spawn::child_metadata;
 use super::worktree::{
     combine_warning_diff, format_worktree_diff, remove_worktree, worktree_diff_summary,
-    worktree_path_for,
+    worktree_path_for_config_dir,
 };
 use super::{SubagentContext, SubagentHost};
 
@@ -552,9 +552,12 @@ impl SubagentHost {
         self.notify_child_lifecycle(parent_id, child_session_id);
         let worktree_path = match metadata.worktree_path.clone() {
             Some(path) => Some(path),
-            None if metadata.worktree => {
-                worktree_path_for(&parent_context.workspace, child_session_id).ok()
-            }
+            None if metadata.worktree => worktree_path_for_config_dir(
+                &parent_context.workspace,
+                parent_context.config_dir(),
+                child_session_id,
+            )
+            .ok(),
             None => None,
         };
         let Some(path) = worktree_path.as_deref().filter(|p| p.is_dir()) else {

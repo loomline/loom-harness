@@ -257,7 +257,11 @@ pub(crate) fn prepare_coding_host(
         {
             notifications.set_wake_turn_limit(Some(ADVISORY_WAKE_TURN_LIMIT));
         }
-        let plan = crate::permission::PlanModeState::new(&workspace, &session_id);
+        let plan = crate::permission::PlanModeState::with_config_dir(
+            &workspace,
+            &session_id,
+            Some(&config_dir),
+        );
         if !created_new {
             hydrate_plan_state_from_store(pinned_store.as_ref(), &session_id, &plan);
         }

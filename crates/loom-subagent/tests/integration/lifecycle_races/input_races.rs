@@ -376,3 +376,128 @@ async fn stop_from_completed_event_sink_is_rejected_and_completion_publishes() {
         ]
     );
 }
+
+#[test]
+fn queue_input_during_finishing_queues_and_resumes_after_publication() {
+    let done = DoneSignal::new();
+    let runtime = SubagentRuntime::with_spawner(
+        SubagentLimits::new(1, 5),
+        Arc::new(SignalingSpawner { done: done.clone() }),
+    );
+    let launcher = Arc::new(TestLauncher::new("child-1"));
+    let runner = Arc::new(ScriptedRunner::new(
+        Ok(completed("first")),
+        Ok(completed("woken-after-finish")),
+    ));
+    let (_events, event_sink) = event_recorder();
+    let (notif_tx, mut notif_rx) = unbounded_channel::<ChildNotification>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let block_first = Arc::new(AtomicBool::new(true));
+    let sink: ChildNotificationSink = Arc::new(move |notification| {
+        let first = block_first.swap(false, Ordering::SeqCst);
+        let _ = notif_tx.send(notification);
+        if first {
+            let _ = release_rx.lock().unwrap().recv();
+        }
+    });
+
+    futures::executor::block_on(runtime.delegate_background(
+        launcher,
+        runner,
+        fresh_spec(),
+        "first",
+        loom_subagent::ChildTarget::new(&SubagentDefinition::named("subagent"), 1),
+        loom_subagent::BackgroundCallbacks::new(sink).with_events(Some(event_sink)),
+    ))
+    .unwrap();
+    let first = futures::executor::block_on(notif_rx.recv()).unwrap();
+    assert_eq!(first.text, "first");
+
+    let outcome = runtime
+        .queue_input_with_outcome("child-1", "wake task")
+        .expect("queue_input during finishing must queue instead of failing");
+    assert_eq!(outcome, SendInputOutcome::Queued);
+
+    release_tx.send(()).unwrap();
+    let second = futures::executor::block_on(notif_rx.recv()).unwrap();
+    assert_eq!(second.text, "woken-after-finish");
+    done.wait_for(2);
+    assert_eq!(
+        runtime.child_status("child-1").unwrap().state,
+        ChildState::Idle
+    );
+}
+
+#[tokio::test]
+async fn dropping_delegate_background_during_spawned_hook_does_not_wedge_child_running() {
+    struct PendingSpawnedHook {
+        entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+        release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl loom_core::Hook for PendingSpawnedHook {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &loom_core::HookEvent,
+        ) -> Result<(), LoomError> {
+            if matches!(event, loom_core::HookEvent::SubagentSpawned { .. }) {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.release_rx.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (_release_tx, release_rx) = oneshot::channel();
+    let mut hooks = loom_core::HookRegistry::new();
+    hooks.add(Arc::new(PendingSpawnedHook {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    }));
+    let done = DoneSignal::new();
+    let runtime = SubagentRuntime::with_spawner(
+        SubagentLimits::new(1, 5),
+        Arc::new(SignalingSpawner { done }),
+    )
+    .with_hooks(hooks);
+    let launcher = Arc::new(TestLauncher::new("child-hook"));
+    let runner = Arc::new(ScriptedRunner::new(
+        Ok(completed("never")),
+        Ok(completed("never")),
+    ));
+    let (_notifications, sink) = notification_channel();
+    let target_def = SubagentDefinition::named("subagent");
+
+    let mut delegate_fut = Box::pin(runtime.delegate_background(
+        launcher,
+        runner,
+        fresh_spec(),
+        "first",
+        loom_subagent::ChildTarget::new(&target_def, 1),
+        loom_subagent::BackgroundCallbacks::new(sink),
+    ));
+    tokio::select! {
+        _ = &mut delegate_fut => panic!("delegate_background should wait on pending hook"),
+        _ = entered_rx => {}
+    }
+    // Dropping delegate_fut while SubagentSpawned is pending must unwind cleanly.
+    drop(delegate_fut);
+
+    let status = runtime
+        .child_status("child-hook")
+        .expect("child should still be tracked after rollback");
+    assert_ne!(
+        status.state,
+        ChildState::Running,
+        "child must not stay wedged in Running after cancelling during SubagentSpawned hook"
+    );
+}

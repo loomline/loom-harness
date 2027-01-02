@@ -44,6 +44,11 @@ pub(in crate::handlers) async fn session_set_model(
     ensure_mutable(&runtime)?;
     let (is_running, is_paused) = {
         let state = runtime.shared.state.lock().await;
+        // Reject non-turn exclusive operations before taking the lock-free
+        // handle path on paused sessions so model state never mutates mid-op.
+        if state.is_non_turn_op_running() {
+            state.ensure_idle_for("change model")?;
+        }
         (
             state.is_turn_running(),
             runtime.shared.pause_reason().is_some(),
@@ -648,5 +653,100 @@ mod tests {
         let last = calls.lock().unwrap().last().cloned().unwrap();
         let info_model = runtime.shared.state.lock().await.info.model.clone();
         assert_eq!(info_model.as_deref(), Some(last.as_str()));
+    }
+
+    #[tokio::test]
+    async fn set_model_rejects_non_turn_exclusive_op_on_paused_session() {
+        struct RecordingModelSwitchHandle {
+            calls: Arc<AtomicUsize>,
+        }
+        impl crate::backend::ModelSwitchHandle for RecordingModelSwitchHandle {
+            fn request_model_switch(
+                &self,
+                model: &str,
+            ) -> Result<crate::backend::ModelSwitchOutcome, LoomError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::backend::ModelSwitchOutcome::Applied {
+                    model: model.to_string(),
+                    provider: None,
+                    woke_paused: true,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn loom_session::SessionStore> =
+            Arc::new(loom_session::FileSessionStore::new(dir.path()));
+        let session_id = store.create().unwrap().id;
+        let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+        let config = crate::server::ServerConfig::new(Arc::new(FileBlobStore::for_dir(
+            dir.path().join("blobs"),
+        )))
+        .with_store(store.clone());
+        let factory: crate::backend::BackendFactory =
+            Arc::new(|_| Err(LoomError::new(ErrorKind::Internal, "unused")));
+        let state = Arc::new(ConnectionState::new(config, factory, outbound.clone()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runtime = Arc::new(crate::runtime::SessionRuntime {
+            shared: Arc::new(crate::runtime::RuntimeShared::new(
+                session_id.clone(),
+                store.clone(),
+                outbound,
+                8,
+            )),
+            backend: tokio::sync::Mutex::new(Box::new(BusyFallbackBackend {
+                session_id: session_id.clone(),
+                store,
+            })),
+            extension_ui: None,
+            extensions_enabled: true,
+            ownership: crate::runtime::RuntimeOwnership::Standalone,
+            detached: std::sync::atomic::AtomicBool::new(false),
+            background_tasks: std::sync::Mutex::new(Vec::new()),
+        });
+        runtime
+            .shared
+            .set_model_switch_handle(Some(Arc::new(RecordingModelSwitchHandle {
+                calls: calls.clone(),
+            })));
+        runtime.shared.set_pause_reason(Some("waiting".to_string()));
+        state
+            .ownership
+            .insert(session_id.clone(), runtime.clone())
+            .await;
+
+        for kind in [
+            crate::runtime::ExclusiveOpKind::Command,
+            crate::runtime::ExclusiveOpKind::Compaction,
+            crate::runtime::ExclusiveOpKind::BranchOp,
+        ] {
+            runtime
+                .shared
+                .state
+                .lock()
+                .await
+                .set_non_turn_op_for_test(kind, loom_core::CancellationToken::new());
+            let err = session_set_model(
+                &state,
+                &Request::new(1, methods::SESSION_SET_MODEL).with_params(json!({
+                    "session_id": session_id,
+                    "model": "gpt-test"
+                })),
+            )
+            .await
+            .expect_err("paused session with active non-turn op must reject set_model");
+            assert_eq!(err.code, error_codes::INVALID_STATE);
+            runtime
+                .shared
+                .state
+                .lock()
+                .await
+                .clear_exclusive_op_for_test();
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "lock-free model switch handle must never be invoked during non-turn exclusive ops"
+        );
     }
 }

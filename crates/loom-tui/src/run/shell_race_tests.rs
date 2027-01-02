@@ -600,3 +600,109 @@ async fn pending_open_snapshot_seeded_extension_ui_applies_update_and_close() {
     assert!(!state2.modals.has_extension_ui("req-snap-2"));
     assert!(state2.pending_extension_ui.is_empty());
 }
+
+#[tokio::test]
+async fn pending_open_show_and_close_still_closes_snapshot_seeded_modal() {
+    let (client, _events, _peer) = connect_client().await;
+    let mut shell = Shell::new(vec![runtime("conn-a", client)], Vec::new());
+
+    shell.register_pending_open("conn-a", "sess-both");
+    let _ = shell.handle_connection_event("conn-a", show_ui("sess-both", "req-both"));
+    let _ = shell.handle_connection_event("conn-a", update_ui("req-both", "Updated"));
+    let _ = shell.handle_connection_event("conn-a", close_ui("req-both"));
+    // Duplicate close stays deduplicated.
+    let _ = shell.handle_connection_event("conn-a", close_ui("req-both"));
+
+    let buffered = shell.take_pending_open("conn-a", "sess-both");
+    assert_eq!(buffered.len(), 1);
+    assert!(matches!(
+        buffered[0],
+        super::pending_open::PendingOpenNotification::ExtensionUiClose(_)
+    ));
+
+    let mut snap = snapshot("sess-both", 1, 1);
+    snap.pending_extension_ui
+        .push(loom_app_client::ExtensionUiShowParams {
+            session_id: "sess-both".to_string(),
+            request_id: "req-both".to_string(),
+            extension: "ext-a".to_string(),
+            generation: 1,
+            document: ui_doc("Seeded"),
+        });
+    let mut state = AppState::from_snapshot(&snap);
+    assert!(state.modals.has_extension_ui("req-both"));
+    for notification in buffered {
+        match notification {
+            super::pending_open::PendingOpenNotification::Session(params) => {
+                let _ = state.handle_session_event(&params);
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiShow(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiShow(params));
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiUpdate(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiUpdate(params));
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiClose(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiClose(params));
+            }
+        }
+    }
+    assert!(
+        !state.modals.has_extension_ui("req-both"),
+        "snapshot-seeded modal must still close even when Show was also buffered"
+    );
+    assert!(state.pending_extension_ui.is_empty());
+}
+
+#[tokio::test]
+async fn pending_open_extension_ui_close_survives_full_session_event_burst() {
+    let (client, _events, _peer) = connect_client().await;
+    let mut shell = Shell::new(vec![runtime("conn-a", client)], Vec::new());
+
+    shell.register_pending_open("conn-a", "sess-burst");
+    for seq in 1..=1024 {
+        let _ = shell.handle_connection_event("conn-a", agent_end_event("sess-burst", seq));
+    }
+    let _ = shell.handle_connection_event("conn-a", close_ui("req-burst"));
+
+    let buffered = shell.take_pending_open("conn-a", "sess-burst");
+    assert_eq!(buffered.len(), 1024);
+    assert!(buffered.iter().any(|ev| matches!(
+        ev,
+        super::pending_open::PendingOpenNotification::ExtensionUiClose(close)
+            if close.request_id == "req-burst"
+    )));
+
+    let mut snap = snapshot("sess-burst", 1, 1);
+    snap.pending_extension_ui
+        .push(loom_app_client::ExtensionUiShowParams {
+            session_id: "sess-burst".to_string(),
+            request_id: "req-burst".to_string(),
+            extension: "ext-a".to_string(),
+            generation: 1,
+            document: ui_doc("Seeded"),
+        });
+    let mut state = AppState::from_snapshot(&snap);
+    assert!(state.modals.has_extension_ui("req-burst"));
+    for notification in buffered {
+        match notification {
+            super::pending_open::PendingOpenNotification::Session(params) => {
+                let _ = state.handle_session_event(&params);
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiShow(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiShow(params));
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiUpdate(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiUpdate(params));
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiClose(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiClose(params));
+            }
+        }
+    }
+    assert!(
+        !state.modals.has_extension_ui("req-burst"),
+        "ExtensionUiClose must evict oldest Session event rather than drop on full buffer"
+    );
+    assert!(state.pending_extension_ui.is_empty());
+}

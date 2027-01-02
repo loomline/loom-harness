@@ -137,7 +137,7 @@ impl AdapterGeneration for RpcAdapterGeneration {
             event,
             scope,
             leases,
-            ..
+            lease_guards,
         } = request;
         let mut first_error = None;
         for ext in self.snapshot_extensions() {
@@ -147,8 +147,12 @@ impl AdapterGeneration for RpcAdapterGeneration {
                 ext.transport.next_call_id()
             );
             let lease = self.resolve_lease(&ext.extension_id, &leases);
-            ext.transport
-                .record_notify_scope(&call_id, &scope, lease.as_ref());
+            ext.transport.record_notify_scope(
+                &call_id,
+                &scope,
+                lease.as_ref(),
+                lease_guards.clone(),
+            );
             let mut params = json!({
                 "call_id": call_id,
                 "event": &event,
@@ -179,7 +183,11 @@ impl AdapterGeneration for RpcAdapterGeneration {
     }
 
     async fn dispatch_bus(&self, request: BusDispatchRequest) -> Result<(), LoomError> {
-        let BusDispatchRequest { envelope, leases } = request;
+        let BusDispatchRequest {
+            envelope,
+            leases,
+            lease_guards,
+        } = request;
         let mut first_error = None;
         for ext in self.snapshot_extensions() {
             if !matches_bus_topic(&ext.bus_topics, &envelope.topic) {
@@ -191,8 +199,12 @@ impl AdapterGeneration for RpcAdapterGeneration {
                 ext.transport.next_call_id()
             );
             let lease = self.resolve_lease(&ext.extension_id, &leases);
-            ext.transport
-                .record_notify_scope(&call_id, &envelope.scope, lease.as_ref());
+            ext.transport.record_notify_scope(
+                &call_id,
+                &envelope.scope,
+                lease.as_ref(),
+                lease_guards.clone(),
+            );
             let mut params = match serde_json::to_value(&envelope) {
                 Ok(value) => value,
                 Err(error) => {
@@ -253,6 +265,9 @@ impl AdapterGeneration for RpcAdapterGeneration {
             *extensions = kept;
             removed
         };
+        for ext in &evicted {
+            ext.transport.clear_notify_scopes();
+        }
         let futures = evicted.iter().map(|ext| ext.transport.shutdown(grace));
         let results = futures::future::join_all(futures).await;
         for result in results {

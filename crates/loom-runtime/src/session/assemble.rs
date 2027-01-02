@@ -251,6 +251,8 @@ impl RuntimeSession {
                 &resolved,
                 #[cfg(feature = "extensions")]
                 composite_host.as_ref(),
+                #[cfg(feature = "extensions")]
+                initial_scope.clone(),
                 &hooks,
             )?,
         };

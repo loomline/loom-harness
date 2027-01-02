@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use loom_core::{AgentInput, CancellationToken, LoomError, Message, PermissionDecision};
@@ -640,11 +640,41 @@ impl RuntimeState {
     }
 }
 
+/// Clears a non-turn exclusive op slot and either discards queued follow-ups
+/// (when killed or cancelled) or promotes the next follow-up (when live and
+/// idle), keeping `user_input_pending` synchronized with `state`.
+async fn clear_and_promote_locked(
+    runtime: Option<&Arc<super::SessionRuntime>>,
+    shared: &Arc<super::RuntimeShared>,
+    state: &mut RuntimeState,
+    token: &CancellationToken,
+) {
+    let cleared = state.clear_non_turn_op_if_token(token);
+    if !cleared {
+        return;
+    }
+    if shared.is_killed() || token.is_cancelled() {
+        state.follow_ups.clear();
+        if state.clear_tracked_follow_ups() {
+            shared.emit_queued_inputs_locked(state).await;
+        }
+    } else if !shared.is_closed()
+        && state.is_idle()
+        && !state.follow_ups.is_empty()
+        && let Some(runtime) = runtime
+    {
+        crate::turn::promote_follow_up_locked(runtime, state).await;
+    }
+    shared.sync_user_input_pending(state);
+}
+
 /// RAII owner of a non-turn [`SessionExclusiveOp`] (`Compaction`, `BranchOp`,
 /// or `Command`). Clears the slot only if the stored token still matches this
-/// guard's token, including on task abort or panic unwind.
+/// guard's token, including on task abort or panic unwind, and promotes queued
+/// follow-ups when the session returns to idle.
 pub(crate) struct ExclusiveOpGuard {
     shared: Arc<super::RuntimeShared>,
+    runtime: Option<Weak<super::SessionRuntime>>,
     pub(crate) token: CancellationToken,
     cleared: bool,
 }
@@ -663,13 +693,14 @@ impl ExclusiveOpGuard {
         state.begin_non_turn_op(kind, token.clone(), busy_message)?;
         Ok(Self {
             shared: Arc::clone(&runtime.shared),
+            runtime: Some(Arc::downgrade(runtime)),
             token,
             cleared: false,
         })
     }
 
     pub(crate) fn from_locked(
-        shared: Arc<super::RuntimeShared>,
+        runtime: &Arc<super::SessionRuntime>,
         state: &mut RuntimeState,
         kind: ExclusiveOpKind,
         token: CancellationToken,
@@ -677,20 +708,17 @@ impl ExclusiveOpGuard {
     ) -> Result<Self, RpcError> {
         state.begin_non_turn_op(kind, token.clone(), busy_message)?;
         Ok(Self {
-            shared,
+            shared: Arc::clone(&runtime.shared),
+            runtime: Some(Arc::downgrade(runtime)),
             token,
             cleared: false,
         })
     }
 
-    pub(crate) fn disarm(&mut self) {
-        self.cleared = true;
-    }
-
-    pub(crate) async fn clear(mut self) {
+    pub(crate) async fn clear_and_promote(mut self, runtime: &Arc<super::SessionRuntime>) {
         self.cleared = true;
         let mut state = self.shared.state.lock().await;
-        state.clear_non_turn_op_if_token(&self.token);
+        clear_and_promote_locked(Some(runtime), &self.shared, &mut state, &self.token).await;
     }
 }
 
@@ -701,15 +729,53 @@ impl Drop for ExclusiveOpGuard {
         }
         self.cleared = true;
         if let Ok(mut state) = self.shared.state.try_lock() {
-            state.clear_non_turn_op_if_token(&self.token);
+            let cleared = state.clear_non_turn_op_if_token(&self.token);
+            if cleared && !state.follow_ups.is_empty() {
+                if self.shared.is_killed() || self.token.is_cancelled() {
+                    state.follow_ups.clear();
+                    let had_tracked = state.clear_tracked_follow_ups();
+                    self.shared.sync_user_input_pending(&state);
+                    if had_tracked && let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let shared = Arc::clone(&self.shared);
+                        handle.spawn(async move {
+                            let mut state = shared.state.lock().await;
+                            shared.emit_queued_inputs_locked(&mut state).await;
+                        });
+                    }
+                } else if !self.shared.is_closed()
+                    && state.is_idle()
+                    && let Some(runtime) = self.runtime.as_ref().and_then(Weak::upgrade)
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    let token = self.token.clone();
+                    handle.spawn(async move {
+                        let mut state = runtime.shared.state.lock().await;
+                        if runtime.shared.is_killed() || token.is_cancelled() {
+                            state.follow_ups.clear();
+                            if state.clear_tracked_follow_ups() {
+                                runtime.shared.emit_queued_inputs_locked(&mut state).await;
+                            }
+                        } else if !runtime.shared.is_closed()
+                            && state.is_idle()
+                            && !state.follow_ups.is_empty()
+                        {
+                            crate::turn::promote_follow_up_locked(&runtime, &mut state).await;
+                        }
+                        runtime.shared.sync_user_input_pending(&state);
+                    });
+                }
+            } else if cleared {
+                self.shared.sync_user_input_pending(&state);
+            }
             return;
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let shared = Arc::clone(&self.shared);
+            let runtime = self.runtime.as_ref().and_then(Weak::upgrade);
             let token = self.token.clone();
             handle.spawn(async move {
                 let mut state = shared.state.lock().await;
-                state.clear_non_turn_op_if_token(&token);
+                clear_and_promote_locked(runtime.as_ref(), &shared, &mut state, &token).await;
             });
         }
     }

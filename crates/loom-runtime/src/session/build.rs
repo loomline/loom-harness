@@ -48,6 +48,7 @@ pub(crate) fn select_provider(
     #[cfg(feature = "extensions")] composite_host: Option<
         &Arc<loom_ext_host::CompositeExtensionHost>,
     >,
+    #[cfg(feature = "extensions")] scope: loom_ext::abi::AbiExecutionScope,
     hooks: &RuntimeHooks,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     super::provider_ops::select_provider_with_auth(
@@ -56,28 +57,23 @@ pub(crate) fn select_provider(
         resolved,
         #[cfg(feature = "extensions")]
         composite_host,
+        #[cfg(feature = "extensions")]
+        scope,
         hooks,
     )
     .map(|(provider, _)| provider)
 }
 
-/// Like [`select_provider`], consulting an explicit candidate or committed
-/// [`loom_ext::abi::ExtensionContributionSet`] instead of querying a live host.
 #[cfg(feature = "extensions")]
 pub(crate) fn select_provider_with_contributions(
     services: &SessionServices,
     config: &RuntimeConfig,
     resolved: &ResolvedModel,
-    #[cfg(feature = "extensions")] contributions: Option<&loom_ext::abi::ExtensionContributionSet>,
+    scoped: Option<&Arc<loom_ext_host::ScopedContributions>>,
     hooks: &RuntimeHooks,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     super::provider_ops::select_provider_with_contributions_and_auth(
-        services,
-        config,
-        resolved,
-        #[cfg(feature = "extensions")]
-        contributions,
-        hooks,
+        services, config, resolved, scoped, hooks,
     )
     .map(|(provider, _)| provider)
 }

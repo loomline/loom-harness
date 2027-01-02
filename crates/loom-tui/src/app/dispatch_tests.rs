@@ -689,3 +689,83 @@ fn session_picker_blocks_rename_and_delete_on_read_only_tab() {
         state.status_hint
     );
 }
+
+#[test]
+fn read_only_extension_ui_submit_resets_submitting_and_esc_cleans_pending() {
+    use loom_app_client::{ClientEvent, ExtensionUiShowParams, UiAction, UiDocument, UiNode};
+
+    let show = ExtensionUiShowParams {
+        session_id: "s1".to_string(),
+        request_id: "req-ro".to_string(),
+        extension: "ext-test".to_string(),
+        generation: 1,
+        document: UiDocument {
+            title: Some("Confirm".to_string()),
+            body: vec![UiNode::Text {
+                text: "Proceed?".to_string(),
+                link: None,
+            }],
+            actions: vec![UiAction {
+                id: "ok".to_string(),
+                label: "OK".to_string(),
+                style: Default::default(),
+            }],
+        },
+    };
+
+    let mut state = test_state(Vec::new());
+    state.read_only = true;
+    let _ = state.handle_client_event(ClientEvent::ExtensionUiShow(show.clone()));
+    assert!(state.modals.has_extension_ui("req-ro"));
+    assert!(state.pending_extension_ui.contains_key("req-ro"));
+
+    // Submitting on a read-only tab drops the RPC, emits the read-only hint,
+    // and resets submitting = false so the modal is not wedged.
+    let submit_effects = state.handle_key(KeyStroke::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        submit_effects.is_empty(),
+        "read_only tab must drop ExtensionUiResolve submit, got {submit_effects:?}"
+    );
+    assert!(
+        state
+            .status_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("read-only")),
+        "expected read-only hint on submit, got {:?}",
+        state.status_hint
+    );
+    match state.modals.extension_ui_mut("req-ro") {
+        Some(super::super::modals::Modal::ExtensionUi { submitting, .. }) => {
+            assert!(
+                !*submitting,
+                "ExtensionUi modal must not remain stuck in submitting=true on read-only tab"
+            );
+        }
+        other => panic!("expected open ExtensionUi modal, got {other:?}"),
+    }
+
+    // Cancelling via Esc on a read-only tab removes pending_extension_ui
+    // without stranding cancelling = true.
+    state.status_hint = None;
+    let cancel_effects = state.handle_key(KeyStroke::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(
+        cancel_effects.is_empty(),
+        "read_only tab must drop ExtensionUiResolve cancel, got {cancel_effects:?}"
+    );
+    assert!(
+        !state.modals.has_extension_ui("req-ro"),
+        "Esc should close the ExtensionUi modal locally"
+    );
+    assert!(
+        !state.pending_extension_ui.contains_key("req-ro"),
+        "read_only Esc must remove pending_extension_ui instead of stranding cancelling=true"
+    );
+    assert!(
+        state
+            .status_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("read-only")),
+        "expected read-only hint on Esc, got {:?}",
+        state.status_hint
+    );
+}

@@ -355,7 +355,7 @@ local function rehydrate_state(ctx)
     swarm_state.title = trim(latest_value.title)
   end
   if type(latest_value.board_id) == "string" and trim(latest_value.board_id) ~= "" then
-    swarm_state.board_id = trim(latest_value.board_id)
+    swarm_state.board_id = sanitize_id(latest_value.board_id, swarm_state.board_id)
   end
   if type(latest_value.monitor_timer_id) == "string" and trim(latest_value.monitor_timer_id) ~= "" then
     swarm_state.monitor_timer_id = trim(latest_value.monitor_timer_id)

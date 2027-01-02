@@ -454,6 +454,60 @@ fn suggest_scoped_rules_rejects_banned_launchers_and_never_falls_back_tool_wide(
 }
 
 #[test]
+fn suggest_scoped_rules_rejects_control_characters() {
+    let escaped = shell_request("default", "run", "echo ok\x1b[31m", None);
+    assert_eq!(
+        loom_policy::suggest_scoped_rules_checked(&escaped, None, &[]),
+        Err(loom_policy::ScopedRuleRejectReason::ControlChars)
+    );
+    let bell = shell_request("default", "run", "echo ok\x07", None);
+    assert_eq!(
+        loom_policy::suggest_scoped_rules_checked(&bell, None, &[]),
+        Err(loom_policy::ScopedRuleRejectReason::ControlChars)
+    );
+}
+
+#[test]
+fn compound_readonly_segments_do_not_piggyback_on_outside_workspace_workdir_allow() {
+    let ws = std::path::Path::new("/ws");
+    let engine = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT))
+        .with_workspace_root(ws)
+        .with_readonly_shell_classifier(loom_policy::ReadOnlyShellPolicy::default())
+        .with_rule(
+            PermissionRule::new("run", PermissionDecision::allow())
+                .with_command("echo ok")
+                .with_workdir("/untrusted"),
+        );
+
+    for cmd in ["cargo check && echo ok", "git status && echo ok"] {
+        let decision = engine.evaluate(&shell_request("default", "run", cmd, Some("/untrusted")));
+        assert!(
+            !matches!(decision, PermissionDecision::Allow),
+            "compound command `{cmd}` outside workspace must not be allowed: {decision:?}"
+        );
+    }
+
+    // Inside the workspace, a matching rule for the non-readonly segment still allows.
+    let inside_engine = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT))
+        .with_workspace_root(ws)
+        .with_readonly_shell_classifier(loom_policy::ReadOnlyShellPolicy::default())
+        .with_rule(
+            PermissionRule::new("run", PermissionDecision::allow())
+                .with_command("echo ok")
+                .with_workdir("/ws/sub"),
+        );
+    assert_eq!(
+        inside_engine.evaluate(&shell_request(
+            "default",
+            "run",
+            "git status && echo ok",
+            Some("/ws/sub")
+        )),
+        PermissionDecision::allow()
+    );
+}
+
+#[test]
 fn policy_snapshot_and_narrowed_policy_preserve_workspace_root_and_protected_paths() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path().join("ws");

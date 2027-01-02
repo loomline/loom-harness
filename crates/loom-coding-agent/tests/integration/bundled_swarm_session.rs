@@ -316,3 +316,118 @@ async fn swarm_resets_on_session_switch_and_rehydrates_on_return() {
 
     generation.shutdown(Duration::from_secs(1)).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn swarm_sanitizes_poisoned_board_id_on_session_start_rehydration() {
+    let dir = tempdir().unwrap();
+    let ext_dir = dir.path().join("loom-swarm");
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(ext_dir.join("main.lua"), SWARM_MAIN_LUA).unwrap();
+
+    let board_service = Arc::new(SharedBoardService::new(Arc::new(MemoryBoardStore::new())));
+    let timer_service = Arc::new(LazyTimerService::new());
+    let router = Arc::new(ScopedServiceRouter::new());
+    router.register_service(Arc::new(RuntimeBoardService::new(board_service)));
+    router.register_service(timer_service);
+    router.register_service(Arc::new(RuntimeSubagentService::with_port(Arc::new(
+        StubSubagentPort,
+    ))));
+
+    let entries_by_session: Arc<Mutex<HashMap<String, Vec<Value>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    entries_by_session.lock().unwrap().insert(
+        "sess-poison".to_string(),
+        vec![json!({
+            "type": "state",
+            "key": "loom:swarm:state",
+            "revision": 1,
+            "value": {
+                "title": "swarm-poison",
+                "board_id": "../../other/board!@#",
+                "members": [],
+                "groups": {},
+            }
+        })],
+    );
+    router.register_service(Arc::new(ScopedSessionReadService {
+        entries: Arc::clone(&entries_by_session),
+    }));
+
+    let caps = swarm_caps();
+    let mut grants = HashMap::new();
+    grants.insert("loom-swarm".to_string(), caps.clone());
+    router.sync_generation(1, grants);
+
+    let spec = ExtensionLoadSpec {
+        id: "loom-swarm".to_string(),
+        origin: ExtensionOrigin::extension("loom-swarm"),
+        manifest: AbiManifest {
+            id: "loom-swarm".to_string(),
+            name: "loom-swarm".to_string(),
+            version: "0.1.0".to_string(),
+            api_version: ABI_API_VERSION,
+            runtime: Some("lua".to_string()),
+            runtime_config: json!({}),
+            entry: Some("main.lua".to_string()),
+            description: None,
+            requires: caps.iter().cloned().collect(),
+            optional_requires: Vec::new(),
+            depends_on: Vec::new(),
+            config_schema: None,
+            sha256: None,
+            ..AbiManifest::default()
+        },
+        root_dir: Some(ext_dir),
+        config: json!({ "monitor_enabled": false }),
+        consented_capabilities: None,
+    };
+
+    let adapter = LuaRuntimeAdapter::new();
+    let generation = adapter
+        .load_generation(loom_ext::abi::LoadGenerationRequest::new(
+            1,
+            vec![spec],
+            caps,
+            router,
+        ))
+        .await
+        .unwrap();
+    assert!(generation.load_errors().is_empty());
+
+    let scope = AbiExecutionScope::root("sess-poison");
+    generation
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
+            LifecycleEvent::SessionStart {
+                session_id: Some("sess-poison".to_string()),
+                reason: loom_ext::abi::SessionStartReason::Resume,
+            },
+            scope.clone(),
+        ))
+        .await
+        .unwrap();
+    let tool = generation
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(scope))
+        .entries
+        .iter()
+        .flat_map(|item| item.tools.iter())
+        .find(|tc| tc.tool.name() == "swarm")
+        .unwrap()
+        .tool
+        .clone();
+    let status = text_of(
+        &tool
+            .execute(json!({ "action": "status" }), swarm_tool_ctx("c-status"))
+            .await,
+    );
+    let board_id = status["board_id"].as_str().unwrap();
+    assert!(
+        board_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'),
+        "expected sanitized board_id, got: {board_id}"
+    );
+    assert!(!board_id.contains(".."), "{board_id}");
+    assert!(!board_id.contains('/'), "{board_id}");
+
+    generation.shutdown(Duration::from_secs(1)).await.unwrap();
+}

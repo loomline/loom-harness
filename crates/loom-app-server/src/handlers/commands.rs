@@ -273,7 +273,7 @@ pub(super) async fn command_run(
         cancel,
     )
     .await;
-    cancel_guard.clear().await;
+    cancel_guard.clear_and_promote(&runtime).await;
     let commands_changed = backend_take_commands_changed(backend.as_mut());
     let result = match run_result {
         Ok(result) => result,

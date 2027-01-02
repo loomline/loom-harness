@@ -8,7 +8,9 @@ use loom_subagent::{
 };
 use serde_json::{Value, json};
 
-use super::worktree::{create_worktree, remove_worktree, worktree_path_for};
+use super::worktree::{
+    create_worktree_with_config_dir, remove_worktree, worktree_path_for_config_dir,
+};
 use super::{SubagentContext, SubagentHost};
 
 /// Fields pinned in a child session's `Custom("subagent")` metadata entry at
@@ -122,9 +124,12 @@ impl SubagentHost {
         };
         let worktree_path = match metadata.worktree_path {
             Some(path) => Some(path),
-            None if metadata.worktree || worktree => {
-                worktree_path_for(&parent_context.workspace, child_session_id).ok()
-            }
+            None if metadata.worktree || worktree => worktree_path_for_config_dir(
+                &parent_context.workspace,
+                parent_context.config_dir(),
+                child_session_id,
+            )
+            .ok(),
             None => None,
         };
         cleanup_spawned_child(&parent_context, child_session_id, worktree_path.as_deref());
@@ -192,7 +197,11 @@ impl SubagentHost {
         })?;
         let child = context.store.create()?;
         let worktree_path = if worktree {
-            match create_worktree(&context.workspace, &child.id) {
+            match create_worktree_with_config_dir(
+                &context.workspace,
+                context.config_dir(),
+                &child.id,
+            ) {
                 Ok(path) => Some(path),
                 Err(error) => {
                     let _ = context.store.delete(&child.id);

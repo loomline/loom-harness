@@ -107,6 +107,7 @@ impl SubagentHost {
                         child_session_id, ..
                     } => {
                         host.untrack_background(child_session_id);
+                        host.remove_child_task_waker_if_no_active_tasks(child_session_id);
                     }
                     _ => {}
                 }
@@ -413,6 +414,52 @@ impl SubagentHost {
         Ok(())
     }
 
+    /// Re-register a pruned or cold child so a completing background task can
+    /// deliver its wake input, refusing children persisted as `killed`.
+    pub(crate) fn cold_resume_child_for_wake(
+        &self,
+        child_session_id: &str,
+    ) -> Result<(), LoomError> {
+        let root = self.context()?;
+        let child_session = root.store.load(child_session_id).map_err(|_| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown child session `{child_session_id}`"),
+            )
+        })?;
+        let metadata = child_metadata(&child_session).ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("child session `{child_session_id}` is missing subagent metadata"),
+            )
+        })?;
+        let parent_id = metadata
+            .parent_session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("child session `{child_session_id}` is missing parent_session_id"),
+                )
+            })?;
+        let parent_context = self.context_for(parent_id)?;
+        let parent = parent_context.store.load(parent_id)?;
+        if child_persisted_status(&parent, child_session_id).as_deref() == Some("killed") {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("child session `{child_session_id}` was killed"),
+            ));
+        }
+        let link = parent_child_record(&parent, parent_id, child_session_id).ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown child session `{child_session_id}`"),
+            )
+        })?;
+        self.cold_resume(&parent_context, link, parent_id, child_session_id)
+    }
+
     /// Stop a running background child owned by `caller_session_id`. Stopped
     /// children emit no completion notification.
     pub(crate) fn stop_subagent_from(
@@ -587,6 +634,30 @@ fn find_parent_child_record(
             ErrorKind::InvalidRequest,
             format!("unknown child session `{child_session_id}`"),
         )
+    })
+}
+
+fn child_persisted_status(
+    parent: &loom_session::Session,
+    child_session_id: &str,
+) -> Option<String> {
+    parent.entries.iter().rev().find_map(|entry| {
+        let EntryKind::Custom {
+            namespace: Some(namespace),
+            data,
+        } = &entry.kind
+        else {
+            return None;
+        };
+        if namespace != "subagent"
+            || data.get("record").and_then(|v| v.as_str()) != Some("status")
+            || data.get("child_session_id").and_then(|v| v.as_str()) != Some(child_session_id)
+        {
+            return None;
+        }
+        data.get("status")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
     })
 }
 

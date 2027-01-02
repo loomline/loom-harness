@@ -243,18 +243,36 @@ pub(crate) fn is_outside_workspace(raw_path: &str, workspace_root: &Path) -> boo
         return true;
     }
     let joined = join_with_workspace(raw_path, Some(workspace_root));
-    let Ok(canon_ws) = try_resolve_path_with_symlinks(workspace_root) else {
+    // Absolutize relative roots and targets before symlink resolution so a
+    // relative workspace root compared against an absolute symlink target
+    // never skips the containment check.
+    let abs_ws = if workspace_root.is_absolute() {
+        workspace_root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(workspace_root))
+            .unwrap_or_else(|_| workspace_root.to_path_buf())
+    };
+    let abs_target = if joined.is_absolute() {
+        joined
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&joined))
+            .unwrap_or(joined)
+    };
+    let Ok(canon_ws) = try_resolve_path_with_symlinks(&abs_ws) else {
         return true;
     };
-    let Ok(canon_target) = try_resolve_path_with_symlinks(&joined) else {
+    let Ok(canon_target) = try_resolve_path_with_symlinks(&abs_target) else {
         return true;
     };
-    if canon_ws.is_absolute() && canon_target.is_absolute() {
-        let canon_ws_str = normalize_fs_path(&canon_ws);
-        let canon_target_str = normalize_fs_path(&canon_target);
-        if !lexical_within(&canon_target_str, &canon_ws_str) {
-            return true;
-        }
+    if canon_ws.is_absolute() != canon_target.is_absolute() {
+        return true;
+    }
+    let canon_ws_str = normalize_fs_path(&canon_ws);
+    let canon_target_str = normalize_fs_path(&canon_target);
+    if !lexical_within(&canon_target_str, &canon_ws_str) {
+        return true;
     }
     false
 }
@@ -521,5 +539,39 @@ mod tests {
             Some(&link_root),
             true
         ));
+    }
+
+    fn relative_path_from(base: &Path, target: &Path) -> PathBuf {
+        let base_parts: Vec<_> = base.components().collect();
+        let target_parts: Vec<_> = target.components().collect();
+        let common = base_parts
+            .iter()
+            .zip(target_parts.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rel = PathBuf::new();
+        for _ in common..base_parts.len() {
+            rel.push("..");
+        }
+        for part in &target_parts[common..] {
+            rel.push(part.as_os_str());
+        }
+        rel
+    }
+
+    #[test]
+    fn is_outside_workspace_catches_symlink_escape_with_relative_workspace_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, ws.join("escape")).unwrap();
+
+        let cwd = std::env::current_dir().unwrap();
+        let rel_ws = relative_path_from(&cwd, &ws);
+        assert!(rel_ws.is_relative());
+        assert!(is_outside_workspace("escape/secret.txt", &rel_ws));
+        assert!(!is_outside_workspace("inside.txt", &rel_ws));
     }
 }

@@ -112,6 +112,31 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
             validator.validate(&new_config, &new_catalog, &new_resolved)?;
         }
         let _ = new_config.validated_context_budget(&new_resolved.info)?;
+        #[cfg(feature = "extensions")]
+        let switch_scope = {
+            let session_id = self
+                .session_id_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let (_, permission_mode) = self.live_state.scope_fields();
+            let metadata = self
+                .hook_config
+                .ui
+                .scope_metadata_provider
+                .as_ref()
+                .map(|provider| provider())
+                .unwrap_or_default();
+            crate::session::build::session_scope(
+                &session_id,
+                self.services.workspace(),
+                self.services.config_dir(),
+                &new_resolved,
+                &permission_mode,
+                "switch_model",
+                metadata,
+            )
+        };
         let (new_provider, new_provider_auth) = match &self.provider_override {
             Some(provider) => (Arc::clone(provider), self.services.provider_auth()),
             None => select_provider_with_auth(
@@ -120,6 +145,8 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
                 &new_resolved,
                 #[cfg(feature = "extensions")]
                 self.composite_host.as_ref(),
+                #[cfg(feature = "extensions")]
+                switch_scope,
                 &self.hook_config,
             )?,
         };

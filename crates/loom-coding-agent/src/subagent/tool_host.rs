@@ -20,7 +20,7 @@ use loom_subagent::{
 use serde_json::{Value, json};
 
 use super::telemetry::telemetry_status_event_sink;
-use super::worktree::worktree_path_for;
+use super::worktree::worktree_path_for_config_dir;
 use super::{SubagentContext, SubagentHost};
 
 fn workspace_blob_store(context: &SubagentContext) -> Arc<dyn BlobStore> {
@@ -282,7 +282,8 @@ impl Tool for CodingDelegateTool {
                     .find_map(|line| line.strip_prefix("subagent session: "))
                     .map(str::trim)
                 && let Ok(root) = self.host.context()
-                && let Ok(path) = worktree_path_for(&root.workspace, child_id)
+                && let Ok(path) =
+                    worktree_path_for_config_dir(&root.workspace, root.config_dir(), child_id)
             {
                 text.push_str(&format!("\nworktree: {}", path.display()));
             }

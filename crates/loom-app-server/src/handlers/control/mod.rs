@@ -95,7 +95,10 @@ pub(in crate::handlers) async fn ensure_idle(
     state.ensure_idle(message)
 }
 
-pub(super) struct BranchOpCancelGuard(crate::runtime::ExclusiveOpGuard);
+pub(super) struct BranchOpCancelGuard {
+    runtime: Arc<SessionRuntime>,
+    guard: crate::runtime::ExclusiveOpGuard,
+}
 
 impl BranchOpCancelGuard {
     pub(super) async fn begin(
@@ -110,15 +113,18 @@ impl BranchOpCancelGuard {
             busy_message,
         )
         .await?;
-        Ok(Self(guard))
+        Ok(Self {
+            runtime: Arc::clone(runtime),
+            guard,
+        })
     }
 
     pub(super) fn token(&self) -> &loom_core::CancellationToken {
-        &self.0.token
+        &self.guard.token
     }
 
     pub(super) async fn clear(self) {
-        self.0.clear().await;
+        self.guard.clear_and_promote(&self.runtime).await;
     }
 }
 

@@ -225,7 +225,7 @@ impl PreparedReload {
         );
         ScopedContributions {
             contributions: combined,
-            _guards: guards,
+            _guards: Arc::new(guards),
         }
     }
 }
@@ -497,10 +497,14 @@ impl CompositeExtensionHost {
             effective_grants.insert(entry.extension_id.clone(), grants);
         }
 
-        let all_adapters = std::mem::take(&mut staging.adapters);
-        let mut retained_adapters = Vec::with_capacity(all_adapters.len());
-        let mut rejected_adapters = Vec::new();
-        for (adapter, ext_ids) in all_adapters.into_iter().zip(adapter_extension_ids) {
+        let mut is_rejected = vec![false; staging.adapters.len()];
+        let mut evict_sets = Vec::with_capacity(staging.adapters.len());
+        for (idx, (adapter, ext_ids)) in staging
+            .adapters
+            .iter()
+            .zip(adapter_extension_ids)
+            .enumerate()
+        {
             let rejected_ids: BTreeSet<String> = ext_ids
                 .into_iter()
                 .filter(|id| !effective_grants.contains_key(id))
@@ -510,31 +514,40 @@ impl CompositeExtensionHost {
                 .entries
                 .iter()
                 .any(|entry| effective_grants.contains_key(&entry.extension_id));
-            if !remaining_any && !rejected_ids.is_empty() {
-                rejected_adapters.push(adapter);
-            } else {
-                if !rejected_ids.is_empty()
-                    && let Err(err) = adapter
-                        .evict_extensions(&rejected_ids, self.shutdown_grace)
-                        .await
-                {
-                    warn!(
-                        generation = next_generation,
-                        error = %err.message,
-                        "evicting rejected extensions from mixed adapter failed"
-                    );
-                }
-                retained_adapters.push(adapter);
-            }
+            is_rejected[idx] = !remaining_any && !rejected_ids.is_empty();
+            evict_sets.push(rejected_ids);
         }
-        staging.adapters = retained_adapters;
-        for rejected in &rejected_adapters {
-            if let Err(err) = rejected.shutdown(self.shutdown_grace).await {
+        // Keep every unprocessed, retained, and un-shut-down rejected adapter
+        // inside `staging.adapters` across all awaits so cancelling this future
+        // triggers `StagingRollbackGuard::drop` to shut them all down.
+        for (idx, rejected_ids) in evict_sets.iter().enumerate() {
+            if !is_rejected[idx]
+                && !rejected_ids.is_empty()
+                && let Err(err) = staging.adapters[idx]
+                    .evict_extensions(rejected_ids, self.shutdown_grace)
+                    .await
+            {
                 warn!(
                     generation = next_generation,
                     error = %err.message,
-                    "rejected adapter generation shutdown failed"
+                    "evicting rejected extensions from mixed adapter failed"
                 );
+            }
+        }
+        let mut idx = 0usize;
+        while idx < staging.adapters.len() {
+            if is_rejected[idx] {
+                if let Err(err) = staging.adapters[idx].shutdown(self.shutdown_grace).await {
+                    warn!(
+                        generation = next_generation,
+                        error = %err.message,
+                        "rejected adapter generation shutdown failed"
+                    );
+                }
+                staging.adapters.remove(idx);
+                is_rejected.remove(idx);
+            } else {
+                idx += 1;
             }
         }
 
@@ -688,12 +701,13 @@ impl CompositeExtensionHost {
             participant.on_post_commit(plan).await;
         }
 
-        let (_start_guards, start_leases) = self.mint_guarded_leases(
+        let (start_guards, start_leases) = self.mint_guarded_leases(
             next_generation,
             new_active.effective_grants.keys(),
             &prepared.scope,
             "session_start",
         );
+        let shared_start_guards = crate::composite::share_lease_guards(start_guards);
         for adapter in &new_active.adapters {
             if let Err(err) = adapter
                 .dispatch_lifecycle(
@@ -704,7 +718,8 @@ impl CompositeExtensionHost {
                         },
                         prepared.scope.clone(),
                     )
-                    .with_leases(start_leases.clone()),
+                    .with_leases(start_leases.clone())
+                    .with_lease_guards(shared_start_guards.clone()),
                 )
                 .await
             {

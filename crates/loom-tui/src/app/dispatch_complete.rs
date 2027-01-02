@@ -3,6 +3,7 @@
 
 use super::super::effects::Effect;
 use super::super::state::AppState;
+use super::DispatchOutcome;
 
 pub(super) const PALETTE_PAGE_SIZE: usize = 8;
 
@@ -98,6 +99,77 @@ impl AppState {
         out
     }
 
+    pub(super) fn finish_modal_close_with(
+        &mut self,
+        effect: Effect,
+        mut settings_effects: Vec<Effect>,
+    ) -> DispatchOutcome {
+        let read_only_blocked = if self.read_only {
+            read_only_effect_label(&effect)
+        } else {
+            None
+        };
+        let closed_interaction = if let Some(modal) = self.modals.pop() {
+            let was_interaction = modal.interaction().is_some();
+            // Do not clear drafts or mark extension UI cancelling when read-only
+            // mode drops the outgoing resolution effect.
+            if read_only_blocked.is_none() {
+                match &effect {
+                    Effect::ResolveInteraction {
+                        interaction_id,
+                        resolution: loom_app_client::InteractionResolution::Answered { .. },
+                        ..
+                    } => {
+                        self.clear_ask_user_draft(interaction_id);
+                    }
+                    Effect::ResolveInteraction {
+                        resolution: loom_app_client::InteractionResolution::Denied { .. },
+                        ..
+                    } => {
+                        self.preserve_ask_user_draft(&modal);
+                    }
+                    _ => {}
+                }
+            }
+            let keep_pending_ext_ui = read_only_blocked.is_none()
+                && match &effect {
+                    Effect::ExtensionUiResolve { request_id, .. }
+                        if matches!(
+                            &modal,
+                            super::super::modals::Modal::ExtensionUi {
+                                request_id: modal_id,
+                                ..
+                            } if modal_id == request_id
+                        ) =>
+                    {
+                        if let Some(pending) = self.pending_extension_ui.get_mut(request_id) {
+                            pending.cancelling = true;
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+            if !keep_pending_ext_ui {
+                self.cleanup_closed_modal(&modal);
+            }
+            was_interaction
+        } else {
+            false
+        };
+        if closed_interaction {
+            self.advance_interaction_queue();
+        }
+        if let Some(label) = read_only_blocked {
+            settings_effects.extend(self.reject_read_only(label));
+            return DispatchOutcome::Handled(settings_effects);
+        }
+        if let Effect::JumpPendingApproval(target) = effect {
+            return DispatchOutcome::Handled(self.jump_pending_approval(target.as_deref()));
+        }
+        settings_effects.push(effect);
+        DispatchOutcome::Handled(settings_effects)
+    }
+
     pub(super) fn guard_read_only_modal_effects(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
         if !self.read_only {
             return effects;
@@ -105,6 +177,14 @@ impl AppState {
         let mut allowed = Vec::with_capacity(effects.len());
         for effect in effects {
             if let Some(label) = read_only_effect_label(&effect) {
+                // Modal key handlers mark ExtensionUi submitting before returning
+                // the resolve effect; clear it when read-only mode drops the RPC.
+                if let Effect::ExtensionUiResolve { request_id, .. } = &effect
+                    && let Some(super::super::modals::Modal::ExtensionUi { submitting, .. }) =
+                        self.modals.extension_ui_mut(request_id)
+                {
+                    *submitting = false;
+                }
                 let _ = self.reject_read_only(label);
             } else {
                 allowed.push(effect);

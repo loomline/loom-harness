@@ -535,3 +535,237 @@ fn set_plan_file_if_confined_rejects_plan_dir_and_non_md_paths() {
     assert!(plan.set_plan_file_if_confined(&custom_md));
     assert!(plan.plan_path().ends_with("custom.md"));
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_state_dir_and_plans_root_are_rejected_across_all_plan_helpers() {
+    use std::os::unix::fs::symlink;
+
+    // Symlinked `<state_dir>/plans -> /outside`
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let cfg = dir.path().join("cfg");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let plan = PlanModeState::with_config_dir(&ws, "sess-root-sym", Some(&cfg));
+    std::fs::create_dir_all(plan.state_dir()).unwrap();
+    symlink(&outside, plan.plan_dir()).unwrap();
+    std::fs::write(outside.join("sess-root-sym.md"), "SECRET").unwrap();
+
+    assert!(!plan.plan_path_is_confined());
+    assert!(!plan.allows_write_path(&plan.plan_path().to_string_lossy()));
+    assert_eq!(plan.plan_contents(), None);
+    assert!(plan.write_plan_file_confined(b"overwrite").is_err());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("sess-root-sym.md")).unwrap(),
+        "SECRET"
+    );
+
+    // Symlinked `<state_dir> -> /outside2`
+    let ws2 = dir.path().join("ws2");
+    let cfg2 = dir.path().join("cfg2");
+    let outside2 = dir.path().join("outside2");
+    std::fs::create_dir_all(&ws2).unwrap();
+    std::fs::create_dir_all(outside2.join("plans")).unwrap();
+    let plan2 = PlanModeState::with_config_dir(&ws2, "sess-state-sym", Some(&cfg2));
+    std::fs::create_dir_all(plan2.state_dir().parent().unwrap()).unwrap();
+    symlink(&outside2, plan2.state_dir()).unwrap();
+    std::fs::write(outside2.join("plans").join("sess-state-sym.md"), "SECRET2").unwrap();
+
+    assert!(!plan2.plan_path_is_confined());
+    assert!(!plan2.allows_write_path(&plan2.plan_path().to_string_lossy()));
+    assert_eq!(plan2.plan_contents(), None);
+    assert!(plan2.write_plan_file_confined(b"overwrite").is_err());
+    assert_eq!(
+        std::fs::read_to_string(outside2.join("plans").join("sess-state-sym.md")).unwrap(),
+        "SECRET2"
+    );
+
+    // Symlinked `<state_dir>/worktrees -> /outside3`
+    let ws3 = dir.path().join("ws3");
+    let cfg3 = dir.path().join("cfg3");
+    let outside3 = dir.path().join("outside3");
+    std::fs::create_dir_all(&ws3).unwrap();
+    std::fs::create_dir_all(outside3.join("child-1")).unwrap();
+    let state3 = crate::config::workspace_layout_for(&ws3, Some(&cfg3))
+        .state_dir()
+        .to_path_buf();
+    std::fs::create_dir_all(&state3).unwrap();
+    symlink(&outside3, state3.join("worktrees")).unwrap();
+    let wt_target = state3.join("worktrees").join("child-1").join("a.rs");
+    assert_eq!(
+        resolve_child_worktree_id_with_config_dir(&ws3, Some(&cfg3), &wt_target.to_string_lossy()),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn write_plan_file_confined_rejects_fifo_without_blocking() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let cfg = dir.path().join("cfg");
+    let plan = PlanModeState::with_config_dir(&ws, "sess-fifo", Some(&cfg));
+    std::fs::create_dir_all(plan.plan_dir()).unwrap();
+    let c_path = CString::new(plan.plan_path().as_os_str().as_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let plan_clone = plan.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(plan_clone.write_plan_file_confined(b"blocked"));
+    });
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("write_plan_file_confined hung on FIFO");
+    assert!(
+        result.is_err(),
+        "expected FIFO write failure, got {result:?}"
+    );
+}
+
+#[test]
+fn active_plan_overlay_does_not_widen_policy_or_snapshot_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let cfg = dir.path().join("cfg");
+    std::fs::create_dir_all(&ws).unwrap();
+    let plan = PlanModeState::with_config_dir(&ws, "sess-nowiden", Some(&cfg));
+    plan.set_active(true);
+    let plan_file = plan.plan_path().to_string_lossy().to_string();
+    let protected = coding_protected_paths(Some(&cfg));
+
+    let outside_read = request("read", json!({"path": "/etc/passwd"}), true);
+    let dangerous_ro_bash =
+        request("bash", json!({"command": "rm -rf /"}), true).with_annotations(ToolAnnotations {
+            read_only_hint: true,
+            shell_command_arg: Some("command".to_string()),
+            ..ToolAnnotations::default()
+        });
+    let exit_req = request("exit_plan_mode", json!({"plan": "p"}), false);
+    let in_ws_read = request("read", json!({"path": "README.md"}), true);
+    let plan_write = request("write", json!({"path": plan_file}), false);
+
+    // default mode: outside-workspace read stays Ask; dangerous read-only command stays UserOnce Ask.
+    let default_policy = CodingPermissionPolicy::new(
+        PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT))
+            .with_workspace_root(ws.clone())
+            .with_protected_paths(protected.clone()),
+        plan.clone(),
+    );
+    let default_snapshot = CodingPermissionSnapshot::new(
+        PermissionMode::new(PermissionMode::DEFAULT),
+        Vec::new(),
+        plan.clone(),
+    )
+    .with_workspace_root(ws.clone())
+    .with_protected_paths(protected.clone());
+    assert!(matches!(
+        default_policy.evaluate(&outside_read),
+        PermissionDecision::Ask { .. }
+    ));
+    assert!(matches!(
+        default_snapshot.evaluate(&outside_read),
+        PermissionDecision::Ask { .. }
+    ));
+    assert!(matches!(
+        default_policy.evaluate(&dangerous_ro_bash),
+        PermissionDecision::Ask {
+            approval_mode: loom_core::ApprovalMode::UserOnce,
+            ..
+        }
+    ));
+    assert!(matches!(
+        default_snapshot.evaluate(&dangerous_ro_bash),
+        PermissionDecision::Ask {
+            approval_mode: loom_core::ApprovalMode::UserOnce,
+            ..
+        }
+    ));
+    assert_eq!(
+        default_policy.evaluate(&plan_write),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        default_snapshot.evaluate(&plan_write),
+        PermissionDecision::allow()
+    );
+
+    // guarded mode: UserOnce ask on confined plan write (protected/outside-ws) is NOT widened.
+    let guarded_policy = CodingPermissionPolicy::new(
+        PolicyEngine::new(PermissionMode::new(PermissionMode::GUARDED))
+            .with_workspace_root(ws.clone())
+            .with_protected_paths(protected.clone()),
+        plan.clone(),
+    );
+    let guarded_snapshot = CodingPermissionSnapshot::new(
+        PermissionMode::new(PermissionMode::GUARDED),
+        Vec::new(),
+        plan.clone(),
+    )
+    .with_workspace_root(ws.clone())
+    .with_protected_paths(protected.clone());
+    assert!(matches!(
+        guarded_policy.evaluate(&plan_write),
+        PermissionDecision::Ask {
+            approval_mode: loom_core::ApprovalMode::UserOnce,
+            ..
+        }
+    ));
+    assert!(matches!(
+        guarded_snapshot.evaluate(&plan_write),
+        PermissionDecision::Ask {
+            approval_mode: loom_core::ApprovalMode::UserOnce,
+            ..
+        }
+    ));
+
+    // dont-ask mode: exit_plan_mode, read, and plan write are NOT widened.
+    let dont_ask_policy = CodingPermissionPolicy::new(
+        PolicyEngine::new(PermissionMode::new(PermissionMode::DONT_ASK))
+            .with_workspace_root(ws.clone())
+            .with_protected_paths(protected.clone()),
+        plan.clone(),
+    );
+    let dont_ask_snapshot = CodingPermissionSnapshot::new(
+        PermissionMode::new(PermissionMode::DONT_ASK),
+        Vec::new(),
+        plan.clone(),
+    )
+    .with_workspace_root(ws.clone())
+    .with_protected_paths(protected);
+    assert!(dont_ask_policy.evaluate(&exit_req).is_denied());
+    assert!(dont_ask_snapshot.evaluate(&exit_req).is_denied());
+    assert!(dont_ask_policy.evaluate(&outside_read).is_denied());
+    assert!(dont_ask_snapshot.evaluate(&outside_read).is_denied());
+    assert!(dont_ask_policy.evaluate(&plan_write).is_denied());
+    assert!(dont_ask_snapshot.evaluate(&plan_write).is_denied());
+    // In-workspace read is still allowed in dont-ask mode.
+    assert_eq!(
+        dont_ask_policy.evaluate(&in_ws_read),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        dont_ask_snapshot.evaluate(&in_ws_read),
+        PermissionDecision::allow()
+    );
+}
+
+#[test]
+fn plan_mode_state_with_config_dir_isolates_plan_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let cfg = dir.path().join("isolated-cfg");
+    let plan = PlanModeState::with_config_dir(&ws, "sess-iso", Some(&cfg));
+    let expected = crate::config::workspace_layout_with_config_dir(&ws, &cfg)
+        .state_dir()
+        .join("plans");
+    assert_eq!(plan.plan_dir(), expected.as_path());
+    assert_eq!(plan.plan_path(), expected.join("sess-iso.md"));
+    assert!(plan.plan_dir().starts_with(&cfg));
+}

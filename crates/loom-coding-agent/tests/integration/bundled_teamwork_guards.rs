@@ -573,3 +573,171 @@ async fn teamwork_resets_on_session_switch_and_rehydrates_on_return() {
     assert_eq!(status_a["board_id"], "teamwork-proj-a");
     assert_eq!(status_a["ownership"]["worker-a"], json!(["src/a.rs"]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn teamwork_denies_sibling_prefix_traversal_and_invalid_agent_id() {
+    let ui = Arc::new(FakeUiService::default());
+    let entries = Arc::new(Mutex::new(HashMap::new()));
+    let (dir, generation) = load_teamwork_with_services(ui, entries).await;
+    let ws = dir.path().join("my-workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let root_scope = AbiExecutionScope::root("sess-trav-1").with_workspace(ws.clone());
+    let tool = generation
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(root_scope))
+        .entries
+        .iter()
+        .flat_map(|item| item.tools.iter())
+        .find(|tc| tc.tool.name() == "teamwork")
+        .unwrap()
+        .tool
+        .clone();
+
+    text_of(
+        &tool
+            .execute(
+                json!({ "action": "init", "slug": "trav-check", "request": "traversal guards" }),
+                tool_ctx("c-init"),
+            )
+            .await,
+    );
+    text_of(
+        &tool
+            .execute(json!({ "action": "approve_phase" }), tool_ctx("c-approve"))
+            .await,
+    );
+
+    // assign_files must reject path-traversal agent_id values.
+    let bad_agent = err_of(
+        &tool
+            .execute(
+                json!({
+                    "action": "assign_files",
+                    "agent_id": "../../../../src",
+                    "files": ["src/owned.rs"]
+                }),
+                tool_ctx("c-bad-agent"),
+            )
+            .await,
+    );
+    assert!(
+        bad_agent.contains("agent_id") || bad_agent.contains("invalid"),
+        "expected invalid agent_id error, got: {bad_agent}"
+    );
+
+    text_of(
+        &tool
+            .execute(
+                json!({ "action": "assign_files", "agent_id": "worker-a", "files": ["src/owned.rs"] }),
+                tool_ctx("c-assign-a"),
+            )
+            .await,
+    );
+
+    let mut scope_unassigned = AbiExecutionScope::root("sess-trav-1").with_workspace(ws);
+    scope_unassigned.agent_id = Some("worker-unassigned".to_string());
+    let hook_unassigned = generation
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(
+            scope_unassigned,
+        ))
+        .entries
+        .iter()
+        .flat_map(|e| e.hooks.iter())
+        .next()
+        .unwrap()
+        .hook
+        .clone();
+
+    let file_edit = ToolAnnotations {
+        file_edit_hint: true,
+        path_arg: Some("path".to_string()),
+        ..Default::default()
+    };
+    let mut call = tool_call_payload(
+        "write",
+        json!({ "path": "../my-workspace/src/owned.rs" }),
+        file_edit,
+    );
+    match hook_unassigned
+        .before_tool_call(&loom_core::ReadonlyContext::default(), &mut call)
+        .await
+        .unwrap()
+    {
+        ToolGate::DenyToModel { reason } => {
+            assert!(!reason.is_empty(), "expected non-empty deny reason");
+        }
+        other => {
+            panic!("expected DenyToModel for unassigned ../<workspace>/<owned_file>, got {other:?}")
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn teamwork_rejects_or_sanitizes_poisoned_persisted_state_on_rehydrate() {
+    let ui = Arc::new(FakeUiService::default());
+    let entries = Arc::new(Mutex::new(HashMap::new()));
+    let (_dir, generation) = load_teamwork_with_services(ui, Arc::clone(&entries)).await;
+
+    entries.lock().unwrap().insert(
+        "sess-poisoned".to_string(),
+        vec![json!({
+            "type": "state",
+            "key": "loom:teamwork:state",
+            "revision": 1,
+            "value": {
+                "initialized": true,
+                "phase": "bogus-phase",
+                "slug": "poison",
+                "project_dir": "../../etc/evil",
+                "board_id": "teamwork-poison",
+                "integrity_mode": "development",
+                "template": "default",
+                "allow_worker_write_bash": false,
+                "milestones": ["request"],
+                "ownership": [
+                    { "agent_id": "../../../../src", "files": ["src/owned.rs"] }
+                ]
+            }
+        })],
+    );
+
+    let scope = AbiExecutionScope::root("sess-poisoned");
+    generation
+        .dispatch_lifecycle(loom_ext::abi::LifecycleDispatchRequest::new(
+            LifecycleEvent::SessionStart {
+                session_id: Some("sess-poisoned".to_string()),
+                reason: loom_ext::abi::SessionStartReason::Resume,
+            },
+            scope.clone(),
+        ))
+        .await
+        .unwrap();
+
+    let tool = generation
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(scope))
+        .entries
+        .iter()
+        .flat_map(|item| item.tools.iter())
+        .find(|tc| tc.tool.name() == "teamwork")
+        .unwrap()
+        .tool
+        .clone();
+    let status = text_of(
+        &tool
+            .execute(json!({ "action": "status" }), tool_ctx("c-status-poison"))
+            .await,
+    );
+    assert_ne!(status["phase"], "bogus-phase", "{status}");
+    if let Some(proj_dir) = status["project_dir"].as_str() {
+        assert!(
+            !proj_dir.contains(".."),
+            "poisoned project_dir leaked: {status}"
+        );
+    }
+    if let Some(ownership) = status["ownership"].as_object() {
+        assert!(
+            !ownership.contains_key("../../../../src"),
+            "poisoned agent_id leaked: {status}"
+        );
+    }
+}

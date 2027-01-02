@@ -328,25 +328,24 @@ impl RuntimeSession {
         policy: Option<&Arc<dyn super::seams::ExtensionLoadPolicy>>,
     ) -> Result<Option<PreparedSessionCommit>, LoomError> {
         let reloaded = prepared.is_some();
-        let scoped_contributions;
         let live_grants;
-        let (candidate_contributions, candidate_grants): (
-            &ExtensionContributionSet,
+        let (scoped_contributions, candidate_grants): (
+            Arc<loom_ext_host::ScopedContributions>,
             &BTreeMap<String, GrantedCapabilities>,
         ) = match prepared {
-            Some(staged) => {
-                scoped_contributions = staged.scoped_contributions_guarded(self.main_scope());
+            Some(staged) => (
+                Arc::new(staged.scoped_contributions_guarded(self.main_scope())),
+                staged.effective_grants(),
+            ),
+            None => {
+                live_grants = host.effective_grants();
                 (
-                    scoped_contributions.contributions(),
-                    staged.effective_grants(),
+                    Arc::new(host.scoped_contributions_guarded(self.main_scope())),
+                    &live_grants,
                 )
             }
-            None => {
-                scoped_contributions = host.scoped_contributions_guarded(self.main_scope());
-                live_grants = host.effective_grants();
-                (scoped_contributions.contributions(), &live_grants)
-            }
         };
+        let candidate_contributions = scoped_contributions.contributions();
 
         let ext_models =
             crate::catalog::extension_catalog_models_from_contributions(candidate_contributions);
@@ -437,7 +436,7 @@ impl RuntimeSession {
                 &self.services,
                 &self.config,
                 &candidate_resolved,
-                Some(candidate_contributions),
+                Some(&scoped_contributions),
                 &self.hook_config,
             )?)
         } else {
@@ -448,7 +447,7 @@ impl RuntimeSession {
             resources_changed.then(|| self.build_next_resource_snapshot(Arc::new(merged)));
         let prepared_agent = self.prepare_agent_rebuild(AgentRebuildOverrides {
             candidate_snapshot,
-            candidate_scoped_contributions: reloaded.then_some(scoped_contributions),
+            candidate_scoped_contributions: reloaded.then(|| (*scoped_contributions).clone()),
             candidate_effective_grants: reloaded.then_some(candidate_grants),
             candidate_catalog: Some(&candidate_catalog),
             candidate_resolved: Some(&candidate_resolved),
