@@ -93,7 +93,7 @@ impl<B: AcpBackend + 'static> AcpServer<B> {
         F: Future<Output = ()>,
     {
         let (outbound, mut lines) = mpsc::unbounded_channel::<String>();
-        let writer_task = tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             let mut writer = writer;
             while let Some(line) = lines.recv().await {
                 if write_frame(&mut writer, &line).await.is_err() {
@@ -111,6 +111,9 @@ impl<B: AcpBackend + 'static> AcpServer<B> {
         let mut reader_eof = false;
 
         loop {
+            // Reap finished request handlers promptly so long-lived
+            // connections do not accumulate completed task results.
+            while tasks.try_join_next().is_some() {}
             tokio::select! {
                 biased;
                 _ = &mut shutdown => {
@@ -179,8 +182,16 @@ impl<B: AcpBackend + 'static> AcpServer<B> {
 
         drain_tasks(&mut tasks, state.config.drain_timeout).await;
         let _ = state.backend.shutdown().await;
+        let drain_timeout = state.config.drain_timeout;
         drop(state);
-        let _ = writer_task.await;
+        // Bound writer shutdown so a stalled output pipe cannot hang server exit.
+        if tokio::time::timeout(drain_timeout, &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+            let _ = writer_task.await;
+        }
         Ok(())
     }
 }

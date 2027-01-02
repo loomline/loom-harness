@@ -808,3 +808,104 @@ async fn oversized_frames_and_client_disconnect_clean_up() {
         .unwrap();
     assert_eq!(backend.cancels.lock().unwrap().as_slice(), [session_id]);
 }
+
+struct StalledWriter {
+    started: Arc<tokio::sync::Notify>,
+}
+
+impl tokio::io::AsyncWrite for StalledWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.started.notify_one();
+        std::task::Poll::Pending
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn shutdown_returns_within_drain_timeout_when_writer_is_stalled() {
+    use tokio::io::AsyncWriteExt;
+
+    let backend = Arc::new(FakeBackend::new(PromptMode::Simple {
+        reply: "ok".to_string(),
+    }));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let writer = StalledWriter {
+        started: Arc::clone(&started),
+    };
+    let (client_stream, server_stream) = tokio::io::duplex(4096);
+    let (server_read, _) = tokio::io::split(server_stream);
+    let (_, mut client_write) = tokio::io::split(client_stream);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let config = AcpServerConfig {
+        max_frame_bytes: 16 * 1024,
+        drain_timeout: Duration::from_millis(50),
+    };
+
+    let handle = tokio::spawn(async move {
+        loom_acp::AcpServer::new(backend)
+            .with_config(config)
+            .serve_with_shutdown(server_read, writer, async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    // Send initialize so writer_task enters poll_write and stalls forever.
+    let init = serde_json::to_string(
+        &loom_acp::Request::new(1, "initialize").with_params(initialize_params()),
+    )
+    .unwrap();
+    client_write.write_all(init.as_bytes()).await.unwrap();
+    client_write.write_all(b"\n").await.unwrap();
+    client_write.flush().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("writer task entered stalled poll_write");
+
+    let _ = shutdown_tx.send(());
+    drop(client_write);
+
+    tokio::time::timeout(Duration::from_millis(500), handle)
+        .await
+        .expect("serve_with_shutdown must return promptly when writer is stalled")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn server_reaps_many_sequential_requests_and_shuts_down_cleanly() {
+    let backend = Arc::new(FakeBackend::new(PromptMode::Simple {
+        reply: "ok".to_string(),
+    }));
+    let (mut client, handle) = initialized_client(backend).await;
+
+    for i in 1..=64 {
+        let session_id = new_session(&mut client, &format!("/tmp/work-{i}")).await;
+        assert_eq!(session_id, format!("s-{i}"));
+    }
+
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("server exits cleanly after many requests")
+        .unwrap()
+        .unwrap();
+}

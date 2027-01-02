@@ -721,10 +721,26 @@ pub(crate) fn sorted_entries(
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) -> Vec<(std::ffi::OsString, PathBuf)> {
+    sorted_entries_with_symlinks(dir, kind, false, errors, diagnostics)
+}
+
+pub(crate) fn sorted_entries_with_symlinks(
+    dir: &Path,
+    kind: ResourceKind,
+    allow_symlinks: bool,
+    errors: &mut Vec<ResourceError>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
+) -> Vec<(std::ffi::OsString, PathBuf)> {
     // Check the directory itself before `read_dir` follows it: a symlinked
-    // `skills`/`prompts`/`themes` root would otherwise let outside files load.
-    match fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+    // `skills`/`prompts`/`themes` root would otherwise let outside files load
+    // when `allow_symlinks` is false.
+    let dir_meta = if allow_symlinks {
+        fs::metadata(dir)
+    } else {
+        fs::symlink_metadata(dir)
+    };
+    match dir_meta {
+        Ok(metadata) if !allow_symlinks && metadata.file_type().is_symlink() => {
             push_diagnostic_error(
                 errors,
                 diagnostics,

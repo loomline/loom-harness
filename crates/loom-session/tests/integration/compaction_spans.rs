@@ -155,3 +155,90 @@ fn multi_result_span_with_interleaved_notification_stays_atomic() {
         );
     }
 }
+
+#[test]
+fn token_budget_compaction_splits_oversized_turn_after_prior_summary_instead_of_noop() {
+    let entries = vec![
+        message_entry("old_u", None, Message::user("old request")),
+        message_entry("old_a", Some("old_u"), Message::assistant_text("old reply")),
+        SessionEntry::new(
+            "c_prev",
+            Some("old_a".to_string()),
+            EntryKind::Compaction {
+                summary: "earlier summary".to_string(),
+                replaces_up_to: "old_a".to_string(),
+                tokens_before: Some(500),
+                first_kept_entry_id: Some("u_big".to_string()),
+            },
+        ),
+        message_entry(
+            "u_big",
+            Some("c_prev"),
+            Message::user(format!("big:{}", "x".repeat(800))),
+        ),
+        message_entry(
+            "a_reply",
+            Some("u_big"),
+            Message::assistant_text("short ok"),
+        ),
+    ];
+    let session = session_from(entries, Some("a_reply"));
+    let cfg = CompactionConfig {
+        reserve_ratio: 0.0,
+        keep_turns: 2,
+        keep_recent_tokens: 50,
+        ..CompactionConfig::new(1)
+    };
+
+    let plan = plan_compaction_forced(&session, &cfg)
+        .unwrap()
+        .expect("should split the oversized turn instead of returning a no-op or None");
+    assert!(plan.is_split_turn, "expected split turn plan: {plan:?}");
+    assert_eq!(plan.replaces_up_to, "u_big");
+    assert_eq!(plan.first_kept_entry_id.as_deref(), Some("a_reply"));
+    assert_ne!(
+        plan.first_kept_entry_id.as_deref(),
+        Some("u_big"),
+        "must not re-emit the previous compaction boundary as a no-op"
+    );
+    assert_eq!(plan.turn_prefix_messages.len(), 1);
+    assert_eq!(plan.turn_prefix_messages[0].role, Role::User);
+    assert_eq!(plan.kept_messages.len(), 1);
+    assert_eq!(plan.kept_messages[0].role, Role::Assistant);
+}
+
+#[test]
+fn token_budget_compaction_returns_none_for_unsplittable_oversized_turn_after_summary() {
+    let entries = vec![
+        message_entry("old_u", None, Message::user("old request")),
+        message_entry("old_a", Some("old_u"), Message::assistant_text("old reply")),
+        SessionEntry::new(
+            "c_prev",
+            Some("old_a".to_string()),
+            EntryKind::Compaction {
+                summary: "earlier summary".to_string(),
+                replaces_up_to: "old_a".to_string(),
+                tokens_before: Some(500),
+                first_kept_entry_id: Some("u_big".to_string()),
+            },
+        ),
+        message_entry(
+            "u_big",
+            Some("c_prev"),
+            Message::user(format!("big:{}", "x".repeat(800))),
+        ),
+    ];
+    let session = session_from(entries, Some("u_big"));
+    let cfg = CompactionConfig {
+        reserve_ratio: 0.0,
+        keep_turns: 2,
+        keep_recent_tokens: 50,
+        ..CompactionConfig::new(1)
+    };
+
+    let plan = plan_compaction_forced(&session, &cfg).unwrap();
+    assert!(
+        plan.is_none(),
+        "unsplittable turn after synthetic summary must not produce a no-op plan: {plan:?}"
+    );
+}

@@ -23,7 +23,7 @@ pub use buffer::{
     DEFAULT_NOTIFICATION_MAX_CHARS, DEFAULT_OUTPUT_BUFFER_BYTES, OutputCursor, TaskOutputBuffer,
     TaskOutputRead, spill_notification_output, truncate_notification_text,
 };
-pub use notifications::{TaskNotifications, TaskWakeInput};
+pub use notifications::{TaskNotifications, TaskWakeInput, TaskWakerGuard};
 pub use observers::TaskObserverGuard;
 pub use reconciliation::{
     TASK_RECORD_METADATA_NAMESPACE, persist_task_record, reconcile_orphan_running_task_entries,

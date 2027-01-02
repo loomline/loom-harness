@@ -979,3 +979,123 @@ async fn cancel_branch_sync_cancels_active_tasks_with_branch_changed() {
     );
     assert_eq!(registry.active_count(&s1), 0);
 }
+
+fn register_counter(
+    notifications: &TaskNotifications,
+    session_id: &str,
+) -> (Arc<AtomicUsize>, loom_tasks::TaskWakerGuard) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let guard = notifications.register_session_waker(
+        session_id,
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    (hits, guard)
+}
+
+fn has_task_notification(store: &dyn SessionStore, session_id: &str, target: &str) -> bool {
+    store.load(session_id).unwrap().entries.iter().any(
+        |e| matches!(&e.kind, EntryKind::TaskNotification { task_id, .. } if task_id == target),
+    )
+}
+
+#[tokio::test]
+async fn multi_session_wakers_route_persist_before_wake_and_isolate_queues() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let (root, child) = (store.create().unwrap().id, store.create().unwrap().id);
+    let notifications = TaskNotifications::new(Arc::clone(&store));
+    let (root_wakes, _root_guard) = register_counter(&notifications, &root);
+    let (child_wakes, child_seen_persisted) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (c_count, c_seen, s_ref, n_ref, c_id) = (
+        Arc::clone(&child_wakes),
+        Arc::clone(&child_seen_persisted),
+        Arc::clone(&store),
+        notifications.clone(),
+        child.clone(),
+    );
+    let _child_guard = notifications.register_session_waker(
+        &child,
+        Arc::new(move || {
+            // Re-entering store and notifications proves locks are released before wake.
+            if has_task_notification(s_ref.as_ref(), &c_id, "t-child")
+                && n_ref.pending_wake_count(&c_id) == 1
+            {
+                c_seen.store(true, Ordering::SeqCst);
+            }
+            c_count.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+
+    let done = TaskState::Exited(TaskExit::code(0));
+    notifications
+        .deliver(&root, "t-root", "job", &done, None, "root-out")
+        .await
+        .unwrap();
+    assert_eq!(root_wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(child_wakes.load(Ordering::SeqCst), 0);
+    notifications
+        .deliver(&child, "t-child", "job", &done, None, "child-out")
+        .await
+        .unwrap();
+    assert_eq!(root_wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(child_wakes.load(Ordering::SeqCst), 1);
+    assert!(child_seen_persisted.load(Ordering::SeqCst));
+    assert!(has_task_notification(store.as_ref(), &root, "t-root"));
+    assert!(!has_task_notification(store.as_ref(), &root, "t-child"));
+    assert!(!has_task_notification(store.as_ref(), &child, "t-root"));
+    assert_eq!(notifications.take_wake_inputs(&child).len(), 1);
+    assert_eq!(notifications.pending_wake_count(&root), 1);
+    assert_eq!(notifications.take_wake_inputs(&root).len(), 1);
+}
+
+#[tokio::test]
+async fn dropping_older_waker_guard_preserves_newer_registration() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let session = store.create().unwrap().id;
+    let notifications = TaskNotifications::new(Arc::clone(&store));
+    let (first_hits, g1) = register_counter(&notifications, &session);
+    let (second_hits, _g2) = register_counter(&notifications, &session);
+    assert_ne!(g1.id(), _g2.id());
+    drop(g1);
+
+    let done = TaskState::Exited(TaskExit::code(0));
+    notifications
+        .deliver(&session, "t-1", "job", &done, None, "ok")
+        .await
+        .unwrap();
+    assert_eq!(first_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn dropping_active_waker_guard_stops_wake_but_still_persists() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let (owner, child) = (store.create().unwrap().id, store.create().unwrap().id);
+    let notifications = TaskNotifications::new(Arc::clone(&store));
+    notifications.set_owner(&owner);
+    let (hits, guard) = register_counter(&notifications, &child);
+
+    let done = TaskState::Exited(TaskExit::code(0));
+    notifications
+        .deliver(&child, "t-before", "job", &done, None, "before")
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(notifications.pending_wake_count(&child), 1);
+    notifications.clear_wake_inputs(&child);
+    assert_eq!(notifications.pending_wake_count(&child), 0);
+
+    guard.unregister();
+    notifications
+        .deliver(&child, "t-after", "job", &done, None, "after")
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(notifications.pending_wake_count(&child), 0);
+    assert!(has_task_notification(store.as_ref(), &child, "t-after"));
+}

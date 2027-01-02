@@ -519,3 +519,112 @@ fn versioned_layout_fails_closed_on_broken_symlink_or_non_dir_highest_version() 
         }));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn allow_symlinks_controls_nested_flat_and_versioned_skill_directories() {
+    use std::os::unix::fs::symlink;
+
+    use loom_resources::ManifestSpec;
+
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config = dir.path().join("config");
+    fs::create_dir_all(&workspace).unwrap();
+
+    // Manifest flat root with symlinked intermediate directory.
+    let outside_nested_group = dir.path().join("outside-nested-group");
+    write_skill(
+        &outside_nested_group.join("leaf-skill"),
+        Some("leaf-skill"),
+        "nested-via-symlink",
+        "body",
+    );
+    let flat_root = dir.path().join("flat-manifest-root");
+    fs::create_dir_all(flat_root.join("category")).unwrap();
+    symlink(
+        &outside_nested_group,
+        flat_root.join("category/linked-group"),
+    )
+    .unwrap();
+    let manifest_path = dir.path().join("skills.json");
+    write_file(
+        &manifest_path,
+        &serde_json::json!({ "entries": ["flat-manifest-root"] }).to_string(),
+    );
+
+    // Versioned root with symlinked package, channel, and SemVer directories.
+    let versioned_root = dir.path().join("versioned-symlinks");
+    fs::create_dir_all(&versioned_root).unwrap();
+
+    let outside_pkg = dir.path().join("outside-pkg");
+    write_skill(
+        &outside_pkg.join("1.0.0"),
+        Some("linked-pkg"),
+        "pkg-via-symlink",
+        "body",
+    );
+    symlink(&outside_pkg, versioned_root.join("linked-pkg")).unwrap();
+
+    let outside_chan = dir.path().join("outside-chan");
+    write_skill(&outside_chan, Some("chan-pkg"), "chan-via-symlink", "body");
+    fs::create_dir_all(versioned_root.join("chan-pkg")).unwrap();
+    symlink(&outside_chan, versioned_root.join("chan-pkg/stable")).unwrap();
+
+    let outside_ver = dir.path().join("outside-ver");
+    write_skill(&outside_ver, Some("ver-pkg"), "ver-via-symlink", "body");
+    write_skill(
+        &versioned_root.join("ver-pkg/1.0.0"),
+        Some("ver-pkg"),
+        "old-version",
+        "body",
+    );
+    symlink(&outside_ver, versioned_root.join("ver-pkg/2.0.0")).unwrap();
+
+    let layout = WorkspaceLayout::new(&workspace, ".state").with_config_dir(&config);
+    let base_options = ResourceLoadOptions::new()
+        .with_manifest(ManifestSpec::user(&manifest_path, 4_000, None))
+        .with_skill_root(SkillRootSpec::versioned(
+            &versioned_root,
+            SkillOriginScope::User,
+            10,
+            false,
+            "stable",
+        ));
+
+    // Default (`allow_symlinks = false`) rejects every symlinked directory.
+    let rejected = load_resources_with_options(&layout, false, &base_options);
+    assert!(rejected.skill("leaf-skill").is_none());
+    assert!(rejected.skill("linked-pkg").is_none());
+    assert!(rejected.skill("chan-pkg").is_none());
+    assert!(rejected.skill("ver-pkg").is_none());
+    assert!(
+        rejected
+            .errors
+            .iter()
+            .any(|e| e.message.contains("symbolic link")),
+        "{:?}",
+        rejected.errors
+    );
+
+    // Explicit `allow_symlinks = true` loads all nested flat and versioned symlinks cleanly.
+    let allowed =
+        load_resources_with_options(&layout, false, &base_options.with_allow_symlinks(true));
+    assert!(allowed.errors.is_empty(), "{:?}", allowed.errors);
+    assert_eq!(
+        allowed.skill("leaf-skill").unwrap().description,
+        "nested-via-symlink"
+    );
+    assert_eq!(
+        allowed.skill("linked-pkg").unwrap().description,
+        "pkg-via-symlink"
+    );
+    assert_eq!(
+        allowed.skill("chan-pkg").unwrap().description,
+        "chan-via-symlink"
+    );
+    assert_eq!(
+        allowed.skill("ver-pkg").unwrap().description,
+        "ver-via-symlink"
+    );
+}

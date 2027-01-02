@@ -10,13 +10,15 @@ use crate::builder::{DiskSkillNameRule, SkillBuilder};
 use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
 use crate::filter::{ResourceFilterSet, ResourceKind, ResourceScope};
 use crate::frontmatter::parse_markdown;
+use crate::fs_util::read_bounded_regular_file_to_string;
 use crate::model::{FileIntegrity, ResourceSource, Skill, SkillOrigin, SkillOriginScope};
 use crate::resolve::{
     resolve_skill_candidates, resolve_template_candidates, resolve_theme_candidates,
 };
 use crate::resources::{
-    DEFAULT_SKILLS_METADATA_MAX_BYTES, PromptTemplate, ResourceError, ResourceSet, Theme,
-    is_ignored_skill_subdir, parse_theme_content, push_diagnostic_error, push_parse_error,
+    DEFAULT_MAX_TEMPLATE_BYTES, DEFAULT_MAX_THEME_BYTES, DEFAULT_SKILLS_METADATA_MAX_BYTES,
+    PromptTemplate, ResourceError, ResourceSet, Theme, is_ignored_skill_subdir,
+    parse_theme_content, push_diagnostic_error, push_parse_error,
 };
 
 /// Loads a package's manifest-declared skills and prompt templates relative to
@@ -805,20 +807,21 @@ fn load_bundled_prompt(
         );
         return;
     };
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(err) => {
-            push_diagnostic_error(
-                errors,
-                diagnostics,
-                Some(ResourceKind::Prompt),
-                Some(name),
-                &path,
-                format!("failed to read file: {err}"),
-            );
-            return;
-        }
-    };
+    let content =
+        match read_bounded_regular_file_to_string(&path, DEFAULT_MAX_TEMPLATE_BYTES, "template") {
+            Ok(content) => content,
+            Err(message) => {
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Prompt),
+                    Some(name),
+                    &path,
+                    message,
+                );
+                return;
+            }
+        };
     let parsed = match parse_markdown(&content) {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -899,16 +902,17 @@ fn load_bundled_theme(
             return;
         }
     };
-    let content = match fs::read_to_string(&path) {
+    let content = match read_bounded_regular_file_to_string(&path, DEFAULT_MAX_THEME_BYTES, "theme")
+    {
         Ok(content) => content,
-        Err(err) => {
+        Err(message) => {
             push_diagnostic_error(
                 errors,
                 diagnostics,
                 Some(ResourceKind::Theme),
                 None,
                 &path,
-                format!("failed to read file: {err}"),
+                message,
             );
             return;
         }

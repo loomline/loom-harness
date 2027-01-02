@@ -364,7 +364,9 @@ async fn execute_tool_call_inner(
             AfterHookOutcome::Done(Ok(())) => {}
             AfterHookOutcome::Done(Err(e)) => {
                 after_hook_ok = false;
-                op_ctx.collector().discard_post_delivery();
+                // A failing post-hook invalidates the tool result, so discard
+                // all uncommitted effects alongside post-delivery callbacks.
+                op_ctx.discard_effects();
                 result = ToolResult::with_error(e.clone(), format!("tool hook error: {e}"));
             }
             AfterHookOutcome::Cancelled => {
@@ -407,7 +409,7 @@ async fn execute_tool_call_inner(
         PostDeliveryCallbacks::default()
     };
 
-    let mut effects = if finished && body_ran {
+    let mut effects = if finished && body_ran && after_hook_ok {
         op_ctx.take_effects()
     } else {
         op_ctx.discard_effects();
@@ -434,5 +436,181 @@ async fn execute_tool_call_inner(
         result: Box::new(result),
         effects: Box::new(effects),
         post_delivery,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::agent::AgentConfig;
+    use crate::artifact::ArtifactRef;
+    use crate::cancellation::CancellationToken;
+    use crate::error::LoomError;
+    use crate::execution::{
+        ExecutionControl, ExecutionTrigger, InvocationContext, InvocationIdentity,
+        MemoryStateAccessor, NoopExecutionServices, ReadonlyContext, StateDelta, StateKey,
+        StateOperation, StateScope,
+    };
+    use crate::hooks::{Hook, HookRegistry, ToolCallPayload, ToolResultAction};
+    use crate::message::AgentInput;
+    use crate::middleware::MiddlewareRegistry;
+
+    struct EffectRecordingTool;
+
+    #[async_trait]
+    impl Tool for EffectRecordingTool {
+        fn name(&self) -> &str {
+            "record_effects"
+        }
+
+        fn description(&self) -> &str {
+            "records state, artifact, end_invocation, and post-delivery callback"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({ "type": "object" })
+        }
+
+        async fn execute(&self, _args: Value, ctx: ToolContext) -> ToolResult {
+            let key = StateKey::new(StateScope::Session, "ns", "flag");
+            ctx.record_state_delta(StateDelta {
+                key,
+                operation: StateOperation::Set(json!(true)),
+                base_revision: None,
+            })
+            .unwrap();
+            ctx.record_artifact(ArtifactRef {
+                id: "art-1".to_string(),
+                location: "blob:1".to_string(),
+                bytes: 4,
+                sha256: None,
+            })
+            .unwrap();
+            ctx.request_end_invocation();
+            ToolResult::text("ok")
+        }
+    }
+
+    struct FailingAfterHook;
+
+    #[async_trait]
+    impl Hook for FailingAfterHook {
+        async fn after_tool_call(
+            &self,
+            _ctx: &ReadonlyContext,
+            _call: &ToolCallPayload,
+            _result: &mut ToolResult,
+        ) -> Result<ToolResultAction, LoomError> {
+            Err(LoomError::new(ErrorKind::Internal, "after hook failure"))
+        }
+    }
+
+    #[test]
+    fn after_tool_call_error_discards_all_uncommitted_effects_and_callbacks() {
+        let delivered = Arc::new(AtomicBool::new(false));
+        let delivered_flag = Arc::clone(&delivered);
+
+        struct CallbackTool {
+            delivered: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl Tool for CallbackTool {
+            fn name(&self) -> &str {
+                "record_effects"
+            }
+
+            fn description(&self) -> &str {
+                "records state, artifact, end_invocation, and post-delivery callback"
+            }
+
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            async fn execute(&self, _args: Value, ctx: ToolContext) -> ToolResult {
+                let delivered = Arc::clone(&self.delivered);
+                assert!(ctx.on_result_delivered(move |_| {
+                    delivered.store(true, Ordering::SeqCst);
+                }));
+                EffectRecordingTool.execute(json!({}), ctx).await
+            }
+        }
+
+        let cancel = CancellationToken::new();
+        let invocation = InvocationContext::new(
+            InvocationIdentity::root("s1", "a1", "inv-1", ExecutionTrigger::UserInput),
+            ExecutionControl::new(cancel.clone()),
+            Arc::new(NoopExecutionServices),
+            Arc::new(MemoryStateAccessor::new()),
+            AgentInput::default(),
+        );
+        let op_exec = invocation.identity().to_execution_ref().for_operation("c1");
+        let mut hooks = HookRegistry::default();
+        hooks.add(Arc::new(FailingAfterHook));
+
+        let tool: Arc<dyn Tool> = Arc::new(CallbackTool {
+            delivered: delivered_flag,
+        });
+        let exec = ToolExec {
+            tools: vec![Arc::clone(&tool)],
+            origins: HashMap::new(),
+            hooks,
+            middlewares: MiddlewareRegistry::default(),
+            config: AgentConfig::default(),
+            cancel: cancel.clone(),
+            nested_depth: 0,
+            invocation,
+            operation_commit: None,
+            effect_commit: None,
+            resume_contexts: HashMap::new(),
+        };
+        let args = json!({});
+        let approved = ApprovedCall {
+            tool_name: "record_effects".to_string(),
+            digest: canonical_arguments_digest(&args),
+        };
+        let call = ToolCallContext::new("c1", "record_effects", args, cancel);
+
+        let outcome = futures::executor::block_on(execute_tool_call(
+            exec, tool, call, None, op_exec, 1, approved,
+        ));
+        match outcome {
+            ToolOutcome::Done {
+                result,
+                effects,
+                post_delivery,
+            } => {
+                assert!(result.is_error);
+                assert_eq!(result.error_kind_of(), Some(ErrorKind::Internal));
+                assert!(
+                    effects.state.is_empty(),
+                    "state deltas must be discarded on after_tool_call error: {:?}",
+                    effects.state
+                );
+                assert!(
+                    effects.artifacts.is_empty(),
+                    "artifacts must be discarded on after_tool_call error: {:?}",
+                    effects.artifacts
+                );
+                assert!(
+                    !effects.end_invocation,
+                    "end_invocation must be discarded on after_tool_call error"
+                );
+                post_delivery.run(&result);
+                assert!(
+                    !delivered.load(Ordering::SeqCst),
+                    "post-delivery callbacks must be discarded on after_tool_call error"
+                );
+            }
+            ToolOutcome::Cancelled => panic!("expected Done outcome"),
+        }
     }
 }

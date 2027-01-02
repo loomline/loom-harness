@@ -1,7 +1,8 @@
 //! Durable `TaskNotification` persistence and session wake delivery.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use loom_artifacts::BlobStore;
 use loom_core::{AgentInput, ArtifactRef, LoomError};
@@ -20,9 +21,52 @@ pub struct TaskWakeInput {
     pub queue_only: bool,
 }
 
+type WakerFn = Arc<dyn Fn() + Send + Sync>;
+
+/// RAII handle that unregisters one per-session waker callback on drop.
+///
+/// Matches by monotonic registration id so dropping an older guard never
+/// removes a newer registration for the same session.
+pub struct TaskWakerGuard {
+    inner: Weak<TaskNotificationsInner>,
+    session_id: String,
+    id: u64,
+}
+
+impl TaskWakerGuard {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn unregister(self) {
+        drop(self);
+    }
+}
+
+impl Drop for TaskWakerGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            let mut wakers = inner
+                .session_wakers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entries) = wakers.get_mut(&self.session_id) {
+                entries.retain(|(id, _)| *id != self.id);
+                if entries.is_empty() {
+                    wakers.remove(&self.session_id);
+                }
+            }
+        }
+    }
+}
+
 /// Shared handle that persists Schema v2 `EntryKind::TaskNotification` entries
-/// to a [`SessionStore`] BEFORE queuing wake inputs and invoking an optional
-/// waker callback without holding locks.
+/// to a [`SessionStore`] BEFORE queuing per-session wake inputs and invoking
+/// matching waker callbacks without holding locks.
 #[derive(Clone)]
 pub struct TaskNotifications {
     inner: Arc<TaskNotificationsInner>,
@@ -33,7 +77,9 @@ struct TaskNotificationsInner {
     blob_store: Mutex<Option<Arc<dyn BlobStore>>>,
     owner_session_id: Mutex<Option<String>>,
     wake_queues: Mutex<HashMap<String, VecDeque<TaskWakeInput>>>,
-    waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    waker: Mutex<Option<WakerFn>>,
+    session_wakers: Mutex<HashMap<String, Vec<(u64, WakerFn)>>>,
+    next_waker_id: AtomicU64,
     max_chars: usize,
 }
 
@@ -50,6 +96,8 @@ impl TaskNotifications {
                 owner_session_id: Mutex::new(None),
                 wake_queues: Mutex::new(HashMap::new()),
                 waker: Mutex::new(None),
+                session_wakers: Mutex::new(HashMap::new()),
+                next_waker_id: AtomicU64::new(1),
                 max_chars,
             }),
         }
@@ -88,11 +136,37 @@ impl TaskNotifications {
         *self.inner.waker.lock().unwrap_or_else(|e| e.into_inner()) = waker;
     }
 
+    /// Register a waker callback routed strictly to `session_id`.
+    ///
+    /// Dropping the returned [`TaskWakerGuard`] removes only this registration.
+    pub fn register_session_waker(
+        &self,
+        session_id: impl Into<String>,
+        waker: Arc<dyn Fn() + Send + Sync>,
+    ) -> TaskWakerGuard {
+        let session_id = session_id.into();
+        let id = self.inner.next_waker_id.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .session_wakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(session_id.clone())
+            .or_default()
+            .push((id, waker));
+        TaskWakerGuard {
+            inner: Arc::downgrade(&self.inner),
+            session_id,
+            id,
+        }
+    }
+
     /// Persist a bounded `EntryKind::TaskNotification` entry to `session_id`
     /// (spilling oversized output to `blob_store` when configured), then queue
-    /// a wake input and invoke the waker if `session_id` matches the owner.
+    /// a wake input and invoke matching waker(s) when a per-session waker is
+    /// registered for `session_id` or `session_id` matches the default owner.
     ///
-    /// Persistence strictly precedes wake queuing and callback invocation.
+    /// Persistence strictly precedes wake queuing and callback invocation, and
+    /// no internal mutexes are held while invoking waker callbacks.
     pub async fn deliver(
         &self,
         session_id: &str,
@@ -134,7 +208,7 @@ impl TaskNotifications {
             },
         )?;
 
-        let should_queue = {
+        let owner_matches = {
             let owner = self
                 .inner
                 .owner_session_id
@@ -142,7 +216,15 @@ impl TaskNotifications {
                 .unwrap_or_else(|e| e.into_inner());
             owner.is_none() || owner.as_deref() == Some(session_id)
         };
-        if should_queue {
+        let session_wakers: Vec<WakerFn> = self
+            .inner
+            .session_wakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .map(|entries| entries.iter().map(|(_, w)| Arc::clone(w)).collect())
+            .unwrap_or_default();
+        if !session_wakers.is_empty() || owner_matches {
             let framed = task_notification_message(&notification_kind, task_id, &bounded_text);
             let wake_input = TaskWakeInput {
                 input: AgentInput::text(framed),
@@ -157,13 +239,20 @@ impl TaskNotifications {
                 .entry(session_id.to_string())
                 .or_default()
                 .push_back(wake_input);
-            let waker = self
-                .inner
-                .waker
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(waker) = waker {
+            let default_waker = if owner_matches {
+                self.inner
+                    .waker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            } else {
+                None
+            };
+            // All mutexes are released before calling back into host wakers.
+            for waker in session_wakers {
+                waker();
+            }
+            if let Some(waker) = default_waker {
                 waker();
             }
         }

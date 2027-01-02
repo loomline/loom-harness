@@ -367,3 +367,84 @@ fn load_package_resources_with_integrity_binds_hashes_and_fails_closed_on_missin
         tampered_load.errors
     );
 }
+
+#[test]
+fn oversized_bundled_prompt_and_theme_fail_closed() {
+    use loom_resources::load_package_resources_with_themes;
+
+    const MAX_BUNDLED_BYTES: usize = 1024 * 1024;
+    let dir = tempdir().unwrap();
+    let pkg = dir.path();
+    let big_prompt = "p".repeat(MAX_BUNDLED_BYTES + 1);
+    let big_theme = format!("{{\"accent\":\"{}\"}}", "t".repeat(MAX_BUNDLED_BYTES));
+    write(pkg, "prompts/huge.md", &big_prompt);
+    write(pkg, "themes/huge.json", &big_theme);
+    write(pkg, "prompts/small.md", "ok prompt");
+    write(pkg, "themes/small.json", r##"{"accent":"#123456"}"##);
+
+    let set = load_package_resources_with_themes(
+        pkg,
+        &[],
+        &[
+            "prompts/huge.md".to_string(),
+            "prompts/small.md".to_string(),
+        ],
+        &[
+            "themes/huge.json".to_string(),
+            "themes/small.json".to_string(),
+        ],
+        ResourceSource::User,
+    );
+
+    assert!(set.template("huge").is_none());
+    assert!(set.theme("huge").is_none());
+    assert!(set.template("small").is_some());
+    assert!(set.theme("small").is_some());
+    assert!(
+        set.errors
+            .iter()
+            .any(|err| err.path.ends_with("prompts/huge.md")
+                && err.message.contains("exceeds maximum size")),
+        "{:?}",
+        set.errors
+    );
+    assert!(
+        set.errors
+            .iter()
+            .any(|err| err.path.ends_with("themes/huge.json")
+                && err.message.contains("exceeds maximum size")),
+        "{:?}",
+        set.errors
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinked_bundled_theme() {
+    use std::os::unix::fs::symlink;
+
+    use loom_resources::load_package_resources_with_themes;
+
+    let dir = tempdir().unwrap();
+    let pkg = dir.path();
+    let outside_theme = dir.path().join("outside.json");
+    fs::write(&outside_theme, r##"{"accent":"#abcdef"}"##).unwrap();
+    fs::create_dir_all(pkg.join("themes")).unwrap();
+    symlink(&outside_theme, pkg.join("themes/linked.json")).unwrap();
+
+    let set = load_package_resources_with_themes(
+        pkg,
+        &[],
+        &[],
+        &["themes/linked.json".to_string()],
+        ResourceSource::Project,
+    );
+
+    assert!(set.themes.is_empty());
+    assert_eq!(set.errors.len(), 1, "{:?}", set.errors);
+    assert!(
+        set.errors[0].message.contains("symbolic links"),
+        "{:?}",
+        set.errors
+    );
+}

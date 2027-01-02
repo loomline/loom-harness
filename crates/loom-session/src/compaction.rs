@@ -310,6 +310,7 @@ fn plan_with_token_budget(
     path: &[&SessionEntry],
     non_turn_ids: &HashSet<&str>,
     keep_recent_tokens: usize,
+    allow_summary_only_resummarize: bool,
 ) -> Option<CompactionPlan> {
     if keep_recent_tokens == 0 {
         return None;
@@ -393,7 +394,32 @@ fn plan_with_token_budget(
             break;
         }
     }
-    let cut_index = cut_index?;
+    let initial_cut = cut_index?;
+    // Prefer a cut that covers at least one backed entry so token-budget
+    // compaction advances the boundary instead of emitting a no-op plan that
+    // only re-summarizes a prior synthetic summary. Only forced compaction
+    // (`/compact`) may fall back to re-summarizing a synthetic-only prefix
+    // when no later cut exists and that synthetic prefix itself exceeds
+    // `keep_recent_tokens`.
+    let cut_index = valid_cuts
+        .iter()
+        .copied()
+        .find(|&candidate| {
+            candidate >= initial_cut
+                && effective[..candidate]
+                    .iter()
+                    .any(|(entry_id, _)| entry_id.is_some())
+        })
+        .or_else(|| {
+            if !allow_summary_only_resummarize {
+                return None;
+            }
+            let prefix_tokens: usize = effective[..initial_cut]
+                .iter()
+                .map(|(_, message)| estimate_message_tokens(message))
+                .sum();
+            (prefix_tokens > keep_recent_tokens).then_some(initial_cut)
+        })?;
     let cut_message = &effective[cut_index].1;
     let split_start = (cut_message.role == Role::Assistant)
         .then(|| {
@@ -421,17 +447,17 @@ fn plan_with_token_budget(
     if messages_to_summarize.is_empty() && turn_prefix_messages.is_empty() {
         return None;
     }
-    let existing_boundary = || {
-        path.iter().rev().find_map(|entry| match &entry.kind {
-            EntryKind::Compaction { replaces_up_to, .. } => Some(replaces_up_to.clone()),
-            _ => None,
-        })
-    };
-    let replaces_up_to = effective[..cut_index]
+    let replaces_up_to = match effective[..cut_index]
         .iter()
         .rev()
         .find_map(|(entry_id, _)| entry_id.clone())
-        .or_else(existing_boundary)?;
+    {
+        Some(entry_id) => entry_id,
+        None => path.iter().rev().find_map(|entry| match &entry.kind {
+            EntryKind::Compaction { replaces_up_to, .. } => Some(replaces_up_to.clone()),
+            _ => None,
+        })?,
+    };
     let first_kept_entry_id = effective[cut_index].0.clone();
     let kept_messages = effective[cut_index..]
         .iter()
@@ -512,8 +538,13 @@ fn split_at_plan(
     }
 
     if use_token_budget
-        && let Some(plan) =
-            plan_with_token_budget(&effective, &path, &non_turn_ids, config.keep_recent_tokens)
+        && let Some(plan) = plan_with_token_budget(
+            &effective,
+            &path,
+            &non_turn_ids,
+            config.keep_recent_tokens,
+            allow_pending_turn_fallback,
+        )
     {
         return Ok(Some(plan));
     }

@@ -13,7 +13,8 @@ use crate::diagnostics::{ResourceDiagnostic, ResourceDiagnosticCode, ResourceDia
 use crate::filter::ResourceKind;
 use crate::model::{Skill, SkillOrigin, SkillOriginScope};
 use crate::resources::{
-    ResourceError, is_ignored_skill_subdir, push_diagnostic_error, push_parse_error, sorted_entries,
+    ResourceError, is_ignored_skill_subdir, push_diagnostic_error, push_parse_error,
+    sorted_entries_with_symlinks,
 };
 
 /// Default channel directory name checked before SemVer selection in versioned
@@ -477,7 +478,13 @@ impl SkillScanSink<'_> {
     }
 
     fn entries(&mut self, dir: &Path) -> Vec<(std::ffi::OsString, PathBuf)> {
-        sorted_entries(dir, ResourceKind::Skill, self.errors, self.diagnostics)
+        sorted_entries_with_symlinks(
+            dir,
+            ResourceKind::Skill,
+            self.allow_symlinks,
+            self.errors,
+            self.diagnostics,
+        )
     }
 
     /// Return `true` when `path` is a directory (rejecting symlinks unless
@@ -656,8 +663,13 @@ fn select_versioned_dir(
     sink: &mut SkillScanSink<'_>,
 ) -> Option<PathBuf> {
     let channel_path = pkg_path.join(channel);
-    match fs::symlink_metadata(&channel_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+    let channel_meta = if sink.allow_symlinks {
+        fs::metadata(&channel_path)
+    } else {
+        fs::symlink_metadata(&channel_path)
+    };
+    match channel_meta {
+        Ok(meta) if !sink.allow_symlinks && meta.file_type().is_symlink() => {
             sink.error(
                 Some(package_name.to_string()),
                 &channel_path,
@@ -720,8 +732,15 @@ fn select_versioned_dir(
         if is_ignored_skill_subdir(&ver_os_name) {
             continue;
         }
-        let kind = match fs::symlink_metadata(&ver_path) {
-            Ok(meta) if meta.file_type().is_symlink() => VersionEntryKind::Symlink,
+        let ver_meta = if sink.allow_symlinks {
+            fs::metadata(&ver_path)
+        } else {
+            fs::symlink_metadata(&ver_path)
+        };
+        let kind = match ver_meta {
+            Ok(meta) if !sink.allow_symlinks && meta.file_type().is_symlink() => {
+                VersionEntryKind::Symlink
+            }
             Ok(meta) if meta.is_dir() => VersionEntryKind::Dir,
             Ok(_) => VersionEntryKind::NotDir,
             Err(err) => VersionEntryKind::MetadataError(err.to_string()),
