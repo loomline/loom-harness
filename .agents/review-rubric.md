@@ -6,48 +6,23 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
 
 ## Subagent Isolation, Budgets & Lifecycle
 
-- **Dual-host parity (`loom-subagent` vs `loom-coding-agent`) `[hits: 2]`**:
-  Whenever fixing subagent handle attenuation, `context_budget`, `return_budget`,
-  or spill grants, verify BOTH `loom-coding-agent::SubagentHost` AND
-  `loom-subagent::RuntimeSubagentToolHost` + `ChildExecutionSpec`. Never fix
-  only `loom-coding-agent` and leave `RuntimeSubagentToolHost` fail-open or
-  ignoring `parent_blob_store_resolver` / `definition.return_budget`.
-- **Fail-closed non-root `authorize_context_refs` `[hits: 2]`**:
-  Both `SubagentHost::authorize_context_refs_for` and
-  `RuntimeSubagentToolHost::authorize_context_refs` must grant ambient authority
-  ONLY when `caller_session_id == root_session_id` (with no explicit policy);
-  every untracked non-root caller fails closed with `ErrorKind::Permission`.
-- **Trusted `blob_grant` persistence on resume `[hits: 1]`**:
-  Child resume allowlists (`seed_policy_from_child_session`) must NEVER scan
-  `Role::Tool` or `Role::Assistant` text for `blob:` handles. Only manifest
-  `context_refs`, child entry IDs, structured `Role::User` media artifacts, and
-  trusted `EntryKind::Custom { namespace: Some("subagent"), record: "blob_grant" }`
-  records written inside `ScopedBlobStore::with_on_put` (after `store.append`
-  succeeds, never pre-committed before I/O) may authorize reads.
-- **All 4 subagent return paths + single-spill framing `[hits: 2]`**:
-  Foreground delegate, background completion, `report_to_parent` /
-  `send_message`, and failure notifications must ALL narrow `return_budget` by
-  both `definition.return_budget` and `context_manifest.return_budget`, resolve
-  the immediate parent's `BlobStore`, grant spilled blobs to non-root parents,
-  and avoid double-spilling framed wrappers (use `fit_spilled_subagent_payload`
-  so `blob:<H>` always holds the original payload).
-- **Subagent resume `context_budget`, microcompact & `SkillLoadCache` `[hits: 1]`**:
-  Resumed children must preserve persisted `metadata.context_manifest.context_budget`
-  (narrowed monotonically across parent/persisted/spec and re-applied on model
-  switch), clamp `keep_recent_tokens` even when `input_budget() == 0`, use batch
-  error/handle-preserving `microcompact_tool_batches`, and wrap durable
-  compaction in `CacheClearingCompactionHandler`.
+- **Dual-host parity (`loom-subagent` vs `loom-coding-agent`) `[hits: 2]`**: Whenever fixing subagent handle attenuation, `context_budget`, `return_budget`, or spill grants, verify BOTH `loom-coding-agent::SubagentHost` AND `loom-subagent::RuntimeSubagentToolHost` + `ChildExecutionSpec`; never leave `RuntimeSubagentToolHost` fail-open or ignoring `parent_blob_store_resolver` / `definition.return_budget`.
+- **Fail-closed non-root `authorize_context_refs` `[hits: 2]`**: Both `SubagentHost::authorize_context_refs_for` and `RuntimeSubagentToolHost::authorize_context_refs` grant ambient authority ONLY when `caller_session_id == root_session_id` (no explicit policy); every untracked non-root caller fails closed with `ErrorKind::Permission`.
+- **Trusted `blob_grant` & child task resume `[hits: 2]`**: Child resume allowlists (`seed_policy_from_child_session`) must NEVER scan `Role::Tool`/`Role::Assistant` text for `blob:` handles; authorize only manifest `context_refs`, child entry IDs, structured `Role::User` media artifacts, `EntryKind::TaskNotification.artifact_ref`, and trusted `subagent` `blob_grant` records persisted after `store.append` succeeds. Unify child resume inside `SubagentRuntime` (`ChildResumeSetup`), reconcile orphan running tasks on resume, rely solely on `Started`/`Completed|Failed` for background tracking (no post-await `child_status().is_some()` re-track), and serialize waker pruning under `child_task_wakers` in forward causal order (`active_count -> pending_notification_count -> pending_wake_count -> in_flight_task_wakes -> child_status/ids`, atomic `ids -> wake_eligible`, dropping `TaskWakerGuard` outside the lock).
+- **All 4 subagent return paths + single-spill framing `[hits: 2]`**: Foreground delegate, background completion, `report_to_parent`/`send_message`, and failure notifications must ALL narrow `return_budget` by both `definition.return_budget` and `context_manifest.return_budget`, resolve the immediate parent's `BlobStore`, grant spilled blobs to non-root parents, and use `fit_spilled_subagent_payload` so `blob:<H>` always holds the original payload.
+- **Subagent resume `context_budget`, microcompact & `SkillLoadCache` `[hits: 1]`**: Resumed children must preserve persisted `metadata.context_manifest.context_budget` (narrowed monotonically across parent/persisted/spec and re-applied on model switch), clamp `keep_recent_tokens` even when `input_budget() == 0`, use `microcompact_tool_batches`, and wrap durable compaction in `CacheClearingCompactionHandler`.
 
 ## Extension Host, Leases, Reload & 3-Runtime Parity
 
-- **Mandatory `CallLease` on every dispatch & live-session seam `[hits: 2]`**:
+- **Mandatory `CallLease` & metadata/execution split `[hits: 3]`**:
   `CompositeHostBuilder::build()` enforces `router.set_require_call_leases(true)`.
-  Every host dispatch path — `LazyBusService` dispatcher, `CommandRegistry::execute`,
-  `RuntimeCommandCompleter`, `rebuild_agent`, `dispatch_lifecycle_with_leases`,
-  `dispatch_bus_with_leases`, custom points, and `invoke_extension_rpc` — must
-  mint or bind fresh leases against the *live* `AbiExecutionScope`
-  (`scoped_contributions_guarded` / `mint_guarded_leases_with_router`), never
-  reusing load-time leases after `new_session` / `switch_session`.
+  Separate non-executable `ExtensionMetadataView` (`host.metadata()`) from
+  live-scoped execution (`scoped_contributions_guarded`); never reuse load-time
+  leases after `new_session`/`switch_session`. Every dispatch path (`LazyBusService`,
+  `CommandRegistry`, `RuntimeCommandCompleter`, `rebuild_agent`, lifecycle/bus,
+  custom points, `invoke_extension_rpc`) must bind fresh live leases, keep
+  `Arc<ScopedContributions>` alive across reloads (and inside `LeasedModelProvider`),
+  and roll back mixed-adapter failures via `AdapterGeneration::evict_extensions`.
 - **Immutable per-call native lease wrappers (`static_lease_wrappers.rs`) `[hits: 3]`**:
   Never store an active `CallLease` in a shared mutable cell on
   `StaticRustAdapter` (races across concurrent scopes and clobbers sibling
@@ -72,33 +47,39 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   fails). In `loom-runtime/src/tools.rs::overlay_tools`, apply `ToolOrigin::Builtin`
   before non-`Builtin` entries; preserve host `extra:*` middleware onion order
   after extension middlewares in `build.rs`.
-- **3-runtime parity, handle/transport isolation & Lua sandbox `[hits: 3]`**:
+- **3-runtime parity, handle/transport isolation & Lua sandbox `[hits: 4]`**:
   `StaticRustAdapter`, `LuaRuntimeAdapter`, and `RpcRuntimeAdapter` must agree
   on `RuntimeSupportMatrix`, `set_generation_leases`, and conformance. Enforce
   `(session_id, extension, generation)` ownership on `ExtensionUiHandle` across
   `ui_handler`/`ui_bridge`/`ExtensionUiShared`, overwrite client `session_id` on
   `ui://` RPCs, and scope `ScopedJobService` by `(session, ext, job_id)`. On
-  `RpcAsyncTransport`, mint unique wire `call_id`s from transport `next_id` while
-  keeping deterministic `host_call_id` for suspend/nested-tool tracking (with
-  `session_id`-filtered fallback) and bounded notify scope retention. Keep Lua
-  sandboxed (no `io`/`debug`/`string.dump`/`package.searchpath`/`searchers[2]`,
-  text-only `load`, 64 MiB limit), re-check `shutdown` after publishing
-  `ActiveCancelSlotGuard`, and buffer non-reentrant commands in `router_pump`.
+  `RpcAsyncTransport`, mint unique wire `call_id`s from transport `next_id`,
+  keep deterministic `host_call_id` for suspend/nested-tool tracking (with
+  `session_id`-filtered fallback), and guard one-way `NotifyCallEntry` lifetimes
+  with RAII drop guards. Keep Lua sandboxed (no `io`/`debug`/`string.dump`/
+  `package.searchpath`/`searchers[2]`, text-only `load`, 64 MiB limit), re-check
+  `shutdown` after publishing `ActiveCancelSlotGuard`, buffer non-reentrant
+  commands in `router_pump`, and reset/rehydrate bundled Lua state on `session_start`.
 
 ## App-Server Prompt Tracking, TUI Hygiene & Plan Decoupling
 
 - **Cancellation `Drop` guard & reconnect parity on `ExtensionUiShared` `[hits: 3]`**:
   Pair `pending_ui_prompt_count` with an RAII `Drop` guard, update `PendingUi::params.document` in `ExtensionUiShared::update`, and seed `Snapshot::pending_extension_ui` across all four TUI snapshot paths (`from_snapshot_with_renderers`, `apply_opened`, `apply_resync`, `apply_reloaded`) while propagating returned `Effect`s.
-- **App-server lock order, timers, `command_cancel` & journal shutdown `[hits: 2]`**:
+- **App-server exclusive ops, lock order, timers & shutdown `[hits: 3]`**:
   Never acquire `ownership.owners` while holding `runtime.shared.state`; check
-  `ownership.has_other_subscribers` (filtering closed/cancelled) in `unsubscribe`
-  and use `close_session_direct` to avoid cross-runtime close leaks; tag
-  `SessionTimers` with `TimerKind::{Grace, Idle}` so idle refresh never overwrites
-  `GracePeriod`; clear `command_cancel` via identity-checked RAII guard, defer
-  idle reclaim while set, and cancel it in `teardown_runtimes` / `session_delete`;
-  send `JournalCommand::Shutdown` before dropping `tx` in `JournalFile::close`.
-- **TUI hygiene, terminal lifecycle & editor invariants `[hits: 3]`**:
-  Block unmodified printable chars from plugin `KeybindingHint` entries and use `resolve_without_extension_hints` in search/Vim insert; advance whitespace via `char_indices()` + `ch.len_utf8()`. Gate `PasteBurst` out of pager/select modes, clear expired `InlineReflowState.due`/`scrollbar_timer_armed` on non-Fullscreen/mode switch, never pop below `committed_cell_count`, hydrate offscreen cells (`ensure_cell_range`) before copy/select, and enforce `read_only` before input-prefix dispatch. Close/drain/drop `rx` BEFORE `handle.join()` in `UnixStdinStream::stop_reader()`, cap `paste_buf` and discard oversized OSC/DCS/APC until BEL/ST, keep `open_external_url` strictly `http(s)://`-only, neutralize `Osc9` `4;`/`9;` prefixes, avoid hardcoded app IDs in `encode_osc7501`, preserve `transcript_pager_active` across `restore()`/`reenter()`, and avoid `EnableMouseCapture` (`?1003h`) on non-Windows. Commit `/settings` mode switches only in `Runner` (never eagerly), keep all `UiPreferences` synced across `AppState`/`apply_preferences`/`snapshot_preferences`/`/tree`, route every Vim/paste/escape-flush mutation through `Composer::edit_editor` (clearing `insert_capture` on Readline/`Alt+Backspace`), pass live render `width` into `ScrollTarget::resolve_line`, merge `older.tool_images` in `prepend_messages`, bound math recursion/base64 before decode, and enforce `0o700`/`0o600` + `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `is_file()` + `Read::take` on clipboard/editor temp files.
+  `ownership.has_other_subscribers` (filtering closed/cancelled) in `unsubscribe`,
+  use `close_session_direct` to avoid cross-runtime close leaks, and encapsulate
+  `RuntimeOwnership::ParentHostedChild` teardown. Serialize exclusive session
+  ops via single `SessionExclusiveOp` + `ExclusiveOpGuard` (never scattered busy
+  bools), defer idle reclaim while active, cancel on teardown/`session_delete`,
+  coalesce `session/set_name` via `claim_idempotent`, tag `SessionTimers` with
+  `TimerKind::{Grace, Idle}`, and send `JournalCommand::Shutdown` before dropping `tx`.
+- **TUI hygiene, terminal lifecycle & editor invariants `[hits: 4]`**:
+  Block unmodified printable chars from plugin `KeybindingHint` entries, route
+  modals via compile-time `ModalAction` + `KeyMap::resolve_modal()`, keep
+  `read_only_effect_label` exhaustive over `Effect` (no `_ => None`), persist
+  `AppState.opened_read_only`, and use `resolve_without_extension_hints` in
+  search/Vim insert; advance whitespace via `char_indices()` + `ch.len_utf8()`. Gate `PasteBurst` out of pager/select modes, clear expired `InlineReflowState.due`/`scrollbar_timer_armed` on non-Fullscreen/mode switch, never pop below `committed_cell_count`, hydrate offscreen cells (`ensure_cell_range`) before copy/select, and enforce `read_only` before input-prefix dispatch. Close/drain/drop `rx` BEFORE `handle.join()` in `UnixStdinStream::stop_reader()`, cap `paste_buf` and discard oversized OSC/DCS/APC until BEL/ST, keep `open_external_url` strictly `http(s)://`-only, neutralize `Osc9` `4;`/`9;` prefixes, avoid hardcoded app IDs in `encode_osc7501`, preserve `transcript_pager_active` across `restore()`/`reenter()`, and avoid `EnableMouseCapture` (`?1003h`) on non-Windows. Commit `/settings` mode switches only in `Runner` (never eagerly), keep all `UiPreferences` synced across `AppState`/`apply_preferences`/`snapshot_preferences`/`/tree`, route every Vim/paste/escape-flush mutation through `Composer::edit_editor` (clearing `insert_capture` on Readline/`Alt+Backspace`), pass live render `width` into `ScrollTarget::resolve_line`, merge `older.tool_images` in `prepend_messages`, bound math recursion/base64 before decode, and enforce `0o700`/`0o600` + `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `is_file()` + `Read::take` on clipboard/editor temp files.
 - **Session metadata, labels, idempotency & mutability guards `[hits: 2]`**:
   Store entry labels under `ENTRY_LABEL_KEY_PREFIX` (`entry_label:`, never `bookmark:`), expose `SessionTreeNode.user_label` separately from preview `label`, exclude `"session_metadata"` in `is_internal_plumbing_kind`, guard both live and cold `session/set_label`/`session/set_name` with `is_deleting` + atomic `store.commit_batch(..., expected_revision, ...)`, and fail closed on unsupported `session/list` `scope`/invalid `sort` (capping query/scan bytes to active-path visible `Message` text) and unsupported `save_as_default: true` before loading/mutating sessions. Refresh live `SessionInfo.name` from branch-aware `SessionMetadata` (`session`/`name`) on `switch_leaf`/snapshot/`command_run`, check `ServerIdempotencyCache` across cold/live transitions and post-lock, coalesce concurrent `session/delete` retries with token-owned `DeletingGuard`, prioritize `is_killed()` over `!interactive` in `ensure_cold_mutable`, and guard `board/*`, `task/*`, `attachment/begin`, and `session/continue` (plus `compacting`/`branch_op_cancel`/closed states).
 - **App-server steer/snapshot/reload parity `[hits: 1]`**:
@@ -111,23 +92,23 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   `PlanExtension` (`builtins/plan_ext/`) must serialize async state+UI sync on
   `sync_lock`, confine writes against `..` + symlinks + `O_NOFOLLOW`, and reset
   session state cleanly across `new_session` / `switch_session`.
-- **Permission matchers, read-only shell & live mode switch `[hits: 1]`**:
-  Evaluate secondary rule matchers (`SessionGrantCache::allows_with_scope`,
-  `PermissionRuleApproval::matches`, `PermissionRuleMatcher::matches`) on a
+- **Permission matchers, symlink confinement & read-only shell `[hits: 2]`**:
+  Resolve paths left-to-right via `loom-policy::try_resolve_path_with_symlinks`
+  (fail-closed on `..` escaping symlink/workspace) across policy, `loom-tools`,
+  and `PlanModeState::write_plan_file_confined`. Evaluate secondary rule matchers
+  (`SessionGrantCache`, `PermissionRuleApproval`, `PermissionRuleMatcher`) on a
   cloned request with `mode = DONT_ASK`, `is_read_only = false`, and
-  `annotations.read_only_hint = false` so mode/read-only fallbacks never bypass
-  explicit `Ask` rules. Gate `ProtocolPermissionBroker::remembered_approvals`
-  on `approval_mode != UserOnce`, return `NoopRememberedApproval` when
-  `RuntimeApprovalRecorder` records into `self.live` so `(policy_fingerprint,
-  execution_scope)` stays authoritative, and evaluate `LivePermissionSource`
-  subagent checks via `PolicySnapshot` (`widen_ask = false`). Classify compound
-  read-only shell segments from raw slices (`is_read_only`), allowlist wrapper
-  flags (`time`), and reject GNU/git bundled short flags, late flags, and
-  unambiguous long prefixes (`git grep -nO`/`--op*`, `git diff-* --output`,
-  `sort --out*`/`--compress*`, `sed` post-positional `-*`). Serialize
-  `set_mode_atomic` + `SessionInfo` updates, sync `RuntimeSession.permission_mode`
-  on rebuild/switch, pass live `state.mode` to overlays, and delegate
-  `permission_mode_switch_handle` on wrapper backends (`CodingSessionBackend`).
+  `annotations.read_only_hint = false`, and never hand-roll REPL matchers. Gate
+  `ProtocolPermissionBroker::remembered_approvals` on `approval_mode != UserOnce`,
+  return `NoopRememberedApproval` when `RuntimeApprovalRecorder` records into
+  `self.live`, and evaluate `LivePermissionSource` subagent checks via
+  `PolicySnapshot` (`widen_ask = false`). Classify compound read-only shell
+  segments from raw slices (`is_read_only`), reject chained `cd`, allowlist
+  wrapper flags (`time`), and reject GNU/git bundled short/late/long-prefix flags
+  (`git grep -nO`/`--op*`, `git diff-* --output`, `sort --out*`/`--compress*`,
+  `sed` post-positional `-*`). Serialize `set_mode_atomic` + `SessionInfo` updates,
+  sync `RuntimeSession.permission_mode` on rebuild/switch, pass live `state.mode`
+  to overlays, and delegate `permission_mode_switch_handle` on wrapper backends.
 - **Branch ops, child steer media & TUI reconnect fencing `[hits: 3]`**:
   Reject `session/compact` and `session/unsubscribe` while `branch_op_cancel`
   is set; avoid eager `emit_user_message_locked` on wake steers; authorize
