@@ -265,36 +265,109 @@ pub(super) async fn command_run(
         "cannot run a command while a turn is running",
     )
     .await?;
-    let run_result = backend_run_command(
-        backend.as_mut(),
-        &session_id,
-        &params.name,
-        &params.arguments,
-        cancel,
-    )
-    .await;
-    cancel_guard.clear_and_promote(&runtime).await;
-    let commands_changed = backend_take_commands_changed(backend.as_mut());
-    let result = match run_result {
-        Ok(result) => result,
-        Err(error) => {
-            let themes = backend.themes();
-            let backend_diagnostics = backend.diagnostics();
-            let refreshed = if commands_changed {
-                let commands = backend_list_commands(backend.as_mut(), &session_id).await;
-                let diagnostics = backend.resource_diagnostics();
-                Some((commands, diagnostics))
-            } else {
-                None
-            };
-            drop(backend);
-            let mut runtime_state = runtime.shared.state.lock().await;
-            if let Some((commands, diagnostics)) = refreshed {
-                if let Ok(commands) = commands {
-                    runtime_state.commands = Some(commands);
+    let outcome: Result<Value, RpcError> = async {
+        let run_result = backend_run_command(
+            backend.as_mut(),
+            &session_id,
+            &params.name,
+            &params.arguments,
+            cancel,
+        )
+        .await;
+        let commands_changed = backend_take_commands_changed(backend.as_mut());
+        let result = match run_result {
+            Ok(result) => result,
+            Err(error) => {
+                let themes = backend.themes();
+                let backend_diagnostics = backend.diagnostics();
+                let refreshed = if commands_changed {
+                    let commands = backend_list_commands(backend.as_mut(), &session_id).await;
+                    let diagnostics = backend.resource_diagnostics();
+                    Some((commands, diagnostics))
+                } else {
+                    None
+                };
+                drop(backend);
+                {
+                    let mut runtime_state = runtime.shared.state.lock().await;
+                    if let Some((commands, diagnostics)) = refreshed {
+                        if let Ok(commands) = commands {
+                            runtime_state.commands = Some(commands);
+                        }
+                        runtime_state.resource_diagnostics = Some(diagnostics);
+                        if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
+                            runtime
+                                .shared
+                                .emit_locked(&mut runtime_state, SessionEvent::CommandsChanged)
+                                .await;
+                        }
+                    }
+                    emit_themes_if_changed_locked(&runtime.shared, &mut runtime_state, themes)
+                        .await;
+                    emit_diagnostics_if_changed_locked(
+                        &runtime.shared,
+                        &mut runtime_state,
+                        backend_diagnostics,
+                    )
+                    .await;
                 }
-                runtime_state.resource_diagnostics = Some(diagnostics);
-                if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
+                return Err(map_backend_error(error));
+            }
+        };
+        let commands = backend_list_commands(backend.as_mut(), &session_id).await;
+        let diagnostics = backend.resource_diagnostics();
+        let themes = backend.themes();
+        let backend_diagnostics = backend.diagnostics();
+        let context_usage = backend.context_usage();
+        let context_window = backend.context_window();
+        let mut info = backend.session_info();
+        apply_context_info(&mut info, context_window, context_usage);
+        let (extension_updates, content_updates, ui_updates) =
+            drain_extension_and_ui_updates(backend.as_mut());
+        drop(backend);
+        let branch_name = runtime
+            .shared
+            .store
+            .load(&session_id)
+            .ok()
+            .map(|session| latest_session_name(&session));
+        let value = to_value(result)?;
+        {
+            let mut runtime_state = runtime.shared.state.lock().await;
+            if let Ok(commands) = commands {
+                runtime_state.commands = Some(commands);
+            }
+            runtime_state.resource_diagnostics = Some(diagnostics);
+            emit_extension_state_updates_locked(
+                &runtime.shared,
+                &mut runtime_state,
+                extension_updates,
+            )
+            .await;
+            emit_extension_content_updates_locked(
+                &runtime.shared,
+                &mut runtime_state,
+                content_updates,
+            )
+            .await;
+            emit_ui_descriptor_updates_locked(
+                &runtime.shared,
+                &mut runtime_state,
+                runtime.extension_ui.as_ref(),
+                ui_updates,
+            )
+            .await;
+            if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
+                runtime_state.context_window = context_window;
+                merge_runtime_info_identity(&mut runtime_state, &mut info);
+                if let Some(name) = branch_name {
+                    info.name = name;
+                }
+                runtime
+                    .shared
+                    .update_info_locked(&mut runtime_state, info)
+                    .await;
+                if commands_changed {
                     runtime
                         .shared
                         .emit_locked(&mut runtime_state, SessionEvent::CommandsChanged)
@@ -308,75 +381,20 @@ pub(super) async fn command_run(
                 backend_diagnostics,
             )
             .await;
-            return Err(map_backend_error(error));
-        }
-    };
-    let commands = backend_list_commands(backend.as_mut(), &session_id).await;
-    let diagnostics = backend.resource_diagnostics();
-    let themes = backend.themes();
-    let backend_diagnostics = backend.diagnostics();
-    let context_usage = backend.context_usage();
-    let context_window = backend.context_window();
-    let mut info = backend.session_info();
-    apply_context_info(&mut info, context_window, context_usage);
-    let (extension_updates, content_updates, ui_updates) =
-        drain_extension_and_ui_updates(backend.as_mut());
-    drop(backend);
-    let branch_name = runtime
-        .shared
-        .store
-        .load(&session_id)
-        .ok()
-        .map(|session| latest_session_name(&session));
-    let value = to_value(result)?;
-    {
-        let mut runtime_state = runtime.shared.state.lock().await;
-        if let Ok(commands) = commands {
-            runtime_state.commands = Some(commands);
-        }
-        runtime_state.resource_diagnostics = Some(diagnostics);
-        emit_extension_state_updates_locked(&runtime.shared, &mut runtime_state, extension_updates)
-            .await;
-        emit_extension_content_updates_locked(&runtime.shared, &mut runtime_state, content_updates)
-            .await;
-        emit_ui_descriptor_updates_locked(
-            &runtime.shared,
-            &mut runtime_state,
-            runtime.extension_ui.as_ref(),
-            ui_updates,
-        )
-        .await;
-        if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
-            runtime_state.context_window = context_window;
-            merge_runtime_info_identity(&mut runtime_state, &mut info);
-            if let Some(name) = branch_name {
-                info.name = name;
-            }
-            runtime
-                .shared
-                .update_info_locked(&mut runtime_state, info)
-                .await;
-            if commands_changed {
-                runtime
-                    .shared
-                    .emit_locked(&mut runtime_state, SessionEvent::CommandsChanged)
-                    .await;
+            if let Some(key) = params.client_request_id {
+                runtime_state
+                    .idempotency
+                    .insert(methods::COMMAND_RUN, key, value.clone());
             }
         }
-        emit_themes_if_changed_locked(&runtime.shared, &mut runtime_state, themes).await;
-        emit_diagnostics_if_changed_locked(
-            &runtime.shared,
-            &mut runtime_state,
-            backend_diagnostics,
-        )
-        .await;
-        if let Some(key) = params.client_request_id {
-            runtime_state
-                .idempotency
-                .insert(methods::COMMAND_RUN, key, value.clone());
-        }
+        Ok(value)
     }
-    Ok(value)
+    .await;
+    // Clear and promote only after post-command drains, info updates, and
+    // idempotency writes complete so promoted wake turns cannot race ahead or
+    // observe a premature idle window.
+    cancel_guard.clear_and_promote(&runtime).await;
+    outcome
 }
 
 pub(super) async fn extension_list(

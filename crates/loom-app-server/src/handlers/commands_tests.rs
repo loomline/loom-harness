@@ -685,13 +685,37 @@ async fn wake_queued_during_command_run_promotes_to_turn_on_completion() {
     struct WakePromotingCommandBackend {
         session_id: String,
         store: Arc<dyn SessionStore>,
+        shared: Arc<RuntimeShared>,
         entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
         wake_ran: Arc<tokio::sync::Notify>,
+        post_command: bool,
+        check_guard: bool,
+        commands_changed: bool,
+        ext_updates: Vec<loom_protocol::ExtensionStateSnapshot>,
     }
 
     #[async_trait]
     impl CommandFacet for WakePromotingCommandBackend {
+        async fn list_commands(
+            &mut self,
+            _session_id: &str,
+        ) -> Result<Vec<CommandInfo>, LoomError> {
+            if std::mem::take(&mut self.check_guard) {
+                let op = self
+                    .shared
+                    .state
+                    .try_lock()
+                    .expect("state lock uncontended while backend lock is held")
+                    .exclusive_op_kind();
+                assert_eq!(
+                    op,
+                    Some(crate::runtime::ExclusiveOpKind::Command),
+                    "Command guard must stay active through post-command drains"
+                );
+            }
+            Ok(Vec::new())
+        }
         async fn run_command_cancellable(
             &mut self,
             _session_id: &str,
@@ -701,7 +725,27 @@ async fn wake_queued_during_command_run_promotes_to_turn_on_completion() {
         ) -> Result<CommandRunResult, LoomError> {
             self.entered.notify_one();
             self.release.notified().await;
+            self.post_command = true;
+            self.check_guard = true;
+            self.commands_changed = true;
+            self.ext_updates
+                .push(loom_protocol::ExtensionStateSnapshot {
+                    extension: "demo".to_string(),
+                    key: "status".to_string(),
+                    revision: 1,
+                    value: json!({ "ready": true }),
+                    status: None,
+                });
             Ok(CommandRunResult::display("ok"))
+        }
+        fn take_commands_changed(&mut self) -> bool {
+            std::mem::take(&mut self.commands_changed)
+        }
+    }
+
+    impl ExtensionFacet for WakePromotingCommandBackend {
+        fn take_extension_state_updates(&mut self) -> Vec<loom_protocol::ExtensionStateSnapshot> {
+            std::mem::take(&mut self.ext_updates)
         }
     }
 
@@ -711,7 +755,7 @@ async fn wake_queued_during_command_run_promotes_to_turn_on_completion() {
             self.session_id.clone()
         }
         fn model(&self) -> Option<String> {
-            None
+            self.post_command.then(|| "post-cmd-model".to_string())
         }
         fn store(&self) -> Arc<dyn SessionStore> {
             self.store.clone()
@@ -726,6 +770,12 @@ async fn wake_queued_during_command_run_promotes_to_turn_on_completion() {
         fn command_facet_mut(&mut self) -> Option<&mut dyn CommandFacet> {
             Some(self)
         }
+        fn extension_facet(&self) -> Option<&dyn ExtensionFacet> {
+            Some(self)
+        }
+        fn extension_facet_mut(&mut self) -> Option<&mut dyn ExtensionFacet> {
+            Some(self)
+        }
         async fn run_turn(
             &mut self,
             _input: AgentInput,
@@ -738,8 +788,13 @@ async fn wake_queued_during_command_run_promotes_to_turn_on_completion() {
             &mut self,
             _input: AgentInput,
             _cancel: CancellationToken,
-            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+            on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
         ) -> Result<AgentEndReason, LoomError> {
+            let msg = loom_core::Message::assistant(vec![loom_core::ContentBlock::text("woke")]);
+            on_event(&AgentEvent::MessageStart {
+                message: msg.clone(),
+            });
+            on_event(&AgentEvent::MessageEnd { message: msg });
             self.wake_ran.notify_one();
             Ok(AgentEndReason::Completed)
         }
@@ -751,7 +806,7 @@ async fn wake_queued_during_command_run_promotes_to_turn_on_completion() {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
     let session_id = store.create().unwrap().id;
-    let (outbound, _rx) = tokio::sync::mpsc::channel(16);
+    let (outbound, mut rx) = tokio::sync::mpsc::channel(32);
     let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))))
         .with_store(store.clone());
     let factory: crate::backend::BackendFactory = Arc::new(|_req: BackendRequest| {
@@ -761,19 +816,25 @@ async fn wake_queued_during_command_run_promotes_to_turn_on_completion() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let wake_ran = Arc::new(tokio::sync::Notify::new());
+    let shared = Arc::new(RuntimeShared::new(
+        session_id.clone(),
+        store.clone(),
+        outbound,
+        32,
+    ));
     let runtime = Arc::new(SessionRuntime {
-        shared: Arc::new(RuntimeShared::new(
-            session_id.clone(),
-            store.clone(),
-            outbound,
-            16,
-        )),
+        shared: shared.clone(),
         backend: AsyncMutex::new(Box::new(WakePromotingCommandBackend {
             session_id: session_id.clone(),
             store,
+            shared,
             entered: entered.clone(),
             release: release.clone(),
             wake_ran: wake_ran.clone(),
+            post_command: false,
+            check_guard: false,
+            commands_changed: false,
+            ext_updates: Vec::new(),
         })),
         extension_ui: None,
         extensions_enabled: false,
@@ -793,7 +854,8 @@ async fn wake_queued_during_command_run_promotes_to_turn_on_completion() {
             &cmd_state,
             &Request::new(1, methods::COMMAND_RUN).with_params(json!({
                 "session_id": cmd_sid,
-                "name": "demo"
+                "name": "demo",
+                "client_request_id": "cmd-wake-1"
             })),
         )
         .await
@@ -839,6 +901,45 @@ async fn wake_queued_during_command_run_promotes_to_turn_on_completion() {
         !runtime.shared.user_input_pending.load(Ordering::SeqCst),
         "user_input_pending must clear after promoted wake turn runs"
     );
+    assert!(
+        runtime
+            .shared
+            .state
+            .lock()
+            .await
+            .idempotency
+            .get(methods::COMMAND_RUN, "cmd-wake-1")
+            .is_some(),
+        "command/run idempotency entry must be recorded"
+    );
+
+    let mut types = Vec::new();
+    while let Ok(item) = rx.try_recv() {
+        if let crate::server::Outbound::Notification(notif) = item
+            && let Some(kind) = notif
+                .params
+                .as_ref()
+                .and_then(|p| p.pointer("/event/type"))
+                .and_then(Value::as_str)
+        {
+            types.push(kind.to_string());
+        }
+    }
+    let pos = |name: &str| {
+        types
+            .iter()
+            .position(|t| t == name)
+            .unwrap_or_else(|| panic!("missing event {name} in {types:?}"))
+    };
+    let msg_start = pos("message_start");
+    let msg_end = pos("message_end");
+    for post_evt in ["extension_state", "state_changed", "commands_changed"] {
+        let idx = pos(post_evt);
+        assert!(
+            idx < msg_start && idx < msg_end,
+            "{post_evt} must precede wake message events: {types:?}"
+        );
+    }
 }
 
 #[tokio::test]

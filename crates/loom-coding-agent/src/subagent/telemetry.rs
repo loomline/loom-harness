@@ -152,7 +152,7 @@ pub(crate) fn telemetry_status_event_sink(
     tool_use_id: Option<String>,
 ) -> SubAgentEventSink {
     Arc::new(move |event: SubAgentEvent| {
-        let (child_id, data) = match event {
+        let (child_id, data, finished) = match event {
             SubAgentEvent::Started {
                 child_session_id, ..
             } => {
@@ -169,6 +169,7 @@ pub(crate) fn telemetry_status_event_sink(
                         "status": "running",
                         "started_at_ms": started_at_ms,
                     }),
+                    false,
                 )
             }
             SubAgentEvent::Completed {
@@ -188,7 +189,7 @@ pub(crate) fn telemetry_status_event_sink(
                     payload["started_at_ms"] = json!(started);
                     payload["duration_ms"] = json!(ended_at_ms.saturating_sub(started));
                 }
-                (child_session_id, payload)
+                (child_session_id, payload, true)
             }
             SubAgentEvent::Failed {
                 child_session_id,
@@ -215,10 +216,13 @@ pub(crate) fn telemetry_status_event_sink(
                     payload["started_at_ms"] = json!(started);
                     payload["duration_ms"] = json!(ended_at_ms.saturating_sub(started));
                 }
-                (child_session_id, payload)
+                (child_session_id, payload, true)
             }
             SubAgentEvent::Message { .. } => return,
         };
+        if finished {
+            host.remove_child_task_waker_if_no_active_tasks(&child_id);
+        }
         let _ = store.append(
             &parent_session_id,
             EntryKind::Custom {

@@ -270,6 +270,13 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
         interaction: &PendingInteraction,
         scope: &GrantScope,
     ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
+        if matches!(scope, GrantScope::Once | GrantScope::Deny { .. }) {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "grant scope cannot be recorded as a remembered approval",
+            )
+            .with_retryable(false));
+        }
         if interaction.approval_mode == ApprovalMode::UserOnce {
             return Err(LoomError::new(
                 ErrorKind::Permission,
@@ -332,7 +339,9 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
                     live.add_persistent_rules(&rules)?;
                     return Ok(Arc::new(NoopRememberedApproval));
                 }
-                GrantScope::Once | GrantScope::Deny { .. } => {}
+                GrantScope::Once | GrantScope::Deny { .. } => {
+                    unreachable!("GrantScope::Once and Deny are rejected before rule derivation")
+                }
             }
         }
         Ok(Arc::new(PermissionRuleApproval {
@@ -563,5 +572,58 @@ mod tests {
             "unexpected error: {}",
             sim_scoped_err.message
         );
+    }
+
+    #[test]
+    fn remember_tool_approval_with_scope_rejects_once_and_deny() {
+        use crate::permission_grants::SessionGrantCache;
+        use crate::session::build_policy::{LivePermissionHandle, LivePermissionPolicyState};
+
+        let annotations = ToolAnnotations {
+            shell_command_arg: Some("command".to_string()),
+            ..ToolAnnotations::default()
+        };
+        let interaction = PendingInteraction::new(
+            "call-reject-scope",
+            InteractionKind::ToolApproval {
+                call_id: "call-reject-scope".to_string(),
+                tool_name: "run_cmd".to_string(),
+                arguments: json!({"command": "cargo test"}),
+                annotations,
+                reason: Some("needs approval".to_string()),
+            },
+        );
+        let live = LivePermissionHandle::new(
+            LivePermissionPolicyState::new(
+                PermissionMode::new(PermissionMode::DEFAULT),
+                Vec::new(),
+                PathBuf::from("/workspace"),
+                Vec::new(),
+                None,
+            ),
+            SessionGrantCache::new(),
+            None,
+            None,
+        );
+        let recorders = [
+            RuntimeApprovalRecorder::new().with_workspace_root("/workspace"),
+            RuntimeApprovalRecorder::new()
+                .with_workspace_root("/workspace")
+                .with_live_permissions(live),
+        ];
+        for recorder in &recorders {
+            for scope in [GrantScope::Once, GrantScope::Deny { rule: None }] {
+                let err = recorder
+                    .remember_tool_approval_with_scope(&interaction, &scope)
+                    .err()
+                    .expect("Once and Deny scopes must be rejected");
+                assert_eq!(err.kind, ErrorKind::InvalidRequest);
+                assert!(!err.retryable);
+                assert_eq!(
+                    err.message,
+                    "grant scope cannot be recorded as a remembered approval"
+                );
+            }
+        }
     }
 }

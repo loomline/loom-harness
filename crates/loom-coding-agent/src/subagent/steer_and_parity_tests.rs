@@ -475,3 +475,261 @@ fn idle_child_task_waker_is_dropped_when_no_active_tasks_remain() {
         "idle child with zero active tasks must not leak its task waker"
     );
 }
+
+#[tokio::test]
+async fn foreground_delegation_completion_drops_idle_child_task_waker() {
+    use loom_core::{Message, ModelEvent};
+    use loom_subagent::{ChildSessionMode, ChildSessionSpec};
+    use loom_tasks::{TaskNotifications, TaskRegistry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+    let root = store.create().unwrap();
+    let reply = ModelEvent::Message(Message::assistant_text("foreground done"));
+    let provider: Arc<dyn loom_core::ModelProvider> =
+        Arc::new(ScriptedProvider::new(vec![vec![reply]]));
+    let context = SubagentContext {
+        workspace: workspace.clone(),
+        store: store.clone(),
+        services: None,
+        provider,
+        provider_name: "openai".to_string(),
+        model: "test-model".to_string(),
+        params: ModelParams::default(),
+        model_info: None,
+        config: test_config(),
+        session_id: root.id.clone(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(&workspace, &root.id),
+        ),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
+        toolkit: Toolkit::new(Vec::new(), Vec::new()),
+        hooks: loom_core::HookRegistry::new(),
+        middlewares: Vec::new(),
+        context_hook: None,
+        provider_resolver: None,
+        notifications: None,
+        budget: None,
+        extension_definitions: Vec::new(),
+        builtin_tool_names: Default::default(),
+        extension_hooks: loom_core::HookRegistry::new(),
+        extension_set: None,
+        scoped_contributions: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
+    };
+    let host = SubagentHost::new(context).unwrap();
+    let backend = Arc::new(crate::tasks::ShellTaskBackend::new(workspace));
+    let notifications = TaskNotifications::new(store);
+    let registry = Arc::new(TaskRegistry::new(backend).with_notifications(notifications));
+    host.set_task_registry(Some(registry));
+
+    let observer_host = host.clone();
+    let installed_for = Arc::new(std::sync::Mutex::new(None::<String>));
+    let installed_slot = Arc::clone(&installed_for);
+    host.set_child_lifecycle_observer(Some(Arc::new(move |_parent_id, child_id| {
+        let mut slot = installed_slot.lock().unwrap();
+        if slot.is_none() {
+            observer_host.ensure_child_task_waker(child_id);
+            *slot = Some(child_id.to_string());
+        }
+    })));
+
+    let mut def = SubagentDefinition::named("fg-helper");
+    def.description = "foreground helper".to_string();
+    def.prompt = Some("respond concisely".to_string());
+    let spec = ChildSessionSpec::new(root.id.clone(), ChildSessionMode::Fresh)
+        .with_name("fg-helper")
+        .with_definition(def)
+        .with_depth(1);
+
+    let outcome = host
+        .delegate_foreground_with_worktree(
+            spec,
+            "say done",
+            false,
+            loom_core::CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("foreground delegation should succeed");
+    assert_eq!(
+        installed_for.lock().unwrap().as_deref(),
+        Some(outcome.child_session_id.as_str())
+    );
+    assert!(
+        !host
+            .inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key(&outcome.child_session_id),
+        "foreground delegation finishing with 0 active tasks must drop its child_task_wakers entry"
+    );
+}
+
+#[tokio::test]
+async fn cold_resume_tracks_wake_eligibility_and_drops_idle_child_task_waker() {
+    use loom_core::{Message, ModelEvent};
+    use loom_session::EntryKind;
+    use loom_subagent::{ChildSessionMode, ParentChildRecord};
+    use loom_tasks::{TaskNotifications, TaskRegistry};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+    let root = store.create().unwrap();
+    let child = store.create().unwrap();
+
+    let mut def = SubagentDefinition::named("cold-helper");
+    def.description = "cold resumed helper".to_string();
+    def.prompt = Some("respond concisely".to_string());
+
+    store
+        .append(
+            &child.id,
+            EntryKind::Custom {
+                namespace: Some("subagent".to_string()),
+                data: serde_json::json!({
+                    "record": "child_metadata",
+                    "parent_session_id": root.id,
+                    "depth": 1,
+                    "worktree": false,
+                    "definition_spec": def,
+                }),
+            },
+        )
+        .unwrap();
+
+    let link = ParentChildRecord {
+        parent_session_id: root.id.clone(),
+        child_session_id: child.id.clone(),
+        parent_entry_id: None,
+        mode: ChildSessionMode::Fresh,
+        name: Some("cold-helper".to_string()),
+        definition: Some("cold-helper".to_string()),
+    };
+    store
+        .append(
+            &root.id,
+            EntryKind::Custom {
+                namespace: Some("subagent".to_string()),
+                data: serde_json::to_value(&link).unwrap(),
+            },
+        )
+        .unwrap();
+
+    let reply = ModelEvent::Message(Message::assistant_text("cold resume done"));
+    let provider: Arc<dyn loom_core::ModelProvider> =
+        Arc::new(ScriptedProvider::new(vec![vec![reply]]));
+    let context = SubagentContext {
+        workspace: workspace.clone(),
+        store: store.clone(),
+        services: None,
+        provider,
+        provider_name: "openai".to_string(),
+        model: "test-model".to_string(),
+        params: ModelParams::default(),
+        model_info: None,
+        config: test_config(),
+        session_id: root.id.clone(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(&workspace, &root.id),
+        ),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
+        toolkit: Toolkit::new(Vec::new(), Vec::new()),
+        hooks: loom_core::HookRegistry::new(),
+        middlewares: Vec::new(),
+        context_hook: None,
+        provider_resolver: None,
+        notifications: None,
+        budget: None,
+        extension_definitions: Vec::new(),
+        builtin_tool_names: Default::default(),
+        extension_hooks: loom_core::HookRegistry::new(),
+        extension_set: None,
+        scoped_contributions: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
+    };
+    let host = SubagentHost::new(context).unwrap();
+    let backend = Arc::new(crate::tasks::ShellTaskBackend::new(workspace));
+    let notifications = TaskNotifications::new(store);
+    let registry = Arc::new(TaskRegistry::new(backend).with_notifications(notifications));
+    host.set_task_registry(Some(registry));
+
+    let saw_wake_eligible_on_start = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_clone = Arc::clone(&saw_wake_eligible_on_start);
+    let observer_host = host.clone();
+    let installed_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let installed_clone = Arc::clone(&installed_once);
+    host.set_child_lifecycle_observer(Some(Arc::new(move |_parent_id, child_id| {
+        if !installed_clone.swap(true, Ordering::SeqCst) {
+            if observer_host.is_background_wake_eligible(child_id) {
+                saw_clone.store(true, Ordering::SeqCst);
+            }
+            observer_host.ensure_child_task_waker(child_id);
+        }
+    })));
+
+    host.cold_resume_child_for_wake(&child.id)
+        .expect("cold_resume should register child");
+    host.send_message_with_steer(&root.id, &child.id, "continue", false)
+        .expect("sending input to cold-resumed child should start it");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = host
+            .runtime()
+            .child_status(&child.id)
+            .is_some_and(|status| status.state != loom_subagent::ChildState::Running);
+        if done && host.background_active_count() == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cold-resumed child did not complete in time"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        saw_wake_eligible_on_start.load(Ordering::SeqCst),
+        "cold_resume must mark child wake_eligible on Started"
+    );
+    assert!(
+        !host
+            .inner
+            .child_task_wakers
+            .lock()
+            .unwrap()
+            .contains_key(&child.id),
+        "cold_resume completion with 0 active tasks must drop child_task_wakers entry"
+    );
+    assert!(
+        !host.is_background_wake_eligible(&child.id),
+        "dropping idle child_task_waker must clear wake_eligible"
+    );
+}

@@ -370,12 +370,33 @@ impl SubagentHost {
         }
         let launcher = self.background_launcher(worktree);
         let runner = self.background_runner(worktree);
-        let events = telemetry_status_event_sink(
+        let status_sink = telemetry_status_event_sink(
             self.clone(),
             context.store.clone(),
             caller_session_id.to_string(),
             None,
         );
+        let host = self.clone();
+        let events: SubAgentEventSink = Arc::new(move |event: SubAgentEvent| {
+            match &event {
+                SubAgentEvent::Started {
+                    child_session_id, ..
+                } => {
+                    host.track_background(child_session_id);
+                }
+                SubAgentEvent::Completed {
+                    child_session_id, ..
+                }
+                | SubAgentEvent::Failed {
+                    child_session_id, ..
+                } => {
+                    host.untrack_background(child_session_id);
+                    host.remove_child_task_waker_if_no_active_tasks(child_session_id);
+                }
+                SubAgentEvent::Message { .. } => {}
+            }
+            status_sink(event);
+        });
         let notifications = notifications_for_context(context);
         let sink = notification_sink(notifications, caller_session_id.to_string());
         let runtime = self.runtime();

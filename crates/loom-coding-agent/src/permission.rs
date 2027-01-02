@@ -116,6 +116,7 @@ pub fn resolve_child_worktree_id_with_config_dir(
     if child_id.is_empty()
         || is_symlink_entry(&state_dir)
         || is_symlink_entry(&worktrees_dir)
+        || raw_path_contains_symlink(symlink_root, &ws, raw_path)
         || path_contains_symlink(symlink_root, &resolved)
     {
         return None;
@@ -128,7 +129,40 @@ pub fn resolve_child_worktree_id_with_config_dir(
             return None;
         }
     }
+    let unnormalized = unnormalized_argument_path(&ws, raw_path);
+    let canonical_target = loom_policy::try_resolve_path_with_symlinks(&unnormalized).ok()?;
+    let canonical_child_wt =
+        loom_policy::try_resolve_path_with_symlinks(&worktrees_dir.join(&child_id)).ok()?;
+    let canonical_rel = canonical_target.strip_prefix(&canonical_child_wt).ok()?;
+    for comp in canonical_rel.components() {
+        if let Component::Normal(part) = comp
+            && (part == ".git" || part == ".loom")
+        {
+            return None;
+        }
+    }
     Some(child_id)
+}
+
+fn canonical_child_worktree_id(
+    workspace_root: &Path,
+    config_dir: Option<&Path>,
+    raw_path: &str,
+) -> Option<String> {
+    let ws = normalize_lexical(&absolutize(workspace_root));
+    let state_dir = normalize_lexical(&absolutize(
+        &crate::config::workspace_layout_for(&ws, config_dir).state_dir(),
+    ));
+    let worktrees_dir = state_dir.join("worktrees");
+    let unnormalized = unnormalized_argument_path(&ws, raw_path);
+    let canonical_target = loom_policy::try_resolve_path_with_symlinks(&unnormalized).ok()?;
+    let canonical_wt_dir = loom_policy::try_resolve_path_with_symlinks(&worktrees_dir).ok()?;
+    let relative = canonical_target.strip_prefix(&canonical_wt_dir).ok()?;
+    let child_id = match relative.components().next()? {
+        Component::Normal(part) => part.to_str()?.to_string(),
+        _ => return None,
+    };
+    (!child_id.is_empty()).then_some(child_id)
 }
 
 fn request_is_mutating(request: &PermissionRequest) -> bool {
@@ -159,10 +193,18 @@ pub(crate) fn check_child_worktree_access_with_config_dir(
     else {
         return ChildWorktreeAccess::NotOwned;
     };
-    let Some(child_id) = resolve_child_worktree_id_with_config_dir(ws, config_dir, raw_path) else {
-        return ChildWorktreeAccess::NotOwned;
-    };
-    hook(&child_id)
+    if let Some(child_id) = resolve_child_worktree_id_with_config_dir(ws, config_dir, raw_path) {
+        return hook(&child_id);
+    }
+    // Even when confinement refuses to grant the `.loom` exemption, still
+    // resolve the canonical target so a symlink pointing into a running child
+    // worktree cannot downgrade `ConflictRunning` to Ask/Allow.
+    if let Some(canonical_child_id) = canonical_child_worktree_id(ws, config_dir, raw_path)
+        && let conflict @ ChildWorktreeAccess::ConflictRunning { .. } = hook(&canonical_child_id)
+    {
+        return conflict;
+    }
+    ChildWorktreeAccess::NotOwned
 }
 
 pub(crate) fn worktree_conflict_denial(child_session_id: &str) -> PermissionDecision {
@@ -432,6 +474,19 @@ impl PlanModeState {
         }
     }
 
+    fn unnormalized_is_canonically_in_plan_dir(&self, raw_path: &str) -> bool {
+        let unnormalized = unnormalized_argument_path(&self.workspace, raw_path);
+        let Ok(canonical_target) = loom_policy::try_resolve_path_with_symlinks(&unnormalized)
+        else {
+            return false;
+        };
+        let Ok(canonical_plan_dir) = loom_policy::try_resolve_path_with_symlinks(&self.plan_dir)
+        else {
+            return false;
+        };
+        canonical_target.starts_with(&canonical_plan_dir)
+    }
+
     /// Update the plan file path if `raw_path` resolves to a `.md` file
     /// strictly inside the confined plans directory without symlinks.
     pub(crate) fn set_plan_file_if_confined(&self, raw_path: &str) -> bool {
@@ -442,6 +497,7 @@ impl PlanModeState {
             || is_symlink_entry(&self.plan_dir)
             || raw_path_contains_symlink(root, &self.workspace, raw_path)
             || path_contains_symlink(root, &resolved)
+            || !self.unnormalized_is_canonically_in_plan_dir(raw_path)
         {
             return false;
         }
@@ -494,8 +550,9 @@ impl PlanModeState {
         }
     }
 
-    /// True when `raw_path` resolves lexically inside the plan directory and
-    /// no existing component (before or after `..` normalization) is a symlink.
+    /// True when `raw_path` resolves lexically and canonically inside the plan
+    /// directory and no existing component (before or after `..` normalization)
+    /// is a symlink.
     pub fn allows_write_path(&self, raw_path: &str) -> bool {
         let resolved = resolve_argument_path(&self.workspace, raw_path);
         let root = self.confinement_root();
@@ -504,6 +561,7 @@ impl PlanModeState {
             && !is_symlink_entry(&self.plan_dir)
             && !raw_path_contains_symlink(root, &self.workspace, raw_path)
             && !path_contains_symlink(root, &resolved)
+            && self.unnormalized_is_canonically_in_plan_dir(raw_path)
     }
 
     /// True when the fixed plan file path has no symlinked component.
@@ -629,7 +687,8 @@ fn is_symlink_entry(path: &Path) -> bool {
 }
 
 /// Walk raw un-normalized path prefix components before any `..` collapse so
-/// traversals like `.loom/plans/symlink_dir/../escaped.md` are rejected.
+/// traversals like `.loom/plans/symlink_dir/../escaped.md` or `..` climbing
+/// above the base root are rejected.
 fn raw_path_contains_symlink(root: &Path, workspace: &Path, raw: &str) -> bool {
     if is_symlink_entry(root) {
         return true;
@@ -641,8 +700,12 @@ fn raw_path_contains_symlink(root: &Path, workspace: &Path, raw: &str) -> bool {
         };
         (root.to_path_buf(), rel)
     } else {
+        if is_symlink_entry(workspace) {
+            return true;
+        }
         (workspace.to_path_buf(), candidate)
     };
+    let mut depth = 0usize;
     for component in tail.components() {
         match component {
             Component::Normal(part) => {
@@ -650,10 +713,15 @@ fn raw_path_contains_symlink(root: &Path, workspace: &Path, raw: &str) -> bool {
                 if is_symlink_entry(&current) {
                     return true;
                 }
+                depth += 1;
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                current.push("..");
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+                current.pop();
             }
             Component::Prefix(_) | Component::RootDir => return true,
         }
@@ -693,14 +761,17 @@ fn path_contains_symlink(root: &Path, resolved: &Path) -> bool {
     !canonical_resolved.starts_with(&canonical_root)
 }
 
-fn resolve_argument_path(workspace: &Path, raw: &str) -> PathBuf {
+fn unnormalized_argument_path(workspace: &Path, raw: &str) -> PathBuf {
     let candidate = Path::new(raw);
-    let joined = if candidate.is_absolute() {
+    if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
         workspace.join(candidate)
-    };
-    normalize_lexical(&joined)
+    }
+}
+
+fn resolve_argument_path(workspace: &Path, raw: &str) -> PathBuf {
+    normalize_lexical(&unnormalized_argument_path(workspace, raw))
 }
 
 /// Plan-mode restriction overlay applied on top of a base permission decision.

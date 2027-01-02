@@ -769,3 +769,202 @@ fn plan_mode_state_with_config_dir_isolates_plan_paths() {
     assert_eq!(plan.plan_path(), expected.join("sess-iso.md"));
     assert!(plan.plan_dir().starts_with(&cfg));
 }
+
+#[cfg(unix)]
+#[test]
+fn worktree_symlink_into_loom_dir_is_not_exempted() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let cfg = dir.path().join("cfg");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    let state_dir = crate::config::workspace_layout_for(&ws, Some(&cfg))
+        .state_dir()
+        .to_path_buf();
+    let wt_1 = state_dir.join("worktrees").join("child-1");
+    std::fs::create_dir_all(wt_1.join(".loom").join("sub")).unwrap();
+    std::fs::write(wt_1.join(".loom").join("config.toml"), "secret = true").unwrap();
+    symlink(".loom/sub", wt_1.join("escape_dir")).unwrap();
+
+    let escaped_raw = wt_1
+        .join("escape_dir")
+        .join("..")
+        .join("config.toml")
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(
+        resolve_child_worktree_id_with_config_dir(&ws, Some(&cfg), &escaped_raw),
+        None
+    );
+
+    let hook: ChildWorktreeAccessHook = Arc::new(|id| ChildWorktreeAccess::Allowed {
+        child_session_id: id.to_string(),
+    });
+    let protected = coding_protected_paths(Some(&cfg));
+    let req = request("write", json!({"path": escaped_raw}), false);
+    let base = PolicyEngine::new(PermissionMode::new(PermissionMode::BYPASS))
+        .with_workspace_root(ws.clone())
+        .with_protected_paths(protected.clone())
+        .evaluate(&req);
+    let decision = evaluate_child_worktree_overlay(
+        &ws,
+        Some(&cfg),
+        &hook,
+        &PermissionMode::new(PermissionMode::BYPASS),
+        &[],
+        &protected,
+        &req,
+        base.clone(),
+    );
+    assert_eq!(
+        decision, base,
+        "symlink traversing .loom inside child worktree must not receive .loom exemption"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_symlink_into_running_sibling_worktree_stays_conflict_denied() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let cfg = dir.path().join("cfg");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    let state_dir = crate::config::workspace_layout_for(&ws, Some(&cfg))
+        .state_dir()
+        .to_path_buf();
+    let wt_1 = state_dir.join("worktrees").join("child-1");
+    let wt_2 = state_dir.join("worktrees").join("child-2");
+    std::fs::create_dir_all(&wt_1).unwrap();
+    std::fs::create_dir_all(wt_2.join("sub")).unwrap();
+    std::fs::create_dir_all(wt_2.join("src")).unwrap();
+    symlink("../child-2/sub", wt_1.join("link")).unwrap();
+
+    let raw_target = wt_1
+        .join("link")
+        .join("..")
+        .join("src")
+        .join("lib.rs")
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(
+        resolve_child_worktree_id_with_config_dir(&ws, Some(&cfg), &raw_target),
+        None
+    );
+
+    let hook: ChildWorktreeAccessHook = Arc::new(|id| {
+        if id == "child-2" {
+            ChildWorktreeAccess::ConflictRunning {
+                child_session_id: "child-2".to_string(),
+            }
+        } else {
+            ChildWorktreeAccess::Allowed {
+                child_session_id: id.to_string(),
+            }
+        }
+    });
+    let protected = coding_protected_paths(Some(&cfg));
+    let req = request("write", json!({"path": raw_target}), false);
+    let expected = worktree_conflict_denial("child-2");
+    let base = PermissionDecision::allow();
+    assert_eq!(
+        evaluate_child_worktree_overlay(
+            &ws,
+            Some(&cfg),
+            &hook,
+            &PermissionMode::new(PermissionMode::BYPASS),
+            &[],
+            &protected,
+            &req,
+            base,
+        ),
+        expected
+    );
+
+    let plan = PlanModeState::with_config_dir(&ws, "sess-wt-conflict", Some(&cfg));
+    let policy = CodingPermissionPolicy::new(
+        PolicyEngine::new(PermissionMode::new(PermissionMode::BYPASS))
+            .with_workspace_root(ws.clone())
+            .with_protected_paths(protected.clone()),
+        plan.clone(),
+    )
+    .with_child_worktree_hook(Arc::clone(&hook));
+    assert_eq!(policy.evaluate(&req), expected);
+
+    let snapshot = CodingPermissionSnapshot::new(
+        PermissionMode::new(PermissionMode::BYPASS),
+        Vec::new(),
+        plan,
+    )
+    .with_workspace_root(ws)
+    .with_protected_paths(protected)
+    .with_child_worktree_hook(hook);
+    assert_eq!(snapshot.evaluate(&req), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_allows_write_path_rejects_unnormalized_symlinked_config_dir_and_workspace_escape() {
+    use std::os::unix::fs::symlink;
+
+    // Scenario A: symlinked config_dir with absolute path climbing above root via `..`.
+    let dir_a = tempfile::tempdir().unwrap();
+    let ws_a = dir_a.path().join("ws");
+    let real_cfg_a = dir_a.path().join("real_cfg");
+    let cfg_a = dir_a.path().join("cfg");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&real_cfg_a).unwrap();
+    symlink(&real_cfg_a, &cfg_a).unwrap();
+    let plan_a = PlanModeState::with_config_dir(&ws_a, "sess-a", Some(&cfg_a));
+    std::fs::create_dir_all(plan_a.plan_dir()).unwrap();
+    let rel_from_root = plan_a
+        .plan_dir()
+        .strip_prefix(plan_a.state_dir())
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let escaped_a_from_state = format!(
+        "{}/../../../../../{}/{}/escaped.md",
+        plan_a.state_dir().display(),
+        cfg_a.to_string_lossy().trim_start_matches('/'),
+        rel_from_root
+    );
+    let escaped_a_from_tmp = format!(
+        "/tmp/x/../../../{}/{}/escaped.md",
+        plan_a
+            .plan_dir()
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches('/'),
+        rel_from_root
+    );
+    assert!(!plan_a.allows_write_path(&escaped_a_from_state));
+    assert!(!plan_a.set_plan_file_if_confined(&escaped_a_from_state));
+    assert!(!plan_a.allows_write_path(&escaped_a_from_tmp));
+    assert!(!plan_a.set_plan_file_if_confined(&escaped_a_from_tmp));
+
+    // Scenario B: symlinked workspace with relative `../cfg/.../plans/escaped.md`.
+    let dir_b = tempfile::tempdir().unwrap();
+    let deep_real_ws = dir_b.path().join("deep").join("real_ws");
+    let ws_b = dir_b.path().join("ws");
+    let cfg_b = dir_b.path().join("cfg");
+    std::fs::create_dir_all(&deep_real_ws).unwrap();
+    std::fs::create_dir_all(&cfg_b).unwrap();
+    symlink(&deep_real_ws, &ws_b).unwrap();
+    let plan_b = PlanModeState::with_config_dir(&ws_b, "sess-b", Some(&cfg_b));
+    std::fs::create_dir_all(plan_b.plan_dir()).unwrap();
+    let plan_rel_from_cfg = plan_b
+        .plan_dir()
+        .strip_prefix(&cfg_b)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let escaped_b = format!("../cfg/{plan_rel_from_cfg}/escaped.md");
+    assert!(!plan_b.allows_write_path(&escaped_b));
+    assert!(!plan_b.set_plan_file_if_confined(&escaped_b));
+}

@@ -238,11 +238,12 @@ local function normalize_lexical_path(raw)
       -- skip redundant segment
     elseif segment == ".." then
       if #parts == 0 then
-        if is_abs then
-          return nil, "path traversal (`..`) is not allowed: " .. raw, true, true
+        if not is_abs then
+          escaped = true
+          parts[#parts + 1] = segment
         end
-        escaped = true
-        parts[#parts + 1] = segment
+        -- When is_abs is true, clamp `..` at the filesystem root to match POSIX
+        -- and Rust lexical normalization.
       elseif parts[#parts] == ".." then
         escaped = true
         parts[#parts + 1] = segment

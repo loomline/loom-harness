@@ -741,3 +741,90 @@ async fn teamwork_rejects_or_sanitizes_poisoned_persisted_state_on_rehydrate() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn teamwork_denies_root_clamped_absolute_and_relative_traversal_for_non_owner() {
+    let ui = Arc::new(FakeUiService::default());
+    let entries = Arc::new(Mutex::new(HashMap::new()));
+    let (dir, generation) = load_teamwork_with_services(ui, entries).await;
+    let ws = dir.path().join("my-workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+    let ws_without_slash = ws_str.trim_start_matches('/').to_string();
+    let climb = "../".repeat(ws.components().count() + 2);
+
+    let root_scope = AbiExecutionScope::root("sess-clamp-1").with_workspace(ws.clone());
+    let tool = generation
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(root_scope))
+        .entries
+        .iter()
+        .flat_map(|item| item.tools.iter())
+        .find(|tc| tc.tool.name() == "teamwork")
+        .unwrap()
+        .tool
+        .clone();
+
+    text_of(
+        &tool
+            .execute(
+                json!({ "action": "init", "slug": "clamp-check", "request": "root clamp guards" }),
+                tool_ctx("c-init"),
+            )
+            .await,
+    );
+    text_of(
+        &tool
+            .execute(json!({ "action": "approve_phase" }), tool_ctx("c-approve"))
+            .await,
+    );
+    text_of(
+        &tool
+            .execute(
+                json!({ "action": "assign_files", "agent_id": "worker-a", "files": ["src/auth.rs"] }),
+                tool_ctx("c-assign-a"),
+            )
+            .await,
+    );
+
+    let mut scope_unassigned = AbiExecutionScope::root("sess-clamp-1").with_workspace(ws);
+    scope_unassigned.agent_id = Some("worker-unassigned".to_string());
+    let hook_unassigned = generation
+        .scoped_contributions(loom_ext::abi::ScopedContributionsRequest::new(
+            scope_unassigned,
+        ))
+        .entries
+        .iter()
+        .flat_map(|e| e.hooks.iter())
+        .next()
+        .unwrap()
+        .hook
+        .clone();
+
+    let file_edit = ToolAnnotations {
+        file_edit_hint: true,
+        path_arg: Some("path".to_string()),
+        ..Default::default()
+    };
+
+    for candidate in [
+        format!("/../{ws_without_slash}/src/auth.rs"),
+        format!("{climb}{ws_without_slash}/src/auth.rs"),
+    ] {
+        let mut call = tool_call_payload("write", json!({ "path": candidate }), file_edit.clone());
+        match hook_unassigned
+            .before_tool_call(&loom_core::ReadonlyContext::default(), &mut call)
+            .await
+            .unwrap()
+        {
+            ToolGate::DenyToModel { reason } => {
+                assert!(
+                    reason.contains("worker-a"),
+                    "expected exclusive ownership denial for {candidate}, got: {reason}"
+                );
+            }
+            other => {
+                panic!("expected DenyToModel for root-clamped path `{candidate}`, got {other:?}")
+            }
+        }
+    }
+}
