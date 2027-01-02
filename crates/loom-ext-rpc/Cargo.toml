@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "process", "macros"] }
 tracing.workspace = true
+loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

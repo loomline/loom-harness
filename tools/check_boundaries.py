@@ -181,11 +181,13 @@ PROTOCOL_ALLOWED_DEV_DEPS = frozenset({"tokio"})
 # loom-tui is a generic terminal frontend over the app-server protocol: it may
 # depend only on loom-protocol, loom-app-client, and generic terminal/UI support
 # crates. loom-core is intentionally not in the allowlist (protocol re-exports
-# the contract types it needs).
+# the contract types it needs). loom-workspace-hack is the workspace-internal
+# third-party feature-unification crate (it contains no workspace crates).
 TUI_ALLOWED_DEPS = frozenset(
     {
         "loom-app-client",
         "loom-protocol",
+        "loom-workspace-hack",
         "base64",
         "crossterm",
         "diffy",

@@ -55,6 +55,7 @@ ring.workspace = true
 glob = "0.3"
 ignore.workspace = true
 uuid.workspace = true
+loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -68,7 +68,7 @@ Do not destroy work outside your own changes.
 ## Repository layout & toolchain
 
 - Rust edition 2024, resolver 3 (no system deps); Python 3.10+ for `tools/`.
-- `crates/` holds the 31 workspace crates; top-level directories also include
+- `crates/` holds the 32 workspace crates (including `loom-workspace-hack`); top-level directories also include
   `extensions/` (bundled packages + `loom-goal-tests`), `evals/`, `stubs/`,
   `docs/`, `tools/`, `.agents/notes/`, and `.github/workflows/`.
 - `loom-coding-agent` is the only application in this workspace (the `loom`
@@ -89,6 +89,7 @@ cargo run -p loom-evals -- evals/
 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo hakari generate && cargo hakari manage-deps                        # refresh loom-workspace-hack after dep changes (see .config/hakari.toml)
 
 python tools/check_changes.py            # checks matching changed files vs origin/main
 python tools/check_changes.py --all      # every CI gate (mirrors .github/workflows/checks.yml)

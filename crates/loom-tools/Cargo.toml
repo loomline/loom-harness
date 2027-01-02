@@ -19,6 +19,7 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time", "macros"] }
+loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

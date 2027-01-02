@@ -15,6 +15,7 @@ loom-ext = { path = "../loom-ext" }
 loom-session = { path = "../loom-session" }
 loom-ui-contract = { path = "../loom-ui-contract" }
 serde_json.workspace = true
+loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }
 
 [dev-dependencies]
 loom-protocol = { path = "../loom-protocol" }

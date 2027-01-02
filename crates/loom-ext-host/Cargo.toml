@@ -18,6 +18,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
 tracing.workspace = true
+loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }
 
 [dev-dependencies]
 loom-testing = { path = "../loom-testing" }

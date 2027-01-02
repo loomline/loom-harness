@@ -14,6 +14,7 @@ ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }
 
 [dev-dependencies]
 futures.workspace = true

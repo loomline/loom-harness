@@ -11,6 +11,7 @@ async-trait.workspace = true
 loom-core = { path = "../loom-core" }
 serde.workspace = true
 serde_json.workspace = true
+loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }
 
 [dev-dependencies]
 async-trait.workspace = true

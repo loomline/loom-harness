@@ -21,6 +21,7 @@ loom-layout = { path = "../loom-layout" }
 loom-runtime = { path = "../loom-runtime" }
 loom-testing = { path = "../loom-testing" }
 serde_json.workspace = true
+loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }
 
 [dev-dependencies]
 async-trait.workspace = true

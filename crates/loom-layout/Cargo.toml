@@ -7,3 +7,4 @@ edition.workspace = true
 doctest = false
 
 [dependencies]
+loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }

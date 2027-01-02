@@ -277,6 +277,7 @@ class DependencyEdgeTests(unittest.TestCase):
             normal=(
                 'loom-app-client = { path = "../loom-app-client" }\n'
                 'loom-protocol = { path = "../loom-protocol" }\n'
+                'loom-workspace-hack = { path = "../loom-workspace-hack" }\n'
                 'ratatui = "0.30"\n'
                 'serde_json = "1"\n'
                 'tokio = { version = "1", features = ["rt"] }'
@@ -285,6 +286,24 @@ class DependencyEdgeTests(unittest.TestCase):
             target='libc = "0.2"',
         )
         self.assertEqual(self.fx.errors(), [])
+
+    def test_pure_leaf_crates_reject_workspace_hack(self):
+        for crate in ("loom-core", "loom-ext", "loom-ui-contract", "loom-protocol"):
+            with self.subTest(crate=crate):
+                tmp = tempfile.TemporaryDirectory()
+                try:
+                    fx = Fixture(Path(tmp.name))
+                    fx.write_crate(
+                        crate,
+                        normal='loom-workspace-hack = { path = "../loom-workspace-hack" }',
+                    )
+                    errors = fx.errors()
+                    self.assertTrue(
+                        any("loom-workspace-hack" in e for e in errors),
+                        errors,
+                    )
+                finally:
+                    tmp.cleanup()
 
     def test_loom_tui_rejects_loom_core_dependency(self):
         self.fx.write_crate(

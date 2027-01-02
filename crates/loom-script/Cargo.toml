@@ -20,6 +20,7 @@ thiserror.workspace = true
 mlua = { version = "0.10", features = ["lua54", "vendored", "async", "serialize"] }
 ring.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
+loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }
 
 [dev-dependencies]
 tempfile.workspace = true

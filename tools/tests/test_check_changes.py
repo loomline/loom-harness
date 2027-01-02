@@ -60,10 +60,14 @@ class PlanTests(unittest.TestCase):
         self.assertIn("loom-mcp", command_for(steps, "cargo clippy"))
 
     def test_workspace_manifest_change_runs_workspace_wide(self):
-        steps = checks.plan_steps(["Cargo.lock"], ROOT)
+        steps = checks.plan_steps(["Cargo.lock"], ROOT, use_nextest=False)
         self.assertEqual(names(steps), ["cargo clippy", "cargo test"])
         self.assertIn("--workspace", command_for(steps, "cargo clippy"))
         self.assertIn("--workspace", command_for(steps, "cargo test"))
+        steps_nextest = checks.plan_steps(["Cargo.lock"], ROOT, use_nextest=True)
+        self.assertEqual(
+            names(steps_nextest), ["cargo clippy", "cargo test", "cargo doctest"]
+        )
 
     def test_rust_file_outside_crates_runs_workspace_wide(self):
         steps = checks.plan_steps(["tools/example.rs"], ROOT)

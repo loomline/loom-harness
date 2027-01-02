@@ -24,6 +24,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "rt", "signal", "sync",
 tracing.workspace = true
 unicode-segmentation = "1"
 unicode-width = "0.2"
+loom-workspace-hack = { version = "0.1", path = "../loom-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
