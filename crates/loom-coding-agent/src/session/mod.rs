@@ -307,6 +307,18 @@ impl CodingSession {
         self.host.session().permission_rules()
     }
 
+    pub(crate) fn plan_state(&self) -> crate::permission::PlanModeState {
+        self.host.state().plan()
+    }
+
+    pub(crate) fn protected_paths(&self) -> Vec<String> {
+        crate::permission::coding_protected_paths(Some(self.services().config_dir()))
+    }
+
+    pub(crate) fn live_permission_source(&self) -> Option<loom_runtime::LivePermissionSource> {
+        self.host.state().live_permission_source()
+    }
+
     pub fn set_user_config_path(&mut self, path: PathBuf) {
         self.host.state().set_user_config_path(path);
     }
@@ -461,9 +473,18 @@ impl CodingSession {
                 }
                 Ok(handle) => {
                     crate::host::persist_plan_state_to_store(store.as_ref(), &session_id, plan);
+                    // On CurrentThread runtimes, defer UI sync without letting a
+                    // stale task mutate plan state after a synchronous session
+                    // switch or subsequent `set_plan_mode` call.
+                    let expected_plan_path = plan.plan_path().to_path_buf();
+                    let live_plan = plan.clone();
                     handle.spawn(async move {
+                        if live_plan.plan_path() != expected_plan_path {
+                            return;
+                        }
+                        let live_params = serde_json::json!({ "active": live_plan.is_active() });
                         if let Err(err) = composite
-                            .invoke_extension_rpc("ext/plan/toggle", params, scope, cancel)
+                            .invoke_extension_rpc("ext/plan/toggle", live_params, scope, cancel)
                             .await
                         {
                             tracing::debug!(error = %err, "ext/plan/toggle RPC failed during set_plan_mode");

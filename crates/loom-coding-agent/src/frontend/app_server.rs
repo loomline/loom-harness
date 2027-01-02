@@ -51,6 +51,8 @@ fn build_server_config(
     workspace: &Path,
     config: &Config,
     explicit_store: Option<Arc<dyn SessionStore>>,
+    explicit_blob_store: Option<Arc<dyn loom_artifacts::BlobStore>>,
+    explicit_config_dir: Option<&Path>,
 ) -> (
     ServerConfig,
     SubagentHostRegistry,
@@ -60,7 +62,12 @@ fn build_server_config(
     let runtime_config = config.runtime_config();
     let models: loom_app_server::server::ModelListSource =
         Arc::new(move || loom_runtime::model_list_summaries_with_config(&catalog, &runtime_config));
-    let sessions_dir = sessions_dir(workspace);
+    let layout = config::workspace_layout_for(workspace, explicit_config_dir);
+    let state_dir = layout.state_dir();
+    let sessions_dir = match explicit_config_dir {
+        Some(_) => state_dir.join("sessions"),
+        None => sessions_dir(workspace),
+    };
     let journal_dir = sessions_dir.join("journal");
     let (store, owned_async_store): (Arc<dyn SessionStore>, Option<AsyncFileSessionStore>) =
         match explicit_store {
@@ -70,9 +77,8 @@ fn build_server_config(
                 (Arc::new(async_store.clone()), Some(async_store))
             }
         };
-    let layout = config::workspace_layout(workspace);
-    let blobs: Arc<dyn loom_artifacts::BlobStore> = Arc::new(FileBlobStore::for_layout(&layout));
-    let state_dir = layout.state_dir();
+    let blobs: Arc<dyn loom_artifacts::BlobStore> =
+        explicit_blob_store.unwrap_or_else(|| Arc::new(FileBlobStore::for_layout(&layout)));
     let board_provider = Arc::new(CodingBoardProvider::for_state_dir(
         &state_dir,
         store.clone(),
@@ -128,7 +134,7 @@ fn build_server_config(
 /// the stdio app-server and in-process frontends.
 pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfig, BackendFactory) {
     let (server_config, registry, owned_async_store) =
-        build_server_config(&workspace, &config, None);
+        build_server_config(&workspace, &config, None, None, None);
     let mut options = SessionOptions::default().with_allow_unconfigured_provider(true);
     if let Some(store) = owned_async_store {
         options = options.with_session_store(Arc::new(store));
@@ -160,8 +166,15 @@ pub(crate) fn build_app_server_parts_with_contributors(
     Option<AsyncFileSessionStore>,
 ) {
     let explicit_store = options.session_store.clone();
-    let (server_config, registry, owned_async_store) =
-        build_server_config(&workspace, &config, explicit_store);
+    let explicit_blob_store = options.blob_store.clone();
+    let explicit_config_dir = options.config_dir.clone();
+    let (server_config, registry, owned_async_store) = build_server_config(
+        &workspace,
+        &config,
+        explicit_store,
+        explicit_blob_store,
+        explicit_config_dir.as_deref(),
+    );
     if let Some(store) = &owned_async_store {
         options = options.with_session_store(Arc::new(store.clone()));
     }
@@ -205,4 +218,65 @@ pub async fn run_app_server_with_options(
     )
     .await;
     finish_async_store(owned_async_store, result).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_artifacts::BlobStore;
+    use loom_testing::MemoryBlobStore;
+
+    #[tokio::test]
+    async fn build_server_config_honors_explicit_blob_store_and_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cfg_dir = dir.path().join("custom-config");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        let blob_store: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+        let stored = blob_store.put(b"sentinel-blob".to_vec()).await.unwrap();
+        let expected_state = config::workspace_layout_for(&ws, Some(&cfg_dir)).state_dir();
+        let expected_sessions = expected_state.join("sessions");
+
+        let options = SessionOptions::new()
+            .with_blob_store(Arc::clone(&blob_store))
+            .with_config_dir(&cfg_dir);
+        let (server_config, _factory, owned_store) =
+            build_app_server_parts_with_contributors(ws.clone(), Config::default(), options);
+
+        // Journal dir must sit under custom config_dir's project state root.
+        assert_eq!(
+            server_config.journal_dir.as_deref(),
+            Some(expected_sessions.join("journal").as_path())
+        );
+        // Blobs must reuse the explicitly injected MemoryBlobStore.
+        let read_back = server_config.blob_store.read(&stored, 0, 64).await.unwrap();
+        assert_eq!(read_back, b"sentinel-blob");
+        // Default async store created under custom config_dir's sessions dir.
+        assert!(owned_store.is_some());
+
+        // SessionServices::blob_store_for_workspace must honor config_dir for
+        // sibling workspaces and reuse the primary store for its own workspace.
+        let services = crate::session::SessionServices::new(
+            &ws,
+            SessionOptions::new().with_config_dir(&cfg_dir),
+        );
+        let own_blob = services.blob_store_for_workspace(&ws);
+        let own_ref = own_blob.put(b"own".to_vec()).await.unwrap();
+        assert_eq!(
+            services.blob_store().read(&own_ref, 0, 16).await.unwrap(),
+            b"own"
+        );
+        let other_ws = dir.path().join("other-ws");
+        std::fs::create_dir_all(&other_ws).unwrap();
+        let other_expected = config::workspace_layout_for(&other_ws, Some(&cfg_dir)).blobs_dir();
+        let other_blob = services.blob_store_for_workspace(&other_ws);
+        let other_ref = other_blob.put(b"other".to_vec()).await.unwrap();
+        assert!(
+            other_expected.join(&other_ref.id).exists() || other_expected.exists(),
+            "expected sibling workspace blobs under custom config_dir: {}",
+            other_expected.display()
+        );
+    }
 }

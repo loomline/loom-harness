@@ -34,6 +34,7 @@ pub(crate) struct CodingTaskControlAuthorizer {
     fallback_mode: PermissionMode,
     fallback_rules: Vec<PermissionRule>,
     live_permissions: Option<LivePermissionSource>,
+    subagent: Option<crate::subagent::SubagentHost>,
 }
 
 impl CodingTaskControlAuthorizer {
@@ -53,6 +54,7 @@ impl CodingTaskControlAuthorizer {
             fallback_mode: permission_mode,
             fallback_rules: permission_rules,
             live_permissions: None,
+            subagent: None,
         }
     }
 
@@ -67,6 +69,7 @@ impl CodingTaskControlAuthorizer {
             fallback_mode: session.live_permission_mode(),
             fallback_rules: session.permission_rules(),
             live_permissions: Some(session.live_permission_source()),
+            subagent: Some(state.subagent().clone()),
         }
     }
 }
@@ -83,17 +86,6 @@ impl TaskControlAuthorizer for CodingTaskControlAuthorizer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if caller_session_id != current_session_id {
-            return Err(LoomError::new(
-                ErrorKind::Permission,
-                format!(
-                    "control denied for task `{}`: caller session `{caller_session_id}` is not active",
-                    record.id
-                ),
-            )
-            .with_retryable(false));
-        }
-
         let (tool_name, args) = match action {
             TaskControlAction::SendInput { data_bytes } => (
                 TASK_INPUT_TOOL_NAME,
@@ -111,6 +103,59 @@ impl TaskControlAuthorizer for CodingTaskControlAuthorizer {
                 }),
             ),
         };
+        if caller_session_id != current_session_id {
+            let Some(subagent) = &self.subagent else {
+                return Err(LoomError::new(
+                    ErrorKind::Permission,
+                    format!(
+                        "control denied for task `{}`: caller session `{caller_session_id}` is not active",
+                        record.id
+                    ),
+                )
+                .with_retryable(false));
+            };
+            if caller_session_id != record.session_id
+                || !subagent
+                    .runtime()
+                    .is_descendant_of(&current_session_id, caller_session_id)
+            {
+                return Err(LoomError::new(
+                    ErrorKind::Permission,
+                    format!(
+                        "control denied for task `{}`: caller session `{caller_session_id}` is not active",
+                        record.id
+                    ),
+                )
+                .with_retryable(false));
+            }
+            let child_ctx = subagent.context_for(caller_session_id)?;
+            let child_mode = child_ctx.permission_snapshot.effective_mode();
+            let request = PermissionRequest::new(
+                format!("task-ctrl-{}", record.id),
+                tool_name,
+                args,
+                child_mode,
+                false,
+            );
+            return match child_ctx.permission_snapshot.evaluate(&request) {
+                PermissionDecision::Allow | PermissionDecision::Ask { .. } => Ok(()),
+                PermissionDecision::Deny { reason } => Err(LoomError::new(
+                    ErrorKind::Permission,
+                    format!("task control `{tool_name}` denied: {reason}"),
+                )
+                .with_retryable(false)),
+                PermissionDecision::UserRejected { reason } => Err(LoomError::new(
+                    ErrorKind::UserRejected,
+                    format!("task control `{tool_name}` rejected: {reason}"),
+                )
+                .with_retryable(false)),
+                PermissionDecision::TimedOut { reason } => Err(LoomError::new(
+                    ErrorKind::ApprovalTimeout,
+                    format!("task control `{tool_name}` timed out: {reason}"),
+                )
+                .with_retryable(false)),
+            };
+        }
 
         let (mode, rules) = match &self.live_permissions {
             Some(live) => (live.mode(), live.rules()),

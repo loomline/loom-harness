@@ -26,10 +26,7 @@ mod settings;
 mod tools;
 mod workflow;
 
-pub use approval::{
-    ChildApprovalCleanupHook, ChildInputWakeCallback, ChildKillCleanupHook, ChildWakeCallback,
-    NarrowedChildApprovalGuard,
-};
+pub use approval::{ChildApprovalCleanupHook, ChildKillCleanupHook, NarrowedChildApprovalGuard};
 pub use budget::{
     BoundedSubagentPayload, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, ForegroundEnvelopeOptions,
     ReturnBudget, RolloutBudget, RolloutBudgetConfig, bound_child_notification,
@@ -53,9 +50,9 @@ pub use definition_parse::{
     estimate_prompt_tokens, parse_subagent_markdown,
 };
 pub use delegation_tools::{
-    DelegateTool, LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool, RuntimeSubagentToolHost,
-    SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool,
-    SubagentToolHost,
+    ChildMessageDeliveryOptions, DelegateTool, LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool,
+    RuntimeSubagentToolHost, SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, SendMessageTool,
+    StopSubagentTool, SubagentToolHost, prepare_child_to_parent_message,
 };
 pub use discovery::{
     AgentsManifest, DEFAULT_AGENTS_MANIFEST_FILENAME, DiscoveryConfig, DiscoveryReport,
@@ -103,10 +100,10 @@ pub use runner::{
     SubagentProgress, is_agent_input_empty, split_agent_input,
 };
 pub use runtime::{
-    BackgroundCallbacks, BackgroundHandle, ChildExecution, ChildTarget, ForegroundCallbacks,
-    ForegroundEventSink, ModelSwitchOutcome, ParentBlobStoreResolver, ParentSpillObserver,
-    SendInputOutcome, SubAgentEventSink, SubagentLifecycleObserver, SubagentLimits,
-    SubagentOutcome, SubagentRuntime, SubagentRuntimeBuilder, TrackedChildMeta,
+    BackgroundCallbacks, BackgroundHandle, ChildExecution, ChildResumeSetup, ChildTarget,
+    ForegroundCallbacks, ForegroundEventSink, ModelSwitchOutcome, ParentBlobStoreResolver,
+    ParentSpillObserver, SendInputOutcome, SubAgentEventSink, SubagentLifecycleObserver,
+    SubagentLimits, SubagentOutcome, SubagentRuntime, SubagentRuntimeBuilder, TrackedChildMeta,
 };
 pub use settings::{
     ChildSessionCleanup, DEFAULT_MAX_BACKGROUND_CHILDREN, DEFAULT_SUBAGENT_MAX_DEPTH,

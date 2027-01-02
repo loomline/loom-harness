@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use loom_core::{ErrorKind, LoomError, ModelSwitchSlot, PendingModelSwitch, PermissionBroker};
+use loom_core::{LoomError, ModelSwitchSlot, PendingModelSwitch, PermissionBroker};
 use loom_providers::ModelCapabilities;
 use loom_session::{CompactionConfig, EntryKind, SessionStore, Summarizer};
 use loom_subagent::{
@@ -483,66 +483,6 @@ impl SubagentHost {
             .request_model_switch(caller_session_id, child_session_id, switch)
     }
 
-    /// Register a [`loom_subagent::ChildInputWakeCallback`] so authorized
-    /// messages (including media blocks) or model switches targeting an `Idle`
-    /// or `Paused(QuotaExhausted)` foreground child wake/resume it on the host
-    /// runtime.
-    pub(crate) fn register_child_wake_callback(&self, child_session_id: &str) {
-        let weak = Arc::downgrade(&self.inner);
-        let callback: loom_subagent::ChildInputWakeCallback =
-            Arc::new(move |id: &str, input: &loom_core::AgentInput| {
-                let inner = weak.upgrade().ok_or_else(|| {
-                    LoomError::new(ErrorKind::Internal, "subagent host unavailable")
-                })?;
-                let host = super::host_from_inner(inner);
-                let child_id = id.to_string();
-                let (prompt, extra_content) = loom_subagent::split_agent_input(input);
-                let handle = tokio::runtime::Handle::try_current().map_err(|_| {
-                    LoomError::new(
-                        ErrorKind::Internal,
-                        "cannot wake child without an active tokio runtime",
-                    )
-                })?;
-                handle.spawn(async move {
-                    let Ok(root) = host.context() else {
-                        return;
-                    };
-                    let Ok(session) = root.store.load(&child_id) else {
-                        return;
-                    };
-                    let Some(meta) = child_metadata(&session) else {
-                        return;
-                    };
-                    let definition = meta
-                        .definition_spec
-                        .unwrap_or_else(|| loom_subagent::SubagentDefinition::named("subagent"));
-                    let depth = meta.depth.unwrap_or(1);
-                    let max_turns = definition
-                        .max_turns
-                        .unwrap_or(host.runtime().limits().max_turns);
-                    let timeout_ms = definition.timeout_ms.filter(|&ms| ms > 0);
-                    let spec = loom_subagent::ChildRunSpec {
-                        child_session_id: child_id.clone(),
-                        definition,
-                        depth,
-                        prompt,
-                        max_turns,
-                        timeout_ms,
-                        context_manifest: meta.context_manifest,
-                        extra_content,
-                    };
-                    let cancel = loom_core::CancellationToken::new();
-                    let _ = host
-                        .resume_child_with_worktree_deferred(&spec, cancel, None)
-                        .await;
-                });
-                Ok(true)
-            });
-        self.inner
-            .runtime
-            .register_input_wake_callback(child_session_id, callback);
-    }
-
     /// Return the diff summary (and any cleanup warning) captured when
     /// `child_session_id` transitioned permanently to `Killed`.
     pub fn kill_diff_summary(&self, child_session_id: &str) -> Option<String> {
@@ -566,6 +506,7 @@ impl SubagentHost {
     /// Capture diff summary and delete the isolated worktree for a child that
     /// has transitioned permanently to `ChildState::Killed`.
     pub(crate) fn cleanup_killed_child(&self, child_session_id: &str) {
+        self.cancel_child_tasks(child_session_id);
         self.inner
             .child_model_targets
             .lock()

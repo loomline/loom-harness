@@ -28,8 +28,8 @@ use crate::session_build::BUILTIN_ORIGINS_TRACKED;
 
 pub(crate) use super::derive_runtime::{
     child_lifecycle_target, child_request_wiring, child_runtime_middlewares,
-    forward_child_lifecycle, resolve_child_model_and_thinking, resolve_mcp_tool_metadata,
-    validate_child_mcp_servers, workspace_tool, wrap_child_tool,
+    forward_child_lifecycle, resolve_child_model_and_thinking_with_override,
+    resolve_mcp_tool_metadata, validate_child_mcp_servers, workspace_tool, wrap_child_tool,
 };
 use super::skills::{
     DefinitionProvenance, build_child_skill_tool, definition_excludes_skill, derive_child_skills,
@@ -155,6 +155,7 @@ pub(crate) struct ChildDerivationInputs<'a> {
     pub(crate) handle_policy: &'a ScopedHandlePolicy,
     pub(crate) scoped_blob_store: &'a Arc<dyn BlobStore>,
     pub(crate) child_tools_config: Option<&'a loom_tools::BaseToolsConfig>,
+    pub(crate) model_override: Option<(&'a str, Option<&'a str>)>,
 }
 
 pub(crate) fn derive_child_context_with_provenance(
@@ -183,6 +184,7 @@ pub(crate) fn derive_child_context_with_provenance(
             handle_policy: &handle_policy,
             scoped_blob_store: &scoped_blob_store,
             child_tools_config: None,
+            model_override: None,
         },
     )?;
     Ok(derived.context)
@@ -202,6 +204,7 @@ pub(crate) fn derive_child_context_for_run(
         handle_policy,
         scoped_blob_store,
         child_tools_config,
+        model_override,
     } = inputs;
     let loaded = host.resolve_loaded_definition(&definition.name);
     validate_child_mcp_servers(loaded.as_ref(), definition, parent)?;
@@ -309,7 +312,12 @@ pub(crate) fn derive_child_context_for_run(
         model,
         params,
         model_info,
-    } = resolve_child_model_and_thinking(parent, definition, &catalog)?;
+    } = resolve_child_model_and_thinking_with_override(
+        parent,
+        definition,
+        &catalog,
+        model_override,
+    )?;
 
     let parent_scope = AbiExecutionScope::root(&parent.session_id)
         .with_workspace(parent.workspace.clone())
@@ -440,6 +448,60 @@ pub(crate) fn derive_child_context_for_run(
             && (!parent.skills_config.enabled || !child_has_model_invocable)
         {
             continue;
+        }
+        if name == "bash"
+            && is_parent_builtin(name)
+            && let Some(task_registry) = host.task_registry()
+        {
+            let effective_tools_config = child_tools_config
+                .or_else(|| parent.services.as_ref().and_then(|s| s.tools_config()));
+            let shell_backend = effective_tools_config
+                .and_then(|cfg| cfg.shell_backend.clone())
+                .unwrap_or_else(|| Arc::new(loom_tools::LocalShellBackend::new()));
+            let bash = wrap_child_tool(
+                Arc::new(crate::tasks::BackgroundBashTool::with_shell_backend(
+                    child_workspace.clone(),
+                    shell_backend,
+                    task_registry,
+                    Arc::new(Mutex::new(child_session_id.to_string())),
+                )),
+                &parent.config,
+            );
+            assembled_pairs.push((bash, origin.clone()));
+            continue;
+        }
+        if is_parent_builtin(name)
+            && let Some(task_registry) = host.task_registry()
+            && !parent.config.disabled_builtins().is_tool(name)
+        {
+            let child_slot = Arc::new(Mutex::new(child_session_id.to_string()));
+            let rebound_task: Option<Arc<dyn Tool>> = match name {
+                loom_tasks::TASK_OUTPUT_TOOL_NAME => Some(Arc::new(
+                    loom_tasks::TaskOutputTool::new(task_registry, "")
+                        .with_session_id_slot(child_slot)
+                        .with_scope(ToolScope::All),
+                )),
+                loom_tasks::TASK_INPUT_TOOL_NAME => Some(Arc::new(
+                    loom_tasks::TaskInputTool::new(task_registry, "")
+                        .with_session_id_slot(child_slot)
+                        .with_scope(ToolScope::All),
+                )),
+                loom_tasks::TASK_STOP_TOOL_NAME => Some(Arc::new(
+                    loom_tasks::TaskStopTool::new(task_registry, "")
+                        .with_session_id_slot(child_slot)
+                        .with_scope(ToolScope::All),
+                )),
+                loom_tasks::TASK_LIST_TOOL_NAME => Some(Arc::new(
+                    loom_tasks::TaskListTool::new(task_registry, "")
+                        .with_session_id_slot(child_slot)
+                        .with_scope(ToolScope::All),
+                )),
+                _ => None,
+            };
+            if let Some(task_tool) = rebound_task {
+                assembled_pairs.push((wrap_child_tool(task_tool, &parent.config), origin.clone()));
+                continue;
+            }
         }
         let effective_tools_config =
             child_tools_config.or_else(|| parent.services.as_ref().and_then(|s| s.tools_config()));

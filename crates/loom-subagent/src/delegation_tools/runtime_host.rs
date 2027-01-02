@@ -5,22 +5,26 @@ use async_trait::async_trait;
 use loom_artifacts::ContextHandleRef;
 use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionMode};
 
-use crate::budget::{ForegroundEnvelopeOptions, finalize_foreground_outcome};
+use crate::budget::{
+    BoundedSubagentPayload, ForegroundEnvelopeOptions, ReturnBudget, bound_subagent_payload,
+    finalize_foreground_outcome, fit_spilled_subagent_payload,
+};
 use crate::contracts::{
-    ChildNotificationSink, ChildSessionHandle, ChildSessionLauncher, ChildSessionSpec,
-    ChildSummary, StopMode,
+    ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildSessionHandle,
+    ChildSessionLauncher, ChildSessionSpec, ChildSummary, StopMode,
 };
 use crate::definition::{SubagentDefinition, SubagentRegistry};
 use crate::execution_spec::{narrow_context_budget, narrow_spec_context_budget};
 use crate::host::mode_restrictiveness;
 use crate::manifest::{
-    ScopedHandlePolicy, authorize_context_refs_fail_closed, derive_delegated_handle_policy,
+    ChildReturnEnvelope, ScopedHandlePolicy, authorize_context_refs_fail_closed,
+    derive_delegated_handle_policy,
 };
 use crate::runner::{ChildAgentRunner, SubagentProgress};
 use crate::runtime::{
-    BackgroundCallbacks, BackgroundHandle, ChildExecution, ChildTarget, ForegroundCallbacks,
-    SendInputOutcome, SubAgentEventSink, SubagentLifecycleObserver, SubagentOutcome,
-    SubagentRuntime,
+    BackgroundCallbacks, BackgroundHandle, ChildExecution, ChildResumeSetup, ChildTarget,
+    ForegroundCallbacks, SendInputOutcome, SubAgentEventSink, SubagentLifecycleObserver,
+    SubagentOutcome, SubagentRuntime,
 };
 use crate::tools::DELEGATE_TOOL_NAME;
 
@@ -129,6 +133,98 @@ impl ChildSessionLauncher for PolicyRecordingLauncher {
         }
         self.inner.abort_child(child_session_id).await
     }
+}
+
+/// Options controlling bounding, spill-granting, and untrusted framing for a
+/// child-to-parent message delivered via `send_message` / `report_to_parent`.
+#[derive(Clone, Copy, Debug)]
+pub struct ChildMessageDeliveryOptions<'a> {
+    pub child_session_id: &'a str,
+    pub parent_session_id: &'a str,
+    pub definition_name: Option<&'a str>,
+    pub definition_return_budget: Option<usize>,
+    pub manifest_return_budget: Option<usize>,
+    pub source: &'a str,
+}
+
+/// Shared child-to-parent message delivery pipeline: narrows `base_budget` by
+/// the caller's definition and manifest return budgets, spills oversized
+/// payloads once into the immediate parent's blob store (granting the handle
+/// to non-root parents via `on_spilled_blob`), re-fits without double-spilling
+/// via [`fit_spilled_subagent_payload`], and renders the message inside
+/// [`ChildReturnEnvelope::render_untrusted_markdown`].
+pub async fn prepare_child_to_parent_message(
+    base_budget: ReturnBudget,
+    options: ChildMessageDeliveryOptions<'_>,
+    text: &str,
+    on_spilled_blob: impl FnOnce(&str),
+) -> BoundedSubagentPayload {
+    let budget = base_budget
+        .narrowed_by(options.definition_return_budget)
+        .narrowed_by(options.manifest_return_budget);
+    let def_name = options
+        .definition_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let mut envelope = ChildReturnEnvelope::from_plain_text(options.child_session_id, text);
+    if let Some(def) = def_name {
+        envelope = envelope.with_definition(def);
+    }
+    let rendered = envelope.render_untrusted_markdown();
+    if budget.max_chars == 0 || rendered.chars().count() <= budget.max_chars {
+        return BoundedSubagentPayload {
+            text: rendered,
+            truncated: false,
+            original_chars: text.chars().count(),
+            artifact: None,
+        };
+    }
+    let raw_spilled = bound_subagent_payload(
+        text,
+        options.child_session_id,
+        options.source,
+        false,
+        budget.max_chars,
+        budget.blob_store.as_deref(),
+    )
+    .await;
+    if let Some(existing_artifact) = raw_spilled.artifact.clone() {
+        on_spilled_blob(&existing_artifact.id);
+        let framed = if raw_spilled.truncated {
+            let mut env =
+                ChildReturnEnvelope::from_plain_text(options.child_session_id, &raw_spilled.text);
+            if let Some(def) = def_name {
+                env = env.with_definition(def);
+            }
+            env.render_untrusted_markdown()
+        } else {
+            rendered
+        };
+        return fit_spilled_subagent_payload(
+            &framed,
+            options.child_session_id,
+            false,
+            budget.max_chars,
+            &existing_artifact,
+            raw_spilled.original_chars,
+        );
+    }
+    if raw_spilled.truncated {
+        return raw_spilled;
+    }
+    let fallback = bound_subagent_payload(
+        &rendered,
+        options.child_session_id,
+        options.source,
+        false,
+        budget.max_chars,
+        budget.blob_store.as_deref(),
+    )
+    .await;
+    if let Some(artifact) = &fallback.artifact {
+        on_spilled_blob(&artifact.id);
+    }
+    fallback
 }
 
 /// Ready-to-use [`SubagentToolHost`] implementation over [`SubagentRuntime`].
@@ -382,6 +478,14 @@ impl SubagentToolHost for RuntimeSubagentToolHost {
         let manifest_cap = spec.context_manifest.as_ref().and_then(|m| m.return_budget);
         let events_ref = self.events.as_deref();
         let launcher = self.recording_launcher();
+        let resume_setup = ChildResumeSetup::new(
+            spec.clone(),
+            Arc::clone(&launcher),
+            Arc::clone(&self.runner),
+            Arc::clone(&self.notification_sink),
+        )
+        .with_events(self.events.clone())
+        .with_progress(progress.clone());
         let mut outcome = self
             .runtime
             .delegate_with_definition(
@@ -393,6 +497,7 @@ impl SubagentToolHost for RuntimeSubagentToolHost {
                 ForegroundCallbacks {
                     progress,
                     events: events_ref,
+                    resume_setup: Some(resume_setup),
                 },
             )
             .await?;
@@ -449,6 +554,63 @@ impl SubagentToolHost for RuntimeSubagentToolHost {
     ) -> Result<SendInputOutcome, LoomError> {
         self.runtime
             .authorize_message(caller_session_id, target_session_id)?;
+        let is_child_to_parent =
+            self.runtime.child_parent_id(caller_session_id).as_deref() == Some(target_session_id);
+        if is_child_to_parent {
+            let caller_spec = self.runtime.child_spec(caller_session_id);
+            let def_name = caller_spec
+                .as_ref()
+                .map(|s| s.definition.name.clone())
+                .filter(|name| !name.trim().is_empty());
+            let def_budget = caller_spec
+                .as_ref()
+                .and_then(|s| s.definition.return_budget);
+            let manifest_budget = caller_spec
+                .as_ref()
+                .and_then(|s| s.context_manifest.as_ref())
+                .and_then(|m| m.return_budget);
+            let base_budget = self.runtime.return_budget_for_parent(target_session_id);
+            let is_root_target = target_session_id == self.parent_session_id;
+            let bounded = prepare_child_to_parent_message(
+                base_budget,
+                ChildMessageDeliveryOptions {
+                    child_session_id: caller_session_id,
+                    parent_session_id: target_session_id,
+                    definition_name: def_name.as_deref(),
+                    definition_return_budget: def_budget,
+                    manifest_return_budget: manifest_budget,
+                    source: "send_message",
+                },
+                text,
+                |blob_id| {
+                    if !is_root_target {
+                        self.grant_spilled_blob_to_parent(target_session_id, blob_id);
+                    }
+                },
+            )
+            .await;
+            if is_root_target {
+                let sink = self.notification_sink.clone();
+                let notification = ChildNotification {
+                    child_session_id: caller_session_id.to_string(),
+                    kind: ChildNotificationKind::Message,
+                    text: bounded.text,
+                    definition: def_name,
+                    diff_summary: None,
+                };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    sink(notification);
+                }));
+                return Ok(SendInputOutcome::Queued);
+            }
+            return if steer {
+                self.runtime
+                    .send_input_with_outcome(target_session_id, &bounded.text)
+            } else {
+                self.runtime
+                    .queue_input_with_outcome(target_session_id, &bounded.text)
+            };
+        }
         if steer {
             self.runtime
                 .send_input_with_outcome(target_session_id, text)

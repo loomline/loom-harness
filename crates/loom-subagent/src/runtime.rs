@@ -13,9 +13,7 @@ use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 use loom_core::{HookEvent, HookRegistry};
 
-use crate::approval::{
-    ChildApprovalCleanupHook, ChildInputWakeCallback, ChildKillCleanupHook, ChildWakeCallback,
-};
+use crate::approval::{ChildApprovalCleanupHook, ChildKillCleanupHook};
 use crate::budget::{ReturnBudget, RolloutBudget};
 use crate::contracts::{
     ChildNotificationSink, ChildPhase, ChildSessionLauncher, ChildSessionSpec, ChildState,
@@ -24,7 +22,6 @@ use crate::contracts::{
 use crate::gate_hooks::SubagentGateHook;
 use crate::isolation::ChildJobGuard;
 use crate::messaging::ChildCapabilityProfile;
-use crate::runner::split_agent_input;
 use crate::runner::{ChildAgentRunner, ChildRunResult, SubagentProgress};
 use crate::semaphore::{ActivePermitSlot, Semaphore};
 use crate::settings::DEFAULT_SUBAGENT_MAX_DEPTH;
@@ -192,7 +189,6 @@ struct RuntimeInner {
     observers: Mutex<Vec<Arc<dyn SubagentLifecycleObserver>>>,
     peer_grants: Mutex<HashSet<(String, String)>>,
     model_switch_slots: Mutex<HashMap<String, ModelSwitchSlot>>,
-    wake_callbacks: Mutex<HashMap<String, ChildInputWakeCallback>>,
     return_budget: Mutex<ReturnBudget>,
     parent_blob_store_resolver: Mutex<Option<ParentBlobStoreResolver>>,
     parent_spill_observers: Mutex<Vec<ParentSpillObserver>>,
@@ -202,16 +198,61 @@ struct RuntimeInner {
     shutdown_cancel: CancellationToken,
 }
 
+/// Unified launcher, runner, and notification setup enabling
+/// [`SubagentRuntime`] to resume both foreground and background children
+/// through a single managed lifecycle state machine.
 #[derive(Clone)]
-struct BackgroundChildRun {
-    spec: ChildSessionSpec,
-    runner: Arc<dyn ChildAgentRunner>,
-    _launcher: Arc<dyn ChildSessionLauncher>,
-    sink: ChildNotificationSink,
-    events: Option<SubAgentEventSink>,
-    progress: Option<SubagentProgress>,
-    max_turns: usize,
-    timeout_ms: Option<u64>,
+pub struct ChildResumeSetup {
+    pub spec: ChildSessionSpec,
+    pub runner: Arc<dyn ChildAgentRunner>,
+    pub launcher: Arc<dyn ChildSessionLauncher>,
+    pub notification_sink: ChildNotificationSink,
+    pub events: Option<SubAgentEventSink>,
+    pub progress: Option<SubagentProgress>,
+    pub max_turns: usize,
+    pub timeout_ms: Option<u64>,
+}
+
+impl ChildResumeSetup {
+    pub fn new(
+        spec: ChildSessionSpec,
+        launcher: Arc<dyn ChildSessionLauncher>,
+        runner: Arc<dyn ChildAgentRunner>,
+        notification_sink: ChildNotificationSink,
+    ) -> Self {
+        let max_turns = spec.definition.max_turns.unwrap_or(20);
+        let timeout_ms = spec.definition.timeout_ms.filter(|&ms| ms > 0);
+        Self {
+            spec,
+            runner,
+            launcher,
+            notification_sink,
+            events: None,
+            progress: None,
+            max_turns,
+            timeout_ms,
+        }
+    }
+
+    pub fn with_events(mut self, events: Option<SubAgentEventSink>) -> Self {
+        self.events = events;
+        self
+    }
+
+    pub fn with_progress(mut self, progress: Option<SubagentProgress>) -> Self {
+        self.progress = progress;
+        self
+    }
+
+    pub fn with_max_turns(mut self, max_turns: usize) -> Self {
+        self.max_turns = max_turns;
+        self
+    }
+
+    pub fn with_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
 }
 
 struct TrackedChild {
@@ -228,7 +269,7 @@ struct TrackedChild {
     stop_mode: Option<StopMode>,
     finishing: bool,
     cancel: Option<CancellationToken>,
-    setup: Option<BackgroundChildRun>,
+    setup: Option<ChildResumeSetup>,
     pending_resumes: VecDeque<AgentInput>,
     /// Registered only for cold resume; retained until the first resume runs.
     resumable: bool,
@@ -242,11 +283,10 @@ enum BackgroundAttempt {
 enum SendAction {
     Steer(Arc<dyn ChildAgentRunner>),
     Resume {
-        setup: Box<BackgroundChildRun>,
+        setup: Box<ChildResumeSetup>,
         run_id: u64,
         cancel: CancellationToken,
     },
-    WakeCallback(ChildInputWakeCallback),
     QueuedPending,
 }
 
@@ -385,28 +425,16 @@ impl SubagentRuntime {
             .insert(child_session_id.to_string(), slot);
     }
 
-    /// Register an external wake callback for an `Idle` or `Paused` child
-    /// session (used when waking outside a spawner-backed runner).
-    pub fn register_wake_callback(&self, child_session_id: &str, callback: ChildWakeCallback) {
-        let adapted: ChildInputWakeCallback = Arc::new(move |id, input| {
-            let (text, _extra) = split_agent_input(input);
-            callback(id, &text)
-        });
-        self.register_input_wake_callback(child_session_id, adapted);
-    }
-
-    /// Register an external wake callback receiving the full [`AgentInput`]
-    /// (text and validated media blocks).
-    pub fn register_input_wake_callback(
-        &self,
-        child_session_id: &str,
-        callback: ChildInputWakeCallback,
-    ) {
+    /// Return the currently registered [`ModelSwitchSlot`] for
+    /// `child_session_id`, if any, so resumed runs reuse the existing slot
+    /// instead of overwriting pending switches.
+    pub fn model_switch_slot(&self, child_session_id: &str) -> Option<ModelSwitchSlot> {
         self.inner
-            .wake_callbacks
+            .model_switch_slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(child_session_id.to_string(), callback);
+            .get(child_session_id)
+            .cloned()
     }
 
     /// Attach a [`HookRegistry`] so the runtime emits `subagent.spawned`,

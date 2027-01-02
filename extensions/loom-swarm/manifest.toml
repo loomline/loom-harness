@@ -13,6 +13,7 @@ requires = [
   "command:register",
   "tool:register",
   "event:subscribe",
+  "session:read",
   "state:write",
   "subagent:register",
   "subagent:control",

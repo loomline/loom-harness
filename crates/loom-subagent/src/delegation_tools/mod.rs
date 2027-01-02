@@ -15,7 +15,9 @@ use crate::runtime::{BackgroundHandle, SendInputOutcome, SubagentOutcome};
 mod runtime_host;
 mod tools;
 
-pub use runtime_host::RuntimeSubagentToolHost;
+pub use runtime_host::{
+    ChildMessageDeliveryOptions, RuntimeSubagentToolHost, prepare_child_to_parent_message,
+};
 pub use tools::{DelegateTool, ListSubagentsTool, SendMessageTool, StopSubagentTool};
 
 pub const SEND_MESSAGE_TOOL_NAME: &str = "send_message";

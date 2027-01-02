@@ -268,7 +268,7 @@ async fn tasks_command_does_not_override_local_and_child_lists_model_and_accepts
     );
 
     // 5. Media-only prompt routed through CodingSubsessionControl
-    // (parent_session_id set) wakes the idle child via ChildInputWakeCallback
+    // (parent_session_id set) wakes the idle child via ChildResumeSetup
     // and forwards ContentBlock::Media without stripping it.
     let _ = app_server_support::wait_idle(&mut client, &child_id).await;
     client

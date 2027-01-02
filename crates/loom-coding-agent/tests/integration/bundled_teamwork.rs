@@ -16,7 +16,7 @@ use loom_ext::abi::{
     ABI_API_VERSION, ARTIFACTS_READ, ARTIFACTS_WRITE, AbiExecutionScope, AbiManifest, BOARD_READ,
     BOARD_WRITE, COMMAND_REGISTER, EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin,
     HOOK_REGISTER, HostCapabilities, HostServiceRouter, RuntimeAdapter, SESSION_HANDOFF,
-    STATE_WRITE, SUBAGENT_CONTROL, SUBAGENT_REGISTER, TOOL_REGISTER, UI_REQUEST,
+    SESSION_READ, STATE_WRITE, SUBAGENT_CONTROL, SUBAGENT_REGISTER, TOOL_REGISTER, UI_REQUEST,
 };
 use loom_ext_host::{DefaultInputAdmissionService, ScopedServiceRouter};
 use loom_packages::{LockedPackage, Lockfile, inspect_package_with_validator, package_tree_digest};
@@ -144,6 +144,7 @@ fn teamwork_caps() -> BTreeSet<String> {
         BOARD_WRITE,
         ARTIFACTS_READ,
         ARTIFACTS_WRITE,
+        SESSION_READ,
         SESSION_HANDOFF,
         UI_REQUEST,
     ]
@@ -278,6 +279,7 @@ async fn bundled_teamwork_materializes_validates_and_registers_surface() {
             "board:write",
             "artifacts:read",
             "artifacts:write",
+            "session:read",
             "session:handoff",
             "ui:request",
         ]

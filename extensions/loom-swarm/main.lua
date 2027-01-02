@@ -22,22 +22,56 @@ local DEFAULT_CONFIG = {
 local MONITOR_TIMER_TAG = "swarm.monitor.silence"
 local STATE_KEY = "loom:swarm:state"
 
-local swarm_state = {
-  title = "swarm",
-  board_id = "swarm-default",
-  members = {},
-  member_order = {},
-  groups = {},
-  monitor_timer_id = nil,
-  last_activity_seq = 0,
-  last_activity_sender = nil,
-}
+local function default_swarm_state()
+  return {
+    title = "swarm",
+    board_id = "swarm-default",
+    members = {},
+    member_order = {},
+    groups = {},
+    monitor_timer_id = nil,
+    last_activity_seq = 0,
+    last_activity_sender = nil,
+  }
+end
+
+local swarm_state = default_swarm_state()
 
 local function trim(text)
   if type(text) ~= "string" then
     return ""
   end
   return (text:match("^%s*(.-)%s*$")) or ""
+end
+
+local function event_scope(ev)
+  if type(ev) == "table" and type(ev.scope) == "table" then
+    return ev.scope
+  end
+  return {}
+end
+
+local function event_agent_kind(ev, ctx)
+  if type(ev) == "table" and type(ev.agent_kind) == "string" then
+    return ev.agent_kind
+  end
+  local scope = event_scope(ev)
+  if type(scope.agent_kind) == "string" then
+    return scope.agent_kind
+  end
+  if type(ctx) == "table" then
+    if type(ctx.agent_kind) == "string" then
+      return ctx.agent_kind
+    end
+    if type(ctx.scope) == "table" and type(ctx.scope.agent_kind) == "string" then
+      return ctx.scope.agent_kind
+    end
+  end
+  return "main"
+end
+
+local function is_main_event(ev, ctx)
+  return event_agent_kind(ev, ctx) ~= "subagent"
 end
 
 local function is_integer(value)
@@ -291,6 +325,98 @@ local function default_definition_for_role(role)
     return "swarm-monitor"
   end
   return "swarm-worker"
+end
+
+local function rehydrate_state(ctx)
+  if type(ctx) ~= "table" or type(ctx.read_entries) ~= "function" then
+    return
+  end
+  local ok, entries = pcall(ctx.read_entries, {})
+  if not ok or type(entries) ~= "table" then
+    return
+  end
+  local latest_value = nil
+  local latest_revision = nil
+  for i = 1, #entries do
+    local entry = entries[i]
+    if type(entry) == "table" and entry.type == "state" and entry.key == STATE_KEY then
+      local revision = tonumber(entry.revision) or 0
+      if latest_revision == nil or revision >= latest_revision then
+        latest_revision = revision
+        latest_value = entry.value
+      end
+    end
+  end
+  if type(latest_value) ~= "table" then
+    return
+  end
+
+  if type(latest_value.title) == "string" and trim(latest_value.title) ~= "" then
+    swarm_state.title = trim(latest_value.title)
+  end
+  if type(latest_value.board_id) == "string" and trim(latest_value.board_id) ~= "" then
+    swarm_state.board_id = trim(latest_value.board_id)
+  end
+  if type(latest_value.monitor_timer_id) == "string" and trim(latest_value.monitor_timer_id) ~= "" then
+    swarm_state.monitor_timer_id = trim(latest_value.monitor_timer_id)
+  end
+  if is_integer(latest_value.last_activity_seq) and latest_value.last_activity_seq >= 0 then
+    swarm_state.last_activity_seq = latest_value.last_activity_seq
+  end
+  if type(latest_value.last_activity_sender) == "string" and trim(latest_value.last_activity_sender) ~= "" then
+    swarm_state.last_activity_sender = trim(latest_value.last_activity_sender)
+  end
+  if type(latest_value.members) == "table" then
+    for i = 1, #latest_value.members do
+      local m = latest_value.members[i]
+      if type(m) == "table" and type(m.name) == "string" and trim(m.name) ~= "" then
+        local name = trim(m.name)
+        local role = normalize_role(m.role, m.definition)
+        local conflicted_files = nil
+        if type(m.conflicted_files) == "table" then
+          conflicted_files = {}
+          for j = 1, #m.conflicted_files do
+            if type(m.conflicted_files[j]) == "string" then
+              conflicted_files[#conflicted_files + 1] = m.conflicted_files[j]
+            end
+          end
+        end
+        if swarm_state.members[name] == nil then
+          swarm_state.member_order[#swarm_state.member_order + 1] = name
+        end
+        swarm_state.members[name] = {
+          name = name,
+          role = role,
+          definition = (type(m.definition) == "string" and trim(m.definition) ~= "")
+            and trim(m.definition)
+            or default_definition_for_role(role),
+          child_session_id = (type(m.child_session_id) == "string" and trim(m.child_session_id) ~= "")
+            and trim(m.child_session_id)
+            or name,
+          model = (type(m.model) == "string" and trim(m.model) ~= "") and trim(m.model) or nil,
+          workspace = (m.workspace == "inherit" or m.workspace == "branch")
+            and m.workspace
+            or DEFAULT_CONFIG.default_workspace,
+          status = (type(m.status) == "string" and trim(m.status) ~= "") and trim(m.status) or "waiting",
+          group = (type(m.group) == "string" and trim(m.group) ~= "") and trim(m.group) or nil,
+          conflicted_files = conflicted_files,
+        }
+      end
+    end
+  end
+  if type(latest_value.groups) == "table" then
+    for group_name, member_names in pairs(latest_value.groups) do
+      if type(group_name) == "string" and trim(group_name) ~= "" and type(member_names) == "table" then
+        local copied = {}
+        for i = 1, #member_names do
+          if type(member_names[i]) == "string" and trim(member_names[i]) ~= "" then
+            copied[#copied + 1] = trim(member_names[i])
+          end
+        end
+        swarm_state.groups[group_name] = copied
+      end
+    end
+  end
 end
 
 local function resolve_targets(target)
@@ -852,6 +978,18 @@ loom.register_tool({
     error("unknown swarm action `" .. action .. "` (expected title, status, add, post, model, or kill)")
   end,
 })
+
+loom.on("session_start", function(ev, ctx)
+  if not is_main_event(ev, ctx) then
+    return nil
+  end
+  -- Always clear previous session state before attempting rehydration so a new
+  -- session never inherits an earlier session's board_id, roster, or timer.
+  swarm_state = default_swarm_state()
+  rehydrate_state(ctx)
+  ensure_board_id(ctx)
+  return nil
+end)
 
 loom.on("board_posted", function(event, ctx)
   if type(event) ~= "table" then

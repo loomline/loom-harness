@@ -27,6 +27,7 @@ requires = [
   "board:write",
   "artifacts:read",
   "artifacts:write",
+  "session:read",
   "session:handoff",
   "ui:request",
 ]

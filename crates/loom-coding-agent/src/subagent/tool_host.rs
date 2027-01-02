@@ -11,8 +11,8 @@ use loom_core::{
     ToolExposure, ToolResult, ToolScope,
 };
 use loom_subagent::{
-    BackgroundHandle, ChildExecution, ChildSessionSpec, ChildSummary, ChildTarget,
-    DELEGATE_TOOL_NAME, DefinitionSource, DelegateTool, ForegroundCallbacks,
+    BackgroundHandle, ChildExecution, ChildResumeSetup, ChildSessionSpec, ChildSummary,
+    ChildTarget, DELEGATE_TOOL_NAME, DefinitionSource, DelegateTool, ForegroundCallbacks,
     ForegroundEnvelopeOptions, ScopedHandlePolicy, SendInputOutcome, StopMode, SubagentDefinition,
     SubagentOutcome, SubagentProgress, SubagentToolHost, finalize_foreground_outcome,
     mode_restrictiveness, narrow_spec_context_budget,
@@ -319,6 +319,9 @@ impl SubagentHost {
         {
             runtime.set_blob_store(Some(workspace_blob_store(&root)));
         }
+        let notifications = super::notifications::notifications_for_context(&context);
+        let sink =
+            super::notifications::notification_sink(notifications, parent_session_id.clone());
         let events = telemetry_status_event_sink(
             self.clone(),
             context.store.clone(),
@@ -327,6 +330,14 @@ impl SubagentHost {
         );
         let launcher = self.foreground_launcher(worktree);
         let runner = self.background_runner(worktree);
+        let resume_setup = ChildResumeSetup::new(
+            spec.clone(),
+            Arc::clone(&launcher),
+            Arc::clone(&runner),
+            sink,
+        )
+        .with_events(Some(Arc::clone(&events)))
+        .with_progress(progress.clone());
         let mut outcome = runtime
             .delegate_with_definition(
                 ChildExecution::new(launcher.as_ref(), runner.as_ref()),
@@ -337,6 +348,7 @@ impl SubagentHost {
                 ForegroundCallbacks {
                     progress,
                     events: Some(events.as_ref()),
+                    resume_setup: Some(resume_setup),
                 },
             )
             .await?;

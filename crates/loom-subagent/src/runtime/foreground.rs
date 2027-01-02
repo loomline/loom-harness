@@ -21,10 +21,14 @@ use crate::messaging::ChildCapabilityProfile;
 use crate::runner::{ChildAgentRunner, ChildRunSpec, SubagentProgress};
 use crate::semaphore::{PermitYieldGuard, acquire_cancellable};
 
-use super::background::{ForegroundFinalizer, emit_foreground, end_kind_for_result};
+use super::background::{
+    BackgroundRun, ForegroundFinalizer, emit_background, emit_foreground, end_kind_for_result,
+    run_background_attempt,
+};
 use super::{
-    ChildExecution, ChildTarget, ForegroundCallbacks, RuntimeInner, SubagentOutcome,
-    SubagentRuntime, TrackedChild, state_for_result, validate_depth, validate_limits,
+    BackgroundAttempt, ChildExecution, ChildResumeSetup, ChildTarget, ForegroundCallbacks,
+    RuntimeInner, SubagentOutcome, SubagentRuntime, TrackedChild, state_for_result, validate_depth,
+    validate_limits,
 };
 
 struct ForegroundRunParams<'a> {
@@ -224,6 +228,7 @@ impl SubagentRuntime {
         let cancel = params.cancel;
         let progress: Option<SubagentProgress> = params.callbacks.progress;
         let events = params.callbacks.events;
+        let resume_setup: Option<ChildResumeSetup> = params.callbacks.resume_setup;
         let permit = acquire_cancellable(&self.inner.semaphore, cancel).await?;
         if cancel.is_cancelled() {
             drop(permit);
@@ -258,6 +263,12 @@ impl SubagentRuntime {
             (!name.is_empty()).then(|| name.to_string())
         };
         let capability = ChildCapabilityProfile::from_definition(definition);
+        let setup = resume_setup.map(|mut setup| {
+            setup.spec = spec.clone();
+            setup.max_turns = max_turns;
+            setup.timeout_ms = timeout_ms;
+            setup
+        });
 
         // Register foreground child in the unified children table and expose
         // its active permit slot for nested foreground delegations.
@@ -279,7 +290,7 @@ impl SubagentRuntime {
                     stop_mode: None,
                     finishing: false,
                     cancel: Some(child_cancel.clone()),
-                    setup: None,
+                    setup,
                     pending_resumes: VecDeque::new(),
                     resumable: false,
                 },
@@ -499,7 +510,7 @@ impl SubagentRuntime {
             }
         };
 
-        {
+        let pending_next = {
             let mut children = self.inner.lock_children();
             if let Some(child) = children.get_mut(&child_session_id) {
                 let effective_stop_mode = child
@@ -518,9 +529,56 @@ impl SubagentRuntime {
                 child.phase = ChildPhase::Finished;
                 child.cancel = None;
                 child.finishing = false;
+                if !self
+                    .inner
+                    .shutdown
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    && !child.stop_requested
+                    && child.state != ChildState::Killed
+                    && self.inner.spawner.is_some()
+                    && let Some(setup) = child.setup.clone()
+                    && let Some(next_input) = child.pending_resumes.pop_front()
+                {
+                    child.run_seq = child.run_seq.wrapping_add(1);
+                    let run_id = child.run_seq;
+                    let next_cancel = CancellationToken::new();
+                    child.run_id = run_id;
+                    child.state = ChildState::Running;
+                    child.phase = ChildPhase::Starting;
+                    child.stop_requested = false;
+                    child.stop_mode = None;
+                    child.cancel = Some(next_cancel.clone());
+                    Some((setup, run_id, next_cancel, next_input))
+                } else {
+                    child.pending_resumes.clear();
+                    None
+                }
+            } else {
+                None
             }
-        }
+        };
         permit_guard.release();
+        if let Some((setup, run_id, next_cancel, next_input)) = pending_next
+            && let Some(spawner) = self.inner.spawner.clone()
+        {
+            emit_background(
+                &setup.events,
+                SubAgentEvent::started(child_session_id.clone(), setup.spec.mode),
+            );
+            self.inner.notify_spawned(&child_session_id);
+            self.inner
+                .emit_hook_async(HookEvent::SubagentSpawned {
+                    child_session_id: child_session_id.clone(),
+                })
+                .await;
+            let run = BackgroundRun::new(self.inner.clone(), child_session_id, run_id, setup, None);
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                spawner.spawn(Box::pin(async move {
+                    run_background_attempt(run, next_input, next_cancel, BackgroundAttempt::Resume)
+                        .await;
+                }));
+            }));
+        }
         outcome
     }
 }

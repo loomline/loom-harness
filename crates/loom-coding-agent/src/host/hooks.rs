@@ -204,8 +204,25 @@ impl BackgroundInputHook for CodingBackgroundInputHook {
         self.state.notifications().set_waker(notifier);
     }
 
+    fn on_branch_changed(&self, session_id: &str, new_head: Option<&str>) {
+        let subagent = self.state.subagent();
+        for descendant_id in subagent.collect_descendants(session_id) {
+            subagent.cancel_child_tasks(&descendant_id);
+        }
+        if new_head.is_none() {
+            let task_registry = self.state.task_registry();
+            task_registry.cancel_branch_sync(session_id);
+            if let Some(task_notifications) = task_registry.notifications() {
+                task_notifications.clear_wake_inputs(session_id);
+            }
+        }
+    }
+
     fn shutdown(&self) {
         self.state.notifications().clear_wake_inputs();
+        if let Some(task_notifications) = self.state.task_registry().notifications() {
+            task_notifications.clear_wake_inputs(&self.state.session_id());
+        }
     }
 }
 
@@ -216,6 +233,11 @@ struct CodingShutdownHook {
 impl ShutdownHook for CodingShutdownHook {
     fn shutdown(&self) {
         self.state.cancel_skills_watcher();
+        let session_id = self.state.session_id();
+        self.state.task_registry().cancel_branch_sync(&session_id);
+        if let Some(task_notifications) = self.state.task_registry().notifications() {
+            task_notifications.clear_wake_inputs(&session_id);
+        }
         self.state.subagent().shutdown();
     }
 }
@@ -331,24 +353,29 @@ fn base_tools(
     if !disabled.is_tool(loom_tasks::TASK_OUTPUT_TOOL_NAME) {
         tools.push(Arc::new(
             loom_tasks::TaskOutputTool::new(Arc::clone(&task_registry), "")
-                .with_session_id_slot(Arc::clone(&session_id_slot)),
+                .with_session_id_slot(Arc::clone(&session_id_slot))
+                .with_scope(loom_core::ToolScope::All),
         ));
     }
     if !disabled.is_tool(loom_tasks::TASK_INPUT_TOOL_NAME) {
         tools.push(Arc::new(
             loom_tasks::TaskInputTool::new(Arc::clone(&task_registry), "")
-                .with_session_id_slot(Arc::clone(&session_id_slot)),
+                .with_session_id_slot(Arc::clone(&session_id_slot))
+                .with_scope(loom_core::ToolScope::All),
         ));
     }
     if !disabled.is_tool(loom_tasks::TASK_STOP_TOOL_NAME) {
         tools.push(Arc::new(
             loom_tasks::TaskStopTool::new(Arc::clone(&task_registry), "")
-                .with_session_id_slot(Arc::clone(&session_id_slot)),
+                .with_session_id_slot(Arc::clone(&session_id_slot))
+                .with_scope(loom_core::ToolScope::All),
         ));
     }
     if !disabled.is_tool(loom_tasks::TASK_LIST_TOOL_NAME) {
         tools.push(Arc::new(
-            loom_tasks::TaskListTool::new(task_registry, "").with_session_id_slot(session_id_slot),
+            loom_tasks::TaskListTool::new(task_registry, "")
+                .with_session_id_slot(session_id_slot)
+                .with_scope(loom_core::ToolScope::All),
         ));
     }
     if !disabled.is_tool("ask_user") {

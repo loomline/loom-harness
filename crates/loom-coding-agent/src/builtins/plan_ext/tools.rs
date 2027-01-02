@@ -1,7 +1,5 @@
 //! Tools contributed by [`super::PlanExtension`].
 
-use std::io::Write;
-
 use async_trait::async_trait;
 use loom_core::{
     ErrorKind, ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args,
@@ -10,56 +8,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::PlanExtShared;
-use crate::permission::PlanModeState;
-
-fn write_confined_plan_file(
-    plan: &PlanModeState,
-    bytes: &[u8],
-) -> Result<std::path::PathBuf, String> {
-    if !plan.plan_path_is_confined() {
-        return Err(format!(
-            "refusing to write plan through a symlinked path: {}",
-            plan.plan_path().display()
-        ));
-    }
-    std::fs::create_dir_all(plan.plan_dir()).map_err(|err| {
-        format!(
-            "failed to create plan directory {}: {err}",
-            plan.plan_dir().display()
-        )
-    })?;
-    if !plan.plan_path_is_confined() {
-        return Err(format!(
-            "refusing to write plan through a symlinked path: {}",
-            plan.plan_path().display()
-        ));
-    }
-    let path = plan.plan_path();
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts
-        .open(&path)
-        .map_err(|err| format!("failed to write plan {}: {err}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|err| format!("failed to inspect plan {}: {err}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "refusing to write plan to non-regular file: {}",
-            path.display()
-        ));
-    }
-    file.set_len(0)
-        .map_err(|err| format!("failed to truncate plan {}: {err}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|err| format!("failed to write plan {}: {err}", path.display()))?;
-    Ok(path)
-}
 
 pub const ENTER_PLAN_MODE_TOOL: &str = "enter_plan_mode";
 pub const EXIT_PLAN_MODE_TOOL: &str = "exit_plan_mode";
@@ -188,7 +136,7 @@ impl Tool for WritePlanTool {
             Err(err) => return err,
         };
         let plan = self.shared.plan();
-        let path = match write_confined_plan_file(plan, args.content.as_bytes()) {
+        let path = match plan.write_plan_file_confined(args.content.as_bytes()) {
             Ok(path) => path,
             Err(err) => return ToolResult::error(err),
         };
@@ -264,7 +212,7 @@ impl Tool for ExitPlanModeTool {
             Ok(args) => args,
             Err(err) => return err,
         };
-        let path = match write_confined_plan_file(plan, args.plan.as_bytes()) {
+        let path = match plan.write_plan_file_confined(args.plan.as_bytes()) {
             Ok(path) => path,
             Err(err) => return ToolResult::error(err),
         };

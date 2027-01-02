@@ -157,14 +157,25 @@ pub(crate) struct ResolvedChildModel {
 }
 
 /// Resolve the child's effective provider, model, params, and capabilities,
-/// validating `definition.thought_level` against the resolved target model.
-pub(crate) fn resolve_child_model_and_thinking(
+/// validating `definition.thought_level` against the resolved target model and
+/// preferring an explicit persisted `(model, provider)` override (for example
+/// from `EntryKind::ModelChange`) when resuming a child session after a model
+/// switch.
+pub(crate) fn resolve_child_model_and_thinking_with_override(
     parent: &SubagentContext,
     definition: &SubagentDefinition,
     catalog: &ModelCatalog,
+    model_override: Option<(&str, Option<&str>)>,
 ) -> Result<ResolvedChildModel, LoomError> {
+    let owned_reference = model_override.map(|(model, provider_opt)| match provider_opt {
+        Some(provider) if !provider.trim().is_empty() && !model.contains('/') => {
+            format!("{}/{model}", provider.trim())
+        }
+        _ => model.to_string(),
+    });
+    let effective_reference = owned_reference.as_deref().or(definition.model.as_deref());
     let (provider, provider_name, model, mut params, model_info): (_, _, _, _, ModelInfo) =
-        match definition.model.as_deref() {
+        match effective_reference {
             Some(reference) => {
                 let resolved = crate::config::resolve_subagent_model(
                     &parent.config,

@@ -16,8 +16,8 @@ use crate::semaphore::Semaphore;
 use crate::settings::DEFAULT_MAX_BACKGROUND_CHILDREN;
 
 use super::{
-    ChildSessionLauncher, ParentBlobStoreResolver, RuntimeInner, SubAgentEventSink, SubagentLimits,
-    SubagentRuntime,
+    ChildResumeSetup, ChildSessionLauncher, ParentBlobStoreResolver, RuntimeInner,
+    SubAgentEventSink, SubagentLimits, SubagentRuntime,
 };
 
 /// Cohesive lifecycle observer for a [`SubagentRuntime`].
@@ -51,11 +51,13 @@ pub trait SubagentLifecycleObserver: Send + Sync {
 /// Borrowed event sink for foreground child runs.
 pub type ForegroundEventSink<'a> = &'a (dyn Fn(SubAgentEvent) + Send + Sync);
 
-/// Optional progress and lifecycle event sinks for a foreground delegation.
+/// Optional progress, lifecycle event, and resume setup sinks for a
+/// foreground delegation.
 #[derive(Default)]
 pub struct ForegroundCallbacks<'a> {
     pub progress: Option<SubagentProgress>,
     pub events: Option<ForegroundEventSink<'a>>,
+    pub resume_setup: Option<ChildResumeSetup>,
 }
 
 impl<'a> ForegroundCallbacks<'a> {
@@ -63,7 +65,11 @@ impl<'a> ForegroundCallbacks<'a> {
         progress: Option<SubagentProgress>,
         events: Option<ForegroundEventSink<'a>>,
     ) -> Self {
-        Self { progress, events }
+        Self {
+            progress,
+            events,
+            resume_setup: None,
+        }
     }
 
     pub fn with_progress(mut self, progress: SubagentProgress) -> Self {
@@ -73,6 +79,11 @@ impl<'a> ForegroundCallbacks<'a> {
 
     pub fn with_events(mut self, events: ForegroundEventSink<'a>) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    pub fn with_resume_setup(mut self, setup: ChildResumeSetup) -> Self {
+        self.resume_setup = Some(setup);
         self
     }
 }
@@ -285,7 +296,6 @@ impl SubagentRuntimeBuilder {
                 observers: Mutex::new(self.observers),
                 peer_grants: Mutex::new(HashSet::new()),
                 model_switch_slots: Mutex::new(HashMap::new()),
-                wake_callbacks: Mutex::new(HashMap::new()),
                 return_budget: Mutex::new(self.return_budget),
                 parent_blob_store_resolver: Mutex::new(self.parent_blob_store_resolver),
                 parent_spill_observers: Mutex::new(Vec::new()),

@@ -16,7 +16,7 @@ use crate::runner::{
     SubagentProgress,
 };
 use crate::runtime::{
-    BackgroundChildRun, SubAgentEventSink, SubagentLimits, SubagentRuntime, TrackedChild,
+    ChildResumeSetup, SubAgentEventSink, SubagentLimits, SubagentRuntime, TrackedChild,
 };
 
 use super::BackgroundRun;
@@ -66,7 +66,7 @@ struct Counters {
     notifications: AtomicUsize,
 }
 
-fn setup(log: FinalizeLog, counters: Arc<Counters>) -> BackgroundChildRun {
+fn setup(log: FinalizeLog, counters: Arc<Counters>) -> ChildResumeSetup {
     let event_counters = counters.clone();
     let events: SubAgentEventSink = Arc::new(move |_: SubAgentEvent| {
         event_counters.events.fetch_add(1, Ordering::SeqCst);
@@ -77,11 +77,11 @@ fn setup(log: FinalizeLog, counters: Arc<Counters>) -> BackgroundChildRun {
             .notifications
             .fetch_add(1, Ordering::SeqCst);
     });
-    BackgroundChildRun {
+    ChildResumeSetup {
         spec: ChildSessionSpec::new("parent-1", ChildSessionMode::Fresh).with_name("worker"),
         runner: Arc::new(FinalizeRecorder { log }),
-        _launcher: Arc::new(DummyLauncher),
-        sink,
+        launcher: Arc::new(DummyLauncher),
+        notification_sink: sink,
         events: Some(events),
         progress: None,
         max_turns: 5,
@@ -188,14 +188,14 @@ fn stale_completion_runs_finalizer_outside_children_lock() {
     let runtime = Arc::new(SubagentRuntime::new(SubagentLimits::new(1, 5)));
     let lock_free = Arc::new(AtomicBool::new(false));
     let sink: ChildNotificationSink = Arc::new(|_: ChildNotification| {});
-    let setup = BackgroundChildRun {
+    let setup = ChildResumeSetup {
         spec: ChildSessionSpec::new("parent-1", ChildSessionMode::Fresh).with_name("worker"),
         runner: Arc::new(LockProbeRunner {
             runtime: Arc::downgrade(&runtime),
             lock_free: lock_free.clone(),
         }),
-        _launcher: Arc::new(DummyLauncher),
-        sink,
+        launcher: Arc::new(DummyLauncher),
+        notification_sink: sink,
         events: None,
         progress: None,
         max_turns: 5,

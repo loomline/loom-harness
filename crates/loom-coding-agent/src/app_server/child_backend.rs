@@ -818,6 +818,43 @@ impl SessionBackend for ChildCodingSessionBackend {
         }
         host.runtime()
             .attach_child_cancel(&self.child_session_id, cancel.clone());
+        if !host.runtime().has_resume_setup(&self.child_session_id)
+            && let Ok(meta_session) = self.store.load(&self.child_session_id)
+        {
+            let meta = child_metadata(&meta_session);
+            let worktree = meta
+                .as_ref()
+                .is_some_and(|m| m.worktree || m.worktree_path.is_some());
+            let mut session_spec = loom_subagent::ChildSessionSpec::new(
+                self.parent_session_id.clone(),
+                loom_subagent::ChildSessionMode::Fresh,
+            )
+            .with_definition(spec.definition.clone())
+            .with_depth(spec.depth);
+            if let Some(name) = meta.as_ref().and_then(|m| m.name.clone()) {
+                session_spec = session_spec.with_name(name);
+            }
+            if let Some(manifest) = spec.context_manifest.clone() {
+                session_spec = session_spec.with_context_manifest(manifest);
+            }
+            let notifications = host
+                .context_for(&self.parent_session_id)
+                .ok()
+                .and_then(|ctx| ctx.notifications)
+                .unwrap_or_else(|| crate::subagent::SubagentNotifications::new(self.store.clone()));
+            let sink =
+                crate::subagent::notification_sink(notifications, self.parent_session_id.clone());
+            let setup = loom_subagent::ChildResumeSetup::new(
+                session_spec,
+                host.background_launcher(worktree),
+                host.background_runner(worktree),
+                sink,
+            )
+            .with_max_turns(spec.max_turns)
+            .with_timeout_ms(spec.timeout_ms);
+            host.runtime()
+                .register_child_resume_setup(&self.child_session_id, setup);
+        }
         let ownership = self.registry.ownership();
         emit_subsession_updated(
             ownership.as_deref(),

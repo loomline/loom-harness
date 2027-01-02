@@ -34,7 +34,11 @@ mod bundled_boost;
 #[cfg(feature = "scripting")]
 mod bundled_swarm;
 #[cfg(feature = "scripting")]
+mod bundled_swarm_session;
+#[cfg(feature = "scripting")]
 mod bundled_teamwork;
+#[cfg(feature = "scripting")]
+mod bundled_teamwork_guards;
 mod cli_overrides;
 mod collapse_host_assembly;
 mod commands_and_child_media;
@@ -144,6 +148,7 @@ mod subagent_send_outcomes;
 mod subagent_skills;
 mod subagent_slice1b;
 mod subagent_slice2;
+mod subagent_task_isolation;
 mod subagent_worktree;
 mod thinking_cost;
 mod timeouts;

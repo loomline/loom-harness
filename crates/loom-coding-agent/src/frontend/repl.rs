@@ -366,6 +366,8 @@ fn answer_approval(
     out: &Rc<RefCell<impl Write>>,
     approval: ApprovalRequest,
     answer: &str,
+    workspace: &std::path::Path,
+    protected_paths: &[String],
 ) -> Vec<PermissionRule> {
     let normalized = answer.trim().to_ascii_lowercase();
     if normalized.starts_with('y') {
@@ -381,7 +383,8 @@ fn answer_approval(
             );
             return Vec::new();
         }
-        let rules = scoped_always_allow_rules_checked(&approval.request, None, &[]);
+        let rules =
+            scoped_always_allow_rules_checked(&approval.request, Some(workspace), protected_paths);
         let _ = approval.respond_to.send(PermissionDecision::allow());
         match rules {
             Ok(rules) if !rules.is_empty() => {
@@ -410,6 +413,38 @@ fn answer_approval(
         writeln_out(out, "(denied)");
         Vec::new()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_auto_approve_same_turn(
+    request: &loom_core::PermissionRequest,
+    new_rules: &[PermissionRule],
+    mode: &loom_core::PermissionMode,
+    base_rules: &[PermissionRule],
+    workspace: &std::path::Path,
+    protected_paths: &[String],
+    plan: &crate::permission::PlanModeState,
+    overlays: &[Arc<dyn loom_runtime::PermissionOverlay>],
+) -> bool {
+    if new_rules.is_empty() || request.approval_mode == loom_core::ApprovalMode::UserOnce {
+        return false;
+    }
+    let mut rules = base_rules.to_vec();
+    for rule in new_rules {
+        if !rules.contains(rule) {
+            rules.push(rule.clone());
+        }
+    }
+    let engine = loom_policy::PolicyEngine::with_rules(mode.clone(), rules)
+        .with_workspace_root(workspace.to_path_buf())
+        .with_protected_paths(protected_paths.to_vec());
+    let has_matching_rule = engine.has_matching_rule(request);
+    let policy = crate::permission::CodingPermissionPolicy::new(engine, plan.clone());
+    let mut decision = loom_core::PermissionPolicy::evaluate(&policy, request);
+    for overlay in overlays {
+        decision = overlay.overlay(request, decision, has_matching_rule);
+    }
+    matches!(decision, PermissionDecision::Allow)
 }
 
 enum PendingPrompt {
@@ -578,6 +613,12 @@ pub async fn run_repl_with_lines_mode<W: Write>(
             }
         };
         let mut new_rules: Vec<PermissionRule> = Vec::new();
+        let protected_paths = session.protected_paths();
+        let plan_state = session.plan_state();
+        let overlays = session.services().permission_overlays().to_vec();
+        let live_permissions = session.live_permission_source();
+        let fallback_mode = session.permission_mode().clone();
+        let fallback_rules = session.permission_rules();
         let turn_result = {
             let cancel = CancellationToken::new();
             let steer = steer_during_turn.then(|| session.prepare_turn_steering());
@@ -597,10 +638,20 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                         None => ui_rx_open = false,
                     },
                     Some(approval) = approval_rx.recv() => {
-                        let auto_allowed = new_rules.iter().any(|rule| {
-                            matches!(rule.decision, PermissionDecision::Allow)
-                                && rule.matches(&approval.request)
-                        });
+                        let (eval_mode, eval_rules) = match &live_permissions {
+                            Some(source) => (source.mode(), source.rules()),
+                            None => (fallback_mode.clone(), fallback_rules.clone()),
+                        };
+                        let auto_allowed = should_auto_approve_same_turn(
+                            &approval.request,
+                            &new_rules,
+                            &eval_mode,
+                            &eval_rules,
+                            &workspace,
+                            &protected_paths,
+                            &plan_state,
+                            &overlays,
+                        );
                         if auto_allowed {
                             let _ = approval.respond_to.send(PermissionDecision::allow());
                             writeln_out(&out, "(approved)");
@@ -631,7 +682,13 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                                 } else {
                                 match pending_prompts.pop_front() {
                                     Some(PendingPrompt::Approval(approval)) => {
-                                        new_rules.extend(answer_approval(&out, *approval, &line));
+                                        new_rules.extend(answer_approval(
+                                            &out,
+                                            *approval,
+                                            &line,
+                                            &workspace,
+                                            &protected_paths,
+                                        ));
                                     }
                                     Some(PendingPrompt::UserInput(request)) => {
                                         let _ = request.respond_to.send(Ok(line));
@@ -811,5 +868,137 @@ loom.register_command{
             CommandAction::Output(text) => assert!(text.starts_with("model: "), "{text}"),
             other => panic!("expected Output, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn same_turn_auto_approval_enforces_user_once_protected_paths_base_deny_and_overlays() {
+        use loom_core::{ApprovalMode, PermissionMode, PermissionRequest};
+
+        struct DenyAllOverlay;
+        impl loom_runtime::PermissionOverlay for DenyAllOverlay {
+            fn overlay(
+                &self,
+                _request: &PermissionRequest,
+                _base: PermissionDecision,
+                _base_has_matching_rule: bool,
+            ) -> PermissionDecision {
+                PermissionDecision::deny("blocked by overlay")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let protected = crate::permission::coding_protected_paths(Some(&cfg_dir));
+        let plan = crate::permission::PlanModeState::new(&ws, "sess-repl");
+        let allow_rule = PermissionRule::new("write", PermissionDecision::allow());
+
+        let mut normal = PermissionRequest::new(
+            "r1",
+            "write",
+            serde_json::json!({ "path": "src/lib.rs" }),
+            PermissionMode::default(),
+            false,
+        );
+        normal.annotations.file_edit_hint = true;
+        normal.annotations.path_arg = Some("path".to_string());
+
+        assert!(should_auto_approve_same_turn(
+            &normal,
+            std::slice::from_ref(&allow_rule),
+            &PermissionMode::default(),
+            &[],
+            &ws,
+            &protected,
+            &plan,
+            &[],
+        ));
+
+        // ApprovalMode::UserOnce must NEVER auto-approve from remembered rules.
+        let mut once = normal.clone();
+        once.approval_mode = ApprovalMode::UserOnce;
+        assert!(!should_auto_approve_same_turn(
+            &once,
+            std::slice::from_ref(&allow_rule),
+            &PermissionMode::default(),
+            &[],
+            &ws,
+            &protected,
+            &plan,
+            &[],
+        ));
+
+        // Protected paths must NOT auto-approve even when a matching rule exists.
+        let mut protected_req = normal.clone();
+        protected_req.arguments = serde_json::json!({ "path": ".git/config" });
+        assert!(!should_auto_approve_same_turn(
+            &protected_req,
+            std::slice::from_ref(&allow_rule),
+            &PermissionMode::default(),
+            &[],
+            &ws,
+            &protected,
+            &plan,
+            &[],
+        ));
+
+        // Explicit deny rule in base_rules keeps precedence over same-turn allow rule.
+        assert!(!should_auto_approve_same_turn(
+            &normal,
+            std::slice::from_ref(&allow_rule),
+            &PermissionMode::default(),
+            &[PermissionRule::new(
+                "write",
+                PermissionDecision::deny("explicit deny"),
+            )],
+            &ws,
+            &protected,
+            &plan,
+            &[],
+        ));
+
+        // Overlays can block same-turn auto-approval.
+        let overlays: Vec<Arc<dyn loom_runtime::PermissionOverlay>> =
+            vec![Arc::new(DenyAllOverlay)];
+        assert!(!should_auto_approve_same_turn(
+            &normal,
+            std::slice::from_ref(&allow_rule),
+            &PermissionMode::default(),
+            &[],
+            &ws,
+            &protected,
+            &plan,
+            &overlays,
+        ));
+    }
+
+    #[test]
+    fn answer_approval_always_refuses_rule_derivation_for_protected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let protected = crate::permission::coding_protected_paths(Some(&dir.path().join("cfg")));
+        let mut req = loom_core::PermissionRequest::new(
+            "r-prot",
+            "write",
+            serde_json::json!({ "path": ".git/hooks/pre-commit" }),
+            loom_core::PermissionMode::default(),
+            false,
+        );
+        req.annotations.file_edit_hint = true;
+        req.annotations.path_arg = Some("path".to_string());
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let approval = ApprovalRequest {
+            interaction_id: "i-prot".to_string(),
+            request: req,
+            respond_to: tx,
+        };
+        let out = Rc::new(RefCell::new(Vec::<u8>::new()));
+        let rules = answer_approval(&out, approval, "always", &ws, &protected);
+        assert!(
+            rules.is_empty(),
+            "protected path must not derive always-allow rules: {rules:?}"
+        );
     }
 }

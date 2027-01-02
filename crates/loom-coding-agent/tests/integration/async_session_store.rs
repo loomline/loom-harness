@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use loom_coding_agent::config::Config;
+use loom_coding_agent::config::{Config, workspace_layout_for};
 use loom_coding_agent::frontend::app_server::app_server_components_with_contributors;
 use loom_coding_agent::session::{SessionOptions, sessions_dir};
 use loom_providers::MemoryApiKeyStore;
@@ -107,7 +107,10 @@ async fn app_server_components_share_default_async_store_and_flush_on_shutdown()
 
     server.await.expect("server join").expect("serve_async ok");
 
-    let disk_store = FileSessionStore::new(sessions_dir(&workspace));
+    let expected_sessions_dir = workspace_layout_for(&workspace, Some(&config_dir))
+        .state_dir()
+        .join("sessions");
+    let disk_store = FileSessionStore::new(expected_sessions_dir);
     let loaded = disk_store
         .load(&session_id)
         .expect("session flushed to disk after server exit");
@@ -151,8 +154,11 @@ async fn app_server_components_honor_injected_custom_session_store() {
             .is_empty()
             || custom_store.load(&created_id).is_ok()
     );
+    let expected_sessions_dir = workspace_layout_for(&workspace, Some(&config_dir))
+        .state_dir()
+        .join("sessions");
     assert!(
-        !sessions_dir(&workspace).exists(),
+        !sessions_dir(&workspace).exists() && !expected_sessions_dir.exists(),
         "injected custom store must bypass creating files in sessions_dir"
     );
 }

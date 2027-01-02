@@ -65,6 +65,7 @@ pub(crate) fn session_parent_id(session: &loom_session::Session) -> Option<Strin
 
 pub use background::SendMessageOutcome;
 pub use child_lifecycle::ChildApprovalBrokerFactory;
+pub(crate) use notifications::notification_sink;
 pub use notifications::{ADVISORY_WAKE_TURN_LIMIT, SubagentNotifications};
 pub(crate) use worktree::worktree_path_for;
 pub use worktree::{WorktreeLandingOutcome, land_and_remove_worktree, land_worktree_changes};
@@ -209,6 +210,8 @@ pub(crate) struct HostInner {
     pub(crate) child_telemetry: telemetry::ChildTelemetryStore,
     pub(crate) child_lifecycle_observer: StdMutex<Option<telemetry::ChildLifecycleObserver>>,
     extension_controller: StdMutex<Option<Arc<RuntimeExtensionController>>>,
+    task_registry: StdMutex<Option<Arc<loom_tasks::TaskRegistry>>>,
+    child_task_wakers: StdMutex<HashMap<String, loom_tasks::TaskWakerGuard>>,
 }
 
 pub(crate) struct HostContexts {
@@ -379,6 +382,8 @@ impl SubagentHost {
                 child_telemetry: telemetry::ChildTelemetryStore::default(),
                 child_lifecycle_observer: StdMutex::new(None),
                 extension_controller: StdMutex::new(None),
+                task_registry: StdMutex::new(None),
+                child_task_wakers: StdMutex::new(HashMap::new()),
             }),
         };
         let _ = host_slot.set(Arc::downgrade(&host.inner));
@@ -413,6 +418,108 @@ impl SubagentHost {
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
             .map(|controller| controller.host())
+    }
+
+    /// Attach the session's shared [`loom_tasks::TaskRegistry`] so derived
+    /// children bind isolated `bash` and `task_*` tools to their own session
+    /// id and cancel descendant background tasks on stop/kill/shutdown.
+    pub(crate) fn set_task_registry(&self, registry: Option<Arc<loom_tasks::TaskRegistry>>) {
+        *self
+            .inner
+            .task_registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = registry;
+    }
+
+    pub(crate) fn task_registry(&self) -> Option<Arc<loom_tasks::TaskRegistry>> {
+        self.inner
+            .task_registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Ensure a single per-session task completion waker is registered for
+    /// `child_session_id` so background task completions wake or queue onto
+    /// the child through [`SubagentRuntime`] even while the child is `Idle`.
+    pub(crate) fn ensure_child_task_waker(&self, child_session_id: &str) {
+        let Some(registry) = self.task_registry() else {
+            return;
+        };
+        let Some(notifications) = registry.notifications().cloned() else {
+            return;
+        };
+        let mut wakers = self
+            .inner
+            .child_task_wakers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if wakers.contains_key(child_session_id) {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let child_id = child_session_id.to_string();
+        let notif_for_cb = notifications.clone();
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let host = host_from_inner(inner);
+            if matches!(
+                host.runtime().child_status(&child_id).map(|s| s.state),
+                Some(loom_subagent::ChildState::Killed)
+            ) {
+                notif_for_cb.clear_wake_inputs(&child_id);
+                return;
+            }
+            let inputs = notif_for_cb.take_wake_inputs(&child_id);
+            for wake in inputs {
+                let _ = host
+                    .runtime()
+                    .queue_agent_input_with_outcome(&child_id, wake.input);
+            }
+        });
+        let guard = notifications.register_session_waker(child_session_id, waker);
+        wakers.insert(child_session_id.to_string(), guard);
+    }
+
+    /// Collect all tracked descendant child session ids under `root_id`
+    /// (breadth-first, excluding `root_id`).
+    pub(crate) fn collect_descendants(&self, root_id: &str) -> Vec<String> {
+        let all = self.runtime().list_children(None);
+        let mut result = Vec::new();
+        let mut frontier = std::collections::VecDeque::new();
+        let mut seen = HashSet::new();
+        seen.insert(root_id.to_string());
+        frontier.push_back(root_id.to_string());
+        while let Some(parent) = frontier.pop_front() {
+            for child in &all {
+                if child.parent_session_id == parent && seen.insert(child.child_session_id.clone())
+                {
+                    result.push(child.child_session_id.clone());
+                    frontier.push_back(child.child_session_id.clone());
+                }
+            }
+        }
+        result
+    }
+
+    /// Cancel all background tasks belonging to `child_session_id`, clear its
+    /// queued task wake inputs, and unregister its task waker.
+    pub(crate) fn cancel_child_tasks(&self, child_session_id: &str) {
+        let guard = self
+            .inner
+            .child_task_wakers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(child_session_id);
+        drop(guard);
+        if let Some(registry) = self.task_registry() {
+            registry.cancel_branch_sync(child_session_id);
+            if let Some(notifications) = registry.notifications() {
+                notifications.clear_wake_inputs(child_session_id);
+            }
+        }
     }
 
     /// Install the agent of a running child into the controller's nested tool
@@ -818,8 +925,26 @@ impl SubagentHost {
     /// Cancel all running background children and refuse future background
     /// launches or sends on this host's runtime.
     pub fn shutdown(&self) {
+        let child_ids: Vec<String> = self
+            .inner
+            .runtime
+            .list_children(None)
+            .into_iter()
+            .map(|c| c.child_session_id)
+            .collect();
         self.clear_background();
         self.inner.runtime.shutdown();
+        for child_id in child_ids {
+            self.cancel_child_tasks(&child_id);
+        }
+        let wakers: Vec<_> = self
+            .inner
+            .child_task_wakers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .drain()
+            .collect();
+        drop(wakers);
     }
 
     /// Queue steer input into a running child agent registered for

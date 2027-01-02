@@ -95,6 +95,15 @@ pub fn seed_policy_from_child_session(
             EntryKind::Message { message } if message.role == Role::User => {
                 allow_user_media_artifacts(&message.content, policy);
             }
+            EntryKind::TaskNotification {
+                artifact_ref: Some(artifact),
+                ..
+            } => {
+                if let Ok(normalized) = normalize_blob_id(&artifact.id) {
+                    recorded_blobs.insert(normalized.clone());
+                    policy.allow_handle(ContextHandleRef::Blob(normalized));
+                }
+            }
             _ => {}
         }
     }

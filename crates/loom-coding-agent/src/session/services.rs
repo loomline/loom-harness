@@ -556,16 +556,18 @@ impl SessionServices {
         self.inner.blob_store()
     }
 
-    /// Blob store for a child workspace. An explicitly injected store is shared
-    /// so host-managed artifacts stay reachable; the default file store is
-    /// re-rooted at `workspace` so worktree children write into their own tree.
+    /// Blob store for a child workspace. An explicitly injected store (or the
+    /// session's own workspace) returns the primary store; otherwise the file
+    /// store is re-rooted at `workspace` under this session's `config_dir` so
+    /// worktree children write into the matching state root without env lookups.
     pub fn blob_store_for_workspace(&self, workspace: impl AsRef<Path>) -> Arc<dyn BlobStore> {
-        if self.explicit_blob_store {
+        let workspace = workspace.as_ref();
+        if self.explicit_blob_store || workspace == self.inner.workspace() {
             self.inner.blob_store()
         } else {
-            Arc::new(FileBlobStore::for_layout(&crate::config::workspace_layout(
-                workspace.as_ref(),
-            )))
+            Arc::new(FileBlobStore::for_layout(
+                &crate::config::workspace_layout_for(workspace, Some(&self.config_dir)),
+            ))
         }
     }
 

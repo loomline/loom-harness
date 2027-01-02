@@ -12,7 +12,7 @@ use crate::contracts::{
 };
 use crate::runner::{ChildAgentRunner, ChildRunResult, ChildRunSpec, SubagentProgress};
 
-use super::{BackgroundChildRun, SubagentLimits, SubagentRuntime};
+use super::{ChildResumeSetup, SubagentLimits, SubagentRuntime};
 
 struct DummyRunner;
 
@@ -41,13 +41,13 @@ impl ChildSessionLauncher for DummyLauncher {
     }
 }
 
-fn setup() -> BackgroundChildRun {
+fn setup() -> ChildResumeSetup {
     let sink: ChildNotificationSink = Arc::new(|_: ChildNotification| {});
-    BackgroundChildRun {
+    ChildResumeSetup {
         spec: ChildSessionSpec::new("parent-1", ChildSessionMode::Fresh),
         runner: Arc::new(DummyRunner),
-        _launcher: Arc::new(DummyLauncher),
-        sink,
+        launcher: Arc::new(DummyLauncher),
+        notification_sink: sink,
         events: None,
         progress: None,
         max_turns: 5,

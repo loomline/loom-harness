@@ -15,16 +15,6 @@ pub type ChildApprovalCleanupHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// so hosts can capture diffs and clean up isolated worktrees.
 pub type ChildKillCleanupHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Callback invoked to wake an `Idle` or `Paused(QuotaExhausted)` child when
-/// an authorized message or model switch arrives outside a spawner-backed run.
-pub type ChildWakeCallback =
-    Arc<dyn Fn(&str, &str) -> Result<bool, loom_core::LoomError> + Send + Sync>;
-
-/// Callback invoked to wake an `Idle` or `Paused(QuotaExhausted)` child with a
-/// full [`loom_core::AgentInput`] (text and validated media blocks).
-pub type ChildInputWakeCallback =
-    Arc<dyn Fn(&str, &loom_core::AgentInput) -> Result<bool, loom_core::LoomError> + Send + Sync>;
-
 /// Narrowed-child wrapper around a [`PermissionBroker`].
 ///
 /// Enforces that narrowed child sessions can never propagate persistent

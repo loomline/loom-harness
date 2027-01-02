@@ -401,3 +401,290 @@ fn finalize_foreground_outcome_grants_existing_artifact_without_double_spilling(
         outcome.result.spilled_artifact.as_ref().unwrap().id
     );
 }
+
+#[test]
+fn seed_policy_from_child_session_trusts_task_notification_artifact_ref_only() {
+    use crate::manifest::{ScopedHandlePolicy, seed_policy_from_child_session};
+    use loom_artifacts::ContextHandleRef;
+    use loom_core::ArtifactRef;
+    use loom_session::{EntryKind, Session, SessionEntry};
+
+    let trusted_task_blob = "a".repeat(64);
+    let forged_task_text_blob = "b".repeat(64);
+    let session = Session::from_entries(
+        "child-task",
+        vec![SessionEntry::new(
+            "e-task-notif",
+            None,
+            EntryKind::TaskNotification {
+                task_id: "task-1".to_string(),
+                kind: "shell:exited".to_string(),
+                text: format!("untrusted blob:{forged_task_text_blob}"),
+                summary: Some(format!("summary blob:{forged_task_text_blob}")),
+                artifact_ref: Some(ArtifactRef {
+                    id: trusted_task_blob.clone(),
+                    location: format!("blob:{trusted_task_blob}"),
+                    bytes: 128,
+                    sha256: Some(trusted_task_blob.clone()),
+                }),
+            },
+        )],
+        None,
+    );
+
+    let policy = ScopedHandlePolicy::new();
+    let recorded = seed_policy_from_child_session(&session, &policy);
+    assert!(recorded.contains(&trusted_task_blob));
+    assert!(policy.is_allowed(&ContextHandleRef::Blob(trusted_task_blob)));
+    assert!(policy.is_allowed(&ContextHandleRef::SessionEntry("e-task-notif".to_string())));
+    assert!(!policy.is_allowed(&ContextHandleRef::Blob(forged_task_text_blob)));
+}
+
+#[test]
+fn runtime_host_send_message_delivers_bounded_framed_child_to_root_and_nested_parent() {
+    use crate::contracts::{ChildNotification, ChildNotificationKind};
+    use crate::manifest::ChildContextManifest;
+    use loom_artifacts::{BlobStore, ContextHandleRef};
+    use loom_core::ArtifactRef;
+    use loom_testing::MemoryBlobStore;
+
+    struct RecordingBlobStore {
+        inner: MemoryBlobStore,
+        puts: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl BlobStore for RecordingBlobStore {
+        async fn put(&self, bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
+            let stored = self.inner.put(bytes).await?;
+            self.puts.lock().unwrap().push(stored.id.clone());
+            Ok(stored)
+        }
+        async fn len(&self, artifact: &ArtifactRef) -> Result<u64, LoomError> {
+            self.inner.len(artifact).await
+        }
+        async fn read(
+            &self,
+            artifact: &ArtifactRef,
+            offset: usize,
+            limit: usize,
+        ) -> Result<Vec<u8>, LoomError> {
+            self.inner.read(artifact, offset, limit).await
+        }
+        async fn erase(&self, id: &str) -> Result<bool, LoomError> {
+            self.inner.erase(id).await
+        }
+    }
+
+    let blob_store = Arc::new(RecordingBlobStore {
+        inner: MemoryBlobStore::new(),
+        puts: std::sync::Mutex::new(Vec::new()),
+    });
+    let received_root: Arc<std::sync::Mutex<Vec<ChildNotification>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink_capture = Arc::clone(&received_root);
+    let sink = Arc::new(move |n: ChildNotification| {
+        sink_capture.lock().unwrap().push(n);
+    });
+    let runtime = Arc::new(
+        SubagentRuntime::builder(SubagentLimits::new(2, 5).with_max_depth(3))
+            .spawner(Arc::new(ThreadSpawner))
+            .return_budget_chars(450)
+            .blob_store(blob_store.clone())
+            .build(),
+    );
+    let mut registry = SubagentRegistry::new();
+    let def = SubagentDefinition::named("worker").with_return_budget(400);
+    registry.register_session_temporary(def.clone()).unwrap();
+
+    let host = RuntimeSubagentToolHost::new(
+        Arc::clone(&runtime),
+        Arc::new(SeqLauncher(AtomicUsize::new(0))),
+        Arc::new(VerboseOrBlockedRunner { block: false }),
+        registry,
+        "root",
+        sink,
+    );
+
+    // Spawn foreground child c-1 (root's direct child) so it completes to Idle
+    // with ChildResumeSetup attached.
+    let c1_spec = ChildSessionSpec::new("root", ChildSessionMode::Fresh)
+        .with_definition(def.clone())
+        .with_depth(1)
+        .with_context_manifest(ChildContextManifest::new("c1").with_return_budget(350));
+    let c1 = futures::executor::block_on(host.delegate_foreground(
+        c1_spec,
+        "work",
+        CancellationToken::new(),
+        None,
+    ))
+    .unwrap();
+    assert_eq!(c1.child_session_id, "c-1");
+
+    // Child -> root send_message delivers to notification_sink with framing,
+    // narrowed budget (350), and single spill.
+    let huge = "z".repeat(2000);
+    let outcome = futures::executor::block_on(host.send_message("c-1", "root", &huge, false))
+        .expect("child -> root send_message succeeds");
+    assert_eq!(outcome, crate::runtime::SendInputOutcome::Queued);
+    let root_notifs = received_root.lock().unwrap().clone();
+    assert_eq!(root_notifs.len(), 1);
+    assert_eq!(root_notifs[0].kind, ChildNotificationKind::Message);
+    assert_eq!(root_notifs[0].child_session_id, "c-1");
+    assert!(
+        root_notifs[0].text.chars().count() <= 350,
+        "child->root text exceeded budget 350: {} chars ({})",
+        root_notifs[0].text.chars().count(),
+        root_notifs[0].text
+    );
+    assert!(
+        root_notifs[0].text.contains("[untrusted subagent output")
+            || root_notifs[0].text.contains("blob:"),
+        "expected framed or compact blob receipt, got: {}",
+        root_notifs[0].text
+    );
+
+    // Spawn nested child c-2 under c-1; send_message from c-2 -> c-1 grants
+    // spilled blob to non-root parent c-1 and resumes c-1 via unified state machine.
+    let c2_spec = ChildSessionSpec::new("c-1", ChildSessionMode::Fresh)
+        .with_definition(def)
+        .with_depth(2)
+        .with_context_manifest(ChildContextManifest::new("c2").with_return_budget(360));
+    let c2 = futures::executor::block_on(host.delegate_foreground(
+        c2_spec,
+        "nested work",
+        CancellationToken::new(),
+        None,
+    ))
+    .unwrap();
+    assert_eq!(c2.child_session_id, "c-2");
+
+    let before_count = blob_store.puts.lock().unwrap().len();
+    let nested_outcome =
+        futures::executor::block_on(host.send_message("c-2", "c-1", &"w".repeat(1800), false))
+            .expect("grandchild -> parent send_message succeeds");
+    assert_eq!(nested_outcome, crate::runtime::SendInputOutcome::Resumed);
+    let after_ids = blob_store.puts.lock().unwrap().clone();
+    assert_eq!(
+        after_ids.len(),
+        before_count + 1,
+        "expected exactly one new spilled blob for nested send_message"
+    );
+    let new_blob_id = after_ids.last().unwrap().clone();
+    host.authorize_context_refs("c-1", &[ContextHandleRef::Blob(new_blob_id)])
+        .expect("spilled blob must be granted to non-root parent c-1");
+    // Wait for c-1 resume notification to complete cleanly.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if received_root.lock().unwrap().len() >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        received_root.lock().unwrap().len() >= 2,
+        "expected resumed foreground child c-1 to deliver completion notification"
+    );
+}
+
+#[test]
+fn foreground_child_with_resume_setup_resumes_and_supports_managed_cancel() {
+    use crate::contracts::{ChildNotification, ChildState, StopMode};
+    use crate::runtime::{ChildResumeSetup, ForegroundCallbacks};
+
+    struct ResumeAwareRunner {
+        resumed_count: AtomicUsize,
+        block_resume: bool,
+        resumed_started: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ChildAgentRunner for ResumeAwareRunner {
+        async fn run_child(
+            &self,
+            _spec: ChildRunSpec,
+            _cancel: CancellationToken,
+            _progress: Option<SubagentProgress>,
+        ) -> Result<ChildRunResult, LoomError> {
+            Ok(ChildRunResult::new("initial foreground done"))
+        }
+
+        async fn resume_child(
+            &self,
+            _spec: ChildRunSpec,
+            cancel: CancellationToken,
+            _progress: Option<SubagentProgress>,
+        ) -> Result<ChildRunResult, LoomError> {
+            self.resumed_count.fetch_add(1, Ordering::SeqCst);
+            self.resumed_started.store(true, Ordering::SeqCst);
+            if self.block_resume {
+                cancel.cancelled().await;
+                return Err(LoomError::cancel());
+            }
+            Ok(ChildRunResult::new("resumed foreground done"))
+        }
+    }
+
+    let resumed_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runner = Arc::new(ResumeAwareRunner {
+        resumed_count: AtomicUsize::new(0),
+        block_resume: true,
+        resumed_started: Arc::clone(&resumed_started),
+    });
+    let launcher = Arc::new(SeqLauncher(AtomicUsize::new(0)));
+    let sink = Arc::new(|_: ChildNotification| {});
+    let runtime = SubagentRuntime::builder(SubagentLimits::new(2, 5))
+        .spawner(Arc::new(ThreadSpawner))
+        .build();
+    let def = SubagentDefinition::named("worker");
+    let spec = ChildSessionSpec::new("root", ChildSessionMode::Fresh)
+        .with_definition(def.clone())
+        .with_depth(1);
+    let setup = ChildResumeSetup::new(
+        spec.clone(),
+        Arc::clone(&launcher) as Arc<dyn ChildSessionLauncher>,
+        Arc::clone(&runner) as Arc<dyn ChildAgentRunner>,
+        sink,
+    );
+
+    let outcome = futures::executor::block_on(runtime.delegate_with_definition(
+        crate::runtime::ChildExecution::new(launcher.as_ref(), runner.as_ref()),
+        spec,
+        "initial",
+        crate::runtime::ChildTarget::new(&def, 1),
+        CancellationToken::new(),
+        ForegroundCallbacks::default().with_resume_setup(setup),
+    ))
+    .unwrap();
+    let child_id = outcome.child_session_id;
+    assert_eq!(
+        runtime.child_status(&child_id).unwrap().state,
+        ChildState::Idle
+    );
+    assert!(runtime.has_resume_setup(&child_id));
+
+    let wake = runtime
+        .send_input_with_outcome(&child_id, "follow up")
+        .expect("foreground idle child resumes through unified runtime");
+    assert_eq!(wake, crate::runtime::SendInputOutcome::Resumed);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !resumed_started.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(resumed_started.load(Ordering::SeqCst));
+    assert_eq!(
+        runtime.child_status(&child_id).unwrap().state,
+        ChildState::Running
+    );
+
+    // Managed cancellation token is attached and cancellable via stop_subtree_with_mode.
+    let stopped = runtime
+        .stop_subtree_with_mode(&child_id, StopMode::Interrupt)
+        .expect("interrupt stops resumed foreground child");
+    assert_eq!(stopped, vec![child_id.clone()]);
+    assert_eq!(
+        runtime.child_status(&child_id).unwrap().state,
+        ChildState::Interrupted
+    );
+}

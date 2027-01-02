@@ -124,28 +124,14 @@ impl Tool for ExitPlanModeTool {
             Ok(args) => args,
             Err(err) => return err,
         };
-        if !self.plan.plan_path_is_confined() {
-            return ToolResult::error(format!(
-                "refusing to write plan through a symlinked path: {}",
-                self.plan.plan_path().display()
-            ));
-        }
-        if let Err(err) = std::fs::create_dir_all(self.plan.plan_dir()) {
-            return ToolResult::error(format!(
-                "failed to create plan directory {}: {err}",
-                self.plan.plan_dir().display()
-            ));
-        }
-        if let Err(err) = std::fs::write(self.plan.plan_path(), args.plan.as_bytes()) {
-            return ToolResult::error(format!(
-                "failed to write plan {}: {err}",
-                self.plan.plan_path().display()
-            ));
-        }
+        let path = match self.plan.write_plan_file_confined(args.plan.as_bytes()) {
+            Ok(path) => path,
+            Err(err) => return ToolResult::error(err),
+        };
         self.plan.set_active(false);
         ToolResult::text(format!(
             "plan saved to {}; plan mode disabled",
-            self.plan.plan_path().display()
+            path.display()
         ))
     }
 }
@@ -202,6 +188,27 @@ mod tests {
         let result = tool.execute(json!({"plan": "new plan"}), ctx).await;
         assert!(result.is_error, "{result:?}");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert!(plan.is_active(), "failed exit must not leave plan mode");
+    }
+
+    #[tokio::test]
+    async fn exit_plan_mode_refuses_non_regular_plan_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let plan = PlanModeState::new(&workspace, "sess-dir");
+        std::fs::create_dir_all(plan.plan_path()).unwrap();
+        plan.set_active(true);
+        let tool = ExitPlanModeTool::new(plan.clone());
+        let ctx = ToolContext {
+            call_id: "c1".into(),
+            tool_name: "exit_plan_mode".into(),
+            cancel: CancellationToken::new(),
+            updates: None,
+            nested_depth: 0,
+            ..Default::default()
+        };
+        let result = tool.execute(json!({"plan": "new plan"}), ctx).await;
+        assert!(result.is_error, "{result:?}");
         assert!(plan.is_active(), "failed exit must not leave plan mode");
     }
 }

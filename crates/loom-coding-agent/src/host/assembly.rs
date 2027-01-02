@@ -391,6 +391,7 @@ pub(crate) fn prepare_coding_host(
                 .with_notifications(task_notifications)
                 .with_authorizer(initial_task_authorizer),
         );
+        subagent.set_task_registry(Some(Arc::clone(&task_registry)));
         let state = CodingHostState::new(CodingHostStateInit {
             workspace: workspace.clone(),
             config: config.clone(),

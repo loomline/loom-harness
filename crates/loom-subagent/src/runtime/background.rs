@@ -26,7 +26,7 @@ use crate::semaphore::{ActivePermitSlot, Permit, acquire_cancellable};
 use loom_core::AgentInput;
 
 use super::{
-    BackgroundAttempt, BackgroundChildRun, RuntimeInner, SubAgentEventSink, state_for_result,
+    BackgroundAttempt, ChildResumeSetup, RuntimeInner, SubAgentEventSink, state_for_result,
 };
 
 pub(super) fn end_kind_for_result(
@@ -208,7 +208,7 @@ pub(super) struct BackgroundRun {
     inner: Arc<RuntimeInner>,
     child_session_id: String,
     run_id: u64,
-    setup: BackgroundChildRun,
+    setup: ChildResumeSetup,
     permit: Option<Permit>,
     permit_slot: Option<ActivePermitSlot>,
     job_guard: Option<ChildJobGuard>,
@@ -221,7 +221,7 @@ impl BackgroundRun {
         inner: Arc<RuntimeInner>,
         child_session_id: String,
         run_id: u64,
-        setup: BackgroundChildRun,
+        setup: ChildResumeSetup,
         permit: Option<Permit>,
     ) -> Self {
         let job_guard = inner
@@ -382,7 +382,7 @@ impl BackgroundRun {
             ChildState::Running => "running",
         };
         let events = self.setup.events.clone();
-        let sink = self.setup.sink.clone();
+        let sink = self.setup.notification_sink.clone();
         match result {
             Ok(mut run_result) => {
                 if run_result.diff_summary.is_none() {

@@ -1,0 +1,432 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use loom_coding_agent::config::{Config, ModelOverride};
+use loom_coding_agent::session::CodingSession;
+use loom_core::{
+    CancellationToken, ModelEvent, ModelProvider, ModelRequest, ModelStream, PendingModelSwitch,
+};
+use loom_session::EntryKind;
+use loom_subagent::{ChildRunSpec, ChildSessionMode, ChildSessionSpec, SubagentToolHost};
+use loom_tasks::{LaunchAuthorityDescriptor, TaskSpec, TaskState};
+use loom_testing::ScriptedProvider;
+use serde_json::json;
+
+use crate::subagent_support::{assistant_calls, assistant_text, test_config, workspace};
+
+#[derive(Clone)]
+struct ModelRecordingProvider {
+    name: &'static str,
+    seen_models: Arc<Mutex<Vec<String>>>,
+    reply: String,
+}
+
+impl ModelProvider for ModelRecordingProvider {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn stream(&self, request: ModelRequest) -> ModelStream {
+        self.seen_models.lock().unwrap().push(request.model.clone());
+        let reply = self.reply.clone();
+        let mut message = loom_core::Message::assistant_text(reply);
+        message.stop_reason = Some(loom_core::StopReason::EndTurn);
+        Box::pin(futures::stream::iter(vec![ModelEvent::Message(message)]))
+    }
+}
+
+#[tokio::test]
+async fn resumed_child_preserves_persisted_model_change_and_avoids_redundant_append() {
+    let (_dir, ws) = workspace();
+    let mut config = test_config();
+    config.models.insert(
+        "model-b".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            ..Default::default()
+        },
+    );
+    let seen_models = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ModelRecordingProvider {
+        name: "openai",
+        seen_models: Arc::clone(&seen_models),
+        reply: "ok".to_string(),
+    });
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider.clone())
+        .build()
+        .unwrap();
+    let host = session.subagent_host();
+    let def = host
+        .resolve_definition("general-purpose")
+        .unwrap()
+        .with_model("openai/test-model");
+    let handle = host
+        .spawn_child_with_worktree(
+            ChildSessionSpec::new(session.session_id().to_string(), ChildSessionMode::Fresh)
+                .with_definition(def.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+    let child_id = handle.child_session_id;
+    let store = session.store();
+
+    // First run on spawn-time model.
+    host.run_child_with_worktree(
+        &ChildRunSpec::new(&child_id, def.clone(), 1, "first", 4, None),
+        false,
+        CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Simulate a model switch persisted to the child session log.
+    store
+        .append(
+            &child_id,
+            EntryKind::ModelChange {
+                model: "model-b".to_string(),
+                provider: Some("openai".to_string()),
+            },
+        )
+        .unwrap();
+    let model_changes_before = store
+        .load(&child_id)
+        .unwrap()
+        .entries
+        .iter()
+        .filter(|e| matches!(e.kind, EntryKind::ModelChange { .. }))
+        .count();
+
+    // Resume must honor the persisted ModelChange ("model-b") and avoid
+    // appending a duplicate ModelChange entry.
+    seen_models.lock().unwrap().clear();
+    host.resume_child_with_worktree(
+        &ChildRunSpec::new(&child_id, def, 1, "second", 4, None),
+        CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(*seen_models.lock().unwrap(), vec!["model-b".to_string()]);
+    let model_changes_after = store
+        .load(&child_id)
+        .unwrap()
+        .entries
+        .iter()
+        .filter(|e| matches!(e.kind, EntryKind::ModelChange { .. }))
+        .count();
+    assert_eq!(
+        model_changes_after, model_changes_before,
+        "resuming with matching persisted ModelChange must not append a duplicate entry"
+    );
+}
+
+#[tokio::test]
+async fn child_switch_reuses_existing_model_switch_slot_on_resume() {
+    let (_dir, ws) = workspace();
+    let mut config = Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        ..test_config()
+    };
+    config.models.insert(
+        "model-next".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            ..Default::default()
+        },
+    );
+    let seen_models = Arc::new(Mutex::new(Vec::new()));
+    let provider_a = Arc::new(ModelRecordingProvider {
+        name: "openai",
+        seen_models: Arc::clone(&seen_models),
+        reply: "from-a".to_string(),
+    });
+    let provider_b = Arc::new(ModelRecordingProvider {
+        name: "openai",
+        seen_models: Arc::clone(&seen_models),
+        reply: "from-b".to_string(),
+    });
+    let session = CodingSession::builder(&ws)
+        .config(config)
+        .provider(provider_a)
+        .build()
+        .unwrap();
+    let host = session.subagent_host();
+    let def = host.resolve_definition("general-purpose").unwrap();
+    let handle = host
+        .delegate_background(
+            ChildSessionSpec::new(session.session_id().to_string(), ChildSessionMode::Fresh)
+                .with_definition(def),
+            "initial",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let child_id = handle.child_session_id;
+
+    // Wait for child to finish to Idle.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if host
+            .runtime()
+            .child_status(&child_id)
+            .is_some_and(|s| s.state == loom_subagent::ChildState::Idle)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        host.runtime().child_status(&child_id).unwrap().state,
+        loom_subagent::ChildState::Idle
+    );
+
+    // Switch model while Idle -> persists ModelChange and queues on existing slot.
+    host.request_child_model_switch_with_provider(
+        session.session_id(),
+        &child_id,
+        PendingModelSwitch::new(provider_b, "model-next", Default::default()),
+        Some("openai".to_string()),
+    )
+    .unwrap();
+    assert!(
+        host.runtime()
+            .model_switch_slot(&child_id)
+            .is_some_and(|slot| slot.is_pending())
+    );
+
+    seen_models.lock().unwrap().clear();
+    host.send_message(&child_id, "continue after switch")
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if !seen_models.lock().unwrap().is_empty()
+            && host
+                .runtime()
+                .child_status(&child_id)
+                .is_some_and(|s| s.state == loom_subagent::ChildState::Idle)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(*seen_models.lock().unwrap(), vec!["model-next".to_string()]);
+}
+
+#[tokio::test]
+async fn child_subagent_gets_isolated_background_bash_and_task_tools_and_reconciles_orphans() {
+    let (_dir, ws) = workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![(
+            "c-bg",
+            "bash",
+            json!({
+                "command": "echo child-bg-ok",
+                "run_in_background": true,
+                "yield_ms": 5000
+            }),
+        )]),
+        assistant_text("spawned task"),
+        assistant_text("orphan checked"),
+    ]));
+    let session = CodingSession::builder(&ws)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
+    let host = session.subagent_host();
+    let def = host.resolve_definition("general-purpose").unwrap();
+    let handle = host
+        .spawn_child_with_worktree(
+            ChildSessionSpec::new(session.session_id().to_string(), ChildSessionMode::Fresh)
+                .with_definition(def.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+    let child_id = handle.child_session_id;
+
+    // Derived child must have child-scoped bash + task_* tools (not parent-bound).
+    let child_ctx = host.context_for(&child_id).unwrap();
+    for tool_name in [
+        "bash",
+        "task_output",
+        "task_input",
+        "task_stop",
+        "task_list",
+    ] {
+        assert!(
+            child_ctx
+                .toolkit
+                .active_tools()
+                .iter()
+                .any(|t| t.name() == tool_name),
+            "expected child to have `{tool_name}`"
+        );
+    }
+
+    // Run child turn so it launches a background bash task under child_id.
+    host.run_child_with_worktree(
+        &ChildRunSpec::new(&child_id, def.clone(), 1, "run bg task", 4, None),
+        false,
+        CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Parent task list must NOT see the child's background task; child list MUST.
+    let registry = session.task_registry();
+    assert!(
+        registry.list(session.session_id()).is_empty(),
+        "parent must not own child background tasks"
+    );
+    let child_tasks = registry.list(&child_id);
+    assert_eq!(child_tasks.len(), 1, "child must own its background task");
+    let task_id = child_tasks[0].id.clone();
+
+    // Wait for the quick shell task to finish and verify TaskNotification was
+    // persisted to child_id (not parent).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(loaded) = session.store().load(&child_id)
+            && loaded
+                .entries
+                .iter()
+                .any(|e| matches!(&e.kind, EntryKind::TaskNotification { task_id: tid, .. } if tid == task_id.as_str()))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let child_session = session.store().load(&child_id).unwrap();
+    assert!(child_session.entries.iter().any(|e| matches!(
+        &e.kind,
+        EntryKind::TaskNotification { task_id: tid, .. } if tid == task_id.as_str()
+    )));
+
+    // Seed an orphan Running task record in child_id metadata and confirm
+    // resuming reconciles it to Interrupted("resumed").
+    let orphan_id = "task-orphan-child";
+    let orphan_record = loom_tasks::TaskRecord {
+        id: loom_tasks::TaskId::new(orphan_id),
+        session_id: child_id.clone(),
+        branch_id: None,
+        execution: None,
+        origin_call_id: None,
+        kind: loom_tasks::TaskKind::new("shell"),
+        label: "sleep 60".to_string(),
+        metadata: Default::default(),
+        state: TaskState::Running,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        finished_at_ms: None,
+        clocks: loom_tasks::TaskClocks::default(),
+        output: loom_tasks::TaskOutputState::default(),
+        authority: LaunchAuthorityDescriptor::new(child_id.clone(), "bash", "abc", 1),
+        interactive: false,
+        notified: false,
+    };
+    loom_tasks::persist_task_record(session.store().as_ref(), &child_id, &orphan_record).unwrap();
+    host.resume_child_with_worktree(
+        &ChildRunSpec::new(&child_id, def, 1, "check orphan", 4, None),
+        CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let reconciled = session.store().load(&child_id).unwrap();
+    let meta_map =
+        loom_session::session_metadata(&reconciled, loom_tasks::TASK_RECORD_METADATA_NAMESPACE);
+    let meta_val = meta_map.get(orphan_id).expect("orphan metadata persisted");
+    let record: loom_tasks::TaskRecord = serde_json::from_value(meta_val.clone()).unwrap();
+    assert!(
+        matches!(record.state, TaskState::Interrupted { ref reason } if reason == "resumed"),
+        "expected orphan Running task to reconcile to Interrupted(\"resumed\"), got {:?}",
+        record.state
+    );
+}
+
+#[tokio::test]
+async fn idle_child_keeps_tasks_alive_until_stopped_or_killed() {
+    let (_dir, ws) = workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("idle now"),
+        assistant_text("woke from task"),
+    ]));
+    let session = CodingSession::builder(&ws)
+        .config(test_config())
+        .provider(provider)
+        .build()
+        .unwrap();
+    let host = session.subagent_host();
+    let def = host.resolve_definition("general-purpose").unwrap();
+    let handle = host
+        .delegate_background(
+            ChildSessionSpec::new(session.session_id().to_string(), ChildSessionMode::Fresh)
+                .with_definition(def),
+            "go idle",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let child_id = handle.child_session_id;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if host
+            .runtime()
+            .child_status(&child_id)
+            .is_some_and(|s| s.state == loom_subagent::ChildState::Idle)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        host.runtime().child_status(&child_id).unwrap().state,
+        loom_subagent::ChildState::Idle
+    );
+
+    // Spawn a long-lived background task owned by the Idle child.
+    let registry = session.task_registry();
+    let spec = TaskSpec::new(
+        child_id.clone(),
+        "shell",
+        "sleep 30",
+        loom_coding_agent::tasks::shell_task_payload("sleep 30", Some(ws.clone()), false),
+        LaunchAuthorityDescriptor::new(child_id.clone(), "bash", "d1", 1),
+    );
+    let snap = registry.spawn(spec).await.unwrap();
+    assert!(!snap.record.state.is_terminal());
+
+    // Confirm task stays active while child is Idle.
+    assert_eq!(registry.active_count(&child_id), 1);
+
+    // Kill child via stop_subtree -> cancels child's background task immediately.
+    host.stop_subtree_with_mode(
+        session.session_id(),
+        &child_id,
+        loom_subagent::StopMode::Kill,
+    )
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if registry.active_count(&child_id) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        registry.active_count(&child_id),
+        0,
+        "stopping/killing child must cancel its background tasks"
+    );
+}

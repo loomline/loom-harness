@@ -16,8 +16,8 @@ use loom_core::{CancellationToken, ContentBlock, ToolContext};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, BOARD_READ, BOARD_WRITE, COMMAND_REGISTER,
     EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin, HostCapabilities, HostServiceRouter,
-    LifecycleEvent, RuntimeAdapter, STATE_WRITE, SUBAGENT_CONTROL, SUBAGENT_REGISTER, ServiceError,
-    TIMER_SCHEDULE, TOOL_REGISTER,
+    LifecycleEvent, RuntimeAdapter, SESSION_READ, STATE_WRITE, SUBAGENT_CONTROL, SUBAGENT_REGISTER,
+    ServiceError, TIMER_SCHEDULE, TOOL_REGISTER,
 };
 use loom_ext_host::{LazyTimerService, ScopedServiceRouter, TimerFiredSink};
 use loom_packages::{LockedPackage, Lockfile, inspect_package_with_validator, package_tree_digest};
@@ -110,6 +110,7 @@ fn swarm_caps() -> BTreeSet<String> {
         COMMAND_REGISTER,
         TOOL_REGISTER,
         EVENT_SUBSCRIBE,
+        SESSION_READ,
         STATE_WRITE,
         SUBAGENT_REGISTER,
         SUBAGENT_CONTROL,
@@ -286,6 +287,7 @@ async fn bundled_swarm_materializes_validates_and_registers_surface() {
             "command:register",
             "tool:register",
             "event:subscribe",
+            "session:read",
             "state:write",
             "subagent:register",
             "subagent:control",

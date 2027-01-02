@@ -156,11 +156,54 @@ impl SubagentHost {
         // turn input so the live turn can read it via `scoped_blob_store` before
         // `seed_policy_from_child_session` runs on a future resume.
         allow_user_media_artifacts(&spec.extra_content, &handle_policy);
-        let super::super::derive::DerivedChildRun {
-            mut context,
-            preloaded_skills,
-            skill_load_cache: child_skill_cache,
-        } = derive_child_context_for_run(
+        let existing_slot = self.inner.runtime.model_switch_slot(child_session_id);
+        let reused_pending_slot = existing_slot.as_ref().is_some_and(|slot| slot.is_pending());
+        let existing_handles = if resume {
+            self.inner
+                .child_model_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(child_session_id)
+                .cloned()
+        } else {
+            None
+        };
+        let persisted_model_change: Option<(String, Option<String>)> = if resume {
+            parent_context
+                .store
+                .load(child_session_id)
+                .ok()
+                .and_then(|session| {
+                    session
+                        .entries
+                        .iter()
+                        .rev()
+                        .find_map(|entry| match &entry.kind {
+                            EntryKind::ModelChange { model, provider } => {
+                                Some((model.clone(), provider.clone()))
+                            }
+                            _ => None,
+                        })
+                })
+        } else {
+            None
+        };
+        let handle_model_override: Option<(String, Option<String>)> =
+            existing_handles.as_ref().map(|handles| {
+                let state = handles
+                    .rewrite_state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                (
+                    state.resolved.model.clone(),
+                    Some(state.resolved.provider.clone()),
+                )
+            });
+        let model_override = persisted_model_change
+            .as_ref()
+            .or(handle_model_override.as_ref())
+            .map(|(m, p)| (m.as_str(), p.as_deref()));
+        let derived_run = match derive_child_context_for_run(
             self,
             parent_context,
             child_session_id,
@@ -172,8 +215,38 @@ impl SubagentHost {
                 handle_policy: &handle_policy,
                 scoped_blob_store: &scoped_blob_store,
                 child_tools_config: contributors.tools_config,
+                model_override,
             },
-        )?;
+        ) {
+            Ok(derived) => derived,
+            // When resuming with a live pending ModelSwitchSlot whose custom
+            // provider cannot be resolved from config/catalog alone, fall back
+            // to the definition model so Agent applies the pending switch on
+            // the first model call.
+            Err(_err) if resume && reused_pending_slot && model_override.is_some() => {
+                derive_child_context_for_run(
+                    self,
+                    parent_context,
+                    child_session_id,
+                    definition,
+                    spec.depth,
+                    super::super::derive::ChildDerivationInputs {
+                        worktree_path,
+                        provenance,
+                        handle_policy: &handle_policy,
+                        scoped_blob_store: &scoped_blob_store,
+                        child_tools_config: contributors.tools_config,
+                        model_override: None,
+                    },
+                )?
+            }
+            Err(err) => return Err(err),
+        };
+        let super::super::derive::DerivedChildRun {
+            mut context,
+            preloaded_skills,
+            skill_load_cache: child_skill_cache,
+        } = derived_run;
         let parent_budget = self.parent_context_budget_for(&parent_context.session_id);
         let persisted_budget = persisted_manifest.and_then(|manifest| manifest.context_budget);
         let spec_budget = spec
@@ -334,9 +407,15 @@ impl SubagentHost {
                 Arc::clone(budget),
             )));
         }
-        let model_switch_slot = ModelSwitchSlot::new();
-        self.register_model_switch_slot_for_child(child_session_id, model_switch_slot.clone());
-        self.register_child_wake_callback(child_session_id);
+        let model_switch_slot = match existing_slot {
+            Some(slot) => slot,
+            None => {
+                let slot = ModelSwitchSlot::new();
+                self.register_model_switch_slot_for_child(child_session_id, slot.clone());
+                slot
+            }
+        };
+        self.ensure_child_task_waker(child_session_id);
         let (middlewares, model_handles) = child_runtime_middlewares(
             &context,
             child_session_id,
@@ -418,20 +497,27 @@ impl SubagentHost {
 
         let store = context.store.clone();
         let agent_context = if resume {
+            let _ = loom_tasks::reconcile_orphan_running_tasks(store.as_ref(), child_session_id);
             let session = store.load(child_session_id)?;
             session.project()?
         } else {
             Vec::new()
         };
-        append_child_entry(
-            store.as_ref(),
-            child_session_id,
-            &handle_policy,
-            EntryKind::ModelChange {
-                model: child_model.clone(),
-                provider: Some(child_provider_name),
-            },
-        )?;
+        let model_change_matches = resume
+            && persisted_model_change.as_ref().is_some_and(|(m, p)| {
+                m == &child_model && p.as_deref() == Some(child_provider_name.as_str())
+            });
+        if !(resume && (model_change_matches || reused_pending_slot)) {
+            append_child_entry(
+                store.as_ref(),
+                child_session_id,
+                &handle_policy,
+                EntryKind::ModelChange {
+                    model: child_model.clone(),
+                    provider: Some(child_provider_name),
+                },
+            )?;
+        }
         record_prompt_snapshot(
             store.as_ref(),
             child_session_id,

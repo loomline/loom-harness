@@ -659,6 +659,15 @@ pub fn workspace_layout_with_config_dir(workspace: &Path, config_dir: &Path) -> 
         .with_state_dir(project_state_dir(workspace, config_dir))
 }
 
+/// Resolve a coding-agent workspace layout using `config_dir` when supplied,
+/// falling back to [`workspace_layout`] otherwise.
+pub fn workspace_layout_for(workspace: &Path, config_dir: Option<&Path>) -> WorkspaceLayout {
+    match config_dir {
+        Some(dir) => workspace_layout_with_config_dir(workspace, dir),
+        None => workspace_layout(workspace),
+    }
+}
+
 /// Effective permission mode for a config. An omitted mode resolves to
 /// `default` so workspace read-only calls allow while mutating tools and shell
 /// commands prompt; any configured value must name a builtin mode so typos fail

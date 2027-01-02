@@ -306,7 +306,9 @@ impl SubagentHost {
             self.authorize_context_refs_for(caller_session_id, &artifact_refs)?;
         }
         let runtime = self.runtime();
-        if runtime.child_status(child_session_id).is_none() {
+        if runtime.child_status(child_session_id).is_none()
+            || !runtime.has_resume_setup(child_session_id)
+        {
             self.cold_resume(context, link, caller_session_id, child_session_id)?;
         }
         if steer {
@@ -381,6 +383,19 @@ impl SubagentHost {
         {
             runtime.set_blob_store(Some(workspace_blob_store(&root)));
         }
+        if runtime.child_status(child_session_id).is_some() {
+            let max_turns = spec
+                .definition
+                .max_turns
+                .unwrap_or(runtime.limits().max_turns);
+            let timeout_ms = spec.definition.timeout_ms.filter(|&ms| ms > 0);
+            let setup = loom_subagent::ChildResumeSetup::new(spec, launcher, runner, sink)
+                .with_events(Some(events))
+                .with_max_turns(max_turns)
+                .with_timeout_ms(timeout_ms);
+            let _ = runtime.register_child_resume_setup(child_session_id, setup);
+            return Ok(());
+        }
         match runtime.register_resumable_child(
             child_session_id,
             spec,
@@ -408,6 +423,7 @@ impl SubagentHost {
         let context = self.context()?;
         find_parent_child_record(&context, caller_session_id, child_session_id)?;
         self.runtime().stop_child(child_session_id)?;
+        self.cancel_child_tasks(child_session_id);
         self.untrack_background(child_session_id);
         let _ = self.record_child_finished(child_session_id, None);
         self.notify_child_lifecycle(caller_session_id, child_session_id);
@@ -442,6 +458,7 @@ impl SubagentHost {
             .runtime()
             .stop_subtree_with_mode(child_session_id, mode)?;
         for id in &stopped {
+            self.cancel_child_tasks(id);
             self.untrack_background(id);
             let _ = self.record_child_finished(id, None);
             self.notify_child_lifecycle(caller_session_id, id);
@@ -498,22 +515,39 @@ impl SubagentHost {
                 .unwrap_or_else(|| workspace_blob_store(&parent_context));
             budget = budget.with_blob_store(parent_blob_store);
         }
-        let notification = loom_subagent::bound_child_notification(
-            loom_subagent::ChildNotification {
-                child_session_id: child_session_id.to_string(),
-                kind: loom_subagent::ChildNotificationKind::Message,
-                text: text.to_string(),
-                definition: definition.clone(),
-                diff_summary: None,
+        let frame_overhead = loom_session::subagent_notification_message(
+            SubagentNotificationKind::Message,
+            child_session_id,
+            definition.as_deref(),
+            "",
+        )
+        .chars()
+        .count();
+        let inner_budget = if budget.max_chars > frame_overhead {
+            let max_chars = budget.max_chars - frame_overhead;
+            budget.with_max_chars(max_chars)
+        } else {
+            budget
+        };
+        let bounded = futures::executor::block_on(loom_subagent::prepare_child_to_parent_message(
+            inner_budget,
+            loom_subagent::ChildMessageDeliveryOptions {
+                child_session_id,
+                parent_session_id: &parent_session_id,
+                definition_name: definition.as_deref(),
+                definition_return_budget: def_return_budget,
+                manifest_return_budget,
+                source: "subagent_notification",
             },
-            &budget,
-        );
+            text,
+            |blob_id| self.grant_blob_to_parent_session(&parent_session_id, blob_id),
+        ));
         notifications.deliver(
             &parent_session_id,
             SubagentNotificationKind::Message,
             child_session_id,
-            notification.definition.as_deref(),
-            &notification.text,
+            definition.as_deref(),
+            &bounded.text,
         )
     }
 }

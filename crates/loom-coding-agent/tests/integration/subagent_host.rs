@@ -368,11 +368,11 @@ fn assistant_text_of(content: &[ContentBlock]) -> String {
 
 #[tokio::test]
 async fn global_and_definition_timeout_ms_fail_the_delegate_call() {
-    for (global_ms, definition_ms) in [(Some(60), None), (Some(10_000), Some(60))] {
+    for (global_ms, definition_ms) in [(Some(200), None), (Some(10_000), Some(200))] {
         let (text, is_error) = run_timeout_case(global_ms, definition_ms).await;
         assert!(is_error, "{text}");
         assert!(
-            text.contains("delegation failed: subagent timed out after 60ms"),
+            text.contains("delegation failed: subagent timed out after 200ms"),
             "{text}"
         );
     }

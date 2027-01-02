@@ -21,7 +21,7 @@ use crate::semaphore::acquire_cancellable;
 
 use super::background::{BackgroundRun, emit_background, run_background_attempt};
 use super::{
-    BackgroundAttempt, BackgroundCallbacks, BackgroundChildRun, BackgroundHandle, ChildTarget,
+    BackgroundAttempt, BackgroundCallbacks, BackgroundHandle, ChildResumeSetup, ChildTarget,
     RuntimeInner, SendAction, SendInputOutcome, SubagentRuntime, TrackedChild, TrackedChildMeta,
     session_killed_error, shutdown_error, spawner_missing_error, still_stopping_error,
     validate_background_cap, validate_depth, validate_limits,
@@ -118,11 +118,11 @@ impl SubagentRuntime {
             }
         };
         let child_session_id = handle.child_session_id.clone();
-        let setup = BackgroundChildRun {
+        let setup = ChildResumeSetup {
             spec,
             runner,
-            _launcher: launcher.clone(),
-            sink: notification_sink,
+            launcher: launcher.clone(),
+            notification_sink,
             events,
             progress,
             max_turns,
@@ -262,11 +262,11 @@ impl SubagentRuntime {
             .max_turns
             .unwrap_or(self.inner.limits.max_turns);
         let timeout_ms = spec.definition.timeout_ms.filter(|&ms| ms > 0);
-        let setup = BackgroundChildRun {
+        let setup = ChildResumeSetup {
             spec,
             runner,
-            _launcher: launcher,
-            sink: notification_sink,
+            launcher,
+            notification_sink,
             events,
             progress,
             max_turns,
@@ -278,7 +278,7 @@ impl SubagentRuntime {
     pub(super) fn insert_resumable_child(
         &self,
         child_session_id: &str,
-        setup: BackgroundChildRun,
+        setup: ChildResumeSetup,
     ) -> Result<(), LoomError> {
         let mut children = self.inner.lock_children();
         if self.inner.shutdown.load(Ordering::SeqCst) {
@@ -389,10 +389,6 @@ impl SubagentRuntime {
     ) -> Result<SendInputOutcome, LoomError> {
         match action {
             SendAction::QueuedPending => Ok(SendInputOutcome::Resumed),
-            SendAction::WakeCallback(callback) => {
-                callback(child_session_id, &input)?;
-                Ok(SendInputOutcome::Resumed)
-            }
             SendAction::Resume {
                 setup,
                 run_id,
@@ -604,23 +600,55 @@ impl SubagentRuntime {
                 cancel,
             });
         }
-        let callback = self
-            .inner
-            .wake_callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(child_session_id)
-            .cloned();
-        if let Some(callback) = callback {
-            child.resumable = false;
-            return Ok(SendAction::WakeCallback(callback));
-        }
         Err(LoomError::new(
             ErrorKind::InvalidRequest,
-            format!(
-                "child session `{child_session_id}` cannot be resumed without a runner or wake callback"
-            ),
+            format!("child session `{child_session_id}` cannot be resumed without a resume setup"),
         ))
+    }
+
+    /// Attach or replace the unified [`ChildResumeSetup`] for an existing
+    /// non-killed tracked child so subsequent wakes flow through
+    /// [`SubagentRuntime`]'s managed lifecycle state machine.
+    pub fn register_child_resume_setup(
+        &self,
+        child_session_id: &str,
+        setup: ChildResumeSetup,
+    ) -> bool {
+        let mut children = self.inner.lock_children();
+        let Some(child) = children.get_mut(child_session_id) else {
+            return false;
+        };
+        if child.state == ChildState::Killed {
+            return false;
+        }
+        child.setup = Some(setup);
+        true
+    }
+
+    /// Returns `true` when `child_session_id` is tracked and has a unified
+    /// [`ChildResumeSetup`] attached.
+    pub fn has_resume_setup(&self, child_session_id: &str) -> bool {
+        let children = self.inner.lock_children();
+        children
+            .get(child_session_id)
+            .is_some_and(|child| child.setup.is_some())
+    }
+
+    /// Return the immediate parent session id for a tracked child, if known.
+    pub fn child_parent_id(&self, child_session_id: &str) -> Option<String> {
+        let children = self.inner.lock_children();
+        children
+            .get(child_session_id)
+            .map(|child| child.parent_session_id.clone())
+    }
+
+    /// Return a clone of the tracked child's [`ChildSessionSpec`] when a
+    /// [`ChildResumeSetup`] is attached.
+    pub fn child_spec(&self, child_session_id: &str) -> Option<ChildSessionSpec> {
+        let children = self.inner.lock_children();
+        children
+            .get(child_session_id)
+            .and_then(|child| child.setup.as_ref().map(|setup| setup.spec.clone()))
     }
 
     /// Interrupt a running child silently (transitions to resumable

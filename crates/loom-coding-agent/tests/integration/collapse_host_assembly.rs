@@ -419,7 +419,16 @@ async fn permission_default_bypass_rules_and_approvals_apply_through_runtime() {
         false,
     )
     .with_annotations(ToolAnnotations::default().with_file_edit_hint(true));
-    assert!(remembered.matches(&approval_request));
+    // With live permissions wired, RuntimeApprovalRecorder records into the
+    // live policy and returns a NoopRememberedApproval so live overlays and
+    // execution_scope isolation stay authoritative.
+    assert!(!remembered.matches(&approval_request));
+    assert!(matches!(
+        host.session()
+            .live_permission_policy()
+            .evaluate(&approval_request),
+        PermissionDecision::Allow
+    ));
     let expected_rule = PermissionRule::new("write", PermissionDecision::allow())
         .with_path("src/a.rs")
         .with_source(loom_policy::RuleSource::Grant);

@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -427,6 +427,55 @@ impl PlanModeState {
     pub fn plan_path_is_confined(&self) -> bool {
         let path = self.plan_path();
         path.starts_with(&self.plan_dir) && !path_contains_symlink(self.confinement_root(), &path)
+    }
+
+    /// Write `bytes` to the session's confined plan file, refusing symlinked
+    /// path components both before and after `create_dir_all`, opening with
+    /// `O_NOFOLLOW` on Unix, and verifying the opened target is a regular file.
+    pub(crate) fn write_plan_file_confined(&self, bytes: &[u8]) -> Result<PathBuf, String> {
+        if !self.plan_path_is_confined() {
+            return Err(format!(
+                "refusing to write plan through a symlinked path: {}",
+                self.plan_path().display()
+            ));
+        }
+        std::fs::create_dir_all(self.plan_dir()).map_err(|err| {
+            format!(
+                "failed to create plan directory {}: {err}",
+                self.plan_dir().display()
+            )
+        })?;
+        if !self.plan_path_is_confined() {
+            return Err(format!(
+                "refusing to write plan through a symlinked path: {}",
+                self.plan_path().display()
+            ));
+        }
+        let path = self.plan_path();
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(&path)
+            .map_err(|err| format!("failed to write plan {}: {err}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|err| format!("failed to inspect plan {}: {err}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "refusing to write plan to non-regular file: {}",
+                path.display()
+            ));
+        }
+        file.set_len(0)
+            .map_err(|err| format!("failed to truncate plan {}: {err}", path.display()))?;
+        file.write_all(bytes)
+            .map_err(|err| format!("failed to write plan {}: {err}", path.display()))?;
+        Ok(path)
     }
 
     /// Plan-mode restriction overlay applied on top of a base permission

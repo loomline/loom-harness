@@ -132,30 +132,64 @@ local VALID_MILESTONE_KINDS = {
   milestone = true,
 }
 
-local teamwork_state = {
-  initialized = false,
-  phase = "uninitialized",
-  slug = nil,
-  project_dir = nil,
-  board_id = nil,
-  scope_id = nil,
-  integrity_mode = DEFAULT_CONFIG.integrity_mode,
-  template = DEFAULT_CONFIG.template,
-  allow_worker_write_bash = DEFAULT_CONFIG.allow_worker_write_bash,
-  request_artifact = nil,
-  approved_by = nil,
-  file_owners = {},
-  ownership_by_agent = {},
-  agent_order = {},
-  milestones = {},
-  milestone_seen = {},
-}
+local function default_teamwork_state()
+  return {
+    initialized = false,
+    phase = "uninitialized",
+    slug = nil,
+    project_dir = nil,
+    board_id = nil,
+    scope_id = nil,
+    integrity_mode = DEFAULT_CONFIG.integrity_mode,
+    template = DEFAULT_CONFIG.template,
+    allow_worker_write_bash = DEFAULT_CONFIG.allow_worker_write_bash,
+    request_artifact = nil,
+    approved_by = nil,
+    file_owners = {},
+    ownership_by_agent = {},
+    agent_order = {},
+    milestones = {},
+    milestone_seen = {},
+  }
+end
+
+local teamwork_state = default_teamwork_state()
 
 local function trim(text)
   if type(text) ~= "string" then
     return ""
   end
   return (text:match("^%s*(.-)%s*$")) or ""
+end
+
+local function event_scope(ev)
+  if type(ev) == "table" and type(ev.scope) == "table" then
+    return ev.scope
+  end
+  return {}
+end
+
+local function event_agent_kind(ev, ctx)
+  if type(ev) == "table" and type(ev.agent_kind) == "string" then
+    return ev.agent_kind
+  end
+  local scope = event_scope(ev)
+  if type(scope.agent_kind) == "string" then
+    return scope.agent_kind
+  end
+  if type(ctx) == "table" then
+    if type(ctx.agent_kind) == "string" then
+      return ctx.agent_kind
+    end
+    if type(ctx.scope) == "table" and type(ctx.scope.agent_kind) == "string" then
+      return ctx.scope.agent_kind
+    end
+  end
+  return "main"
+end
+
+local function is_main_event(ev, ctx)
+  return event_agent_kind(ev, ctx) ~= "subagent"
 end
 
 local function is_valid_slug(slug)
@@ -168,34 +202,112 @@ local function is_valid_slug(slug)
   return slug:match("^[a-zA-Z0-9][a-zA-Z0-9._%-]*$") ~= nil
 end
 
-local function normalize_rel_path(raw)
+local function normalize_lexical_path(raw)
   local text = trim(raw)
   if text == "" then
-    return nil, "file path must not be empty"
+    return nil, "file path must not be empty", false, false
   end
   text = text:gsub("\\", "/")
-  local is_abs = text:sub(1, 1) == "/"
+  local prefix = ""
+  local rest = text
+  local is_abs = false
+  local drive, after_drive = text:match("^([A-Za-z]:)(/.*)$")
+  if drive ~= nil then
+    prefix = drive:upper() .. "/"
+    rest = after_drive:sub(2)
+    is_abs = true
+  elseif text:match("^[A-Za-z]:$") ~= nil then
+    prefix = text:upper() .. "/"
+    rest = ""
+    is_abs = true
+  elseif text:sub(1, 1) == "/" then
+    prefix = "/"
+    rest = text:sub(2)
+    is_abs = true
+  end
+
   local parts = {}
-  for segment in text:gmatch("[^/]+") do
+  local escaped = false
+  for segment in rest:gmatch("[^/]+") do
     if segment == "." or segment == "" then
       -- skip redundant segment
     elseif segment == ".." then
-      if #parts == 0 or parts[#parts] == ".." then
-        return nil, "path traversal (`..`) is not allowed: " .. raw
+      if #parts == 0 then
+        if is_abs then
+          return nil, "path traversal (`..`) is not allowed: " .. raw, true, true
+        end
+        escaped = true
+        parts[#parts + 1] = segment
+      elseif parts[#parts] == ".." then
+        escaped = true
+        parts[#parts + 1] = segment
+      else
+        parts[#parts] = nil
       end
-      parts[#parts] = nil
     else
       parts[#parts + 1] = segment
     end
   end
+
   local normalized = table.concat(parts, "/")
   if is_abs then
-    normalized = "/" .. normalized
+    normalized = prefix .. normalized
   end
   if normalized == "" then
-    return nil, "file path must not be empty"
+    return nil, "file path must not be empty", false, false
+  end
+  return normalized, nil, is_abs, escaped
+end
+
+local function normalize_rel_path(raw)
+  local normalized, err, _, escaped = normalize_lexical_path(raw)
+  if err ~= nil then
+    return nil, err
+  end
+  if escaped then
+    return nil, "path traversal (`..`) is not allowed: " .. raw
   end
   return normalized, nil
+end
+
+-- Returns (rel_path, err, outside_workspace). Absolute paths inside
+-- `workspace` have the normalized workspace prefix stripped; absolute paths
+-- outside `workspace` (or without a workspace root) and relative paths that
+-- escape via leading `..` set `outside_workspace = true` so owned workers
+-- fail closed.
+local function to_workspace_rel_path(raw_path, workspace)
+  local norm_path, path_err, is_abs, escaped = normalize_lexical_path(raw_path)
+  if path_err ~= nil then
+    return nil, path_err, escaped
+  end
+  if not is_abs then
+    if escaped then
+      return nil, "path traversal (`..`) escapes workspace: " .. raw_path, true
+    end
+    return norm_path, nil, false
+  end
+  if type(workspace) ~= "string" or trim(workspace) == "" then
+    return nil, "absolute path is outside workspace (workspace root unavailable): " .. raw_path, true
+  end
+  local norm_ws, ws_err, ws_abs = normalize_lexical_path(workspace)
+  if ws_err ~= nil or not ws_abs then
+    return nil, "absolute path is outside workspace (invalid workspace root): " .. raw_path, true
+  end
+  if norm_path == norm_ws then
+    return nil, "path resolves to workspace root: " .. raw_path, false
+  end
+  local ws_prefix = norm_ws
+  if ws_prefix:sub(-1) ~= "/" then
+    ws_prefix = ws_prefix .. "/"
+  end
+  if norm_path:sub(1, #ws_prefix) ~= ws_prefix then
+    return nil, "path is outside workspace: " .. raw_path, true
+  end
+  local rel = norm_path:sub(#ws_prefix + 1)
+  if rel == "" then
+    return nil, "path resolves to workspace root: " .. raw_path, false
+  end
+  return rel, nil, false
 end
 
 local function effective_config(ctx)
@@ -287,10 +399,114 @@ local function persist_state()
     integrity_mode = teamwork_state.integrity_mode,
     template = teamwork_state.template,
     allow_worker_write_bash = teamwork_state.allow_worker_write_bash,
+    request_artifact = teamwork_state.request_artifact,
+    approved_by = teamwork_state.approved_by,
     milestones = list_copy(teamwork_state.milestones),
     ownership = ownership,
   }
   pcall(loom.set_state, { key = STATE_KEY, value = snapshot })
+end
+
+local function rehydrate_state(ctx)
+  if type(ctx) ~= "table" or type(ctx.read_entries) ~= "function" then
+    return
+  end
+  local ok, entries = pcall(ctx.read_entries, {})
+  if not ok or type(entries) ~= "table" then
+    return
+  end
+  local latest_value = nil
+  local latest_revision = nil
+  for i = 1, #entries do
+    local entry = entries[i]
+    if type(entry) == "table" and entry.type == "state" and entry.key == STATE_KEY then
+      local revision = tonumber(entry.revision) or 0
+      if latest_revision == nil or revision >= latest_revision then
+        latest_revision = revision
+        latest_value = entry.value
+      end
+    end
+  end
+  if type(latest_value) ~= "table" or latest_value.initialized ~= true then
+    return
+  end
+
+  local workspace = (type(ctx.workspace) == "string") and ctx.workspace or nil
+  teamwork_state.initialized = true
+  if type(latest_value.phase) == "string" and trim(latest_value.phase) ~= "" then
+    teamwork_state.phase = trim(latest_value.phase)
+  end
+  if type(latest_value.slug) == "string" and trim(latest_value.slug) ~= "" then
+    teamwork_state.slug = trim(latest_value.slug)
+  end
+  if type(latest_value.project_dir) == "string" and trim(latest_value.project_dir) ~= "" then
+    teamwork_state.project_dir = trim(latest_value.project_dir)
+  end
+  if type(latest_value.board_id) == "string" and trim(latest_value.board_id) ~= "" then
+    teamwork_state.board_id = trim(latest_value.board_id)
+  end
+  if type(latest_value.scope_id) == "string" and trim(latest_value.scope_id) ~= "" then
+    teamwork_state.scope_id = trim(latest_value.scope_id)
+  end
+  if INTEGRITY_MODES[latest_value.integrity_mode] ~= nil then
+    teamwork_state.integrity_mode = latest_value.integrity_mode
+  end
+  if TEMPLATES[latest_value.template] ~= nil then
+    teamwork_state.template = latest_value.template
+  end
+  if type(latest_value.allow_worker_write_bash) == "boolean" then
+    teamwork_state.allow_worker_write_bash = latest_value.allow_worker_write_bash
+  end
+  if latest_value.request_artifact ~= nil then
+    teamwork_state.request_artifact = latest_value.request_artifact
+  end
+  if type(latest_value.approved_by) == "string" and trim(latest_value.approved_by) ~= "" then
+    teamwork_state.approved_by = trim(latest_value.approved_by)
+  end
+  if type(latest_value.milestones) == "table" then
+    for i = 1, #latest_value.milestones do
+      local m = latest_value.milestones[i]
+      if type(m) == "string" and trim(m) ~= "" then
+        local name = trim(m)
+        if not teamwork_state.milestone_seen[name] then
+          teamwork_state.milestone_seen[name] = true
+          teamwork_state.milestones[#teamwork_state.milestones + 1] = name
+        end
+      end
+    end
+  end
+  if type(latest_value.ownership) == "table" then
+    for i = 1, #latest_value.ownership do
+      local entry = latest_value.ownership[i]
+      if type(entry) == "table" and type(entry.agent_id) == "string" and trim(entry.agent_id) ~= "" then
+        local agent_id = trim(entry.agent_id)
+        if teamwork_state.ownership_by_agent[agent_id] == nil then
+          teamwork_state.ownership_by_agent[agent_id] = {}
+          teamwork_state.agent_order[#teamwork_state.agent_order + 1] = agent_id
+        end
+        local owned = teamwork_state.ownership_by_agent[agent_id]
+        local owned_set = {}
+        for j = 1, #owned do
+          owned_set[owned[j]] = true
+        end
+        if type(entry.files) == "table" then
+          for j = 1, #entry.files do
+            local raw_file = entry.files[j]
+            if type(raw_file) == "string" then
+              local norm_file, err, outside = to_workspace_rel_path(raw_file, workspace)
+              if err == nil and not outside and norm_file ~= nil then
+                teamwork_state.file_owners[norm_file] = agent_id
+                if not owned_set[norm_file] then
+                  owned_set[norm_file] = true
+                  owned[#owned + 1] = norm_file
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
 end
 
 local function build_status()
@@ -493,14 +709,29 @@ local function request_ui_approval(ctx)
               .. ") requests Phase 1 approval to begin Phase 2 execution.",
           },
         },
+        actions = {
+          { id = "approve", label = "Approve", style = "primary" },
+          { id = "decline", label = "Decline" },
+        },
       },
     },
   })
-  if type(show_res) ~= "table" or show_res.id == nil then
+  if type(show_res) ~= "table" or type(show_res.request_id) ~= "string" or show_res.request_id == "" then
     return false, "ui.show did not return a valid handle"
   end
-  local wait_res = ctx.invoke("ui", "wait", { handle = show_res })
-  if type(wait_res) == "table" and (wait_res.action == "approve" or wait_res.confirmed == true or wait_res.value == "approve") then
+  local ok, wait_res = pcall(ctx.invoke, "ui", "wait", { handle = show_res })
+  if not ok or type(wait_res) ~= "table" then
+    pcall(ctx.invoke, "ui", "close", { handle = show_res, reason = "wait_failed" })
+    if not ok then
+      return false, "ui.wait failed: " .. tostring(wait_res)
+    end
+    return false, "ui.wait did not return a valid response"
+  end
+  if type(wait_res.action) ~= "string" then
+    pcall(ctx.invoke, "ui", "close", { handle = show_res, reason = "invalid_response" })
+    return false, "ui.wait returned an invalid response"
+  end
+  if wait_res.action == "submitted" and wait_res.action_id == "approve" then
     return true, nil
   end
   return false, "Phase 1 approval was declined or cancelled"
@@ -533,7 +764,7 @@ local function action_approve_phase(args, ctx)
   return status
 end
 
-local function action_assign_files(args)
+local function action_assign_files(args, ctx)
   require_execution_phase("assign_files")
   local agent_id = trim(args.agent_id)
   if agent_id == "" then
@@ -543,12 +774,16 @@ local function action_assign_files(args)
     error("teamwork action `assign_files` requires a non-empty `files` array")
   end
 
+  local workspace = (type(ctx) == "table" and type(ctx.workspace) == "string") and ctx.workspace or nil
   local normalized = {}
   local seen_in_call = {}
   for i = 1, #args.files do
-    local path, err = normalize_rel_path(args.files[i])
-    if err ~= nil then
-      error("teamwork action `assign_files`: " .. err)
+    local path, err, outside_workspace = to_workspace_rel_path(args.files[i], workspace)
+    if err ~= nil or outside_workspace then
+      error(
+        "teamwork action `assign_files`: "
+          .. (err or ("path is outside workspace: " .. tostring(args.files[i])))
+      )
     end
     local existing_owner = teamwork_state.file_owners[path]
     if existing_owner ~= nil and existing_owner ~= agent_id then
@@ -937,7 +1172,7 @@ loom.register_tool({
     elseif action == "approve_phase" then
       return loom.json.encode(action_approve_phase(args, ctx))
     elseif action == "assign_files" then
-      return loom.json.encode(action_assign_files(args))
+      return loom.json.encode(action_assign_files(args, ctx))
     elseif action == "milestone" then
       return loom.json.encode(action_milestone(args, ctx))
     elseif action == "handoff" then
@@ -950,6 +1185,17 @@ loom.register_tool({
     error("unknown teamwork action `" .. action .. "` (expected init, approve_phase, assign_files, milestone, handoff, status, or templates)")
   end,
 })
+
+loom.on("session_start", function(ev, ctx)
+  if not is_main_event(ev, ctx) then
+    return nil
+  end
+  -- Always clear previous session state before attempting rehydration so a new
+  -- session never inherits ownership rules or phase from an earlier session.
+  teamwork_state = default_teamwork_state()
+  rehydrate_state(ctx)
+  return nil
+end)
 
 loom.on("before_tool_call", function(event, ctx)
   if not teamwork_state.initialized or type(event) ~= "table" then
@@ -989,15 +1235,16 @@ loom.on("before_tool_call", function(event, ctx)
     if raw_path == nil then
       return nil
     end
-    local norm_path, path_err = normalize_rel_path(raw_path)
-    if path_err ~= nil then
+    local workspace = (type(ctx) == "table" and type(ctx.workspace) == "string") and ctx.workspace or nil
+    local norm_path, path_err, outside_workspace = to_workspace_rel_path(raw_path, workspace)
+    if outside_workspace or path_err ~= nil then
       if is_owned_worker then
         return {
           decision = "deny",
-          reason = "teamwork denied invalid target path for worker `"
+          reason = "teamwork denied target path for worker `"
             .. agent_id
             .. "`: "
-            .. path_err
+            .. (path_err or "path is outside workspace")
             .. " ("
             .. ENFORCEMENT_NOTE
             .. ")",
@@ -1008,8 +1255,11 @@ loom.on("before_tool_call", function(event, ctx)
 
     local owner = teamwork_state.file_owners[norm_path]
     local caller_scratch = (agent_id ~= "") and scratch_dir_for(agent_id) or nil
-    if caller_scratch ~= nil and is_inside_dir(norm_path, caller_scratch) then
-      return nil
+    if caller_scratch ~= nil then
+      local norm_scratch, scratch_err, scratch_outside = to_workspace_rel_path(caller_scratch, workspace)
+      if scratch_err == nil and not scratch_outside and is_inside_dir(norm_path, norm_scratch) then
+        return nil
+      end
     end
     if owner ~= nil and owner == agent_id then
       return nil

@@ -862,6 +862,7 @@ async fn derived_child_context_holds_single_scoped_lease_and_revokes_on_drop() {
             handle_policy: &handle_policy,
             scoped_blob_store: &scoped_blob_store,
             child_tools_config: None,
+            model_override: None,
         },
     )
     .unwrap();

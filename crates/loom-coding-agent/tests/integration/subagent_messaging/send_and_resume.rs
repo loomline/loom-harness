@@ -76,7 +76,14 @@ async fn send_message_reports_to_parent_and_cannot_be_removed() {
     let (notified_id, kind, text, definition) = notifications[0];
     assert_eq!(notified_id, child_id);
     assert_eq!(kind, SubagentNotificationKind::Message);
-    assert_eq!(text, "done\nall set");
+    assert!(
+        text.starts_with(&format!(
+            "[untrusted subagent output | child_session_id: {child_id} | definition: reporter]"
+        )),
+        "expected untrusted provenance framing, got: {text}"
+    );
+    assert!(text.contains("done\nall set"), "{text}");
+    assert!(text.ends_with("[/untrusted subagent output]"), "{text}");
     assert_eq!(definition, Some("reporter"));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     let wake_inputs = session.take_wake_inputs();
