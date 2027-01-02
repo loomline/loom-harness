@@ -241,6 +241,37 @@ fn invalid_urls_and_ambiguous_servers_fail_closed() {
 }
 
 #[test]
+fn url_validation_rejects_backslash_and_control_char_confusion_and_accepts_loopback() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("mcp.json");
+
+    for bad in [
+        "http://attacker.com\\@localhost/mcp",
+        "http://attacker.com\\@127.0.0.1/mcp",
+        "http://attacker.com\\@[::1]/mcp",
+        "http://localhost/mcp\n",
+        "http://localhost\t/mcp",
+        "https://",
+        "http://127.0.0.2:8080/mcp",
+        "http://0.0.0.0:8080/mcp",
+        "file:///etc/passwd",
+    ] {
+        let err = validate_server_config(&path, "srv", &McpServerConfig::url(bad)).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Config, "expected reject for {bad:?}");
+    }
+
+    for ok in [
+        "https://example.invalid/mcp",
+        "http://localhost:8080/mcp",
+        "http://127.0.0.1:8080",
+        "http://[::1]:8080",
+    ] {
+        validate_server_config(&path, "srv", &McpServerConfig::url(ok))
+            .unwrap_or_else(|err| panic!("expected accept for {ok:?}: {err}"));
+    }
+}
+
+#[test]
 fn server_namespace_collisions_fail_within_and_across_layers() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("mcp.json");

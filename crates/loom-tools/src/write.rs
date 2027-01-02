@@ -151,5 +151,15 @@ mod tests {
         assert!(r2.is_error);
         assert_eq!(r2.error_kind_of(), Some(ErrorKind::Permission));
         assert!(!outside.join("new.txt").exists());
+
+        let r3 = tool
+            .execute(
+                json!({"path": "escape_dir/newdir/sub/../file.txt", "content": "pwn"}),
+                ctx(),
+            )
+            .await;
+        assert!(r3.is_error);
+        assert_eq!(r3.error_kind_of(), Some(ErrorKind::Permission));
+        assert!(!outside.join("newdir").exists());
     }
 }

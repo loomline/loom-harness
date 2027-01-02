@@ -52,23 +52,25 @@ fn apply_plan_overlay(
     if !plan_mode {
         return base;
     }
-    // Explicit ordered rules always win, including deny/ask. A non-allow
-    // decision from the mode fallback stays subject to the plan restriction.
+    // Explicit ordered rules always win for non-allow decisions (keeping their
+    // reason intact). Without an explicit non-allow rule, intersect `base` with
+    // the plan overlay so Ask/Deny can never widen to Allow or Ask.
     if base_has_matching_rule && !matches!(base, PermissionDecision::Allow) {
         return base;
     }
-    if let Some((predicate, reason)) = plan_ask
+    let plan_decision = if let Some((predicate, reason)) = plan_ask
         && predicate(request)
     {
-        return PermissionDecision::ask(reason.clone());
-    }
-    if request.is_read_only || request.annotations.read_only_hint {
-        return PermissionDecision::allow();
-    }
-    PermissionDecision::deny(format!(
-        "plan mode is read-only; tool `{}` is unavailable until the plan is approved",
-        request.tool_name
-    ))
+        PermissionDecision::ask(reason.clone())
+    } else if request.is_read_only || request.annotations.read_only_hint {
+        PermissionDecision::allow()
+    } else {
+        PermissionDecision::deny(format!(
+            "plan mode is read-only; tool `{}` is unavailable until the plan is approved",
+            request.tool_name
+        ))
+    };
+    intersect_decisions(base, plan_decision)
 }
 
 /// Immutable parent permission snapshot that children narrow from.
@@ -418,4 +420,131 @@ pub fn derive_child_context(
         hooks,
         middlewares: parent.middlewares.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::{ApprovalMode, ToolAnnotations};
+    use serde_json::json;
+
+    #[test]
+    fn plan_overlay_never_widens_workspace_escape_for_read_only_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("secret.txt");
+        let snapshot = SubagentPermissionSnapshot::new(
+            PermissionMode::new(PermissionMode::DEFAULT),
+            vec![],
+            true,
+        )
+        .with_workspace_root(&ws);
+
+        let request = PermissionRequest::new(
+            "c1",
+            "read_file",
+            json!({"path": outside_file.to_string_lossy()}),
+            PermissionMode::new(PermissionMode::DEFAULT),
+            true,
+        )
+        .with_annotations(ToolAnnotations {
+            read_only_hint: true,
+            ..Default::default()
+        });
+
+        let decision = snapshot.evaluate(&request);
+        assert!(
+            matches!(decision, PermissionDecision::Ask { ref reason, .. } if reason.contains("outside workspace")),
+            "plan mode must preserve workspace-escape Ask, got {decision:?}"
+        );
+    }
+
+    #[test]
+    fn plan_overlay_never_widens_dangerous_command_on_read_only_tool() {
+        let snapshot = SubagentPermissionSnapshot::new(
+            PermissionMode::new(PermissionMode::DEFAULT),
+            vec![],
+            true,
+        );
+        let request = PermissionRequest::new(
+            "c1",
+            "inspect",
+            json!({"command": "rm -rf /"}),
+            PermissionMode::new(PermissionMode::DEFAULT),
+            true,
+        )
+        .with_annotations(
+            ToolAnnotations {
+                read_only_hint: true,
+                ..Default::default()
+            }
+            .with_shell_command_arg("command"),
+        );
+
+        let decision = snapshot.evaluate(&request);
+        assert!(
+            matches!(
+                decision,
+                PermissionDecision::Ask {
+                    approval_mode: ApprovalMode::UserOnce,
+                    ..
+                }
+            ),
+            "plan mode must preserve UserOnce Ask on dangerous command, got {decision:?}"
+        );
+    }
+
+    #[test]
+    fn plan_overlay_never_widens_dont_ask_deny_to_plan_ask() {
+        let snapshot = SubagentPermissionSnapshot::new(
+            PermissionMode::new(PermissionMode::DONT_ASK),
+            vec![],
+            true,
+        )
+        .with_plan_ask_predicate(|req| req.tool_name == "special", "confirm special");
+
+        let request = PermissionRequest::new(
+            "c1",
+            "special",
+            json!({}),
+            PermissionMode::new(PermissionMode::DONT_ASK),
+            false,
+        );
+
+        let decision = snapshot.evaluate(&request);
+        assert!(
+            matches!(decision, PermissionDecision::Deny { .. }),
+            "plan_ask must not widen dont-ask Deny to Ask, got {decision:?}"
+        );
+    }
+
+    #[test]
+    fn plan_overlay_preserves_explicit_non_allow_rule_reason() {
+        let rule = PermissionRule::new("read_file", PermissionDecision::ask("explicit reason"))
+            .with_path("secrets/**");
+        let snapshot = SubagentPermissionSnapshot::new(
+            PermissionMode::new(PermissionMode::DEFAULT),
+            vec![rule],
+            true,
+        );
+        let request = PermissionRequest::new(
+            "c1",
+            "read_file",
+            json!({"path": "secrets/key"}),
+            PermissionMode::new(PermissionMode::DEFAULT),
+            true,
+        )
+        .with_annotations(ToolAnnotations {
+            read_only_hint: true,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            snapshot.evaluate(&request),
+            PermissionDecision::ask("explicit reason")
+        );
+    }
 }

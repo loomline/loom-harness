@@ -1,6 +1,7 @@
 //! Consolidated integration test binary for `loom-policy`.
 
 mod annotations;
+mod command_security;
 mod danger;
 mod engine;
 mod guard;

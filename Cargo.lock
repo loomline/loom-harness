@@ -2127,6 +2127,7 @@ dependencies = [
  "image",
  "libc",
  "loom-core",
+ "loom-policy",
  "loom-workspace-hack",
  "regex",
  "schemars",

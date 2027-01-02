@@ -6,16 +6,15 @@ use loom_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::command_rules::{
-    all_subcommands_match_or_readonly, command_matches_for_allow_with_env,
-    command_matches_for_restrict, has_compound_syntax,
+    CompoundAllowMatch, command_matches_for_allow_with_env, command_matches_for_restrict,
+    has_compound_syntax, match_compound_subcommands_or_readonly,
 };
 use crate::danger::{
     annotated_command, annotated_workdir, dangerous_command_reason_for_with_workdir,
 };
-use crate::glob::{GlobMode, glob_match};
 use crate::path_match::{
-    is_outside_workspace, is_protected_path, is_target_symlink, normalize_workdir_path,
-    normalize_workdir_pattern, path_matches_rule, strip_leading_escaped_dot_slash,
+    is_outside_workspace, is_protected_path, is_target_symlink, path_matches_rule,
+    workdir_matches_rule,
 };
 use crate::readonly_shell::ReadOnlyShellPolicy;
 
@@ -207,10 +206,7 @@ impl PermissionRule {
             ) else {
                 return false;
             };
-            let normalized_workdir = normalize_workdir_path(workdir, workspace_root);
-            let stripped_pattern = strip_leading_escaped_dot_slash(pattern);
-            let normalized_pattern = normalize_workdir_pattern(stripped_pattern, workspace_root);
-            if !glob_match(&normalized_pattern, &normalized_workdir, GlobMode::Path) {
+            if !workdir_matches_rule(pattern, workdir, workspace_root, match_all_paths) {
                 return false;
             }
         }
@@ -495,6 +491,7 @@ pub(crate) fn evaluate_policy(
             PermissionMode::DEFAULT | PermissionMode::ACCEPT_EDITS | PermissionMode::GUARDED
         )
     });
+    let mut compound_allow_match: Option<CompoundAllowMatch> = None;
     if best_allow.is_none()
         && let Some(cmd) = command
         && is_compound
@@ -504,16 +501,15 @@ pub(crate) fn evaluate_policy(
             .iter()
             .filter_map(|r| r.command.as_deref())
             .collect();
-        if all_subcommands_match_or_readonly(
+        if let Some(matched) = match_compound_subcommands_or_readonly(
             cmd,
             &patterns,
             readonly_for_compound,
             workspace_root,
             extra_safe_env,
         ) {
-            for candidate in compound_allow_candidates {
-                pick_higher(&mut best_allow, candidate);
-            }
+            best_allow = matched.highest_source_rule(&compound_allow_candidates);
+            compound_allow_match = Some(matched);
         }
     }
 
@@ -525,8 +521,22 @@ pub(crate) fn evaluate_policy(
     let is_bypass = mode.as_str() == PermissionMode::BYPASS;
     let is_guarded = mode.as_str() == PermissionMode::GUARDED;
     let is_mutating = !request.is_read_only && !request.annotations.read_only_hint;
-    let matched_managed_allow =
-        best_ask.is_none() && best_allow.is_some_and(|rule| rule.source == RuleSource::Managed);
+    let matched_managed_allow = best_ask.is_none()
+        && if let Some(ref compound_match) = compound_allow_match {
+            compound_match.all_non_readonly_matched_by(&compound_allow_candidates, |rule| {
+                rule.source == RuleSource::Managed
+            })
+        } else {
+            best_allow.is_some_and(|rule| rule.source == RuleSource::Managed)
+        };
+    let has_explicit_workdir_scope = if let Some(ask) = best_ask {
+        ask.workdir.is_some()
+    } else if let Some(ref compound_match) = compound_allow_match {
+        compound_match
+            .all_non_readonly_matched_by(&compound_allow_candidates, |rule| rule.workdir.is_some())
+    } else {
+        best_allow.is_some_and(|rule| rule.workdir.is_some())
+    };
     let boundary_mode = if is_guarded {
         ApprovalMode::UserOnce
     } else {
@@ -604,7 +614,7 @@ pub(crate) fn evaluate_policy(
             request.annotations.workdir_arg.as_deref(),
         )
         && is_outside_workspace(raw_workdir, ws_root)
-        && (is_guarded || matched_rule.is_none_or(|rule| rule.workdir.is_none()))
+        && (is_guarded || !has_explicit_workdir_scope)
     {
         escalate_to_ask(
             decision,

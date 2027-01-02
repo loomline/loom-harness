@@ -147,42 +147,41 @@ fn has_non_empty(value: &Option<String>) -> bool {
     value.as_deref().is_some_and(|text| !text.trim().is_empty())
 }
 
-fn url_host(authority: &str) -> Option<String> {
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    if let Some(rest) = hostport.strip_prefix('[') {
-        let end = rest.find(']')?;
-        return Some(format!("[{}]", rest[..end].to_ascii_lowercase()));
-    }
-    let host = hostport.split(':').next().unwrap_or("");
-    if host.is_empty() {
-        return None;
-    }
-    Some(host.to_ascii_lowercase())
-}
-
 /// MCP servers receive OAuth bearer tokens from the store, so plain HTTP is
 /// only accepted on loopback hosts for local development and tests.
 fn validate_server_url(path: &Path, name: &str, url: &str) -> Result<(), LoomError> {
-    let trimmed = url.trim();
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
+    if url.chars().any(|ch| ch == '\\' || ch.is_ascii_control()) {
         return Err(config_error(format!(
-            "MCP server `{name}` in `{}` has invalid url `{trimmed}`: expected https or loopback http",
+            "MCP server `{name}` in `{}` has invalid url: backslashes and control characters are not allowed",
             path.display()
         )));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = url_host(authority).ok_or_else(|| {
+    }
+    let trimmed = url.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|err| {
+        config_error(format!(
+            "MCP server `{name}` in `{}` has invalid url `{trimmed}`: {err}",
+            path.display()
+        ))
+    })?;
+    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
         config_error(format!(
             "MCP server `{name}` in `{}` has invalid url `{trimmed}`: missing host",
             path.display()
         ))
     })?;
-    if scheme.eq_ignore_ascii_case("https") {
+    if parsed.scheme() == "https" {
         return Ok(());
     }
-    if scheme.eq_ignore_ascii_case("http")
-        && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
-    {
+    let is_loopback = host == "localhost"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip == std::net::Ipv4Addr::LOCALHOST)
+        || host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|inner| inner.parse::<std::net::Ipv6Addr>().ok())
+            .is_some_and(|ip| ip == std::net::Ipv6Addr::LOCALHOST);
+    if parsed.scheme() == "http" && is_loopback {
         return Ok(());
     }
     Err(config_error(format!(

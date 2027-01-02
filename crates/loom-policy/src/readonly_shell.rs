@@ -12,7 +12,7 @@ use std::path::Path;
 use loom_core::PermissionRequest;
 
 use crate::danger::{annotated_command, annotated_workdir, basename};
-use crate::path_match::{is_outside_workspace, resolve_path_with_symlinks};
+use crate::path_match::{is_outside_workspace, try_resolve_path_with_symlinks};
 use crate::readonly_shell_commands::{
     is_safe_cargo, is_safe_date, is_safe_find, is_safe_git, is_safe_printf, is_safe_rg,
     is_safe_sed, is_safe_sort, is_safe_tree, is_safe_uniq,
@@ -168,11 +168,18 @@ impl ReadOnlyShellPolicy {
                 return false;
             }
             if cmd_name == "cd" {
-                // Only allow `cd <dir> && <next>` inside workspace_root.
+                // Only allow a single `cd <dir> && <next>` inside workspace_root
+                // at the start of the command (or chained with `&&`).
                 let next_is_and = segments
                     .get(idx + 1)
                     .is_some_and(|next| next.preceded_by == SegmentJoin::And);
-                if !next_is_and || rest.len() != 1 || rest[0].has_unquoted_glob {
+                let prev_is_ok = idx == 0 || seg.preceded_by == SegmentJoin::And;
+                if saw_dir_change
+                    || !prev_is_ok
+                    || !next_is_and
+                    || rest.len() != 1
+                    || rest[0].has_unquoted_glob
+                {
                     return false;
                 }
                 let Some(ws_root) = workspace_root else {
@@ -666,7 +673,11 @@ pub(crate) fn is_safe_workspace_dir(raw_dir: &str, workspace_root: &Path) -> boo
     } else {
         workspace_root.join(raw_dir)
     };
-    let canon_ws = resolve_path_with_symlinks(workspace_root);
-    let canon_dir = resolve_path_with_symlinks(&joined);
+    let Ok(canon_ws) = try_resolve_path_with_symlinks(workspace_root) else {
+        return false;
+    };
+    let Ok(canon_dir) = try_resolve_path_with_symlinks(&joined) else {
+        return false;
+    };
     canon_dir.starts_with(&canon_ws)
 }

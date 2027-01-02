@@ -41,60 +41,6 @@ pub(crate) fn lexical_within_root(path: &Path, root: &Path) -> bool {
     lex_target.starts_with(&lex_root)
 }
 
-/// Resolve symlinks along `path`, canonicalizing the deepest existing ancestor
-/// and appending any non-existent suffix segments.
-fn resolve_with_symlinks(path: &Path) -> PathBuf {
-    const MAX_HOPS: usize = 40;
-    fn inner(path: &Path, remaining: usize) -> PathBuf {
-        if remaining == 0 {
-            return normalize_lexical(path);
-        }
-        if let Ok(canon) = fs::canonicalize(path) {
-            return canon;
-        }
-        let mut current = path.to_path_buf();
-        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-        loop {
-            if let Ok(canon) = fs::canonicalize(&current) {
-                let mut resolved = canon;
-                for part in suffix.into_iter().rev() {
-                    resolved.push(part);
-                }
-                return normalize_lexical(&resolved);
-            }
-            if let Ok(meta) = fs::symlink_metadata(&current)
-                && meta.file_type().is_symlink()
-                && let Ok(target) = fs::read_link(&current)
-            {
-                let mut combined = if target.is_absolute() {
-                    target
-                } else if let Some(parent) = current.parent() {
-                    parent.join(target)
-                } else {
-                    target
-                };
-                for part in suffix.into_iter().rev() {
-                    combined.push(part);
-                }
-                return inner(&combined, remaining - 1);
-            }
-            let Some(name) = current.file_name().map(|n| n.to_os_string()) else {
-                break;
-            };
-            let Some(parent) = current.parent() else {
-                break;
-            };
-            if parent == current {
-                break;
-            }
-            suffix.push(name);
-            current = parent.to_path_buf();
-        }
-        normalize_lexical(path)
-    }
-    inner(path, MAX_HOPS)
-}
-
 /// Write-time symlink verification executed immediately before mutating a file:
 ///
 /// 1. Refuses any target path that is itself a symlink.
@@ -134,8 +80,12 @@ pub fn verify_write_target(
     let should_check_containment =
         confine_to_workspace || lexical_target.starts_with(&lexical_root);
     if should_check_containment {
-        let canon_root = resolve_with_symlinks(&abs_root);
-        let canon_target = resolve_with_symlinks(&abs_target);
+        let canon_root = loom_policy::try_resolve_path_with_symlinks(&abs_root)
+            .map_err(|err| format!("refusing to write; failed to resolve workspace root: {err}"))?;
+        let canon_target =
+            loom_policy::try_resolve_path_with_symlinks(&abs_target).map_err(|err| {
+                format!("refusing to write; failed to resolve target {display_path}: {err}")
+            })?;
         if !canon_target.starts_with(&canon_root) {
             return Err(format!(
                 "refusing to write through symlink escaping workspace root: {display_path}"
@@ -165,8 +115,11 @@ pub fn verify_path_in_workspace(
             .map(|cwd| cwd.join(full_path))
             .unwrap_or_else(|_| full_path.to_path_buf())
     };
-    let canon_root = resolve_with_symlinks(&abs_root);
-    let canon_target = resolve_with_symlinks(&abs_target);
+    let canon_root = loom_policy::try_resolve_path_with_symlinks(&abs_root)
+        .map_err(|err| format!("refusing to read; failed to resolve workspace root: {err}"))?;
+    let canon_target = loom_policy::try_resolve_path_with_symlinks(&abs_target).map_err(|err| {
+        format!("refusing to read; failed to resolve target {display_path}: {err}")
+    })?;
     if !canon_target.starts_with(&canon_root) {
         return Err(format!(
             "refusing to read outside workspace root: {display_path}"
@@ -254,4 +207,51 @@ pub fn atomic_write_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp_path);
     }
     result
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn path_verification_rejects_symlink_with_nonexistent_parent_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, ws.join("escape")).unwrap();
+
+        let target = ws.join("escape/newdir/sub/../file.txt");
+        assert!(verify_write_target(&ws, "escape/newdir/sub/../file.txt", &target, false).is_err());
+        assert!(verify_path_in_workspace(&ws, "escape/newdir/sub/../file.txt", &target).is_err());
+    }
+
+    #[test]
+    fn path_verification_fails_closed_on_symlink_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let loop_a = ws.join("loop_a");
+        let loop_b = ws.join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+
+        assert!(verify_write_target(&ws, "loop_a", &loop_a, false).is_err());
+        assert!(verify_path_in_workspace(&ws, "loop_a", &loop_a).is_err());
+    }
+
+    #[test]
+    fn path_verification_allows_relative_parent_under_symlinked_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = dir.path().join("real_root");
+        let link_root = dir.path().join("link_root");
+        fs::create_dir_all(real_root.join("a/b")).unwrap();
+        symlink(&real_root, &link_root).unwrap();
+
+        let target = link_root.join("a/b/../c.txt");
+        verify_write_target(&link_root, "a/b/../c.txt", &target, true).unwrap();
+        verify_path_in_workspace(&link_root, "a/b/../c.txt", &target).unwrap();
+    }
 }
